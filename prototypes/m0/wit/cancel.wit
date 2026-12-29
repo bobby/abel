@@ -1,0 +1,27 @@
+package demo:cancel;
+
+interface host {
+  /// Returns `ms` after that many milliseconds.
+  gate: async func(ms: u32) -> u32;
+  /// A stream that delivers three bytes after 20 ms, then ends.
+  source: async func() -> stream<u8>;
+  /// Adds up a stream, accepting nothing for the first 20 ms.
+  sink: async func(s: stream<u8>) -> u32;
+}
+
+interface jobs {
+  job: async func() -> u32;
+  /// How many saved frames exist.
+  live: func() -> u32;
+}
+
+world worker { import host; export jobs; }
+
+world boss {
+  import host;
+  import jobs;
+  /// Runs `job`, cancelling it after `ms`. Returns the cancelled subtask's state,
+  /// or 1000 plus the result if the job finished first.
+  export cancel-at: async func(ms: u32) -> u32;
+  export live: func() -> u32;
+}

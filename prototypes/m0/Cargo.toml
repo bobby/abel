@@ -14,5 +14,9 @@ wat.workspace = true
 wit-component = { workspace = true, features = ["dummy-module"] }
 wit-parser.workspace = true
 
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+wasmprinter = "=0.258.0"
+
 [lints]
 workspace = true
