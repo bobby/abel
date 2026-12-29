@@ -1,23 +1,28 @@
 //! Typed code: every expression has a concrete type and every name is resolved.
+//!
+//! `infer` produces it without regard to memory, and `own` then decides which uses move
+//! a value and where values are dropped.
 
 use crate::op::Op;
 use crate::types::Type;
 use crate::{DefId, LocalId};
 use abel_syntax::Span;
+use std::sync::Arc;
 
 /// The code of one definition. The first function is the definition itself (or a
 /// value's initializer), and the others are its local functions.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Code {
     pub functions: Vec<Function>,
     /// Types of all locals, shared by the functions.
     pub locals: Vec<Type>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Function {
     pub name: String,
-    /// Captured locals come first.
+    /// How many of the parameters are captured locals, which come first.
+    pub captures: usize,
     pub params: Vec<LocalId>,
     pub ret: Type,
     pub body: Expr,
@@ -26,14 +31,25 @@ pub struct Function {
 /// Identifies a loop within a definition.
 pub type LoopId = u32;
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Expr {
     pub ty: Type,
     pub span: Span,
     pub kind: ExprKind,
 }
 
-#[derive(Debug)]
+/// What reading a local does to the value's reference count.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Use {
+    /// The local keeps its value, so the reader gets its own reference.
+    Copy,
+    /// The reader takes over the local's reference.
+    Move,
+    /// The reader only looks at the value while the local keeps it.
+    Borrow,
+}
+
+#[derive(Clone, Debug)]
 pub enum ExprKind {
     Unit,
     Bool(bool),
@@ -41,23 +57,116 @@ pub enum ExprKind {
     Int(i128),
     /// Bits of an `f32` or `f64`.
     Float(u64),
-    Local(LocalId),
+    String(Arc<str>),
+    Local(LocalId, Use),
     Value(DefId),
     Op(Op, Vec<Expr>),
     Call(Callee, Vec<Expr>),
-    Let(Vec<(LocalId, Expr)>, Box<Expr>),
+    /// Calls a function value, which comes first.
+    CallValue(Vec<Expr>),
+    /// A function value. The expressions are what it captures.
+    Closure(Callee, Vec<Expr>),
+    /// A record or tuple, or the given case of a variant.
+    Make(usize, Vec<Expr>),
+    Array(Vec<Expr>),
+    /// Part of a local's value.
+    Project(Place),
+    /// Whether a local's value has a certain shape.
+    Matches(Place, Pattern),
+    Let(LocalId, Box<Expr>, Box<Expr>),
     /// All but the last are evaluated for their effects.
     Do(Vec<Expr>, Box<Expr>),
     If(Box<Expr>, Box<Expr>, Box<Expr>),
-    /// A function that uses `recur` on itself has a loop with no bindings around its
-    /// body, and `Recur` names the parameters.
-    Loop(LoopId, Vec<(LocalId, Expr)>, Box<Expr>),
+    Loop(Loop),
     Recur(LoopId, Vec<LocalId>, Vec<Expr>),
+    /// Leaves the function.
+    Return(Box<Expr>),
+    /// Drops locals, then evaluates the expression.
+    Drop(Vec<LocalId>, Box<Expr>),
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
+pub struct Loop {
+    pub id: LoopId,
+    /// The locals that `recur` sets. A function that uses `recur` on itself has a loop
+    /// over its own parameters around its body.
+    pub params: Vec<LocalId>,
+    /// Initial values, which are left out for a function's parameters.
+    pub values: Vec<Expr>,
+    pub body: Box<Expr>,
+}
+
+/// A path into a local's value.
+#[derive(Clone, Debug)]
+pub struct Place {
+    pub local: LocalId,
+    /// The case and the field to take at each step. Records have one case.
+    pub path: Vec<(usize, usize)>,
+    /// Whether this is the last use of the local, so that it must be dropped.
+    pub last: bool,
+}
+
+#[derive(Clone, Debug)]
+pub enum Pattern {
+    Any,
+    Bool(bool),
+    Char(char),
+    Int(i128),
+    String(Arc<str>),
+    /// A case of a variant, or a record or tuple, with patterns for some fields.
+    Case(usize, Vec<(usize, Pattern)>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Callee {
     Def(DefId),
     /// An index into the definition's functions.
     Local(usize),
+}
+
+impl Expr {
+    pub fn new(ty: Type, span: Span, kind: ExprKind) -> Self {
+        Self { ty, span, kind }
+    }
+
+    /// Calls `visit` on each direct part, in the order they are evaluated.
+    pub fn parts(&self, visit: &mut dyn FnMut(&Expr)) {
+        match &self.kind {
+            ExprKind::Op(_, all)
+            | ExprKind::Call(_, all)
+            | ExprKind::CallValue(all)
+            | ExprKind::Closure(_, all)
+            | ExprKind::Make(_, all)
+            | ExprKind::Array(all)
+            | ExprKind::Recur(_, _, all) => all.iter().for_each(visit),
+            ExprKind::Let(_, value, body) => {
+                visit(value);
+                visit(body);
+            }
+            ExprKind::Do(first, last) => {
+                first.iter().for_each(&mut *visit);
+                visit(last);
+            }
+            ExprKind::If(condition, then, other) => {
+                visit(condition);
+                visit(then);
+                visit(other);
+            }
+            ExprKind::Loop(l) => {
+                l.values.iter().for_each(&mut *visit);
+                visit(&l.body);
+            }
+            ExprKind::Return(value) | ExprKind::Drop(_, value) => visit(value),
+            ExprKind::Unit
+            | ExprKind::Bool(_)
+            | ExprKind::Char(_)
+            | ExprKind::Int(_)
+            | ExprKind::Float(_)
+            | ExprKind::String(_)
+            | ExprKind::Local(..)
+            | ExprKind::Value(_)
+            | ExprKind::Project(_)
+            | ExprKind::Matches(..) => {}
+        }
+    }
 }

@@ -6,11 +6,15 @@
 //! together.
 
 use crate::ir;
-use crate::op::Op;
-use crate::resolve::{Annotation, Body, Expr, ExprKind};
-use crate::state::State;
+use crate::layout::Layouts;
+use crate::op::{Maker, Op, Scheme};
+use crate::resolve::{
+    Annotation, Body, Expr, ExprKind, Pattern, PatternKind, arity_error, count, unknown_field,
+};
+use crate::state::{State, TypeKind};
 use crate::types::{Con, Mask, Prim, Signature, Type};
 use crate::{DefId, LocalId};
+use crate::{matching, own};
 use abel_syntax::{Diagnostic, Span};
 use std::collections::HashMap;
 
@@ -81,10 +85,25 @@ pub struct Output {
 
 /// Types of one definition's parts.
 struct Types {
+    /// Types of expressions and patterns.
     exprs: Vec<Ty>,
+    spans: Vec<Option<Span>>,
     locals: Vec<Ty>,
     returns: Vec<Ty>,
     loops: HashMap<ir::LoopId, Ty>,
+}
+
+/// A requirement that can't be checked until more is known about a type.
+#[derive(Clone)]
+enum Pending<'a> {
+    /// The type is a record with this field, whose type is `result`.
+    Field { record: Ty, record_span: Span, name: &'a str, span: Span, result: Ty },
+    /// The case names a pattern uses belong to the type of what is matched.
+    Case { value: Ty, pattern: &'a Pattern },
+    /// Values of the type can be compared.
+    Compare { ty: Ty, op: Op, name: &'a str, head: Span, span: Span },
+    /// `value` is an `Option` or `Result` that `?` can unwrap.
+    Try { value: Ty, value_span: Span, ret: Ty, convert: Option<(Ty, Ty)>, head: Span, result: Ty },
 }
 
 struct Engine<'a> {
@@ -95,7 +114,12 @@ struct Engine<'a> {
     diagnostics: Vec<Diagnostic>,
     inputs: &'a [Input],
     types: Vec<Types>,
+    pending: Vec<Pending<'a>>,
+    /// The definition and the function in it that are being inferred or lowered.
     current: usize,
+    function: usize,
+    /// Locals of the code being lowered.
+    locals: Vec<Type>,
 }
 
 /// Infers a group of definitions that may refer to each other.
@@ -107,7 +131,10 @@ pub fn infer(state: &State, inputs: &[Input]) -> Result<Vec<Output>, Vec<Diagnos
         diagnostics: Vec::new(),
         inputs,
         types: Vec::new(),
+        pending: Vec::new(),
         current: 0,
+        function: 0,
+        locals: Vec::new(),
     };
     for input in inputs {
         let locals = (input.body.locals.iter())
@@ -129,16 +156,20 @@ pub fn infer(state: &State, inputs: &[Input]) -> Result<Vec<Output>, Vec<Diagnos
             fix(returns[0], &signature.ret, main.span);
         }
         let exprs = vec![UNKNOWN; input.body.exprs];
-        engine.types.push(Types { exprs, locals, returns, loops: HashMap::new() });
+        let spans = vec![None; input.body.exprs];
+        engine.types.push(Types { exprs, spans, locals, returns, loops: HashMap::new() });
     }
     for (index, input) in inputs.iter().enumerate() {
         engine.current = index;
         for (i, function) in input.body.functions.iter().enumerate() {
+            engine.function = i;
             let ret = engine.types[index].returns[i];
             let ty = engine.expr(&function.body);
             engine.unify(ty, ret, result_span(&function.body));
+            engine.solve();
         }
     }
+    engine.solve();
     if engine.diagnostics.is_empty() {
         engine.settle();
     }
@@ -158,14 +189,14 @@ pub fn infer(state: &State, inputs: &[Input]) -> Result<Vec<Output>, Vec<Diagnos
 /// The part of an expression that produces its value.
 fn result_span(expr: &Expr) -> Span {
     match &expr.kind {
-        ExprKind::Let(_, body) | ExprKind::Do(_, body) | ExprKind::Loop(_, _, body) => {
+        ExprKind::Let(_, body) | ExprKind::Do(_, body) | ExprKind::Loop(.., body) => {
             result_span(body)
         }
         _ => expr.span,
     }
 }
 
-impl Engine<'_> {
+impl<'a> Engine<'a> {
     fn new_type(&mut self, shape: Shape, reason: Option<Reason>) -> Ty {
         self.nodes.push(Node::Root(shape, reason));
         Ty(self.nodes.len() - 1)
@@ -182,7 +213,7 @@ impl Engine<'_> {
                 // The reason for the whole type explains its parts too.
                 let text = text.into();
                 let parts = parts.iter().map(|part| self.fixed(part, span, &*text)).collect();
-                return self.new_type(Shape::Con(*con, parts), Some(Reason { span, text }));
+                return self.new_type(Shape::Con(con.clone(), parts), Some(Reason { span, text }));
             }
         };
         self.new_type(shape, Some(Reason { span, text: text.into() }))
@@ -232,7 +263,13 @@ impl Engine<'_> {
             Shape::Any => "_".into(),
             Shape::Scalar(mask) => mask.single().map_or("_".into(), |p| p.to_string()),
             Shape::Con(con, parts) => {
-                con.show(&parts.iter().map(|p| self.show(self.shape(*p))).collect::<Vec<_>>())
+                let shown =
+                    con.show(&parts.iter().map(|p| self.show(self.shape(*p))).collect::<Vec<_>>());
+                match con {
+                    // Its name now means another type.
+                    Con::Named(named) if !self.state.is_current(named.id) => format!("old {shown}"),
+                    _ => shown,
+                }
             }
         }
     }
@@ -361,20 +398,21 @@ impl Engine<'_> {
         self.diagnostics.push(diagnostic);
     }
 
-    fn expr(&mut self, expr: &Expr) -> Ty {
+    fn expr(&mut self, expr: &'a Expr) -> Ty {
         let ty = self.expr_type(expr);
         self.types[self.current].exprs[expr.id] = ty;
+        self.types[self.current].spans[expr.id] = Some(expr.span);
         ty
     }
 
-    fn call(&mut self, args: &[Expr], params: &[Ty]) {
+    fn call(&mut self, args: &'a [Expr], params: &[Ty]) {
         for (arg, param) in args.iter().zip(params) {
             let ty = self.expr(arg);
             self.unify(ty, *param, result_span(arg));
         }
     }
 
-    fn expr_type(&mut self, expr: &Expr) -> Ty {
+    fn expr_type(&mut self, expr: &'a Expr) -> Ty {
         let current = self.current;
         let inputs = self.inputs;
         match &expr.kind {
@@ -386,7 +424,29 @@ impl Engine<'_> {
                 let text = "this is a decimal number".to_owned();
                 self.new_type(Shape::Scalar(Mask::FLOAT), Some(Reason { span: expr.span, text }))
             }
+            ExprKind::String(_) => self.fixed(&Type::string(), expr.span, "this is a string"),
             ExprKind::Local(local) => self.types[current].locals[local.0 as usize],
+            ExprKind::LocalFunction(index) => {
+                let function = &inputs[current].body.functions[*index];
+                let types = &self.types[current];
+                let params = function.params.iter().map(|p| types.locals[p.0 as usize]);
+                let parts = params.chain([types.returns[*index]]).collect();
+                self.new_type(Shape::Con(Con::Fn, parts), None)
+            }
+            ExprKind::Function(id) => {
+                if let Some(index) = inputs.iter().position(|i| i.id == Some(*id)) {
+                    let types = &self.types[index];
+                    let params = &inputs[index].body.functions[0].params;
+                    let params = params.iter().map(|p| types.locals[p.0 as usize]);
+                    let parts = params.chain([types.returns[0]]).collect();
+                    return self.new_type(Shape::Con(Con::Fn, parts), None);
+                }
+                let def = self.state.def(*id);
+                let signature = self.state.signature(*id);
+                let parts = signature.params.iter().chain([&signature.ret]).cloned();
+                let ty = Type::new(Con::Fn, parts);
+                self.fixed(&ty, def.span, format!("`{}` is `{ty}`", def.name))
+            }
             ExprKind::Value(id) => {
                 if let Some(index) = inputs.iter().position(|i| i.id == Some(*id)) {
                     return self.types[index].returns[0];
@@ -434,6 +494,75 @@ impl Engine<'_> {
                 self.call(args, &params);
                 ret
             }
+            ExprKind::CallValue(callee, args) => self.call_value(expr.span, callee, args),
+            ExprKind::Make(maker, name, args) => {
+                let (ty, fields) = self.maker(*maker, args.len(), expr.span);
+                let fields = self.explain_fields(&fields, name);
+                self.call(args, &fields);
+                ty
+            }
+            ExprKind::Array(items) => {
+                let item = self.any();
+                for (i, expr) in items.iter().enumerate() {
+                    let ty = self.expr(expr);
+                    if i == 1 {
+                        self.explain(item, result_span(&items[0]), "the first element is");
+                    }
+                    self.unify(ty, item, result_span(expr));
+                }
+                self.new_type(Shape::Con(Con::Array, vec![item]), None)
+            }
+            ExprKind::Field(record, name, span) => {
+                let ty = self.expr(record);
+                let result = self.any();
+                let record_span = result_span(record);
+                self.require(Pending::Field { record: ty, record_span, name, span: *span, result });
+                result
+            }
+            ExprKind::Update(record, fields) => {
+                let ty = self.expr(record);
+                let record_span = result_span(record);
+                for (name, span, value) in fields {
+                    let result = self.any();
+                    let field =
+                        Pending::Field { record: ty, record_span, name, span: *span, result };
+                    self.require(field);
+                    let value_ty = self.expr(value);
+                    self.unify(value_ty, result, result_span(value));
+                }
+                ty
+            }
+            ExprKind::Match(value, arms) => {
+                let ty = self.expr(value);
+                let result = self.any();
+                for (i, (pattern, body)) in arms.iter().enumerate() {
+                    self.pattern(pattern, ty);
+                    let body_ty = self.expr(body);
+                    if i == 1 {
+                        self.explain(result, result_span(&arms[0].1), "this branch is");
+                    }
+                    self.unify(body_ty, result, result_span(body));
+                }
+                result
+            }
+            ExprKind::Try(value, convert, head) => {
+                let ty = self.expr(value);
+                let convert = convert.as_ref().map(|(local, converted)| {
+                    let error = self.types[current].locals[local.0 as usize];
+                    (error, self.expr(converted))
+                });
+                let ret = self.types[current].returns[self.function];
+                let (result, value_span) = (self.any(), result_span(value));
+                self.require(Pending::Try {
+                    value: ty,
+                    value_span,
+                    ret,
+                    convert,
+                    head: *head,
+                    result,
+                });
+                result
+            }
             ExprKind::Let(bindings, body) => {
                 self.bindings(bindings);
                 self.expr(body)
@@ -450,18 +579,11 @@ impl Engine<'_> {
                 self.narrow(ty, Mask::of(Prim::Bool), reason, result_span(condition));
                 let then_ty = self.expr(then);
                 let other_ty = self.expr(other);
-                // Without a reason of its own, the first branch explains the second.
-                if let (root, shape, None) = self.root(then_ty)
-                    && shape.is_decided()
-                {
-                    let text = format!("this branch is {}", self.describe(shape));
-                    let reason = Some(Reason { span: result_span(then), text });
-                    self.nodes[root.0] = Node::Root(shape.clone(), reason);
-                }
+                self.explain(then_ty, result_span(then), "this branch is");
                 self.unify(other_ty, then_ty, result_span(other));
                 then_ty
             }
-            ExprKind::Loop(id, bindings, body) => {
+            ExprKind::Loop(id, _, bindings, body) => {
                 self.bindings(bindings);
                 let result = self.any();
                 self.types[current].loops.insert(*id, result);
@@ -488,7 +610,7 @@ impl Engine<'_> {
         }
     }
 
-    fn bindings(&mut self, bindings: &[(LocalId, Expr)]) {
+    fn bindings(&mut self, bindings: &'a [(LocalId, Expr)]) {
         for (local, value) in bindings {
             let ty = self.expr(value);
             let local = self.types[self.current].locals[local.0 as usize];
@@ -496,7 +618,419 @@ impl Engine<'_> {
         }
     }
 
-    fn op(&mut self, expr: &Expr, op: Op, name: &str, head: Span, args: &[Expr]) -> Ty {
+    /// Points at `span` as the reason for a type that is known but has none.
+    fn explain(&mut self, ty: Ty, span: Span, what: &str) {
+        if let (root, shape, None) = self.root(ty)
+            && shape.is_decided()
+        {
+            let text = format!("{what} {}", self.describe(shape));
+            self.nodes[root.0] = Node::Root(shape.clone(), Some(Reason { span, text }));
+        }
+    }
+
+    fn call_value(&mut self, span: Span, callee: &'a Expr, args: &'a [Expr]) -> Ty {
+        let ty = self.expr(callee);
+        match self.shape(ty).clone() {
+            Shape::Con(Con::Fn, parts) => {
+                let (ret, params) = parts.split_last().unwrap();
+                if params.len() != args.len() {
+                    let name = match &callee.kind {
+                        ExprKind::Local(local) => {
+                            let locals = &self.inputs[self.current].body.locals;
+                            locals[local.0 as usize].name.clone()
+                        }
+                        _ => "this function".into(),
+                    };
+                    self.diagnostics.push(arity_error(span, &name, params.len(), args.len()));
+                }
+                self.call(args, params);
+                *ret
+            }
+            Shape::Any => {
+                let ret = self.any();
+                let mut parts: Vec<_> = args.iter().map(|arg| self.expr(arg)).collect();
+                parts.push(ret);
+                let text = "it is called here".to_owned();
+                let reason = Some(Reason { span: callee.span, text });
+                let function = self.new_type(Shape::Con(Con::Fn, parts), reason);
+                self.unify(function, ty, callee.span);
+                ret
+            }
+            shape => {
+                let found = self.describe(&shape);
+                let message = format!("expected a function, found {found}");
+                let mut diagnostic = Diagnostic::at(callee.span, message, "this is called");
+                if let Some(reason) = self.root(ty).2.clone().filter(|r| r.span != callee.span) {
+                    diagnostic = diagnostic.label(reason.span, reason.text);
+                }
+                self.diagnostics.push(diagnostic);
+                for arg in args {
+                    self.expr(arg);
+                }
+                self.any()
+            }
+        }
+    }
+
+    /// The type that a constructor makes, and the types of its fields with where they
+    /// were declared.
+    fn maker(&mut self, maker: Maker, count: usize, span: Span) -> (Ty, Vec<(Ty, Option<Span>)>) {
+        let (con, case) = match maker {
+            Maker::Case(id, case) => {
+                let ty = self.state.type_of_def(id);
+                let ty = self.fixed(&ty, span, format!("this is `{ty}`"));
+                return (ty, self.case_fields(ty, case));
+            }
+            Maker::None => (Con::Option, 0),
+            Maker::Some => (Con::Option, 1),
+            Maker::Ok => (Con::Result, 0),
+            Maker::Err => (Con::Result, 1),
+            Maker::Tuple => (Con::Tuple, 0),
+        };
+        let parts = match con {
+            Con::Option => 1,
+            Con::Result => 2,
+            _ => count,
+        };
+        let parts = (0..parts).map(|_| self.any()).collect();
+        let ty = self.new_type(Shape::Con(con, parts), None);
+        (ty, self.case_fields(ty, case))
+    }
+
+    /// The types of the fields of a case, for a type that is known to have cases.
+    fn case_fields(&mut self, ty: Ty, case: usize) -> Vec<(Ty, Option<Span>)> {
+        let Shape::Con(con, parts) = self.shape(ty).clone() else { unreachable!() };
+        let bare = |parts: &[Ty]| parts.iter().map(|ty| (*ty, None)).collect();
+        match (con, case) {
+            (Con::Named(named), _) => {
+                let fields: Vec<_> = match &self.state.type_def(named.id).kind {
+                    TypeKind::Record(fields) => fields.iter().map(|f| (&f.ty, f.span)).collect(),
+                    TypeKind::Variant(cases) => {
+                        cases[case].fields.iter().map(|ty| (ty, cases[case].span)).collect()
+                    }
+                };
+                let fixed =
+                    |(ty, span)| (self.fixed(ty, span, format!("this is `{ty}`")), Some(span));
+                fields.into_iter().map(fixed).collect()
+            }
+            (Con::Option, 0) => Vec::new(),
+            (Con::Result, case) => bare(&parts[case..=case]),
+            (_, _) => bare(&parts),
+        }
+    }
+
+    /// Makes messages about a constructor's fields name the constructor.
+    fn explain_fields(&mut self, fields: &[(Ty, Option<Span>)], name: &str) -> Vec<Ty> {
+        for (ty, span) in fields {
+            if let Some(span) = span {
+                let (root, shape, _) = self.root(*ty);
+                let text = format!("`{name}` takes {} here", self.describe(shape));
+                let reason = Some(Reason { span: *span, text });
+                self.nodes[root.0] = Node::Root(shape.clone(), reason);
+            }
+        }
+        fields.iter().map(|(ty, _)| *ty).collect()
+    }
+
+    fn pattern(&mut self, pattern: &'a Pattern, ty: Ty) {
+        self.types[self.current].exprs[pattern.id] = ty;
+        self.types[self.current].spans[pattern.id] = Some(pattern.span);
+        let span = pattern.span;
+        let literal = match &pattern.kind {
+            PatternKind::Any => return,
+            PatternKind::Bind(local) => {
+                let local = self.types[self.current].locals[local.0 as usize];
+                return self.unify(ty, local, span);
+            }
+            PatternKind::Bool(_) => self.scalar(Prim::Bool, span, "this is a boolean"),
+            PatternKind::Char(_) => self.scalar(Prim::Char, span, "this is a character"),
+            PatternKind::Int(_) => self.new_type(Shape::Scalar(Mask::INT), None),
+            PatternKind::String(_) => self.fixed(&Type::string(), span, "this is a string"),
+            PatternKind::Case(..) => {
+                return self.require(Pending::Case { value: ty, pattern });
+            }
+            PatternKind::Fields(fields) => {
+                for (name, span, inner) in fields {
+                    let result = self.any();
+                    self.require(Pending::Field {
+                        record: ty,
+                        record_span: pattern.span,
+                        name,
+                        span: *span,
+                        result,
+                    });
+                    self.pattern(inner, result);
+                }
+                return;
+            }
+        };
+        self.unify(literal, ty, span);
+    }
+
+    /// Checks a requirement now if possible, and otherwise later.
+    fn require(&mut self, pending: Pending<'a>) {
+        if !self.try_solve(&pending) {
+            self.pending.push(pending);
+        }
+    }
+
+    /// Checks what it can of the requirements that are still open.
+    fn solve(&mut self) {
+        loop {
+            let pending = std::mem::take(&mut self.pending);
+            let before = pending.len();
+            for item in pending {
+                self.require(item);
+            }
+            if self.pending.len() == before || self.pending.is_empty() {
+                return;
+            }
+        }
+    }
+
+    /// Checks a requirement, returning whether enough was known to do so.
+    fn try_solve(&mut self, pending: &Pending<'a>) -> bool {
+        match *pending {
+            Pending::Field { record, record_span, name, span, result } => {
+                let shape = self.shape(record).clone();
+                if shape == Shape::Any {
+                    return false;
+                }
+                let found = match &shape {
+                    Shape::Con(con @ Con::Named(_), _) => {
+                        let ty = Type::new(con.clone(), []);
+                        self.state.record(&ty).map(|fields| (ty, fields))
+                    }
+                    _ => None,
+                };
+                let Some((ty, fields)) = found else {
+                    let found = self.describe(&shape);
+                    let message = format!("expected a record, found {found}");
+                    let mut diagnostic =
+                        Diagnostic::at(record_span, message, format!("this is {found}"));
+                    if span != record_span {
+                        diagnostic = diagnostic.label(span, "this names a field of a record");
+                    }
+                    self.diagnostics.push(diagnostic);
+                    return true;
+                };
+                match fields.iter().find(|f| f.name == name) {
+                    Some(field) => {
+                        let text = format!("`:{name}` is `{}`", field.ty);
+                        let field = self.fixed(&field.ty, field.span, text);
+                        self.unify(field, result, span);
+                    }
+                    None => self.diagnostics.push(unknown_field(self.state, &ty, name, span)),
+                }
+                true
+            }
+            Pending::Case { value, pattern } => self.case_pattern(value, pattern),
+            Pending::Compare { ty, op, name, head, span } => match self.comparable(ty, op) {
+                Some(true) => true,
+                None => false,
+                Some(false) => {
+                    let found = self.describe(self.shape(ty));
+                    let message = match op.is_equality() {
+                        true => {
+                            format!("{found} can't be compared, because it contains a function")
+                        }
+                        false => format!("expected a number, character or string, found {found}"),
+                    };
+                    let diagnostic = Diagnostic::at(span, message, format!("this is {found}"))
+                        .label(head, format!("`{name}` compares its arguments"));
+                    self.diagnostics.push(diagnostic);
+                    true
+                }
+            },
+            Pending::Try { value, value_span, ret, convert, head, result } => {
+                let (failure, error, reported) = match self.shape(value).clone() {
+                    Shape::Any => return false,
+                    Shape::Con(Con::Option, parts) => {
+                        self.unify(parts[0], result, value_span);
+                        if convert.is_some() {
+                            let message = "`none` has no error to convert";
+                            let diagnostic = Diagnostic::at(head, message, "")
+                                .label(value_span, "this is an `Option`");
+                            self.diagnostics.push(diagnostic);
+                        }
+                        (Con::Option, None, None)
+                    }
+                    Shape::Con(Con::Result, parts) => {
+                        self.unify(parts[0], result, value_span);
+                        let error = match convert {
+                            Some((from, to)) => {
+                                self.unify(parts[1], from, value_span);
+                                to
+                            }
+                            None => parts[1],
+                        };
+                        (Con::Result, Some(error), Some(parts[1]))
+                    }
+                    shape => {
+                        let found = self.describe(&shape);
+                        let message = format!("expected an `Option` or `Result`, found {found}");
+                        let label = format!("this is {found}");
+                        let diagnostic = Diagnostic::at(value_span, message, label)
+                            .label(head, "`?` unwraps it");
+                        self.diagnostics.push(diagnostic);
+                        return true;
+                    }
+                };
+                let success = self.any();
+                let expected = self.new_type(
+                    Shape::Con(failure, [success].into_iter().chain(error).collect()),
+                    Some(Reason { span: head, text: "`?` returns the failure from here".into() }),
+                );
+                let before = self.diagnostics.len();
+                // If only the errors differ, say so about them.
+                if let (Some(error), Shape::Con(Con::Result, parts)) =
+                    (error, self.shape(ret).clone())
+                {
+                    self.unify(error, parts[1], value_span);
+                    if self.diagnostics.len() > before {
+                        let from = self.describe(self.shape(reported.unwrap()));
+                        let to = self.describe(self.shape(parts[1]));
+                        let last = self.diagnostics.last_mut().unwrap();
+                        last.message =
+                            format!("this error is {from}, but the function returns {to}");
+                        last.notes = match convert {
+                            Some(_) => Vec::new(),
+                            None => vec!["convert it with a function, as in `(? expr f)`".into()],
+                        };
+                        return true;
+                    }
+                }
+                self.unify(expected, ret, head);
+                true
+            }
+        }
+    }
+
+    /// Whether values of a type can be compared, or `None` if that isn't known yet.
+    fn comparable(&self, ty: Ty, op: Op) -> Option<bool> {
+        match self.shape(ty) {
+            Shape::Any => None,
+            Shape::Scalar(mask) => Some(op.is_equality() || mask.meet(Mask::ORDERED).is_some()),
+            Shape::Con(Con::String, _) => Some(true),
+            Shape::Con(con, parts) if op.is_equality() => match con {
+                Con::Fn => Some(false),
+                Con::Named(_) => {
+                    Some(!Layouts::new(self.state).has_function(&Type::new(con.clone(), [])))
+                }
+                _ => {
+                    let parts: Vec<_> = parts.iter().map(|p| self.comparable(*p, op)).collect();
+                    match parts.contains(&Some(false)) {
+                        true => Some(false),
+                        false => (!parts.contains(&None)).then_some(true),
+                    }
+                }
+            },
+            Shape::Con(..) => Some(false),
+        }
+    }
+
+    fn case_pattern(&mut self, value: Ty, pattern: &'a Pattern) -> bool {
+        let PatternKind::Case(name, name_span, maker, args) = &pattern.kind else { unreachable!() };
+        if *self.shape(value) == Shape::Any {
+            let Some(maker) = maker else { return false };
+            let (ty, _) = self.maker(*maker, args.len(), pattern.span);
+            self.unify(ty, value, pattern.span);
+        }
+        let shape = self.shape(value).clone();
+        let case = match &shape {
+            Shape::Con(con, _) => self.state.case_index(con, name).map(|case| (con.clone(), case)),
+            _ => None,
+        };
+        let Some((con, case)) = case else {
+            let found = self.describe(&shape);
+            let mut diagnostic =
+                Diagnostic::at(*name_span, format!("{found} has no case `{name}`"), "");
+            if let Shape::Con(con, _) = &shape
+                && self.state.case_count(con) > 0
+            {
+                let names: Vec<_> = (0..self.state.case_count(con))
+                    .map(|case| format!("`{}`", self.state.case_name(con, case)))
+                    .collect();
+                diagnostic = diagnostic.note(format!("its cases are {}", names.join(", ")));
+            }
+            self.diagnostics.push(diagnostic);
+            // The names it binds would only cause more errors.
+            for arg in args {
+                let any = self.scalar(Prim::Unit, arg.span, "");
+                self.types[self.current].exprs[arg.id] = any;
+            }
+            return true;
+        };
+        let fields = self.case_fields(value, case);
+        if fields.len() != args.len() {
+            let what = if con == Con::Tuple { "value" } else { "field" };
+            let message =
+                format!("`{name}` has {}, found {}", count(fields.len(), what), args.len());
+            self.diagnostics.push(Diagnostic::at(pattern.span, message, ""));
+        }
+        for (arg, (ty, _)) in args.iter().zip(fields) {
+            self.pattern(arg, ty);
+        }
+        true
+    }
+
+    /// An operation whose operands or result have parts.
+    fn heap_op(&mut self, op: Op, name: &str, head: Span, args: &'a [Expr]) -> Ty {
+        let (params, result) = op.scheme().unwrap();
+        let mut var = None;
+        for (i, arg) in args.iter().enumerate() {
+            let ty = self.expr(arg);
+            let param = self.instantiate(&params[i.min(params.len() - 1)], &mut var, name, head);
+            self.unify(ty, param, result_span(arg));
+        }
+        self.instantiate(&result, &mut var, name, head)
+    }
+
+    fn instantiate(&mut self, scheme: &Scheme, var: &mut Option<Ty>, name: &str, head: Span) -> Ty {
+        let (con, inner) = match scheme {
+            Scheme::Any => return *var.get_or_insert_with(|| self.any()),
+            Scheme::Integer => {
+                return *var.get_or_insert_with(|| {
+                    let text = format!("`{name}` needs an integer");
+                    let reason = Some(Reason { span: head, text });
+                    self.new_type(Shape::Scalar(Mask::INT), reason)
+                });
+            }
+            Scheme::Prim(prim) => {
+                return self.scalar(*prim, head, format!("`{name}` uses `{prim}` here"));
+            }
+            Scheme::String => {
+                return self.fixed(&Type::string(), head, format!("`{name}` needs a string"));
+            }
+            Scheme::Array(inner) => (Con::Array, inner),
+            Scheme::Option(inner) => (Con::Option, inner),
+        };
+        let inner = self.instantiate(inner, var, name, head);
+        let text = match con {
+            Con::Array => format!("`{name}` needs an array"),
+            _ => format!("`{name}` returns an `Option`"),
+        };
+        self.new_type(Shape::Con(con, vec![inner]), Some(Reason { span: head, text }))
+    }
+
+    fn op(&mut self, expr: &'a Expr, op: Op, name: &'a str, head: Span, args: &'a [Expr]) -> Ty {
+        if op.scheme().is_some() {
+            return self.heap_op(op, name, head, args);
+        }
+        if op.is_comparison() {
+            let first = self.expr(&args[0]);
+            let second = self.expr(&args[1]);
+            let span = result_span(&args[0]);
+            if let (root, shape, None) = self.root(first)
+                && *shape != Shape::Any
+            {
+                let text = format!("this is {}", self.describe(shape));
+                self.nodes[root.0] = Node::Root(shape.clone(), Some(Reason { span, text }));
+            }
+            self.unify(second, first, result_span(&args[1]));
+            self.require(Pending::Compare { ty: first, op, name, head, span });
+            return self.scalar(Prim::Bool, expr.span, "this is `bool`");
+        }
         let accepts = op.accepts();
         let needs =
             |accepts: Mask| Reason { span: head, text: format!("`{name}` needs {accepts}") };
@@ -539,6 +1073,13 @@ impl Engine<'_> {
     /// unknown.
     fn settle(&mut self) {
         let inputs = self.inputs;
+        // These say more about an unknown type than that it is unknown.
+        for pending in self.pending.clone() {
+            self.unsolved(pending);
+        }
+        if !self.diagnostics.is_empty() {
+            return;
+        }
         for (index, input) in inputs.iter().enumerate() {
             let body = &input.body;
             for i in 0..body.locals.len() {
@@ -553,11 +1094,59 @@ impl Engine<'_> {
                 };
                 self.default(self.types[index].returns[i], function.span, &what);
             }
+        }
+        self.solve();
+        if !self.diagnostics.is_empty() {
+            return;
+        }
+        for index in 0..inputs.len() {
             // Expressions that resolution folded into others have no type.
-            for ty in self.types[index].exprs.clone().into_iter().filter(|ty| *ty != UNKNOWN) {
-                self.default(ty, body.functions[0].span, "a type in this expression");
+            let types = &self.types[index];
+            let all: Vec<_> = types.exprs.iter().copied().zip(types.spans.clone()).collect();
+            for (ty, span) in all {
+                if let Some(span) = span.filter(|_| ty != UNKNOWN) {
+                    self.default(ty, span, "the type of this");
+                }
             }
         }
+    }
+
+    /// Reports a requirement on a type that nothing decided.
+    fn unsolved(&mut self, pending: Pending) {
+        let diagnostic = match pending {
+            Pending::Field { record_span, name, .. } => {
+                let has_field = |kind: &TypeKind| match kind {
+                    TypeKind::Record(fields) => fields.iter().any(|f| f.name == name),
+                    TypeKind::Variant(_) => false,
+                };
+                let mut ids = (0..self.state.types.len() as u32).map(crate::TypeId);
+                let example = ids.find(|id| {
+                    self.state.is_current(*id) && has_field(&self.state.type_def(*id).kind)
+                });
+                let diagnostic =
+                    Diagnostic::at(record_span, "can't infer which record this is", "");
+                match example {
+                    Some(id) => {
+                        let name = &self.state.type_def(id).name;
+                        diagnostic.note(format!("add an annotation, such as `^{name}`"))
+                    }
+                    None => diagnostic.note(format!("no record has a field `:{name}`")),
+                }
+            }
+            Pending::Case { pattern, .. } => {
+                let PatternKind::Case(name, span, ..) = &pattern.kind else { unreachable!() };
+                Diagnostic::at(*span, format!("unknown case `{name}`"), "")
+            }
+            Pending::Try { value_span, .. } => Diagnostic::at(
+                value_span,
+                "can't infer whether this is an `Option` or `Result`",
+                "",
+            )
+            .note("add an annotation, such as `^(Option s64)`"),
+            // A type that is still unknown is reported as such.
+            Pending::Compare { .. } => return,
+        };
+        self.diagnostics.push(diagnostic);
     }
 
     fn default(&mut self, ty: Ty, span: Span, what: &str) {
@@ -592,7 +1181,7 @@ impl Engine<'_> {
             Shape::Any => unreachable!("`settle` decides every type"),
             Shape::Scalar(mask) => mask.single().unwrap().into(),
             Shape::Con(con, parts) => {
-                Type::Con(*con, parts.iter().map(|part| self.complete(*part)).collect())
+                Type::Con(con.clone(), parts.iter().map(|part| self.complete(*part)).collect())
             }
         }
     }
@@ -601,67 +1190,179 @@ impl Engine<'_> {
         let input = &self.inputs[self.current];
         let body = &input.body;
         let types = &self.types[self.current];
-        let locals: Vec<Type> = types.locals.iter().map(|ty| self.complete(*ty)).collect();
+        self.locals = types.locals.iter().map(|ty| self.complete(*ty)).collect();
         let returns: Vec<Type> = types.returns.iter().map(|ty| self.complete(*ty)).collect();
         let main = &body.functions[0];
         let signature = Signature {
-            params: main.params.iter().map(|p| locals[p.0 as usize].clone()).collect(),
+            params: main.params.iter().map(|p| self.locals[p.0 as usize].clone()).collect(),
             ret: returns[0].clone(),
         };
         let mut functions = Vec::new();
-        for (function, ret) in body.functions.iter().zip(returns) {
+        for (index, (function, ret)) in body.functions.iter().zip(returns).enumerate() {
+            self.function = index;
             functions.push(ir::Function {
-                name: match functions.is_empty() {
-                    true => input.name.clone(),
-                    false => format!("{}/{}", input.name, function.name),
+                name: match index {
+                    0 => input.name.clone(),
+                    _ => format!("{}/{}", input.name, function.name),
                 },
+                captures: function.captures.len(),
                 params: function.captures.iter().chain(&function.params).copied().collect(),
                 ret,
                 body: self.lower(&function.body),
             });
         }
-        Output { signature, code: ir::Code { functions, locals } }
+        let mut code = ir::Code { functions, locals: std::mem::take(&mut self.locals) };
+        if self.diagnostics.is_empty() {
+            own::own(Layouts::new(self.state), &mut code);
+        }
+        Output { signature, code }
     }
 
-    fn lower_all(&mut self, exprs: &[Expr]) -> Vec<ir::Expr> {
+    fn lower_all(&mut self, exprs: &'a [Expr]) -> Vec<ir::Expr> {
         exprs.iter().map(|e| self.lower(e)).collect()
     }
 
-    fn lower_bindings(&mut self, bindings: &[(LocalId, Expr)]) -> Vec<(LocalId, ir::Expr)> {
-        bindings.iter().map(|(local, value)| (*local, self.lower(value))).collect()
+    fn new_local(&mut self, ty: &Type) -> LocalId {
+        self.locals.push(ty.clone());
+        LocalId(self.locals.len() as u32 - 1)
     }
 
-    fn lower(&mut self, expr: &Expr) -> ir::Expr {
+    fn read(&self, local: LocalId, span: Span) -> ir::Expr {
+        let ty = self.locals[local.0 as usize].clone();
+        ir::Expr::new(ty, span, ir::ExprKind::Local(local, ir::Use::Copy))
+    }
+
+    /// Puts a value in a local, unless it is one already, for `body` to look into.
+    fn with_local(
+        &mut self,
+        value: &'a Expr,
+        body: impl FnOnce(&mut Self, LocalId) -> ir::Expr,
+    ) -> ir::ExprKind {
+        let value = self.lower(value);
+        if let ir::ExprKind::Local(local, _) = value.kind {
+            return body(self, local).kind;
+        }
+        let local = self.new_local(&value.ty);
+        let body = body(self, local);
+        ir::ExprKind::Let(local, Box::new(value), Box::new(body))
+    }
+
+    /// Reads the captures of a local function, to pass them on.
+    fn captures(&self, index: usize, span: Span) -> Vec<ir::Expr> {
+        let captures = &self.inputs[self.current].body.functions[index].captures;
+        captures.iter().map(|local| self.read(*local, span)).collect()
+    }
+
+    fn lower(&mut self, expr: &'a Expr) -> ir::Expr {
         let ty = self.complete(self.types[self.current].exprs[expr.id]);
+        let span = expr.span;
         let kind = match &expr.kind {
             ExprKind::Unit => ir::ExprKind::Unit,
             ExprKind::Bool(value) => ir::ExprKind::Bool(*value),
             ExprKind::Char(c) => ir::ExprKind::Char(*c),
-            ExprKind::Int(value) => self.int(*value, ty.prim(), expr.span),
-            ExprKind::Float(text) => self.float(text, ty.prim(), expr.span),
-            ExprKind::Local(local) => ir::ExprKind::Local(*local),
+            ExprKind::Int(value) => self.int(*value, ty.prim(), span),
+            ExprKind::Float(text) => self.float(text, ty.prim(), span),
+            ExprKind::String(text) => ir::ExprKind::String(text.clone()),
+            ExprKind::Local(local) => ir::ExprKind::Local(*local, ir::Use::Copy),
             ExprKind::Value(id) => ir::ExprKind::Value(*id),
+            ExprKind::Function(id) => ir::ExprKind::Closure(ir::Callee::Def(*id), Vec::new()),
+            ExprKind::LocalFunction(index) => {
+                ir::ExprKind::Closure(ir::Callee::Local(*index), self.captures(*index, span))
+            }
             ExprKind::Op(op, _, _, args) => ir::ExprKind::Op(*op, self.lower_all(args)),
             ExprKind::CallDef(id, args) => {
                 ir::ExprKind::Call(ir::Callee::Def(*id), self.lower_all(args))
             }
             ExprKind::CallLocal(index, args) => {
                 // Captured locals are passed first.
-                let captures = &self.inputs[self.current].body.functions[*index].captures;
-                let locals = &self.types[self.current].locals;
-                let mut all: Vec<_> = captures
-                    .iter()
-                    .map(|local| ir::Expr {
-                        ty: self.complete(locals[local.0 as usize]),
-                        span: expr.span,
-                        kind: ir::ExprKind::Local(*local),
-                    })
-                    .collect();
+                let mut all = self.captures(*index, span);
                 all.extend(self.lower_all(args));
                 ir::ExprKind::Call(ir::Callee::Local(*index), all)
             }
+            ExprKind::CallValue(callee, args) => {
+                let mut all = vec![self.lower(callee)];
+                all.extend(self.lower_all(args));
+                ir::ExprKind::CallValue(all)
+            }
+            ExprKind::Make(maker, _, args) => {
+                let case = match maker {
+                    Maker::Case(_, case) => *case,
+                    Maker::None | Maker::Ok | Maker::Tuple => 0,
+                    Maker::Some | Maker::Err => 1,
+                };
+                ir::ExprKind::Make(case, self.lower_all(args))
+            }
+            ExprKind::Array(items) => ir::ExprKind::Array(self.lower_all(items)),
+            ExprKind::Field(record, name, _) => self.with_local(record, |this, local| {
+                let record = &this.locals[local.0 as usize];
+                let fields = this.state.record(record).unwrap();
+                let index = fields.iter().position(|f| f.name == *name).unwrap();
+                let place = ir::Place { local, path: vec![(0, index)], last: false };
+                ir::Expr::new(ty.clone(), span, ir::ExprKind::Project(place))
+            }),
+            ExprKind::Update(record, updates) => self.with_local(record, |this, local| {
+                let state = this.state;
+                let fields = state.record(&ty).unwrap();
+                let mut values = vec![None; fields.len()];
+                let mut bindings = Vec::new();
+                for (name, _, value) in updates {
+                    let index = fields.iter().position(|f| f.name == *name).unwrap();
+                    let value = this.lower(value);
+                    let new = this.new_local(&value.ty);
+                    values[index] = Some(this.read(new, value.span));
+                    bindings.push((new, value));
+                }
+                let values = (values.into_iter().enumerate())
+                    .map(|(i, value)| {
+                        value.unwrap_or_else(|| {
+                            let place = ir::Place { local, path: vec![(0, i)], last: false };
+                            let kind = ir::ExprKind::Project(place);
+                            ir::Expr::new(fields[i].ty.clone(), span, kind)
+                        })
+                    })
+                    .collect();
+                let make = ir::Expr::new(ty.clone(), span, ir::ExprKind::Make(0, values));
+                let_all(bindings, make)
+            }),
+            ExprKind::Match(value, arms) => {
+                self.with_local(value, |this, local| this.lower_match(local, arms, &ty, span))
+            }
+            ExprKind::Try(value, convert, _) => self.with_local(value, |this, local| {
+                let (value_ty, span) = (this.locals[local.0 as usize].clone(), value.span);
+                let Type::Con(con, parts) = &value_ty else { unreachable!() };
+                let is_option = *con == Con::Option;
+                let project = |case: usize, part: &Type| {
+                    let place = ir::Place { local, path: vec![(case, 0)], last: false };
+                    ir::Expr::new(part.clone(), span, ir::ExprKind::Project(place))
+                };
+                let failure = match convert {
+                    _ if is_option => Vec::new(),
+                    None => vec![project(1, &parts[1])],
+                    Some((error, converted)) => {
+                        let converted = this.lower(converted);
+                        vec![let_all(vec![(*error, project(1, &parts[1]))], converted)]
+                    }
+                };
+                let returns = this.types[this.current].returns[this.function];
+                let failure = ir::ExprKind::Make(!is_option as usize, failure);
+                let failure = ir::Expr::new(this.complete(returns), span, failure);
+                let success = is_option as usize;
+                let place = ir::Place { local, path: Vec::new(), last: false };
+                let test = ir::ExprKind::Matches(place, ir::Pattern::Case(success, Vec::new()));
+                let kind = ir::ExprKind::If(
+                    Box::new(ir::Expr::new(Prim::Bool.into(), span, test)),
+                    Box::new(project(success, &parts[0])),
+                    Box::new(ir::Expr::new(
+                        ty.clone(),
+                        span,
+                        ir::ExprKind::Return(Box::new(failure)),
+                    )),
+                );
+                ir::Expr::new(ty.clone(), span, kind)
+            }),
             ExprKind::Let(bindings, body) => {
-                ir::ExprKind::Let(self.lower_bindings(bindings), Box::new(self.lower(body)))
+                let bindings = self.lower_bindings(bindings);
+                return let_all(bindings, self.lower(body));
             }
             ExprKind::Do(first, last) => {
                 ir::ExprKind::Do(self.lower_all(first), Box::new(self.lower(last)))
@@ -671,16 +1372,111 @@ impl Engine<'_> {
                 Box::new(self.lower(then)),
                 Box::new(self.lower(other)),
             ),
-            ExprKind::Loop(id, bindings, body) => {
-                ir::ExprKind::Loop(*id, self.lower_bindings(bindings), Box::new(self.lower(body)))
-            }
+            ExprKind::Loop(id, params, bindings, body) => ir::ExprKind::Loop(ir::Loop {
+                id: *id,
+                params: params.clone(),
+                values: self.lower_bindings(bindings).into_iter().map(|(_, value)| value).collect(),
+                body: Box::new(self.lower(body)),
+            }),
             ExprKind::Recur(id, params, args) => {
                 ir::ExprKind::Recur(*id, params.clone(), self.lower_all(args))
             }
             ExprKind::Ascribe(_, inner) => return self.lower(inner),
             ExprKind::Error => unreachable!(),
         };
-        ir::Expr { ty, span: expr.span, kind }
+        ir::Expr { ty, span, kind }
+    }
+
+    fn lower_bindings(&mut self, bindings: &'a [(LocalId, Expr)]) -> Vec<(LocalId, ir::Expr)> {
+        bindings.iter().map(|(local, value)| (*local, self.lower(value))).collect()
+    }
+
+    /// Turns arms into a chain of tests, after checking that they cover every value.
+    fn lower_match(
+        &mut self,
+        local: LocalId,
+        arms: &'a [(Pattern, Expr)],
+        ty: &Type,
+        span: Span,
+    ) -> ir::Expr {
+        let value_ty = self.locals[local.0 as usize].clone();
+        let mut lowered = Vec::new();
+        for (pattern, body) in arms {
+            let mut bindings = Vec::new();
+            let test =
+                self.lower_pattern(pattern, &value_ty, local, &mut Vec::new(), &mut bindings);
+            let body = self.lower(body);
+            lowered.push((test, pattern.span, let_all(bindings, body)));
+        }
+        let patterns: Vec<_> =
+            lowered.iter().map(|(test, span, _)| (test.clone(), *span)).collect();
+        let layouts = Layouts::new(self.state);
+        self.diagnostics.extend(matching::check(layouts, &value_ty, &patterns, span));
+        let mut result = lowered.pop().unwrap().2;
+        while let Some((pattern, pattern_span, body)) = lowered.pop() {
+            let place = ir::Place { local, path: Vec::new(), last: false };
+            let test = ir::ExprKind::Matches(place, pattern);
+            let test = ir::Expr::new(Prim::Bool.into(), pattern_span, test);
+            let kind = ir::ExprKind::If(Box::new(test), Box::new(body), Box::new(result));
+            result = ir::Expr::new(ty.clone(), span, kind);
+        }
+        result
+    }
+
+    /// Lowers a pattern for the part of `local` at `path`, collecting what it binds.
+    fn lower_pattern(
+        &mut self,
+        pattern: &Pattern,
+        ty: &Type,
+        local: LocalId,
+        path: &mut Vec<(usize, usize)>,
+        bindings: &mut Vec<(LocalId, ir::Expr)>,
+    ) -> ir::Pattern {
+        let mut fields: Vec<(usize, &Pattern)> = Vec::new();
+        let case = match &pattern.kind {
+            PatternKind::Any => return ir::Pattern::Any,
+            PatternKind::Bind(name) => {
+                let value = match path.is_empty() {
+                    true => self.read(local, pattern.span),
+                    false => {
+                        let place = ir::Place { local, path: path.clone(), last: false };
+                        ir::Expr::new(ty.clone(), pattern.span, ir::ExprKind::Project(place))
+                    }
+                };
+                bindings.push((*name, value));
+                return ir::Pattern::Any;
+            }
+            PatternKind::Bool(value) => return ir::Pattern::Bool(*value),
+            PatternKind::Char(c) => return ir::Pattern::Char(*c),
+            PatternKind::Int(value) => {
+                self.int(*value, ty.prim(), pattern.span);
+                return ir::Pattern::Int(*value);
+            }
+            PatternKind::String(text) => return ir::Pattern::String(text.clone()),
+            PatternKind::Case(name, _, _, args) => {
+                let Type::Con(con, _) = ty else { unreachable!() };
+                fields.extend(args.iter().enumerate());
+                self.state.case_index(con, name).unwrap()
+            }
+            PatternKind::Fields(named) => {
+                let record = self.state.record(ty).unwrap();
+                for (name, _, pattern) in named {
+                    fields.push((record.iter().position(|f| f.name == *name).unwrap(), pattern));
+                }
+                0
+            }
+        };
+        let slots = Layouts::new(self.state).cases(ty).unwrap().cases.swap_remove(case);
+        let mut tests = Vec::new();
+        for (index, pattern) in fields {
+            path.push((case, index));
+            let test = self.lower_pattern(pattern, &slots[index].ty, local, path, bindings);
+            path.pop();
+            if !matches!(test, ir::Pattern::Any) {
+                tests.push((index, test));
+            }
+        }
+        ir::Pattern::Case(case, tests)
     }
 
     fn int(&mut self, value: i128, ty: Prim, span: Span) -> ir::ExprKind {
@@ -727,6 +1523,14 @@ impl Engine<'_> {
     }
 }
 
+/// Binds locals one after another around `body`.
+fn let_all(bindings: Vec<(LocalId, ir::Expr)>, body: ir::Expr) -> ir::Expr {
+    bindings.into_iter().rev().fold(body, |body, (local, value)| {
+        let (ty, span) = (body.ty.clone(), body.span);
+        ir::Expr::new(ty, span, ir::ExprKind::Let(local, Box::new(value), Box::new(body)))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -741,7 +1545,10 @@ mod tests {
             diagnostics: Vec::new(),
             inputs: &[],
             types: Vec::new(),
+            pending: Vec::new(),
             current: 0,
+            function: 0,
+            locals: Vec::new(),
         };
         let file = Sources::default().add("test", "x");
         test(&mut engine, Span { file, start: 0, end: 1 });

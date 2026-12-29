@@ -10,15 +10,18 @@ mod compiler;
 pub mod emit;
 mod infer;
 pub mod ir;
+pub mod layout;
+mod matching;
 mod op;
+mod own;
 mod resolve;
-mod runtime;
+pub mod runtime;
 mod state;
 mod types;
 
 pub use compiler::{Compiler, ExportType, Exports, Loader, NoExports, NoLoader, Saved, Unit};
-pub use state::{Broken, Def, DefKind, Export, State};
-pub use types::{Con, Prim, Signature, Type};
+pub use state::{Broken, Case, Class, Def, DefKind, Export, Field, State, TypeDef, TypeKind};
+pub use types::{Con, Named, Prim, Signature, Type, TypeId};
 
 /// A top-level definition. Redefining a name keeps its identity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

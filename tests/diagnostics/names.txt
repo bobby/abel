@@ -10,10 +10,10 @@ error: Abel has no `nil`
   |                   ^^^
   = a function with nothing to return ends with `()`
 
-error: `match` isn't supported yet
+error: `atom` isn't supported yet
  --> names.abel:7:20
-7 | (defn planned [x] (match x))
-  |                    ^^^^^
+7 | (defn planned [x] (atom x))
+  |                    ^^^^
 
 error: `total` needs 1 argument, found 2
  --> names.abel:8:22
@@ -36,7 +36,6 @@ error: unknown type `int`
 10 | (defn typed [^int x] x)
    |               ^^^
    = Abel's integers are named as in WIT, such as `s64`
-   = so far, types are numbers such as `s64`, `char`, `bool` and `unit`
 
 error: a file can only contain definitions
   --> names.abel:11:1

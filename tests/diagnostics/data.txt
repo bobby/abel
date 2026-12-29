@@ -1,0 +1,66 @@
+error: `Item` has no field `:cent`
+ --> data.abel:4:35
+4 | (defn unknown-field [^Item item] (:cent item))
+  |                                   ^^^^^
+  = did you mean `:cents`?
+
+error: expected `s64`, found `string`
+ --> data.abel:5:41
+1 | (defrecord Item [^string name ^s64 cents])
+  |                                    ----- `->Item` takes `s64` here
+  ...
+5 | (defn wrong-field-type [] (->Item "pen" "120"))
+  |                                         ^^^^^ this is `string`
+
+error: can't infer which record this is
+ --> data.abel:6:34
+6 | (defn unannotated [item] (:cents item))
+  |                                  ^^^^
+  = add an annotation, such as `^Item`
+
+error: this `match` doesn't cover `(fixed _)`
+ --> data.abel:7:24
+7 | (defn missing-case [d] (match d (no-discount) 0 (percent p) p))
+  |                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  = add a case for it, or `_` for everything else
+
+error: this case can't be reached
+ --> data.abel:8:36
+8 | (defn unreachable [d] (match d _ 0 (percent p) p))
+  |                                    ^^^^^^^^^^^
+  = the cases before it cover every value it matches
+
+error: expected `s64`, found `string`
+ --> data.abel:9:46
+2 | (defvariant Discount (no-discount) (percent s64) (fixed s64))
+  |                                     ------- this is `s64`
+  ...
+9 | (defn arm-types [d] (match d (percent p) p _ "none"))
+  |                                              ^^^^^^ this is `string`
+
+error: this error is `string`, but the function returns `Discount`
+  --> data.abel:11:55
+11 | (defn error-type ^(Result s64 Discount) [text] (ok (? (parse text))))
+   |                   --------------------- declared `(Result s64 Discount)` here
+   |                                                       ^^^^^^^^^^^^ this is `string`; `parse` returns `(Result s64 string)`
+   = convert it with a function, as in `(? expr f)`
+
+error: expected `s64`, found `(Result _ string)`
+  --> data.abel:12:34
+12 | (defn not-an-option ^s64 [text] (? (parse text)))
+   |                      --- declared `s64` here
+   |                                  ^ this is `(Result _ string)`; `?` returns the failure from here
+
+error: expected `s64`, found `string`
+  --> data.abel:13:28
+ 2 | (defvariant Discount (no-discount) (percent s64) (fixed s64))
+   |                                     ------- `percent` takes `s64` here
+   ...
+13 | (defn argument [] (percent "ten"))
+   |                            ^^^^^ this is `string`
+
+error: expected `s64`, found `string`
+  --> data.abel:14:39
+14 | (defn callback [^(Fn [s64] s64) f] (f "x"))
+   |                  -------------- declared `(Fn [s64] s64)` here
+   |                                       ^^^ this is `string`

@@ -1,0 +1,75 @@
+; Functions as values.
+
+(defn twice ^s64 [^(Fn [s64] s64) f ^s64 x] (f (f x)))
+(twice (fn [x] (* x 3)) 2)
+;=> 18 : s64
+(twice inc 5)
+;=> 7 : s64
+(defn double [^s64 x] (* 2 x))
+(twice double 5)
+;=> 20 : s64
+(let [n 10] (twice (fn [x] (+ x n)) 1))
+;=> 21 : s64
+
+; Returned and stored, with captures of every kind.
+(defn adder [^s64 n] (fn [^s64 x] (+ x n)))
+((adder 5) 1)
+;=> 6 : s64
+(let [f (adder 1) g (adder 10)] (+ (f 1) (g 1)))
+;=> 13 : s64
+(defn greeter [^string greeting] (fn [^string name ^f32 weight] (tuple (str greeting " " name) weight)))
+(let [hello (greeter "hello")] (array (hello "a" 1.5) (hello "b" 2.5)))
+;=> (array (tuple "hello a" 1.5) (tuple "hello b" 2.5)) : (Array (Tuple string f32))
+(let [fs (array (adder 1) (adder 2) double)] ((nth fs 2) ((nth fs 1) 5)))
+;=> 14 : s64
+(defrecord Handler [^string name ^(Fn [string] string) run])
+(let [h (->Handler "h" (fn [s] (str s s)))] ((:run h) (:name h)))
+;=> "hh" : string
+(adder 1)
+;=> #<function> : (Fn [s64] s64)
+(let [f (greeter "unused")] 1)
+;=> 1 : s64
+
+; Constructors and operations are functions too.
+(defvariant Shape (circle f64) (square f64 string))
+(let [^(Fn [f64] Shape) f circle] (f 1.5))
+;=> (circle 1.5) : Shape
+(let [^(Fn [s64 s64] s64) f +] (f 1 2))
+;=> 3 : s64
+(let [f ->Handler] (:name (f "x" (fn [s] s))))
+;=> "x" : string
+
+; Local recursion doesn't need a value that refers to itself.
+(let [fact (fn fact ^s64 [^s64 n] (if (zero? n) 1 (* n (fact (dec n)))))] (twice fact 3))
+;=> 720 : s64
+(let [step 2 count-to (fn f ^s64 [^s64 n ^s64 total] (if (zero? n) total (f (dec n) (+ total step))))] (count-to 100000 0))
+;=> 200000 : s64
+(let [prefix (str "a" "b") f (fn f ^(Fn [s64] string) [^s64 n] (if (zero? n) (fn [x] prefix) (f (dec n))))] ((f 3) 0))
+;=> "ab" : string
+
+; A long chain of functions that capture functions.
+(defn compose-many ^(Fn [s64] s64) [^s64 n ^(Fn [s64] s64) f] (if (zero? n) f (compose-many (dec n) (fn [x] (if (neg? x) (f x) x)))))
+((compose-many 1000 inc) 5)
+;=> 5 : s64
+
+; A function that is only called directly makes no value.
+(let [f (fn [x y] (+ x y))] (f 1 (f 2 3)))
+;=> 6 : s64
+((fn [x] (+ x 1)) 2)
+;=> 3 : s64
+(def saved (adder 100))
+(saved 1)
+;=> 101 : s64
+
+(let [f (fn [x] x)] f)
+;=> error: can't infer the type of `x`
+(twice 5 5)
+;=> error: expected `(Fn [s64] s64)`, found a number
+(twice str 5)
+;=> error: expected `(Fn [s64] s64)`, found `(Fn [_ _] _)`
+((adder 1) 1 2)
+;=> error: `this function` needs 1 argument, found 2
+(= inc inc)
+;=> error: `(Fn [_] _)` can't be compared, because it contains a function
+(5 1)
+;=> error: expected a function to call

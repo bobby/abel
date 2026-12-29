@@ -1,0 +1,81 @@
+; `Option`, `Result`, `?`, `if-let` and checked arithmetic.
+
+(some 5)
+;=> (some 5) : (Option s64)
+(array (none) (some 1))
+;=> (array (none) (some 1)) : (Array (Option s64))
+(array (ok 1) (err "bad"))
+;=> (array (ok 1) (err "bad")) : (Array (Result s64 string))
+
+; Nested options stay distinct.
+(array (none) (some (none)) (some (some 1)))
+;=> (array (none) (some (none)) (some (some 1))) : (Array (Option (Option s64)))
+(= (some (none)) (some (some 1)))
+;=> false : bool
+
+(defn divide ^(Result s64 string) [^s64 a ^s64 b] (if (zero? b) (err "division by zero") (ok (quot a b))))
+(defn both ^(Result s64 string) [a b c] (let [x (? (divide a b)) y (? (divide x c))] (ok (+ x y))))
+
+(both 100 5 2)
+;=> (ok 30) : (Result s64 string)
+(both 100 0 2)
+;=> (err "division by zero") : (Result s64 string)
+(both 100 5 0)
+;=> (err "division by zero") : (Result s64 string)
+
+; An early return drops what the function has, wherever it is.
+(defn early ^(Result string string) [^string a ^s64 n]
+  (let [local (str a "!")]
+    (ok (str a local (str (? (if (zero? n) (err (str "no " local)) (ok "yes"))) a)))))
+(early "x" 1)
+;=> (ok "xx!yesx") : (Result string string)
+(early "x" 0)
+;=> (err "no x!") : (Result string string)
+(defn in-loop ^(Option s64) [^string text ^s64 limit]
+  (loop [i 0 seen text]
+    (if (= i 10) (some i) (do (? (if (= i limit) (none) (some i))) (recur (inc i) (str seen "."))))))
+(array (in-loop "a" 5) (in-loop "a" 50))
+;=> (array (none) (some 10)) : (Array (Option s64))
+
+; `?` can convert an error, and works on options.
+(defvariant Failure (math string) (other))
+(defn convert ^(Result s64 Failure) [a b] (ok (inc (? (divide a b) math))))
+(array (convert 6 2) (convert 6 0))
+;=> (array (ok 4) (err (math "division by zero"))) : (Array (Result s64 Failure))
+(defn convert-fn ^(Result s64 s64) [a b] (ok (? (divide a b) (fn [e] (byte-count e)))))
+(convert-fn 1 0)
+;=> (err 16) : (Result s64 s64)
+(defn second-half ^(Option s64) [n] (some (* 2 (? (get (array 1 2 3) n)))))
+(array (second-half 2) (second-half 3))
+;=> (array (some 6) (none)) : (Array (Option s64))
+
+(if-let [x (some 5)] (+ x 1) 0)
+;=> 6 : s64
+(if-let [x (get (array "a") 1)] x "missing")
+;=> "missing" : string
+(if-let [(tuple a b) (some (tuple 1 2))] (+ a b) 0)
+;=> 3 : s64
+(when-let [x (some "text")] (str x))
+;=> () : unit
+(when true (+ 1 2) (str "a"))
+;=> () : unit
+
+(array (checked-add 1 2) (checked-add 9223372036854775807 1))
+;=> (array (some 3) (none)) : (Array (Option s64))
+(array (checked-sub (u8 5) 5) (checked-sub (u8 5) 6))
+;=> (array (some 0) (none)) : (Array (Option u8))
+(array (checked-mul (s32 65536) 32767) (checked-mul (s32 65536) 32768))
+;=> (array (some 2147418112) (none)) : (Array (Option s32))
+
+(defn wrong ^(Result s64 s64) [a b] (ok (? (divide a b))))
+;=> error: this error is `string`, but the function returns `s64`
+(defn wrong ^s64 [a b] (? (divide a b)))
+;=> error: expected `s64`, found `(Result _ string)`
+(defn wrong ^(Option s64) [a] (? a (fn [e] e)))
+;=> error: can't infer whether this is an `Option` or `Result`
+(defn wrong ^(Option s64) [] (some (? 5)))
+;=> error: expected an `Option` or `Result`, found a number
+(+ 1 (some 2))
+;=> error: expected a number, found `(Option _)`
+(some)
+;=> error: `some` needs 1 argument, found 0

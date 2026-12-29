@@ -2,30 +2,44 @@
 //! and `cond` are expanded here until macros exist.
 
 use crate::ir::LoopId;
-use crate::op::{Builtin, Op, builtin};
-use crate::state::State;
-use crate::types::{Prim, Type};
+use crate::op::{Builtin, Maker, Op, builtin};
+use crate::state::{Class, State, TypeKind};
+use crate::types::{Con, Prim, Type};
 use crate::{DefId, LocalId};
-use abel_syntax::{Diagnostic, Form, Kind, Span};
+use abel_syntax::{Diagnostic, Form, Kind, Span, Symbol};
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 /// Names that can't be redefined or shadowed.
-pub const SPECIAL: &[&str] =
-    &["ns", "def", "defn", "fn", "let", "if", "do", "loop", "recur", "and", "or", "cond", "quote"];
+pub const SPECIAL: &[&str] = &[
+    "ns",
+    "def",
+    "defn",
+    "defrecord",
+    "defvariant",
+    "fn",
+    "let",
+    "if",
+    "do",
+    "loop",
+    "recur",
+    "and",
+    "or",
+    "cond",
+    "when",
+    "match",
+    "if-let",
+    "when-let",
+    "?",
+    "quote",
+];
 
 /// Forms in the design that aren't implemented yet.
 const PLANNED: &[&str] = &[
-    "match",
-    "defrecord",
-    "defvariant",
     "defprotocol",
     "extend",
     "defmacro",
     "deflazy",
-    "when",
-    "when-let",
-    "if-let",
-    "?",
     "atom",
     "swap!",
     "reset!",
@@ -42,7 +56,6 @@ const PLANNED: &[&str] = &[
     "unquote-splicing",
     "->",
     "->>",
-    "str",
     "map",
     "filter",
     "reduce",
@@ -99,21 +112,61 @@ pub enum ExprKind {
     Char(char),
     Int(i128),
     Float(Box<str>),
+    String(Arc<str>),
     Local(LocalId),
     Value(DefId),
+    /// A function used as a value.
+    Function(DefId),
+    LocalFunction(usize),
     /// The operation, the name it was written with, and its span.
     Op(Op, String, Span, Vec<Expr>),
     CallDef(DefId, Vec<Expr>),
     CallLocal(usize, Vec<Expr>),
+    CallValue(Box<Expr>, Vec<Expr>),
+    /// Constructs a value, with a constructor that was written with the given name.
+    Make(Maker, String, Vec<Expr>),
+    Array(Vec<Expr>),
+    /// The value of a record's field.
+    Field(Box<Expr>, String, Span),
+    /// A record with some fields replaced.
+    Update(Box<Expr>, Vec<(String, Span, Expr)>),
+    Match(Box<Expr>, Vec<(Pattern, Expr)>),
+    /// Unwraps a success or returns the failure, converting an error with an expression
+    /// over the local if there is one. The span is where it was written.
+    Try(Box<Expr>, Option<(LocalId, Box<Expr>)>, Span),
     Let(Vec<(LocalId, Expr)>, Box<Expr>),
     Do(Vec<Expr>, Box<Expr>),
     /// The condition's requirement is explained at this span.
     If(Box<Expr>, Box<Expr>, Box<Expr>, Span),
-    Loop(LoopId, Vec<(LocalId, Expr)>, Box<Expr>),
+    /// The locals that `recur` sets, and their initial values unless they are the
+    /// function's parameters.
+    Loop(LoopId, Vec<LocalId>, Vec<(LocalId, Expr)>, Box<Expr>),
     Recur(LoopId, Vec<LocalId>, Vec<Expr>),
     Ascribe(Annotation, Box<Expr>),
     /// Reported already.
     Error,
+}
+
+#[derive(Debug)]
+pub struct Pattern {
+    pub id: usize,
+    pub span: Span,
+    pub kind: PatternKind,
+}
+
+#[derive(Debug)]
+pub enum PatternKind {
+    Any,
+    Bind(LocalId),
+    Bool(bool),
+    Char(char),
+    Int(i128),
+    String(Arc<str>),
+    /// A case with a pattern for each of its fields. The name decides the case if the
+    /// type is known already, and what it means in the current scope otherwise.
+    Case(String, Span, Option<Maker>, Vec<Pattern>),
+    /// A record with patterns for some of its fields.
+    Fields(Vec<(String, Span, Pattern)>),
 }
 
 #[derive(Clone, Copy)]
@@ -153,50 +206,101 @@ pub struct Resolver<'a> {
     loops: u32,
     used_loops: BTreeSet<LoopId>,
     deps: BTreeSet<DefId>,
+    /// Whether the outermost code is a value, which has no function to return from.
+    is_value: bool,
 }
 
-/// Reads a type annotation from a form's metadata.
-pub fn annotation(form: &Form) -> Result<Option<Annotation>, Diagnostic> {
-    let mut found: Option<Annotation> = None;
+/// Finds a type annotation in a form's metadata.
+pub fn annotation_form(form: &Form) -> Result<Option<&Form>, Diagnostic> {
+    let mut found: Option<&Form> = None;
     for meta in &form.meta {
         if !matches!(meta.kind, Kind::Symbol(_) | Kind::List(_)) {
             continue;
         }
-        if let Some(first) = &found {
+        if let Some(first) = found {
             return Err(Diagnostic::at(meta.span, "this already has a type", "second type")
                 .label(first.span, "first type"));
         }
-        found = Some(Annotation { ty: parse_type(meta)?, span: meta.span });
+        found = Some(meta);
     }
     Ok(found)
 }
 
-fn parse_type(form: &Form) -> Result<Type, Diagnostic> {
-    if let Some(prim) = form.name().and_then(Prim::from_name) {
-        return Ok(prim.into());
+/// Reads a type, adding the definitions it uses to `deps`.
+pub fn parse_type(
+    state: &State,
+    ns: &str,
+    form: &Form,
+    deps: &mut BTreeSet<DefId>,
+) -> Result<Type, Diagnostic> {
+    if let Some(symbol) = form.symbol() {
+        if let Some(id) = state.lookup(ns, symbol, form.span)? {
+            if state.def(id).class == Class::Type {
+                deps.insert(id);
+                return Ok(state.type_of_def(id));
+            }
+            let message = format!("`{symbol}` isn't a type");
+            return Err(
+                Diagnostic::at(form.span, message, "").label(state.def(id).span, "defined here")
+            );
+        }
+        if let Some(prim) = form.name().and_then(Prim::from_name) {
+            return Ok(prim.into());
+        }
+        match form.name() {
+            Some("string") => return Ok(Type::string()),
+            Some("Bytes") => return Ok(Type::new(Con::Array, [Prim::U8.into()])),
+            _ => {}
+        }
     }
-    let head = form.list().and_then(|items| items.first()).unwrap_or(form);
-    let diagnostic = match head.name() {
+    if let Some([head, args @ ..]) = form.list() {
+        let parse = |form: &Form| parse_type(state, ns, form, deps);
+        let (con, arity) = match head.name() {
+            Some("Fn") => {
+                let [Form { kind: Kind::Vector(params), .. }, ret] = args else {
+                    let example = "such as `(Fn [s64 s64] bool)`";
+                    return Err(Diagnostic::at(
+                        form.span,
+                        "a function type needs a vector of parameter types and a result",
+                        example,
+                    ));
+                };
+                let parts: Result<Vec<_>, _> = params.iter().chain([ret]).map(parse).collect();
+                return Ok(Type::new(Con::Fn, parts?));
+            }
+            Some("Option") => (Con::Option, 1),
+            Some("Result") => (Con::Result, 2),
+            Some("Array") => (Con::Array, 1),
+            Some("Tuple") if !args.is_empty() => (Con::Tuple, args.len()),
+            _ => return Err(unknown_type(form, head)),
+        };
+        if args.len() != arity {
+            let name = head.name().unwrap();
+            let message = format!("`{name}` needs {}, found {}", count(arity, "type"), args.len());
+            return Err(Diagnostic::at(form.span, message, ""));
+        }
+        return Ok(Type::new(con, args.iter().map(parse).collect::<Result<Vec<_>, _>>()?));
+    }
+    Err(unknown_type(form, form))
+}
+
+fn unknown_type(form: &Form, head: &Form) -> Diagnostic {
+    let diagnostic = Diagnostic::at(form.span, format!("unknown type `{form}`"), "");
+    match head.name() {
         Some("~>") => Diagnostic::at(form.span, "suspending functions aren't supported yet", ""),
-        Some("Fn") => Diagnostic::at(form.span, "functions can't be passed as values yet", ""),
-        Some("string" | "Bytes")
-        | Some("Vec" | "Map" | "Set" | "Array" | "Atom" | "Option" | "Result") => {
+        Some("Vec" | "Map" | "Set" | "Atom" | "Dyn") => {
             Diagnostic::at(form.span, format!("the type `{form}` isn't supported yet"), "")
         }
-        _ => {
-            let diagnostic = Diagnostic::at(form.span, format!("unknown type `{form}`"), "");
-            match head.name() {
-                Some("int" | "long" | "i64") => {
-                    diagnostic.note("Abel's integers are named as in WIT, such as `s64`")
-                }
-                Some("double" | "float") => {
-                    diagnostic.note("Abel's decimal types are `f64` and `f32`")
-                }
-                _ => diagnostic,
-            }
+        Some("int" | "long" | "i64") => {
+            diagnostic.note("Abel's integers are named as in WIT, such as `s64`")
         }
-    };
-    Err(diagnostic.note("so far, types are numbers such as `s64`, `char`, `bool` and `unit`"))
+        Some("double" | "float") => diagnostic.note("Abel's decimal types are `f64` and `f32`"),
+        Some("String" | "str") => diagnostic.note("did you mean `string`?"),
+        Some(name @ ("Option" | "Result" | "Array" | "Tuple" | "Fn")) => {
+            diagnostic.note(format!("`{name}` is applied to types, as in `({name} ...)`"))
+        }
+        _ => diagnostic,
+    }
 }
 
 /// Splits `[params] body...`, reporting unsupported shapes.
@@ -237,6 +341,7 @@ impl<'a> Resolver<'a> {
             loops: 0,
             used_loops: BTreeSet::new(),
             deps: BTreeSet::new(),
+            is_value: false,
         }
     }
 
@@ -249,9 +354,11 @@ impl<'a> Resolver<'a> {
     pub fn value(
         mut self,
         name: &str,
-        ret: Option<Annotation>,
+        ret: Option<&Form>,
         form: &Form,
     ) -> Result<Body, Vec<Diagnostic>> {
+        self.is_value = true;
+        let ret = ret.and_then(|form| self.parse_type(form));
         self.functions.push(None);
         self.captures.push(Default::default());
         self.active.push(0);
@@ -334,10 +441,23 @@ impl<'a> Resolver<'a> {
     }
 
     fn annotation(&mut self, form: &Form) -> Option<Annotation> {
-        annotation(form).unwrap_or_else(|diagnostic| {
-            self.diagnostics.push(diagnostic);
-            None
-        })
+        match annotation_form(form) {
+            Ok(ty) => self.parse_type(ty?),
+            Err(diagnostic) => {
+                self.diagnostics.push(diagnostic);
+                None
+            }
+        }
+    }
+
+    fn parse_type(&mut self, form: &Form) -> Option<Annotation> {
+        match parse_type(self.state, self.ns, form, &mut self.deps) {
+            Ok(ty) => Some(Annotation { ty, span: form.span }),
+            Err(diagnostic) => {
+                self.diagnostics.push(diagnostic);
+                None
+            }
+        }
     }
 
     /// Resolves a function, returning its index.
@@ -373,7 +493,10 @@ impl<'a> Resolver<'a> {
         let id = target.id;
         let mut body = self.body(syntax.body, syntax.params.span, Some(&target));
         if self.used_loops.contains(&id) {
-            body = self.new_expr(body.span, ExprKind::Loop(id, Vec::new(), Box::new(body)));
+            body = self.new_expr(
+                body.span,
+                ExprKind::Loop(id, params.clone(), Vec::new(), Box::new(body)),
+            );
         }
         self.scope.truncate(scope);
         self.active.pop();
@@ -425,8 +548,11 @@ impl<'a> Resolver<'a> {
             Kind::Int(value) => ExprKind::Int(*value),
             Kind::Float(text) => ExprKind::Float(text.clone()),
             Kind::Char(c) => ExprKind::Char(*c),
-            Kind::String(_) => self.report(unsupported("strings")),
-            Kind::Keyword(_) => self.report(unsupported("keywords")),
+            Kind::String(text) => ExprKind::String((&**text).into()),
+            Kind::Keyword(_) => self.report(
+                Diagnostic::at(form.span, "a keyword isn't a value", "")
+                    .note("keywords name the fields of records, as in `(:name item)`"),
+            ),
             Kind::Vector(_) | Kind::Map(_) | Kind::Set(_) => {
                 self.report(unsupported("collections"))
             }
@@ -435,24 +561,80 @@ impl<'a> Resolver<'a> {
                     self.capture(local);
                     ExprKind::Local(local)
                 }
-                Ok(Found::Def(id)) if !self.state.is_function(id) => {
-                    self.deps.insert(id);
-                    ExprKind::Value(id)
+                Ok(Found::Lambda(index)) => {
+                    let user = *self.active.last().unwrap();
+                    self.captures[user].1.insert(index);
+                    ExprKind::LocalFunction(index)
                 }
-                Ok(_) => self.report(
-                    Diagnostic::at(
-                        form.span,
-                        "functions can't be used as values yet",
-                        format!("`{form}` is a function"),
-                    )
-                    .note("so far, a function can only be called"),
-                ),
+                Ok(Found::Def(id)) => {
+                    self.deps.insert(id);
+                    match self.state.def(id).class {
+                        Class::Function => ExprKind::Function(id),
+                        Class::Value => ExprKind::Value(id),
+                        Class::Type => {
+                            let message = format!("`{form}` is a type, not a value");
+                            self.report(Diagnostic::at(form.span, message, ""))
+                        }
+                    }
+                }
+                Ok(Found::Make(maker)) => match self.arity(maker) {
+                    Some(0) => {
+                        let diagnostic = Diagnostic::at(form.span, "expected a value", "")
+                            .note(format!("write `({form})` to construct it"));
+                        self.report(diagnostic)
+                    }
+                    arity => self.wrap(form, arity),
+                },
+                Ok(Found::Builtin(builtin)) => self.wrap(form, builtin.arity()),
                 Err(diagnostic) => self.report(diagnostic),
             },
             Kind::List(items) => match items.split_first() {
                 None => ExprKind::Unit,
                 Some((head, args)) => self.list(form, head, args, target),
             },
+        }
+    }
+
+    /// Makes a function that only calls a built-in one, so that it can be a value.
+    fn wrap(&mut self, form: &Form, arity: Option<usize>) -> ExprKind {
+        let Some(arity) = arity else {
+            let message = format!("`{form}` can't be used as a value");
+            return self.report(
+                Diagnostic::at(form.span, message, "")
+                    .note("it takes any number of arguments; use `fn` to choose one"),
+            );
+        };
+        let symbol = |name: String| {
+            let symbol = Symbol { namespace: None, name: name.into() };
+            Form::new(Kind::Symbol(symbol), form.span)
+        };
+        // These names can't be written in source, so they hide nothing.
+        let params: Vec<_> = (0..arity).map(|i| symbol(format!("({i})"))).collect();
+        let call = Form::new(
+            Kind::List([form.clone()].into_iter().chain(params.clone()).collect()),
+            form.span,
+        );
+        let params = Form::new(Kind::Vector(params), form.span);
+        let syntax = FnSyntax { params: &params, body: std::slice::from_ref(&call) };
+        let index = self.lambda(&form.to_string(), None, &syntax);
+        let user = *self.active.last().unwrap();
+        self.captures[user].1.insert(index);
+        ExprKind::LocalFunction(index)
+    }
+
+    /// How many values a constructor takes, or `None` if that varies.
+    fn arity(&self, maker: Maker) -> Option<usize> {
+        match maker {
+            Maker::Case(id, case) => {
+                let ty = self.state.type_of_def(id);
+                Some(match &self.state.type_def(ty.named().unwrap().id).kind {
+                    TypeKind::Record(fields) => fields.len(),
+                    TypeKind::Variant(cases) => cases[case].fields.len(),
+                })
+            }
+            Maker::None => Some(0),
+            Maker::Some | Maker::Ok | Maker::Err => Some(1),
+            Maker::Tuple => None,
         }
     }
 
@@ -483,9 +665,23 @@ impl<'a> Resolver<'a> {
         if let Some(id) = self.state.lookup(self.ns, symbol, form.span)? {
             return Ok(Found::Def(id));
         }
+        if let Some((id, case)) = self.state.lookup_case(self.ns, symbol, form.span)? {
+            return Ok(Found::Make(Maker::Case(id, case)));
+        }
         let name = &*symbol.name;
+        if let Some(record) = name.strip_prefix("->").filter(|n| !n.is_empty()) {
+            let symbol = Symbol { namespace: symbol.namespace.clone(), name: record.into() };
+            if let Some(id) = self.state.lookup(self.ns, &symbol, form.span)?
+                && self.is_record(id)
+            {
+                return Ok(Found::Make(Maker::Case(id, 0)));
+            }
+        }
         if let (None, Some(builtin)) = (&symbol.namespace, builtin(name)) {
-            return Ok(Found::Builtin(builtin));
+            return Ok(match builtin {
+                Builtin::Make(maker) => Found::Make(maker),
+                builtin => Found::Builtin(builtin),
+            });
         }
         let mut diagnostic = Diagnostic::at(form.span, format!("unknown name `{symbol}`"), "");
         if name == "nil" {
@@ -497,6 +693,11 @@ impl<'a> Resolver<'a> {
             diagnostic = diagnostic.note(format!("did you mean `{similar}`?"));
         }
         Err(diagnostic)
+    }
+
+    fn is_record(&self, id: DefId) -> bool {
+        self.state.def(id).class == Class::Type
+            && self.state.record(&self.state.type_of_def(id)).is_some()
     }
 
     /// The closest known name, if one is close.
@@ -532,8 +733,20 @@ impl<'a> Resolver<'a> {
             let Some(index) = self.fn_form(head, "fn") else { return ExprKind::Error };
             return self.call_local(form, index, args);
         }
+        if let Kind::Keyword(field) = &head.kind {
+            let args = self.args(args);
+            let name = field.to_string();
+            let Ok([record]) = <[Expr; 1]>::try_from(args) else {
+                let message = format!("`{head}` needs one record");
+                return self.report(Diagnostic::at(form.span, message, ""));
+            };
+            return ExprKind::Field(Box::new(record), name, head.span);
+        }
+        if head.list().is_some_and(|items| !items.is_empty()) {
+            let callee = self.expr(head, None);
+            return ExprKind::CallValue(Box::new(callee), self.args(args));
+        }
         if head.symbol().is_none() {
-            self.expr(head, None);
             return self.report(Diagnostic::at(
                 head.span,
                 "expected a function to call",
@@ -543,7 +756,47 @@ impl<'a> Resolver<'a> {
         if let Some(name) = head.name().filter(|n| SPECIAL.contains(n)) {
             return self.special(form, name, head.span, args, target);
         }
+        if let Some(symbol) = head.symbol()
+            && let Some(record) = symbol.name.strip_prefix("map->")
+        {
+            let symbol = Symbol { namespace: symbol.namespace.clone(), name: record.into() };
+            if let Ok(Some(id)) = self.state.lookup(self.ns, &symbol, head.span)
+                && self.is_record(id)
+            {
+                return self.make_from_map(form, head, id, args);
+            }
+        }
         match self.lookup(head) {
+            Ok(Found::Make(maker)) => {
+                if let Maker::Case(id, _) = maker {
+                    self.deps.insert(id);
+                }
+                let args = self.args(args);
+                match self.arity(maker) {
+                    Some(arity) if arity != args.len() => {
+                        let mut diagnostic =
+                            arity_error(form.span, &head.to_string(), arity, args.len());
+                        if let Maker::Case(id, _) = maker {
+                            diagnostic = diagnostic.label(self.state.def(id).span, "defined here");
+                        }
+                        self.report(diagnostic)
+                    }
+                    None if args.is_empty() => {
+                        self.report(Diagnostic::at(form.span, "a tuple needs values", ""))
+                    }
+                    _ => ExprKind::Make(maker, head.to_string(), args),
+                }
+            }
+            Ok(Found::Local(local)) => {
+                self.capture(local);
+                let callee = self.new_expr(head.span, ExprKind::Local(local));
+                ExprKind::CallValue(Box::new(callee), self.args(args))
+            }
+            Ok(Found::Def(id)) if self.state.def(id).class == Class::Value => {
+                self.deps.insert(id);
+                let callee = self.new_expr(head.span, ExprKind::Value(id));
+                ExprKind::CallValue(Box::new(callee), self.args(args))
+            }
             Ok(Found::Builtin(builtin)) => self.builtin(form, head, builtin, args),
             Ok(Found::Lambda(index)) => self.call_local(form, index, args),
             Ok(Found::Def(id)) if self.state.is_function(id) => {
@@ -558,18 +811,161 @@ impl<'a> Resolver<'a> {
                 }
                 ExprKind::CallDef(id, self.args(args))
             }
-            Ok(_) => {
+            Ok(Found::Def(_)) => {
                 self.args(args);
-                self.report(
-                    Diagnostic::at(head.span, format!("`{head}` isn't a function"), "")
-                        .note("so far, functions can't be passed as values"),
-                )
+                let mut diagnostic =
+                    Diagnostic::at(head.span, format!("`{head}` is a type, not a function"), "");
+                if matches!(self.lookup_name(&format!("->{head}"), head), Ok(Found::Make(_))) {
+                    diagnostic = diagnostic.note(format!("`(->{head} ...)` constructs one"));
+                }
+                self.report(diagnostic)
             }
             Err(diagnostic) => {
                 self.args(args);
                 self.report(diagnostic)
             }
         }
+    }
+
+    fn lookup_name(&self, name: &str, form: &Form) -> Result<Found, Diagnostic> {
+        let symbol = Symbol { namespace: None, name: name.into() };
+        self.lookup(&Form::new(Kind::Symbol(symbol), form.span))
+    }
+
+    /// Resolves `(map->Item {:name value ...})`.
+    fn make_from_map(&mut self, form: &Form, head: &Form, id: DefId, args: &[Form]) -> ExprKind {
+        self.deps.insert(id);
+        let [Form { kind: Kind::Map(entries), .. }] = args else {
+            self.args(args);
+            let message = format!("`{head}` needs a map of fields");
+            return self.report(
+                Diagnostic::at(form.span, message, "")
+                    .note("it must be written out, as in `{:name value}`"),
+            );
+        };
+        let ty = self.state.type_of_def(id);
+        let fields = self.state.record(&ty).unwrap();
+        // Evaluate in the order written.
+        let (mut bindings, mut found) = (Vec::new(), vec![None; fields.len()]);
+        for entry in entries.chunks(2) {
+            let value = self.expr(&entry[1], None);
+            let Some(name) = field_name(&entry[0]) else {
+                let message = "expected the name of a field, such as `:name`";
+                self.diagnostics.push(Diagnostic::at(entry[0].span, message, ""));
+                continue;
+            };
+            let Some(index) = fields.iter().position(|f| f.name == name) else {
+                self.diagnostics.push(unknown_field(self.state, &ty, &name, entry[0].span));
+                continue;
+            };
+            let local = self.new_local("", entry[1].span, None);
+            bindings.push((local, value));
+            found[index] = Some((local, entry[1].span));
+        }
+        let missing: Vec<_> = (fields.iter().zip(&found))
+            .filter(|(_, found)| found.is_none())
+            .map(|(field, _)| format!("`:{}`", field.name))
+            .collect();
+        if !missing.is_empty() {
+            if self.diagnostics.is_empty() {
+                let message = format!("this `{ty}` has no {}", missing.join(", "));
+                self.diagnostics.push(Diagnostic::at(args[0].span, message, ""));
+            }
+            return ExprKind::Error;
+        }
+        let args = (found.into_iter().flatten())
+            .map(|(local, span)| self.new_expr(span, ExprKind::Local(local)))
+            .collect();
+        let make = ExprKind::Make(Maker::Case(id, 0), head.to_string(), args);
+        let make = self.new_expr(form.span, make);
+        ExprKind::Let(bindings, Box::new(make))
+    }
+
+    fn pattern(&mut self, form: &Form) -> Pattern {
+        self.exprs += 1;
+        let id = self.exprs - 1;
+        let kind = self.pattern_kind(form).unwrap_or_else(|diagnostic| {
+            self.diagnostics.push(diagnostic);
+            PatternKind::Any
+        });
+        Pattern { id, span: form.span, kind }
+    }
+
+    fn pattern_kind(&mut self, form: &Form) -> Result<PatternKind, Diagnostic> {
+        Ok(match &form.kind {
+            Kind::Bool(value) => PatternKind::Bool(*value),
+            Kind::Char(c) => PatternKind::Char(*c),
+            Kind::Int(value) => PatternKind::Int(*value),
+            Kind::String(text) => PatternKind::String((&**text).into()),
+            Kind::Float(_) => {
+                return Err(Diagnostic::at(form.span, "decimal numbers can't be patterns", "")
+                    .note("compare with `=` or `<` instead"));
+            }
+            Kind::Symbol(_) if form.name() == Some("_") => PatternKind::Any,
+            Kind::Symbol(_) => {
+                if let Ok(Found::Make(maker)) = self.lookup(form)
+                    && self.arity(maker) == Some(0)
+                {
+                    let message = format!("`{form}` is a case, so it can't be a new name");
+                    return Err(Diagnostic::at(form.span, message, "")
+                        .note(format!("write `({form})` to match it")));
+                }
+                let annotation = self.annotation(form);
+                let Some(name) = self.binding_name(form) else { return Ok(PatternKind::Any) };
+                let local = self.new_local(name, form.span, annotation);
+                self.scope.push((name.to_owned(), Binding::Local(local)));
+                PatternKind::Bind(local)
+            }
+            Kind::List(items) if items.first().is_some_and(|f| f.symbol().is_some()) => {
+                let head = &items[0];
+                let maker = match self.lookup(head) {
+                    Ok(Found::Make(maker)) => Some(maker),
+                    _ => None,
+                };
+                if let Some(Maker::Case(id, _)) = maker {
+                    self.deps.insert(id);
+                }
+                let args = items[1..].iter().map(|form| self.pattern(form)).collect();
+                let name = head.symbol().unwrap().name.to_string();
+                PatternKind::Case(name, head.span, maker, args)
+            }
+            Kind::Map(entries) => {
+                let mut fields: Vec<(String, Span, Pattern)> = Vec::new();
+                for entry in entries.chunks(2) {
+                    let Some(name) = field_name(&entry[0]) else {
+                        let message = "expected the name of a field, such as `:name`";
+                        return Err(Diagnostic::at(entry[0].span, message, ""));
+                    };
+                    fields.push((name, entry[0].span, self.pattern(&entry[1])));
+                }
+                PatternKind::Fields(fields)
+            }
+            Kind::List(items) if items.is_empty() => PatternKind::Any,
+            _ => {
+                let message = format!("{} can't be a pattern", form.describe());
+                return Err(Diagnostic::at(form.span, message, ""));
+            }
+        })
+    }
+
+    /// Resolves the arms of a `match`, given as patterns and bodies.
+    fn arm(
+        &mut self,
+        pattern: &Form,
+        body: &[Form],
+        span: Span,
+        target: Option<&Target>,
+    ) -> (Pattern, Expr) {
+        let scope = self.scope.len();
+        let pattern = self.pattern(pattern);
+        let names: Vec<_> = self.scope[scope..].iter().map(|(name, _)| name.clone()).collect();
+        if let Some(twice) = (1..names.len()).find(|i| names[..*i].contains(&names[*i])) {
+            let message = format!("this pattern binds `{}` twice", names[twice]);
+            self.diagnostics.push(Diagnostic::at(pattern.span, message, ""));
+        }
+        let body = self.body(body, span, target);
+        self.scope.truncate(scope);
+        (pattern, body)
     }
 
     fn call_local(&mut self, form: &Form, index: usize, args: &[Form]) -> ExprKind {
@@ -645,6 +1041,94 @@ impl<'a> Resolver<'a> {
                 let then = self.expr(then, target);
                 let other = self.expr(other, target);
                 ExprKind::If(Box::new(condition), Box::new(then), Box::new(other), head)
+            }
+            "when" => {
+                let Some((condition, body)) = args.split_first() else {
+                    return self.report(Diagnostic::at(form.span, "`when` needs a condition", ""));
+                };
+                let condition = self.expr(condition, None);
+                let then = self.then_unit(body, form.span, target);
+                let other = self.new_expr(form.span, ExprKind::Unit);
+                ExprKind::If(Box::new(condition), Box::new(then), Box::new(other), head)
+            }
+            "match" => {
+                let Some((value, arms)) = args.split_first() else {
+                    return self.report(Diagnostic::at(form.span, "`match` needs a value", ""));
+                };
+                let value = self.expr(value, None);
+                if arms.is_empty() {
+                    return self.report(Diagnostic::at(form.span, "`match` needs cases", ""));
+                }
+                if arms.len() % 2 == 1 {
+                    let span = arms.last().unwrap().span;
+                    return self.report(Diagnostic::at(span, "this pattern has no result", ""));
+                }
+                let arms = (arms.chunks(2))
+                    .map(|arm| self.arm(&arm[0], &arm[1..], arm[1].span, target))
+                    .collect();
+                ExprKind::Match(Box::new(value), arms)
+            }
+            "if-let" | "when-let" => {
+                let Some((pairs, body)) = self.pairs(form, args, name) else {
+                    return ExprKind::Error;
+                };
+                let ([(pattern, value)], true) =
+                    (&pairs[..], name == "when-let" || body.len() == 2)
+                else {
+                    let message = match name {
+                        "if-let" => "`if-let` needs one binding and two branches",
+                        _ => "`when-let` needs one binding",
+                    };
+                    return self.report(Diagnostic::at(form.span, message, ""));
+                };
+                let value = self.expr(value, None);
+                let scope = self.scope.len();
+                let inner = self.pattern(pattern);
+                let then = match name {
+                    "if-let" => self.expr(&body[0], target),
+                    _ => self.then_unit(body, form.span, target),
+                };
+                self.scope.truncate(scope);
+                let other = match name {
+                    "if-let" => self.expr(&body[1], target),
+                    _ => self.new_expr(form.span, ExprKind::Unit),
+                };
+                self.exprs += 2;
+                let some = PatternKind::Case("some".into(), head, Some(Maker::Some), vec![inner]);
+                let some = Pattern { id: self.exprs - 1, span: pattern.span, kind: some };
+                let any = Pattern { id: self.exprs - 2, span: form.span, kind: PatternKind::Any };
+                ExprKind::Match(Box::new(value), vec![(some, then), (any, other)])
+            }
+            "?" => {
+                let (value, convert) = match args {
+                    [value] => (value, None),
+                    [value, convert] => (value, Some(convert)),
+                    _ => {
+                        let message = "`?` needs a value, and possibly a function for its error";
+                        return self.report(Diagnostic::at(form.span, message, ""));
+                    }
+                };
+                if self.is_value && self.active.len() == 1 {
+                    self.expr(value, None);
+                    return self.report(Diagnostic::at(
+                        form.span,
+                        "`?` can only be used in a function",
+                        "there is nothing to return from",
+                    ));
+                }
+                let value = self.expr(value, None);
+                let convert = convert.map(|convert| {
+                    let scope = self.scope.len();
+                    let local = self.new_local("(error)", convert.span, None);
+                    self.scope.push(("(error)".into(), Binding::Local(local)));
+                    let symbol = Symbol { namespace: None, name: "(error)".into() };
+                    let error = Form::new(Kind::Symbol(symbol), convert.span);
+                    let call = Kind::List([convert.clone(), error].into_iter().collect());
+                    let call = self.expr(&Form::new(call, convert.span), None);
+                    self.scope.truncate(scope);
+                    (local, Box::new(call))
+                });
+                ExprKind::Try(Box::new(value), convert, head)
             }
             "and" | "or" => {
                 let Some((first, rest)) = args.split_first() else {
@@ -726,9 +1210,10 @@ impl<'a> Resolver<'a> {
                 } else {
                     self.loops += 1;
                     let id = self.loops - 1;
-                    let params = bindings.iter().map(|(local, _)| *local).collect();
-                    let body = self.body(body, form.span, Some(&Target { id, params }));
-                    ExprKind::Loop(id, bindings, Box::new(body))
+                    let params: Vec<_> = bindings.iter().map(|(local, _)| *local).collect();
+                    let target = Target { id, params: params.clone() };
+                    let body = self.body(body, form.span, Some(&target));
+                    ExprKind::Loop(id, params, bindings, Box::new(body))
                 };
                 self.scope.truncate(scope);
                 kind
@@ -756,10 +1241,12 @@ impl<'a> Resolver<'a> {
                 self.used_loops.insert(target.id);
                 ExprKind::Recur(target.id, target.params.clone(), args)
             }
-            "fn" => self.report(
-                Diagnostic::at(form.span, "functions can't be used as values yet", "")
-                    .note("so far, `fn` can only be called or bound with `let` or `def`"),
-            ),
+            "fn" => {
+                let Some(index) = self.fn_form(form, "fn") else { return ExprKind::Error };
+                let user = *self.active.last().unwrap();
+                self.captures[user].1.insert(index);
+                ExprKind::LocalFunction(index)
+            }
             "quote" => {
                 self.report(Diagnostic::at(form.span, "quoted forms aren't supported yet", ""))
             }
@@ -771,8 +1258,37 @@ impl<'a> Resolver<'a> {
         }
     }
 
+    /// A body evaluated for its effects.
+    fn then_unit(&mut self, body: &[Form], span: Span, target: Option<&Target>) -> Expr {
+        // `recur` has no value, so it can stay in tail position.
+        let is_recur = |form: &Form| form.list().and_then(|l| l.first()?.name()) == Some("recur");
+        if body.last().is_some_and(is_recur) {
+            return self.body(body, span, target);
+        }
+        let mut all: Vec<_> = body.iter().map(|form| self.expr(form, None)).collect();
+        let unit = self.new_expr(span, ExprKind::Unit);
+        match all.is_empty() {
+            true => unit,
+            false => self.new_expr(span, ExprKind::Do(std::mem::take(&mut all), Box::new(unit))),
+        }
+    }
+
     fn builtin(&mut self, form: &Form, head: &Form, builtin: Builtin, args: &[Form]) -> ExprKind {
         let name = head.to_string();
+        if let (Builtin::Assoc, [record, pairs @ ..]) = (builtin, args)
+            && pairs.first().is_some_and(|key| matches!(key.kind, Kind::Keyword(_)))
+        {
+            let record = self.expr(record, None);
+            let mut fields = Vec::new();
+            for pair in pairs.chunks(2) {
+                let (Some(field), [_, value]) = (field_name(&pair[0]), pair) else {
+                    let message = "expected a field and its new value";
+                    return self.report(Diagnostic::at(pair[0].span, message, ""));
+                };
+                fields.push((field, pair[0].span, self.expr(value, None)));
+            }
+            return ExprKind::Update(Box::new(record), fields);
+        }
         let args = self.args(args);
         let wrong = |arity: &str| {
             let message = format!("`{name}` needs {arity}, found {}", args.len());
@@ -782,6 +1298,14 @@ impl<'a> Resolver<'a> {
         match (builtin, args.len()) {
             (Builtin::Exact(o, arity), n) if n == arity => op(o, args),
             (Builtin::Exact(_, arity), _) => self.report(wrong(&count(arity, "argument"))),
+            (Builtin::Assoc, 3) => op(Op::ArrayAssoc, args),
+            (Builtin::Assoc, _) => self.report(
+                wrong("3 arguments")
+                    .note("as in `(assoc item :name value)` or `(assoc array 0 value)`"),
+            ),
+            (Builtin::Array, _) => ExprKind::Array(args),
+            (Builtin::Str, _) => op(Op::Str, args),
+            (Builtin::Make(_), _) => unreachable!("found as a constructor"),
             (Builtin::Minus, 1) => op(Op::Neg, args),
             (Builtin::Minus, 0) => self.report(wrong("at least 1 argument")),
             (Builtin::Fold(_) | Builtin::Chain(_), 0 | 1) => {
@@ -857,13 +1381,37 @@ enum Found {
     Lambda(usize),
     Def(DefId),
     Builtin(Builtin),
+    Make(Maker),
 }
 
-fn count(n: usize, what: &str) -> String {
+/// The field that a keyword names.
+fn field_name(form: &Form) -> Option<String> {
+    match &form.kind {
+        Kind::Keyword(name) => Some(name.to_string()),
+        _ => None,
+    }
+}
+
+pub fn unknown_field(state: &State, ty: &Type, name: &str, span: Span) -> Diagnostic {
+    let fields = state.record(ty).unwrap_or_default();
+    let similar = fields.iter().map(|f| (distance(name, &f.name), &f.name)).min();
+    let diagnostic = Diagnostic::at(span, format!("`{ty}` has no field `:{name}`"), "");
+    match similar {
+        Some((distance, similar)) if distance <= name.len().div_ceil(3) => {
+            diagnostic.note(format!("did you mean `:{similar}`?"))
+        }
+        _ => {
+            let names: Vec<_> = fields.iter().map(|f| format!("`:{}`", f.name)).collect();
+            diagnostic.note(format!("its fields are {}", names.join(", ")))
+        }
+    }
+}
+
+pub fn count(n: usize, what: &str) -> String {
     format!("{n} {what}{}", if n == 1 { "" } else { "s" })
 }
 
-fn arity_error(span: Span, name: &str, expected: usize, found: usize) -> Diagnostic {
+pub fn arity_error(span: Span, name: &str, expected: usize, found: usize) -> Diagnostic {
     let expected = count(expected, "argument");
     Diagnostic::at(span, format!("`{name}` needs {expected}, found {found}"), "")
 }

@@ -1,0 +1,160 @@
+; Variants and `match`.
+
+(defvariant Discount (none-off) (percent s64) (fixed s64 string))
+
+(percent 10)
+;=> (percent 10) : Discount
+
+(none-off)
+;=> (none-off) : Discount
+
+(defn apply-discount [cents ^Discount discount]
+  (match discount
+    (none-off) cents
+    (percent p) (- cents (quot (* cents p) 100))
+    (fixed amount reason) (if (= reason "refund") 0 (- cents amount))))
+
+(apply-discount 1000 (none-off))
+;=> 1000 : s64
+(apply-discount 1000 (percent 15))
+;=> 850 : s64
+(apply-discount 1000 (fixed 30 "sale"))
+;=> 970 : s64
+(apply-discount 1000 (fixed 30 "refund"))
+;=> 0 : s64
+
+; Payloads of different types share space.
+(defvariant Shared (int s64) (float f64) (small f32) (text string) (pair s32 f32) (nothing))
+
+(array (int -1) (float 1.5) (small 2.5) (text "t") (pair -3 4.5) (nothing))
+;=> (array (int -1) (float 1.5) (small 2.5) (text "t") (pair -3 4.5) (nothing)) : (Array Shared)
+
+(defn describe [^Shared s]
+  (match s
+    (int 0) "zero"
+    (int n) (if (neg? n) "negative" "positive")
+    (float f) (if (> f 1.0) "big" "small")
+    (small f) (if (= f 2.5) "exact" "other")
+    (text "t") "just t"
+    (text t) t
+    (pair a b) (if (and (= a -3) (= b 4.5)) "pair" "wrong")
+    (nothing) "nothing"))
+
+(array (describe (int 0)) (describe (int -5)) (describe (float 1.5)) (describe (small 2.5)))
+;=> (array "zero" "negative" "big" "exact") : (Array string)
+(array (describe (text "t")) (describe (text "u")) (describe (pair -3 4.5)) (describe (nothing)))
+;=> (array "just t" "u" "pair" "nothing") : (Array string)
+
+; Recursive variants.
+(defvariant Expr (num s64) (add Expr Expr) (mul Expr Expr) (neg Expr))
+
+(defn evaluate ^s64 [e]
+  (match e
+    (num n) n
+    (add a b) (+ (evaluate a) (evaluate b))
+    (mul a b) (* (evaluate a) (evaluate b))
+    (neg a) (- (evaluate a))))
+
+(evaluate (add (num 2) (mul (num 3) (neg (num 4)))))
+;=> -10 : s64
+
+(defn simplify ^Expr [e]
+  (match e
+    (mul (num 1) x) (simplify x)
+    (mul x (num 1)) (simplify x)
+    (add (num 0) x) (simplify x)
+    (neg (neg x)) (simplify x)
+    (add a b) (add (simplify a) (simplify b))
+    other other))
+
+(simplify (add (mul (num 1) (neg (neg (num 7)))) (add (num 0) (num 5))))
+;=> (add (num 7) (num 5)) : Expr
+
+(= (add (num 1) (neg (num 2))) (add (num 1) (neg (num 2))))
+;=> true : bool
+(= (add (num 1) (neg (num 2))) (add (num 1) (neg (num 3))))
+;=> false : bool
+(= (num 1) (neg (num 1)))
+;=> false : bool
+
+(defvariant List (empty) (cons s64 List))
+
+(defn build ^List [^s64 n ^List list] (if (zero? n) list (build (dec n) (cons n list))))
+(defn sum [^List list ^s64 total] (match list (empty) total (cons n rest) (sum rest (+ total n))))
+
+; `tests/memory.rs` uses longer lists.
+(sum (build 1000 (empty)) 0)
+;=> 500500 : s64
+(= (build 1000 (empty)) (build 1000 (empty)))
+;=> true : bool
+(let [list (build 1000 (empty))] (match list (cons n _) n (empty) 0))
+;=> 1 : s64
+(let [list (build 3 (empty))] (array (cons 0 list) (cons 9 list)))
+;=> (array (cons 0 (cons 1 (cons 2 (cons 3 (empty))))) (cons 9 (cons 1 (cons 2 (cons 3 (empty)))))) : (Array List)
+
+; The same through arrays and options.
+(defrecord Tree [^s64 value ^(Array Tree) children])
+(defn chain ^Tree [^s64 n ^Tree tree] (if (zero? n) tree (chain (dec n) (->Tree n (array tree)))))
+(:value (chain 1000 (->Tree 0 (array))))
+;=> 1 : s64
+
+(defrecord Link [^string name ^(Option Link) next])
+(defn links ^Link [^s64 n ^Link link] (if (zero? n) link (links (dec n) (->Link (str "a") (some link)))))
+(:name (links 1000 (->Link "end" (none))))
+;=> "a" : string
+
+(match 5 0 "zero" 5 "five" _ "many")
+;=> "five" : string
+(match \a \b 1 \a 2 _ 3)
+;=> 2 : s64
+(match true true "yes" false "no")
+;=> "yes" : string
+(match "b" "a" 1 "b" 2 _ 3)
+;=> 2 : s64
+(match (tuple 1 "x") (tuple 1 s) s (tuple _ _) "other")
+;=> "x" : string
+(match (tuple true false) (tuple true true) 1 (tuple false _) 2 (tuple _ false) 3)
+;=> 3 : s64
+
+(defrecord Point [^s64 x ^s64 y])
+(match (->Point 1 2) {:x 0} "axis" {:y y :x 1} (str "found") _ "other")
+;=> "found" : string
+(match (->Point 1 2) (->Point x y) (+ x y))
+;=> 3 : s64
+
+; Matching a value that isn't named, and binding all of it.
+(match (some "text") (some t) (str t t) whole "none")
+;=> "texttext" : string
+(match (percent 5) (none-off) (none-off) all all)
+;=> (percent 5) : Discount
+
+(match (percent 5) (none-off) 1 (percent _) 2)
+;=> error: this `match` doesn't cover `(fixed _ _)`
+(match (some (percent 5)) (none) 1 (some (percent _)) 2 (some (none-off)) 3)
+;=> error: this `match` doesn't cover `(some (fixed _ _))`
+(match (percent 5) (percent _) 1 _ 2 (none-off) 3)
+;=> error: this case can't be reached
+(match 5 5 1 5 2 _ 3)
+;=> error: this case can't be reached
+(match 5 5 1)
+;=> error: this `match` doesn't cover `_`
+(match (tuple true false) (tuple true _) 1 (tuple _ true) 2)
+;=> error: this `match` doesn't cover `(tuple false false)`
+(match (->Point 1 2) {:x 0} 1)
+;=> error: this `match` doesn't cover `{}`
+(match (percent 5) (half x) 1 _ 2)
+;=> error: `Discount` has no case `half`
+(match (percent 5) (percent a b) 1 _ 2)
+;=> error: `percent` has 1 field, found 2
+(match (percent 5) (percent "x") 1 _ 2)
+;=> error: expected `s64`, found `string`
+(match (tuple 1 2) (tuple a a) a)
+;=> error: this pattern binds `a` twice
+(defvariant Other (percent s64))
+;=> error: `percent` is already a case of `Discount`
+(defvariant Twice (a) (a s64))
+;=> error: duplicate case `a`
+(defn percent [x] x)
+;=> error: `percent` is already a case of `Discount`
+(percent 1 2)
+;=> error: `percent` needs 1 argument, found 2

@@ -1,0 +1,131 @@
+; Records: construction, access, update, nesting and equality.
+
+(defrecord Item [^string name ^s64 cents ^u8 count])
+
+(->Item "pen" 120 3)
+;=> (->Item "pen" 120 3) : Item
+
+(map->Item {:count 1 :name "ink" :cents 5})
+;=> (->Item "ink" 5 1) : Item
+
+(:cents (->Item "pen" 120 3))
+;=> 120 : s64
+
+(:name (->Item "pen" 120 3))
+;=> "pen" : string
+
+(defn total [^Item item] (* (:cents item) (s64 (:count item))))
+
+(total (->Item "pen" 120 3))
+;=> 360 : s64
+
+(let [item (->Item "pen" 120 3)
+      more (assoc item :count 4)]
+  (+ (total item) (total more)))
+;=> 840 : s64
+
+(assoc (->Item "pen" 120 3) :name "pencil" :cents 80)
+;=> (->Item "pencil" 80 3) : Item
+
+; The record is inferred from its constructor, or later from a use.
+(let [f (fn [item] (:name item))] (f (->Item "a" 1 1)))
+;=> "a" : string
+
+; Every size and alignment of field, and a nested record.
+(defrecord Mixed [^u8 a ^f64 b ^s8 c ^u16 d ^bool e ^char f ^f32 g ^u64 h ^s16 i ^u32 j ^s32 k])
+
+(->Mixed 255 1.5 -128 65535 true \λ 2.5 18446744073709551615 -32768 4294967295 -2147483648)
+;=> (->Mixed 255 1.5 -128 65535 true \λ 2.5 18446744073709551615 -32768 4294967295 -2147483648) : Mixed
+
+(defrecord Outer [^Mixed first ^string label ^Mixed second])
+
+(defn mixed [^u8 n] (->Mixed n 1.5 -1 2 false \a 2.5 3 -4 5 -6))
+
+(->Outer (mixed 1) "x" (mixed 2))
+;=> (->Outer (->Mixed 1 1.5 -1 2 false \a 2.5 3 -4 5 -6) "x" (->Mixed 2 1.5 -1 2 false \a 2.5 3 -4 5 -6)) : Outer
+
+(:a (:second (->Outer (mixed 1) "x" (mixed 2))))
+;=> 2 : u8
+
+; The same through memory.
+(nth (array (->Outer (mixed 1) "x" (mixed 2)) (->Outer (mixed 3) "y" (mixed 4))) 1)
+;=> (->Outer (->Mixed 3 1.5 -1 2 false \a 2.5 3 -4 5 -6) "y" (->Mixed 4 1.5 -1 2 false \a 2.5 3 -4 5 -6)) : Outer
+
+(= (->Item "pen" 120 3) (->Item "pen" 120 3))
+;=> true : bool
+
+(= (->Item "pen" 120 3) (->Item "pet" 120 3))
+;=> false : bool
+
+(not= (->Outer (mixed 1) "x" (mixed 2)) (->Outer (mixed 1) "x" (mixed 3)))
+;=> true : bool
+
+(defrecord Empty [])
+
+(->Empty)
+;=> (->Empty) : Empty
+
+(= (->Empty) (->Empty))
+;=> true : bool
+
+; A record can contain its own type where that isn't always present.
+(defrecord Person [^string name ^(Option Person) parent])
+
+(let [ann (->Person "Ann" (none))
+      bob (->Person "Bob" (some ann))]
+  (->Person "Cy" (some bob)))
+;=> (->Person "Cy" (some (->Person "Bob" (some (->Person "Ann" (none)))))) : Person
+
+(let [ann (->Person "Ann" (none))
+      bob (->Person "Bob" (some ann))]
+  (= (some ann) (:parent bob)))
+;=> true : bool
+
+; Values are dropped on every path.
+(defn pick [^Item a ^Item b ^bool first?] (if first? a b))
+
+(pick (->Item "a" 1 1) (->Item "b" 2 2) false)
+;=> (->Item "b" 2 2) : Item
+
+(do (->Item "unused" 1 1) (total (->Item "b" 2 2)))
+;=> 4 : s64
+
+(loop [i 0 item (->Item "a" 0 1)]
+  (if (= i 100) item (recur (inc i) (assoc item :name (str (:name item) ".") :cents i))))
+;=> (->Item "a...................................................................................................." 99 1) : Item
+
+(:price (->Item "pen" 120 3))
+;=> error: `Item` has no field `:price`
+
+(->Item "pen" "120" 3)
+;=> error: expected `s64`, found `string`
+
+(->Item "pen" 120)
+;=> error: `->Item` needs 3 arguments, found 2
+
+(map->Item {:name "pen" :cents 1})
+;=> error: this `Item` has no `:count`
+
+(assoc (->Item "pen" 1 1) :cents "x")
+;=> error: expected `s64`, found `string`
+
+(:name 5)
+;=> error: expected a record, found a number
+
+(Item "pen" 1 1)
+;=> error: `Item` is a type, not a function
+
+(defn name-of [x] (:name x))
+;=> error: can't infer which record this is
+
+(defrecord Bad [name])
+;=> error: the field `name` needs a type
+
+(defrecord Bad [^Missing name])
+;=> error: unknown type `Missing`
+
+(defrecord Bad [^s64 a ^s64 a])
+;=> error: duplicate field `a`
+
+(< (->Empty) (->Empty))
+;=> error: expected a number, character or string, found `Empty`

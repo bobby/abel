@@ -1,0 +1,176 @@
+//! Checks that values are freed: exactly once, without using stack, and after traps.
+//! Deliberate mistakes show that the checks find what they should.
+
+use abel_compiler::emit::{Fault, Options};
+use abel_compiler::{NoExports, NoLoader};
+use abel_session::{Error, Session};
+use abel_syntax::read_all;
+
+const TYPES: &str = "
+(defrecord Item [^string name ^s64 cents])
+(defvariant List (empty) (cons s64 List))
+(defrecord Tree [^s64 value ^(Array Tree) children])
+(defrecord Link [^string name ^(Option Link) next])
+(defn build ^List [^s64 n ^List list] (if (zero? n) list (build (dec n) (cons n list))))
+(defn sum [^List list ^s64 total]
+  (match list (empty) total (cons n rest) (sum rest (+ total n))))
+(defn chain ^Tree [^s64 n ^Tree tree]
+  (if (zero? n) tree (chain (dec n) (->Tree n (array tree)))))
+(defn links ^Link [^s64 n ^Link link]
+  (if (zero? n) link (links (dec n) (->Link (str \"a\") (some link)))))
+(defn compose ^(Fn [s64] s64) [^s64 n ^(Fn [s64] s64) f]
+  (if (zero? n) f (compose (dec n) (fn [x] (if (neg? x) (f x) x)))))
+";
+
+fn session(checked: bool, fault: Option<Fault>) -> Session {
+    let options = Options { checked, fault };
+    Session::with_options(Box::new(NoLoader), Box::new(NoExports), options).unwrap()
+}
+
+fn eval(session: &mut Session, text: &str) -> Result<String, String> {
+    let file = session.compiler.sources.add("test", text);
+    let mut last = String::new();
+    for form in read_all(file, text).unwrap() {
+        last = match session.eval(&form) {
+            Ok(evaluated) => evaluated.to_string(),
+            Err(Error::Trap(diagnostic)) => return Err(diagnostic.message),
+            Err(error) => panic!("{}", error.render(&session.compiler.sources, false)),
+        };
+    }
+    Ok(last)
+}
+
+/// Structures a million deep are built, walked, compared and freed in constant stack.
+#[test]
+fn long_structures_use_no_stack() {
+    let s = &mut session(false, None);
+    eval(s, TYPES).unwrap();
+    for (code, result) in [
+        ("(sum (build 1000000 (empty)) 0)", "500000500000 : s64"),
+        ("(= (build 1000000 (empty)) (build 1000000 (empty)))", "true : bool"),
+        ("(let [list (build 1000000 (empty))] (match list (cons n _) n (empty) 0))", "1 : s64"),
+        ("(:value (chain 1000000 (->Tree 0 (array))))", "1 : s64"),
+        ("(:name (links 1000000 (->Link \"end\" (none))))", "\"a\" : string"),
+        ("((compose 1000000 inc) 5)", "5 : s64"),
+        // These also fill nearly all memory that is set aside, so nothing was lost.
+        ("(sum (build 1000000 (empty)) 0)", "500000500000 : s64"),
+    ] {
+        assert_eq!(eval(s, code).unwrap(), result, "{code}");
+    }
+    s.check_memory().unwrap();
+}
+
+#[test]
+fn repeated_work_reuses_memory() {
+    let s = &mut session(true, None);
+    eval(s, TYPES).unwrap();
+    let work = "(loop [i 0 item (->Item \"a\" 0)]
+      (if (= i 20000)
+        (:cents item)
+        (let [all (conj (array item (->Item (str \"b\" (:name item)) i)) item)]
+          (recur (inc i) (assoc (nth all 0) :cents (count all))))))";
+    eval(s, work).unwrap();
+    let used = s.memory_used();
+    for _ in 0..5 {
+        assert_eq!(eval(s, work).unwrap(), "3 : s64");
+    }
+    assert_eq!(s.memory_used(), used);
+    s.check_memory().unwrap();
+}
+
+/// Code that stops in the middle leaves no garbage and no broken counts.
+#[test]
+fn traps_and_interrupts_leave_nothing_behind() {
+    let s = &mut session(true, None);
+    eval(s, TYPES).unwrap();
+    eval(s, "(def item (->Item (str \"a\" \"b\") 1)) (def list (build 10 (empty)))").unwrap();
+    for (code, error) in [
+        ("(let [a (array item item)] (:name (nth a (count a))))", "the index is out of range"),
+        ("(tuple (str (:name item) \"c\") (quot 1 0))", "division by zero"),
+        ("(def other (->Item (str (:name item) \"x\") (quot 1 0)))", "division by zero"),
+        ("(def item (do (cons 1 list) (quot 1 (:cents (->Item \"\" 0)))))", "division by zero"),
+    ] {
+        assert_eq!(eval(s, code).unwrap_err(), error);
+        s.check_memory().unwrap_or_else(|e| panic!("{code}: {e}"));
+    }
+    // Interrupt at different moments, including while a long list is dropped.
+    for delay in [1, 3, 10, 30, 60] {
+        let engine = s.engine().clone();
+        let (done, is_done) = std::sync::mpsc::channel::<()>();
+        // The first one can come before the code runs, so this goes on until it stops.
+        let interrupter = std::thread::spawn(move || {
+            while is_done.recv_timeout(std::time::Duration::from_millis(delay)).is_err() {
+                engine.increment_epoch();
+            }
+        });
+        let work = "(loop [i 0] (do (build 20000 list) (if (< i 0) i (recur (wrapping-add i 1)))))";
+        assert_eq!(eval(s, work).unwrap_err(), "interrupted");
+        done.send(()).unwrap();
+        interrupter.join().unwrap();
+        s.check_memory().unwrap();
+        assert_eq!(eval(s, "(sum (build 100 list) 0)").unwrap(), "5105 : s64");
+        assert_eq!(eval(s, "item").unwrap(), "(->Item \"ab\" 1) : Item");
+        s.check_memory().unwrap();
+    }
+}
+
+#[test]
+fn running_out_of_memory_is_reported() {
+    let s = &mut session(false, None);
+    eval(s, "(defn grow ^string [^string text] (grow (str text text)))").unwrap();
+    assert_eq!(eval(s, "(grow \"abcdefgh\")").unwrap_err(), "out of memory");
+    assert_eq!(eval(s, "(str \"a\" \"b\")").unwrap(), "\"ab\" : string");
+    s.check_memory().unwrap();
+}
+
+/// A branch that doesn't need its argument, which the compiler must then drop.
+const UNUSED: &str = "(defn pick [^bool b ^Item item] (if b (:cents item) 0))";
+
+#[test]
+fn a_leak_is_found_and_named() {
+    let s = &mut session(true, Some(Fault::Leak));
+    eval(s, TYPES).unwrap();
+    eval(s, UNUSED).unwrap();
+    s.check_memory().unwrap();
+    eval(s, "(pick false (->Item (str \"a\" \"b\") 1))").unwrap();
+    assert_eq!(s.check_memory().unwrap_err(), "1 x leaked `string`");
+    eval(s, "(let [list (build 3 (empty))] (if (= 1 1) 0 (sum list 0)))").unwrap();
+    assert_eq!(s.check_memory().unwrap_err(), "3 x leaked `List`\n1 x leaked `string`");
+}
+
+#[test]
+fn a_double_free_is_found() {
+    let s = &mut session(true, Some(Fault::DropTwice));
+    eval(s, TYPES).unwrap();
+    eval(s, UNUSED).unwrap();
+    let error = eval(s, "(pick false (->Item (str \"a\" \"b\") 1))").unwrap_err();
+    assert_eq!(error, "memory was used after it was freed");
+}
+
+/// With another reference left, dropping twice frees nothing yet, but the count is
+/// wrong, and using that reference later fails.
+#[test]
+fn a_use_after_free_is_found() {
+    let s = &mut session(true, Some(Fault::DropTwice));
+    eval(s, TYPES).unwrap();
+    eval(s, UNUSED).unwrap();
+    eval(s, "(def item (->Item (str \"a\" \"b\") 1))").unwrap();
+    assert_eq!(eval(s, "(pick false item)").unwrap(), "0 : s64");
+    let problem = s.check_memory().unwrap_err();
+    assert_eq!(problem, "1 x freed `string` still in use");
+    let error = eval(s, "(str (:name item) \"!\")").unwrap_err();
+    assert_eq!(error, "memory was used after it was freed");
+}
+
+/// Freed memory is overwritten, so that using it can't seem to work.
+#[test]
+fn freed_memory_is_marked() {
+    let s = &mut session(true, None);
+    eval(s, TYPES).unwrap();
+    eval(s, "(byte-count (str \"abcdefgh\" \"ijklmnop\"))").unwrap();
+    assert!(!s.memory_contains(b"abcdefghijklmnop"));
+    let s = &mut session(false, None);
+    eval(s, "(byte-count (str \"abcdefgh\" \"ijklmnop\"))").unwrap();
+    // Only the first bytes link free blocks.
+    assert!(s.memory_contains(b"ijklmnop"));
+}

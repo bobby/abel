@@ -1,6 +1,6 @@
 use crate::DefId;
 use crate::ir::Code;
-use crate::types::{Signature, Type};
+use crate::types::{Con, Named, Signature, Type, TypeId};
 use abel_syntax::{Diagnostic, Form, Span, Symbol};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -10,6 +10,43 @@ use std::sync::Arc;
 pub struct State {
     pub(crate) namespaces: BTreeMap<String, Namespace>,
     pub(crate) defs: Vec<Def>,
+    pub(crate) types: Vec<Arc<TypeDef>>,
+}
+
+/// A record or variant type. It never changes: redefining a name makes a new type.
+#[derive(Clone, Debug)]
+pub struct TypeDef {
+    pub name: String,
+    pub def: DefId,
+    pub kind: TypeKind,
+}
+
+#[derive(Clone, Debug)]
+pub enum TypeKind {
+    Record(Vec<Field>),
+    Variant(Vec<Case>),
+}
+
+#[derive(Clone, Debug)]
+pub struct Field {
+    pub name: String,
+    pub ty: Type,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct Case {
+    pub name: String,
+    pub fields: Vec<Type>,
+    pub span: Span,
+}
+
+/// What a name is defined as.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Class {
+    Function,
+    Value,
+    Type,
 }
 
 #[derive(Clone, Default)]
@@ -17,6 +54,8 @@ pub(crate) struct Namespace {
     pub aliases: BTreeMap<String, String>,
     pub refers: BTreeMap<String, DefId>,
     pub defs: BTreeMap<String, DefId>,
+    /// The cases of its variants, with the variant and the position in it.
+    pub cases: BTreeMap<String, (DefId, usize)>,
 }
 
 /// An `^:export` mark.
@@ -42,7 +81,7 @@ pub struct Def {
     pub(crate) deps: BTreeSet<DefId>,
     /// Missing only while the definition is being compiled for the first time.
     pub(crate) kind: Option<DefKind>,
-    pub(crate) is_function: bool,
+    pub class: Class,
     pub broken: Option<Broken>,
 }
 
@@ -77,6 +116,7 @@ pub enum DefKind {
         /// Position in initialization order.
         order: u32,
     },
+    Type(TypeId),
 }
 
 impl State {
@@ -89,7 +129,75 @@ impl State {
     }
 
     pub fn is_function(&self, id: DefId) -> bool {
-        self.def(id).is_function
+        self.def(id).class == Class::Function
+    }
+
+    pub fn type_def(&self, id: TypeId) -> &TypeDef {
+        &self.types[id.0 as usize]
+    }
+
+    /// The type that a definition currently stands for.
+    pub fn type_of_def(&self, id: DefId) -> Type {
+        let Some(DefKind::Type(ty)) = self.def(id).kind else {
+            panic!("`{}` isn't a type", self.def(id).name)
+        };
+        let name = self.def(id).name.clone();
+        Type::new(Con::Named(Arc::new(Named { id: ty, name })), [])
+    }
+
+    /// Whether a type hasn't been replaced by redefining its name.
+    pub fn is_current(&self, id: TypeId) -> bool {
+        let def = self.type_def(id).def;
+        matches!(self.def(def).kind, Some(DefKind::Type(current)) if current == id)
+    }
+
+    /// Writes a type, marking the parts that have been redefined since.
+    pub fn show_type(&self, ty: &Type) -> String {
+        let Type::Con(con, parts) = ty else { return ty.to_string() };
+        let shown = con.show(&parts.iter().map(|part| self.show_type(part)).collect::<Vec<_>>());
+        match con {
+            Con::Named(named) if !self.is_current(named.id) => format!("old {shown}"),
+            _ => shown,
+        }
+    }
+
+    /// How a case of a type is written when it is constructed or matched.
+    pub fn case_name(&self, con: &Con, case: usize) -> String {
+        match con {
+            Con::Named(named) => match &self.type_def(named.id).kind {
+                TypeKind::Record(_) => format!("->{}", named.name),
+                TypeKind::Variant(cases) => cases[case].name.clone(),
+            },
+            Con::Option => ["none", "some"][case].into(),
+            Con::Result => ["ok", "err"][case].into(),
+            Con::Tuple => "tuple".into(),
+            _ => panic!("{con:?} has no cases"),
+        }
+    }
+
+    /// Finds a case of a type by name.
+    pub(crate) fn case_index(&self, con: &Con, name: &str) -> Option<usize> {
+        (0..self.case_count(con)).find(|i| self.case_name(con, *i) == name)
+    }
+
+    pub(crate) fn case_count(&self, con: &Con) -> usize {
+        match con {
+            Con::Named(named) => match &self.type_def(named.id).kind {
+                TypeKind::Record(_) => 1,
+                TypeKind::Variant(cases) => cases.len(),
+            },
+            Con::Option | Con::Result => 2,
+            Con::Tuple => 1,
+            Con::Fn | Con::Array | Con::String => 0,
+        }
+    }
+
+    /// The fields of a record type.
+    pub fn record(&self, ty: &Type) -> Option<&[Field]> {
+        match &self.type_def(ty.named()?.id).kind {
+            TypeKind::Record(fields) => Some(fields),
+            TypeKind::Variant(_) => None,
+        }
     }
 
     pub(crate) fn arity(&self, id: DefId) -> usize {
@@ -124,13 +232,42 @@ impl State {
     ) -> Result<Option<DefId>, Diagnostic> {
         let current = &self.namespaces[ns];
         let name = &*symbol.name;
-        let Some(prefix) = symbol.namespace.as_deref() else {
+        if symbol.namespace.is_none() {
             return Ok(current.defs.get(name).or(current.refers.get(name)).copied());
+        }
+        Ok(self.required(ns, symbol, span)?.defs.get(name).copied())
+    }
+
+    /// Finds the variant case that a symbol refers to from `ns`. Referring to a variant
+    /// makes its cases available too.
+    pub(crate) fn lookup_case(
+        &self,
+        ns: &str,
+        symbol: &Symbol,
+        span: Span,
+    ) -> Result<Option<(DefId, usize)>, Diagnostic> {
+        let current = &self.namespaces[ns];
+        let name = &*symbol.name;
+        if symbol.namespace.is_some() {
+            return Ok(self.required(ns, symbol, span)?.cases.get(name).copied());
+        }
+        let referred = || {
+            current.refers.values().find_map(|id| {
+                let home = &self.namespaces[&self.def(*id).namespace];
+                home.cases.get(name).copied().filter(|(def, _)| def == id)
+            })
         };
+        Ok(current.cases.get(name).copied().or_else(referred))
+    }
+
+    /// The namespace that a qualified symbol names.
+    fn required(&self, ns: &str, symbol: &Symbol, span: Span) -> Result<&Namespace, Diagnostic> {
+        let current = &self.namespaces[ns];
+        let prefix = symbol.namespace.as_deref().unwrap();
         let full = current.aliases.get(prefix).map_or(prefix, |s| s.as_str());
         let required = full == ns || current.aliases.values().any(|v| v == full);
         match self.namespaces.get(full).filter(|_| required) {
-            Some(namespace) => Ok(namespace.defs.get(name).copied()),
+            Some(namespace) => Ok(namespace),
             None => {
                 let message = format!("unknown namespace `{prefix}`");
                 let mut diagnostic = Diagnostic::at(span, message, "");
@@ -145,7 +282,10 @@ impl State {
     pub(crate) fn visible_names(&self, ns: &str, prefix: Option<&str>) -> Vec<String> {
         let current = &self.namespaces[ns];
         match prefix {
-            None => current.defs.keys().chain(current.refers.keys()).cloned().collect(),
+            None => {
+                let names = current.defs.keys().chain(current.refers.keys());
+                names.chain(current.cases.keys()).cloned().collect()
+            }
             Some(prefix) => {
                 let full = current.aliases.get(prefix).map_or(prefix, |s| s.as_str());
                 let names = self.namespaces.get(full).map(|n| n.defs.keys());

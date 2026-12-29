@@ -1,9 +1,12 @@
 use crate::DefId;
 use crate::infer::{Input, Output, infer};
 use crate::ir::Code;
-use crate::resolve::{Annotation, FnSyntax, Resolver, SPECIAL, annotation, fn_syntax};
-use crate::state::{Broken, Def, DefKind, Export, Namespace, State};
-use crate::types::{Signature, Type};
+use crate::layout::Layouts;
+use crate::resolve::{FnSyntax, Resolver, SPECIAL, annotation_form, fn_syntax, parse_type};
+use crate::state::{
+    Broken, Case, Class, Def, DefKind, Export, Field, Namespace, State, TypeDef, TypeKind,
+};
+use crate::types::{Con, Signature, Type, TypeId};
 use abel_syntax::{Diagnostic, Form, Kind, Sources, Span, read_all};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
@@ -68,6 +71,10 @@ pub struct Unit {
     pub entry: Option<(Type, Arc<Code>)>,
     /// Functions that no longer type-check.
     pub broken: Vec<DefId>,
+    /// Types that were defined.
+    pub types: Vec<DefId>,
+    /// Globals whose values were replaced, with the types of those values.
+    pub replaced: Vec<(u32, Type)>,
 }
 
 /// The definitions and current namespace at some time.
@@ -89,7 +96,13 @@ pub struct Compiler {
     slots: u32,
     globals: u32,
     order: u32,
+    /// The types that names stood for before the current change.
+    previous: HashMap<DefId, TypeId>,
 }
+
+/// More values than this can't be passed between functions efficiently. Wasm allows
+/// a thousand.
+const MAX_FLAT: usize = 200;
 
 /// A parsed `def` or `defn`.
 struct DefSyntax<'f> {
@@ -101,7 +114,22 @@ struct DefSyntax<'f> {
 
 enum Content<'f> {
     Function(FnSyntax<'f>),
-    Value(Option<Annotation>, &'f Form),
+    Value(Option<&'f Form>, &'f Form),
+    Type(TypeSyntax<'f>),
+}
+
+enum TypeSyntax<'f> {
+    /// The names of the fields, with their types as metadata.
+    Record(&'f [Form]),
+    /// Lists that start with a name.
+    Variant(&'f [Form]),
+}
+
+/// The forms that define something.
+const DEFINING: &[&str] = &["def", "defn", "defrecord", "defvariant"];
+
+fn is_definition(form: &Form) -> bool {
+    head(form).is_some_and(|name| DEFINING.contains(&name))
 }
 
 fn one(diagnostic: Diagnostic) -> Vec<Diagnostic> {
@@ -172,8 +200,26 @@ fn def_syntax(form: &Form) -> std::result::Result<DefSyntax<'_>, Diagnostic> {
         rest = &rest[1..];
     }
     let export = export_mark(name_form)?;
-    let ty = annotation(name_form)?;
-    let content = if keyword == "defn" {
+    let ty = annotation_form(name_form)?;
+    let content = if keyword == "defrecord" {
+        let [Form { kind: Kind::Vector(fields), .. }] = rest else {
+            let message = format!("`{name}` needs one vector of fields");
+            let example = "such as `[^string name ^s64 cents]`";
+            return Err(Diagnostic::at(form.span, message, example));
+        };
+        Content::Type(TypeSyntax::Record(fields))
+    } else if keyword == "defvariant" {
+        for case in rest {
+            if head(case).is_none() {
+                let example = "such as `(none)` or `(some s64)`";
+                return Err(Diagnostic::at(case.span, "expected a case", example));
+            }
+        }
+        if rest.is_empty() {
+            return Err(Diagnostic::at(form.span, format!("`{name}` has no cases"), ""));
+        }
+        Content::Type(TypeSyntax::Variant(rest))
+    } else if keyword == "defn" {
         Content::Function(fn_syntax(form.span, rest)?)
     } else {
         match rest {
@@ -185,7 +231,7 @@ fn def_syntax(form: &Form) -> std::result::Result<DefSyntax<'_>, Diagnostic> {
                 }
                 Content::Function(fn_syntax(init.span, rest)?)
             }
-            [init] => Content::Value(ty.clone(), init),
+            [init] => Content::Value(ty, init),
             [] => return Err(Diagnostic::at(form.span, format!("`{name}` has no value"), "")),
             [_, extra, ..] => {
                 return Err(Diagnostic::at(extra.span, "`def` takes one value", "unexpected"));
@@ -198,8 +244,11 @@ fn def_syntax(form: &Form) -> std::result::Result<DefSyntax<'_>, Diagnostic> {
             "the result type goes on the parameter vector",
             "move this",
         )
-        .note(format!("write `(defn {name} ^{} [...] ...)`", ty.ty))),
-        (Content::Value(..), Some(export), _) => {
+        .note(format!("write `(defn {name} ^{ty} [...] ...)`"))),
+        (Content::Type(_), _, Some(ty)) => {
+            Err(Diagnostic::at(ty.span, "a type definition has no type itself", ""))
+        }
+        (Content::Value(..) | Content::Type(_), Some(export), _) => {
             Err(Diagnostic::at(export.span, "only functions can be exported", ""))
         }
         _ => Ok(DefSyntax { name, span: name_form.span, export, content }),
@@ -221,6 +270,7 @@ impl Compiler {
             slots: 0,
             globals: 0,
             order: 0,
+            previous: HashMap::new(),
         }
     }
 
@@ -237,8 +287,9 @@ impl Compiler {
     /// functions whose old code must be put back.
     pub fn restore(&mut self, saved: Saved, unit: &Unit) -> Unit {
         (self.state, self.namespace) = (saved.state, saved.namespace);
-        let existed =
-            |id: &DefId| self.state.defs.get(id.0 as usize).is_some_and(|d| d.is_function);
+        let existed = |id: &DefId| {
+            self.state.defs.get(id.0 as usize).is_some_and(|d| d.class == Class::Function)
+        };
         let functions = unit.functions.iter().copied().filter(existed).collect();
         Unit { functions, ..Unit::default() }
     }
@@ -252,11 +303,21 @@ impl Compiler {
         self.slots
     }
 
+    /// Allocates slots for a module's own functions.
+    pub fn reserve_slots(&mut self, count: u32) {
+        self.slots += count;
+    }
+
     /// Runs a change, undoing it if it fails.
     fn change(&mut self, change: impl FnOnce(&mut Self) -> Result<()>) -> Result<Unit> {
         let saved = self.save();
         self.unit = Unit::default();
         self.loading.clear();
+        let current = |(id, def): (DefId, &Def)| match def.kind {
+            Some(DefKind::Type(ty)) => Some((id, ty)),
+            _ => None,
+        };
+        self.previous = self.state.defs().filter_map(current).collect();
         match change(self) {
             Ok(()) => Ok(std::mem::take(&mut self.unit)),
             Err(diagnostics) => {
@@ -285,9 +346,15 @@ impl Compiler {
             let ns = c.namespace.clone();
             match head(form) {
                 Some("ns") => c.namespace = c.ns_form(form, None)?,
-                Some("def" | "defn") => {
+                _ if is_definition(form) => {
                     let id = c.declare(&ns, form, true)?;
-                    let changed = c.compile(&[id], false)?;
+                    let changed = match c.state.def(id).class {
+                        Class::Type => match c.define_types(&[id])?[..] {
+                            [] => Vec::new(),
+                            _ => vec![id],
+                        },
+                        _ => c.compile(&[id], false)?,
+                    };
                     c.recheck_dependents(&changed)?;
                 }
                 _ => {
@@ -355,7 +422,7 @@ impl Compiler {
         let mut undeclared = Vec::new();
         for form in forms {
             match head(form) {
-                Some("def" | "defn") => match self.declare(&ns, form, false) {
+                _ if is_definition(form) => match self.declare(&ns, form, false) {
                     Ok(id) => ids.push(id),
                     Err(errors) => {
                         diagnostics.extend(errors);
@@ -376,9 +443,17 @@ impl Compiler {
         }
         // Check the other definitions too, but don't report uses of a name whose
         // definition has an error already.
-        if let Err(errors) = self.compile(&ids, false) {
-            let unknown: Vec<_> =
-                undeclared.iter().map(|n| format!("unknown name `{n}`")).collect();
+        let (types, others): (Vec<_>, Vec<_>) =
+            ids.iter().partition(|id| self.state.def(**id).class == Class::Type);
+        let result = match self.define_types(&types) {
+            // Nothing that uses a broken type can be checked.
+            Err(errors) => Err(errors),
+            Ok(_) => self.compile(&others, false),
+        };
+        if let Err(errors) = result {
+            let unknown: Vec<_> = (undeclared.iter())
+                .flat_map(|n| [format!("unknown name `{n}`"), format!("unknown type `{n}`")])
+                .collect();
             diagnostics.extend(errors.into_iter().filter(|e| !unknown.contains(&e.message)));
         }
         if diagnostics.is_empty() {
@@ -507,14 +582,20 @@ impl Compiler {
             let first = self.state.def(old).span;
             return Err(one(Diagnostic::at(syntax.span, message, "").label(first, "defined here")));
         }
+        if let Some((owner, case)) = namespace.cases.get(syntax.name).copied()
+            && Some(owner) != old
+        {
+            return Err(one(self.case_conflict(syntax.name, syntax.span, owner, case)));
+        }
         let id = old.unwrap_or(DefId(self.state.defs.len() as u32));
         namespace.defs.insert(syntax.name.to_owned(), id);
+        namespace.cases.retain(|_, (owner, _)| *owner != id);
         let param_spans = match &syntax.content {
             Content::Function(f) => match &f.params.kind {
                 Kind::Vector(params) => params.iter().map(|p| p.span).collect(),
                 _ => unreachable!(),
             },
-            Content::Value(..) => Vec::new(),
+            Content::Value(..) | Content::Type(_) => Vec::new(),
         };
         let def = Def {
             namespace: ns.to_owned(),
@@ -526,14 +607,249 @@ impl Compiler {
             export_name: None,
             deps: BTreeSet::new(),
             kind: old.and_then(|old| self.state.def(old).kind.clone()),
-            is_function: matches!(syntax.content, Content::Function(_)),
+            class: match &syntax.content {
+                Content::Function(_) => Class::Function,
+                Content::Value(..) => Class::Value,
+                Content::Type(_) => Class::Type,
+            },
             broken: None,
         };
         match old {
             Some(old) => self.state.defs[old.0 as usize] = def,
             None => self.state.defs.push(def),
         }
+        if let Content::Type(content) = &syntax.content {
+            self.declare_type(id, content).map_err(one)?;
+        }
         Ok(id)
+    }
+
+    fn case_conflict(&self, name: &str, span: Span, owner: DefId, case: usize) -> Diagnostic {
+        let owner = self.state.def(owner);
+        let message = format!("`{name}` is already a case of `{}`", owner.name);
+        let diagnostic = Diagnostic::at(span, message, "");
+        match &owner.kind {
+            Some(DefKind::Type(id)) => match &self.state.type_def(*id).kind {
+                TypeKind::Variant(cases) => diagnostic.label(cases[case].span, "defined here"),
+                TypeKind::Record(_) => diagnostic,
+            },
+            _ => diagnostic,
+        }
+    }
+
+    /// Gives a type definition a new identity, so that other types can refer to it before
+    /// its fields are known.
+    fn declare_type(
+        &mut self,
+        id: DefId,
+        syntax: &TypeSyntax,
+    ) -> std::result::Result<(), Diagnostic> {
+        let def = self.state.def(id);
+        let (name, ns) = (def.name.clone(), def.namespace.clone());
+        let kind = match syntax {
+            TypeSyntax::Record(_) => TypeKind::Record(Vec::new()),
+            TypeSyntax::Variant(forms) => {
+                let mut cases: Vec<Case> = Vec::new();
+                for form in *forms {
+                    let (name, span) = (head(form).unwrap(), form.list().unwrap()[0].span);
+                    if SPECIAL.contains(&name) {
+                        return Err(Diagnostic::at(span, format!("`{name}` is reserved"), ""));
+                    }
+                    if let Some(first) = cases.iter().find(|c| c.name == name) {
+                        let message = format!("duplicate case `{name}`");
+                        return Err(Diagnostic::at(span, message, "")
+                            .label(first.span, "first defined here"));
+                    }
+                    let namespace = &self.state.namespaces[&ns];
+                    if let Some((owner, case)) = namespace.cases.get(name) {
+                        return Err(self.case_conflict(name, span, *owner, *case));
+                    }
+                    if let Some(other) = namespace.defs.get(name) {
+                        let message = format!("`{name}` is already defined");
+                        return Err(Diagnostic::at(span, message, "")
+                            .label(self.state.def(*other).span, "defined here"));
+                    }
+                    cases.push(Case { name: name.to_owned(), fields: Vec::new(), span });
+                }
+                let namespace = self.state.namespaces.get_mut(&ns).unwrap();
+                for (index, case) in cases.iter().enumerate() {
+                    namespace.cases.insert(case.name.clone(), (id, index));
+                }
+                TypeKind::Variant(cases)
+            }
+        };
+        if let Some(DefKind::Value { ty, global, .. }) = &self.state.def(id).kind {
+            self.unit.replaced.push((*global, ty.clone()));
+        }
+        let type_id = TypeId(self.state.types.len() as u32);
+        self.state.types.push(Arc::new(TypeDef { name, def: id, kind }));
+        self.state.defs[id.0 as usize].kind = Some(DefKind::Type(type_id));
+        Ok(())
+    }
+
+    /// Resolves the fields of declared types, returning the types that are new. One that
+    /// was defined the same way before keeps its old identity.
+    fn define_types(&mut self, ids: &[DefId]) -> Result<Vec<DefId>> {
+        let mut diagnostics = Vec::new();
+        for id in ids {
+            if let Err(errors) = self.define_type(*id) {
+                diagnostics.extend(errors);
+            }
+        }
+        for id in ids {
+            let ty = self.state.type_of_def(*id);
+            if diagnostics.is_empty() && Layouts::new(&self.state).flat(&ty).len() > MAX_FLAT {
+                let span = self.state.def(*id).span;
+                let message = format!("`{ty}` holds too many values");
+                diagnostics
+                    .push(Diagnostic::at(span, message, "").note("put some of them in an `Array`"));
+            }
+        }
+        if !diagnostics.is_empty() {
+            sort(&mut diagnostics);
+            return Err(diagnostics);
+        }
+        self.unit.types.extend(ids);
+        let mut changed = ids.to_vec();
+        if let [id] = ids
+            && self.keep_same_type(*id)
+        {
+            changed.clear();
+        }
+        Ok(changed)
+    }
+
+    fn define_type(&mut self, id: DefId) -> Result<()> {
+        let def = self.state.def(id);
+        let (ns, form) = (def.namespace.clone(), def.form.clone());
+        let Content::Type(syntax) = def_syntax(&form).map_err(one)?.content else { unreachable!() };
+        let (mut deps, mut diagnostics) = (BTreeSet::new(), Vec::new());
+        let mut parse = |form: &Form| match parse_type(&self.state, &ns, form, &mut deps) {
+            Ok(ty) => ty,
+            Err(diagnostic) => {
+                diagnostics.push(diagnostic);
+                Type::UNIT
+            }
+        };
+        let kind = match syntax {
+            TypeSyntax::Record(forms) => {
+                let mut fields: Vec<Field> = Vec::new();
+                let mut errors = Vec::new();
+                for form in forms {
+                    let Some(name) = form.name() else {
+                        let label = format!("this is {}", form.describe());
+                        errors.push(Diagnostic::at(form.span, "expected a field's name", label));
+                        continue;
+                    };
+                    if let Some(first) = fields.iter().find(|f| f.name == name) {
+                        let message = format!("duplicate field `{name}`");
+                        errors.push(
+                            Diagnostic::at(form.span, message, "")
+                                .label(first.span, "first defined here"),
+                        );
+                    }
+                    let ty = match annotation_form(form) {
+                        Ok(Some(ty)) => parse(ty),
+                        Ok(None) => {
+                            let message = format!("the field `{name}` needs a type");
+                            errors.push(
+                                Diagnostic::at(form.span, message, "")
+                                    .note(format!("such as `^s64 {name}`")),
+                            );
+                            Type::UNIT
+                        }
+                        Err(diagnostic) => {
+                            errors.push(diagnostic);
+                            Type::UNIT
+                        }
+                    };
+                    fields.push(Field { name: name.to_owned(), ty, span: form.span });
+                }
+                diagnostics.extend(errors);
+                TypeKind::Record(fields)
+            }
+            TypeSyntax::Variant(forms) => {
+                let case = |form: &Form| {
+                    let items = form.list().unwrap();
+                    let fields = items[1..].iter().map(&mut parse).collect();
+                    let name = items[0].name().unwrap().to_owned();
+                    Case { name, fields, span: items[0].span }
+                };
+                TypeKind::Variant(forms.iter().map(case).collect())
+            }
+        };
+        if !diagnostics.is_empty() {
+            return Err(diagnostics);
+        }
+        let def = &mut self.state.defs[id.0 as usize];
+        def.deps = deps;
+        let Some(DefKind::Type(type_id)) = def.kind else { unreachable!() };
+        let name = def.name.clone();
+        self.state.types[type_id.0 as usize] = Arc::new(TypeDef { name, def: id, kind });
+        Ok(())
+    }
+
+    /// If the newest type repeats the previous definition of its name, goes back to that.
+    fn keep_same_type(&mut self, id: DefId) -> bool {
+        let Some(DefKind::Type(new_id)) = self.state.def(id).kind else { unreachable!() };
+        let is_older = |ty: &&TypeId| self.state.type_def(**ty).def == id;
+        let ids: Vec<_> = (0..new_id.0).map(TypeId).collect();
+        let Some(old_id) = ids.iter().rev().find(is_older).copied() else { return false };
+        if !self.was_current(id, old_id) {
+            return false;
+        }
+        // The type may refer to itself.
+        fn rename(ty: &Type, from: TypeId, to: TypeId) -> Type {
+            let Type::Con(con, parts) = ty else { return ty.clone() };
+            let con = match con {
+                Con::Named(named) if named.id == from => {
+                    let mut named = (**named).clone();
+                    named.id = to;
+                    Con::Named(Arc::new(named))
+                }
+                con => con.clone(),
+            };
+            Type::new(con, parts.iter().map(|part| rename(part, from, to)))
+        }
+        let same = match (&self.state.type_def(old_id).kind, &self.state.type_def(new_id).kind) {
+            (TypeKind::Record(old), TypeKind::Record(new)) => {
+                old.len() == new.len()
+                    && (old.iter().zip(new))
+                        .all(|(o, n)| o.name == n.name && o.ty == rename(&n.ty, new_id, old_id))
+            }
+            (TypeKind::Variant(old), TypeKind::Variant(new)) => {
+                old.len() == new.len()
+                    && old.iter().zip(new).all(|(o, n)| {
+                        let fields = n.fields.iter().map(|ty| rename(ty, new_id, old_id));
+                        o.name == n.name && o.fields.iter().cloned().eq(fields)
+                    })
+            }
+            _ => false,
+        };
+        if same {
+            // Keep the new source positions.
+            let mut kind = self.state.type_def(new_id).kind.clone();
+            match &mut kind {
+                TypeKind::Record(fields) => {
+                    fields.iter_mut().for_each(|f| f.ty = rename(&f.ty, new_id, old_id));
+                }
+                TypeKind::Variant(cases) => {
+                    for ty in cases.iter_mut().flat_map(|c| &mut c.fields) {
+                        *ty = rename(ty, new_id, old_id);
+                    }
+                }
+            }
+            let name = self.state.def(id).name.clone();
+            self.state.types[old_id.0 as usize] = Arc::new(TypeDef { name, def: id, kind });
+            self.state.types.pop();
+            self.state.defs[id.0 as usize].kind = Some(DefKind::Type(old_id));
+        }
+        same
+    }
+
+    /// Whether a name stood for a type until the current change.
+    fn was_current(&self, id: DefId, ty: TypeId) -> bool {
+        self.previous.get(&id) == Some(&ty)
     }
 
     /// Resolves a definition's names, returning what `infer` needs.
@@ -545,7 +861,8 @@ impl Compiler {
         let name = def.name.clone();
         let body = match &syntax.content {
             Content::Function(function) => resolver.function(&name, function)?,
-            Content::Value(ty, init) => resolver.value(&name, ty.clone(), init)?,
+            Content::Value(ty, init) => resolver.value(&name, *ty, init)?,
+            Content::Type(_) => unreachable!("types are defined before functions"),
         };
         let export = match &def.export {
             Some(export) => self.exports.find(&name, export, def.param_spans.len()).map_err(one)?,
@@ -622,7 +939,7 @@ impl Compiler {
 
     /// A value can't take part in a cycle, because it must exist before it is used.
     fn value_cycle(&self, group: &[DefId]) -> Option<Diagnostic> {
-        let value = group.iter().find(|id| !self.state.is_function(**id))?;
+        let value = group.iter().find(|id| self.state.def(**id).class == Class::Value)?;
         let def = self.state.def(*value);
         if group.len() == 1 && !def.deps.contains(value) {
             return None;
@@ -649,12 +966,16 @@ impl Compiler {
     /// Stores compiled code. Returns whether the definition's type changed.
     fn install(&mut self, id: DefId, output: Output) -> bool {
         let code = Arc::new(output.code);
+        self.unit.broken.retain(|broken| *broken != id);
         let def = &mut self.state.defs[id.0 as usize];
         let old = def.kind.take();
         let existed = old.is_some();
+        if let Some(DefKind::Value { ty, global, .. }) = &old {
+            self.unit.replaced.push((*global, ty.clone()));
+        }
         def.broken = None;
         let same;
-        def.kind = Some(if def.is_function {
+        def.kind = Some(if def.class == Class::Function {
             let slot = match old {
                 Some(DefKind::Function { signature, slot, .. })
                     if signature == output.signature =>
@@ -696,7 +1017,7 @@ impl Compiler {
                 .state
                 .defs()
                 .filter(|(id, def)| {
-                    def.is_function
+                    def.class != Class::Value
                         && !affected.contains(id)
                         && def.deps.iter().any(|d| affected.contains(d))
                 })
@@ -708,7 +1029,23 @@ impl Compiler {
             affected.extend(more);
         }
         // Values keep what they were initialized with, since effects happen once.
-        let dependents: Vec<_> = affected.into_iter().filter(|id| !changed.contains(id)).collect();
+        let dependents = affected.into_iter().filter(|id| !changed.contains(id));
+        let (types, dependents): (Vec<_>, Vec<_>) =
+            dependents.partition(|id| self.state.def(*id).class == Class::Type);
+        for id in &types {
+            let def = self.state.def(*id);
+            let (form, ns) = (def.form.clone(), def.namespace.clone());
+            self.state.namespaces.get_mut(&ns).unwrap().cases.retain(|_, (owner, _)| owner != id);
+            let Content::Type(syntax) = def_syntax(&form).map_err(one)?.content else {
+                unreachable!()
+            };
+            self.declare_type(*id, &syntax).map_err(one)?;
+        }
+        if !types.is_empty() {
+            let defined = self.unit.types.len();
+            self.define_types(&types)?;
+            self.unit.types.truncate(defined);
+        }
         self.compile(&dependents, true)?;
         Ok(())
     }

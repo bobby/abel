@@ -1,0 +1,218 @@
+//! How values are represented.
+//!
+//! In locals and on the stack, a value is a list of core values, flattened exactly as
+//! the canonical ABI does it. In memory it has the canonical ABI's layout. Values can
+//! therefore pass through WIT functions unchanged.
+//!
+//! WIT has no recursive types. A field whose own type contains the field is boxed: it
+//! holds a pointer to a counted block with the value.
+
+use crate::state::{State, TypeKind};
+use crate::types::{Con, Prim, Type, TypeId};
+use std::collections::BTreeSet;
+use wasm_encoder::ValType;
+
+/// A field of a record, tuple or case.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Slot {
+    pub ty: Type,
+    pub boxed: bool,
+}
+
+/// The parts of a record, tuple or variant.
+#[derive(Clone, Debug)]
+pub struct Cases {
+    /// Bytes of the discriminant, or zero for records and tuples, which have one case.
+    pub tag: u32,
+    pub cases: Vec<Vec<Slot>>,
+}
+
+#[derive(Clone, Copy)]
+pub struct Layouts<'a> {
+    pub state: &'a State,
+}
+
+/// The type that can hold either of two flat values.
+pub fn join(a: ValType, b: ValType) -> ValType {
+    match (a, b) {
+        _ if a == b => a,
+        (ValType::I32, ValType::F32) | (ValType::F32, ValType::I32) => ValType::I32,
+        _ => ValType::I64,
+    }
+}
+
+pub fn align_to(offset: u32, align: u32) -> u32 {
+    offset.next_multiple_of(align)
+}
+
+impl<'a> Layouts<'a> {
+    pub fn new(state: &'a State) -> Self {
+        Self { state }
+    }
+
+    /// The parts of a type made of fields.
+    pub fn cases(&self, ty: &Type) -> Option<Cases> {
+        let Type::Con(con, parts) = ty else { return None };
+        let plain = |ty: &Type| Slot { ty: ty.clone(), boxed: false };
+        let with_tag = |cases: Vec<Vec<Slot>>| {
+            let tag = match cases.len() {
+                0..=0x100 => 1,
+                0x101..=0x10000 => 2,
+                _ => 4,
+            };
+            Some(Cases { tag, cases })
+        };
+        match con {
+            Con::Named(named) => {
+                let slot = |ty: &Type| Slot {
+                    ty: ty.clone(),
+                    boxed: self.contains(ty, named.id, &mut BTreeSet::new()),
+                };
+                match &self.state.type_def(named.id).kind {
+                    TypeKind::Record(fields) => {
+                        let slots = fields.iter().map(|f| slot(&f.ty)).collect();
+                        Some(Cases { tag: 0, cases: vec![slots] })
+                    }
+                    TypeKind::Variant(cases) => with_tag(
+                        cases.iter().map(|c| c.fields.iter().map(slot).collect()).collect(),
+                    ),
+                }
+            }
+            Con::Tuple => Some(Cases { tag: 0, cases: vec![parts.iter().map(plain).collect()] }),
+            Con::Option => with_tag(vec![vec![], vec![plain(&parts[0])]]),
+            Con::Result => with_tag(vec![vec![plain(&parts[0])], vec![plain(&parts[1])]]),
+            Con::Fn | Con::Array | Con::String => None,
+        }
+    }
+
+    /// Whether a value of type `ty` would hold one of type `id` directly.
+    fn contains(&self, ty: &Type, id: TypeId, seen: &mut BTreeSet<TypeId>) -> bool {
+        let Type::Con(con, parts) = ty else { return false };
+        match con {
+            Con::Named(named) if named.id == id => true,
+            Con::Named(named) => {
+                seen.insert(named.id)
+                    && match &self.state.type_def(named.id).kind {
+                        TypeKind::Record(fields) => {
+                            fields.iter().any(|f| self.contains(&f.ty, id, seen))
+                        }
+                        TypeKind::Variant(cases) => cases
+                            .iter()
+                            .any(|c| c.fields.iter().any(|ty| self.contains(ty, id, seen))),
+                    }
+            }
+            Con::Tuple | Con::Option | Con::Result => {
+                parts.iter().any(|part| self.contains(part, id, seen))
+            }
+            Con::Fn | Con::Array | Con::String => false,
+        }
+    }
+
+    /// Whether values contain references that must be counted.
+    pub fn is_counted(&self, ty: &Type) -> bool {
+        match self.cases(ty) {
+            Some(cases) => cases.cases.iter().flatten().any(|s| s.boxed || self.is_counted(&s.ty)),
+            None => matches!(ty, Type::Con(..)),
+        }
+    }
+
+    /// Whether values contain functions, which can't be compared.
+    pub fn has_function(&self, ty: &Type) -> bool {
+        let (mut seen, mut open) = (BTreeSet::new(), vec![ty.clone()]);
+        while let Some(ty) = open.pop() {
+            let Type::Con(con, parts) = &ty else { continue };
+            match con {
+                Con::Fn => return true,
+                Con::Named(named) if !seen.insert(named.id) => {}
+                Con::Named(_) => {
+                    let cases = self.cases(&ty).unwrap().cases;
+                    open.extend(cases.into_iter().flatten().map(|slot| slot.ty));
+                }
+                _ => open.extend(parts.iter().cloned()),
+            }
+        }
+        false
+    }
+
+    /// The core values that represent a value.
+    pub fn flat(&self, ty: &Type) -> Vec<ValType> {
+        let Some(cases) = self.cases(ty) else {
+            return match ty {
+                Type::Prim(Prim::Unit) => Vec::new(),
+                Type::Prim(Prim::S64 | Prim::U64) => vec![ValType::I64],
+                Type::Prim(Prim::F32) => vec![ValType::F32],
+                Type::Prim(Prim::F64) => vec![ValType::F64],
+                Type::Prim(_) => vec![ValType::I32],
+                // A pointer and length, or a function's table index and environment.
+                Type::Con(..) => vec![ValType::I32; 2],
+            };
+        };
+        if cases.tag == 0 {
+            return cases.cases[0].iter().flat_map(|slot| self.flat_slot(slot)).collect();
+        }
+        let mut all = vec![ValType::I32];
+        for case in &cases.cases {
+            for (i, ty) in case.iter().flat_map(|slot| self.flat_slot(slot)).enumerate() {
+                match all.get_mut(i + 1) {
+                    Some(joined) => *joined = join(*joined, ty),
+                    None => all.push(ty),
+                }
+            }
+        }
+        all
+    }
+
+    pub fn flat_slot(&self, slot: &Slot) -> Vec<ValType> {
+        if slot.boxed { vec![ValType::I32] } else { self.flat(&slot.ty) }
+    }
+
+    /// Size and alignment in memory.
+    pub fn size_align(&self, ty: &Type) -> (u32, u32) {
+        let Some(cases) = self.cases(ty) else {
+            return match ty {
+                Type::Prim(Prim::Unit) => (0, 1),
+                Type::Prim(Prim::Bool) => (1, 1),
+                Type::Prim(Prim::Char) => (4, 4),
+                Type::Prim(prim) => (prim.bits() / 8, prim.bits() / 8),
+                Type::Con(..) => (8, 4),
+            };
+        };
+        let (mut size, mut align) = (cases.tag, cases.tag.max(1));
+        for case in &cases.cases {
+            align = align.max(self.fields(case).2);
+        }
+        let start = self.payload_offset(&cases);
+        for case in &cases.cases {
+            size = size.max(start + self.fields(case).1);
+        }
+        (align_to(size, align), align)
+    }
+
+    fn slot_size_align(&self, slot: &Slot) -> (u32, u32) {
+        if slot.boxed { (4, 4) } else { self.size_align(&slot.ty) }
+    }
+
+    /// The offset of each field, and the size and alignment of all of them.
+    fn fields(&self, slots: &[Slot]) -> (Vec<u32>, u32, u32) {
+        let (mut offsets, mut end, mut align) = (Vec::new(), 0, 1);
+        for slot in slots {
+            let (size, field_align) = self.slot_size_align(slot);
+            end = align_to(end, field_align);
+            offsets.push(end);
+            end += size;
+            align = align.max(field_align);
+        }
+        (offsets, align_to(end, align), align)
+    }
+
+    fn payload_offset(&self, cases: &Cases) -> u32 {
+        let align = cases.cases.iter().map(|case| self.fields(case).2).max().unwrap_or(1);
+        align_to(cases.tag, align)
+    }
+
+    /// Where the fields of a case are in memory.
+    pub fn offsets(&self, cases: &Cases, case: usize) -> Vec<u32> {
+        let start = self.payload_offset(cases);
+        self.fields(&cases.cases[case]).0.into_iter().map(|offset| start + offset).collect()
+    }
+}

@@ -23,7 +23,9 @@ fn try_eval(session: &mut Session, text: &str) -> Result<Evaluated, Error> {
     let file = session.compiler.sources.add("test", text);
     let mut last = None;
     for form in read_all(file, text).unwrap() {
-        last = Some(session.eval(&form)?);
+        let result = session.eval(&form);
+        session.check_memory().unwrap_or_else(|problems| panic!("{form}: {problems}"));
+        last = Some(result?);
     }
     Ok(last.unwrap())
 }
@@ -211,4 +213,96 @@ fn a_trap_restores_dependents() {
     assert!(fail(s, "(ns other (:require [bad]))").contains("division by zero"));
     assert_eq!(s.compiler.namespace(), "user");
     assert_eq!(eval(s, "(big?)"), "true : bool");
+}
+
+#[test]
+fn records_can_be_redefined() {
+    let s = &mut session(&[]);
+    assert_eq!(eval(s, "(defrecord Item [^string name ^s64 cents])"), "Item : type");
+    eval(s, "(def pen (->Item \"pen\" 120)) (defn cents [^Item i] (:cents i))");
+    eval(s, "(defrecord Cart [^(Array Item) items])");
+    eval(s, "(defn total [^Cart c] (cents (nth (:items c) 0)))");
+    // The same definition again changes nothing.
+    assert!(broken(s, "(defrecord Item [^string name ^s64 cents])").is_empty());
+    assert_eq!(eval(s, "(cents pen)"), "120 : s64");
+    // Another one makes a new type, and what used the old one follows it.
+    assert!(broken(s, "(defrecord Item [^string name ^s64 cents ^bool new?])").is_empty());
+    assert_eq!(eval(s, "pen"), "(->Item \"pen\" 120) : old Item");
+    assert_eq!(eval(s, "(cents (->Item \"ink\" 5 true))"), "5 : s64");
+    assert_eq!(eval(s, "(total (->Cart (array (->Item \"ink\" 7 true))))"), "7 : s64");
+    let error = fail(s, "(cents pen)");
+    assert!(error.contains("expected `Item`, found `old Item`"), "{error}");
+    // Removing a field breaks what reads it, and callers that would pass the new type.
+    assert_eq!(broken(s, "(defrecord Item [^string name])"), ["cents", "total"]);
+    assert!(broken(s, "(defrecord Item [^string name ^s64 cents])").is_empty());
+    assert_eq!(eval(s, "(cents (->Item \"a\" 1))"), "1 : s64");
+}
+
+#[test]
+fn variants_can_be_redefined() {
+    let s = &mut session(&[]);
+    eval(s, "(defvariant Shape (circle s64) (square s64))");
+    eval(s, "(defn size [s] (match s (circle r) r (square a) a))");
+    assert_eq!(eval(s, "(size (square 3))"), "3 : s64");
+    // The function doesn't cover the new case.
+    let evaluated = try_eval(s, "(defvariant Shape (circle s64) (square s64) (dot))").unwrap();
+    assert_eq!(evaluated.broken[0].0, "size");
+    assert!(evaluated.broken[0].1[0].message.contains("doesn't cover `(dot)`"));
+    eval(s, "(defn size [s] (match s (circle r) r (square a) a (dot) 0))");
+    assert_eq!(eval(s, "(size (dot))"), "0 : s64");
+    // A case that is gone can be used for something else.
+    broken(s, "(defvariant Shape (circle s64) (dot))");
+    assert_eq!(eval(s, "(defn square [x] (* x x)) (square 3)"), "9 : s64");
+    assert!(fail(s, "(defn dot [] 1)").contains("`dot` is already a case of `Shape`"));
+}
+
+const TYPES: &[(&str, &str)] = &[
+    (
+        "files",
+        "(ns files)
+         (defn count-all ^s64 [^Folder f]
+           (loop [i 0 n 0]
+             (if (= i (count (:entries f)))
+               n
+               (recur (inc i)
+                 (+ n (match (nth (:entries f) i) (file _) 1 (folder g) (count-all g)))))))
+         (defrecord Folder [^string name ^(Array Entry) entries])
+         (defvariant Entry (file string) (folder Folder))",
+    ),
+    ("broken", "(ns broken)\n(defrecord A [^B b])\n(defrecord B [^Missing c])\n(defn f [^A a] a)"),
+];
+
+/// Types in a file can refer to each other in any order, and be used elsewhere.
+#[test]
+fn types_across_namespaces() {
+    let s = &mut session(TYPES);
+    eval(s, "(ns user (:require [files :as f :refer [Entry]]))");
+    eval(
+        s,
+        "(def tree (f/->Folder \"a\" (array (f/file \"b\") (folder (f/->Folder \"c\"
+               (array (file \"d\") (file \"e\")))))))",
+    );
+    assert_eq!(eval(s, "(f/count-all tree)"), "3 : s64");
+    assert_eq!(eval(s, "(match (f/file \"x\") (file n) n (f/folder _) \"\")"), "\"x\" : string");
+    assert_eq!(
+        eval(s, "(defn g [^f/Folder x ^Entry e] (:name x)) (g tree (file \"\"))"),
+        "\"a\" : string"
+    );
+    let error = fail(s, "(ns user (:require [broken]))");
+    assert!(error.contains("unknown type `Missing`"), "{error}");
+    assert_eq!(error.matches("error:").count(), 1, "{error}");
+}
+
+#[test]
+fn values_with_data_can_be_replaced() {
+    let s = &mut session(&[]);
+    eval(s, "(def xs (array \"a\" (str \"b\" \"c\"))) (defn first-x [] (nth xs 0))");
+    let evaluated = eval(s, "(def xs (array (str \"z\" \"!\"))) (first-x)");
+    assert_eq!(evaluated, "\"z!\" : string");
+    // The type changes, and then it is no value at all.
+    broken(s, "(def xs (some (str \"y\" \"\")))");
+    broken(s, "(defn xs [] 1)");
+    eval(s, "(def f (let [t (str \"a\" \"b\")] (fn [^s64 n] (subs t 0 n))))");
+    assert_eq!(eval(s, "(f 1)"), "\"a\" : string");
+    assert_eq!(eval(s, "(def f 1) f"), "1 : s64");
 }

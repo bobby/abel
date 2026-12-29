@@ -1,0 +1,60 @@
+; Strings are UTF-8.
+
+"text"
+;=> "text" : string
+""
+;=> "" : string
+"a\n\"quoted\" \\ λ"
+;=> "a\n\"quoted\" \\ λ" : string
+(str "a" "" "λ" "c")
+;=> "aλc" : string
+(str)
+;=> "" : string
+(str "" "")
+;=> "" : string
+(byte-count "aλ😀")
+;=> 7 : s64
+(chars "aλ€😀")
+;=> (array \a \λ \€ \😀) : (Array char)
+(chars "")
+;=> (array) : (Array char)
+(chars->string (array \a \λ \€ \😀))
+;=> "aλ€😀" : string
+(bytes "aλ")
+;=> (array 97 206 187) : (Array u8)
+(bytes->string (bytes "aλ€😀"))
+;=> (some "aλ€😀") : (Option string)
+(bytes->string (array 97 206))
+;=> (none) : (Option string)
+; Long forms, surrogates, too large, stray and truncated bytes.
+(array (bytes->string (array 192 128)) (bytes->string (array 237 160 128)) (bytes->string (array 244 144 128 128)) (bytes->string (array 128)) (bytes->string (array 240 159 152)))
+;=> (array (none) (none) (none) (none) (none)) : (Array (Option string))
+(array (= "abc" "abc") (= "abc" "abd") (= "abcdefghi" "abcdefghi") (= "abcdefghi" "abcdefghj") (= "a" "ab"))
+;=> (array true false true false false) : (Array bool)
+(array (< "a" "b") (< "a" "ab") (< "ab" "a") (< "Z" "a") (< "é" "z") (<= "a" "a") (> "b" "a") (>= "a" "b"))
+;=> (array true true false true false true true false) : (Array bool)
+(subs "aλb" 1 3)
+;=> "λ" : string
+(subs "abc" 0 3)
+;=> "abc" : string
+(subs "abc" 3 3)
+;=> "" : string
+(subs "aλb" 2 3)
+;=> trap: the position is inside a character
+(subs "abc" 2 4)
+;=> trap: the index is out of range
+(subs "abc" 2 1)
+;=> trap: the index is out of range
+(def greeting "hello")
+(def both (str greeting ", " greeting))
+both
+;=> "hello, hello" : string
+(let [s greeting] (str s s))
+;=> "hellohello" : string
+(defn repeat-text [^string s ^s64 n] (loop [i 0 all ""] (if (= i n) all (recur (inc i) (str all s)))))
+(byte-count (repeat-text greeting 1000))
+;=> 5000 : s64
+(str "a" 1)
+;=> error: expected `string`, found a number
+(+ "a" "b")
+;=> error: expected a number, found `string`

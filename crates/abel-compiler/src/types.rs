@@ -110,7 +110,6 @@ impl Mask {
     /// Numbers that can be negated.
     pub const SIGNED: Mask = Mask(Self::SIGNED_INT.0 | Self::FLOAT.0);
     pub const ORDERED: Mask = Mask(Self::NUMBER.0 | Mask::of(Prim::Char).0);
-    pub const EQUATABLE: Mask = Mask(Self::ORDERED.0 | Mask::of(Prim::Bool).0);
 
     pub const fn of(prim: Prim) -> Mask {
         Mask(1 << prim as u16)
@@ -146,7 +145,6 @@ impl fmt::Display for Mask {
             Mask::NUMBER => "a number",
             Mask::SIGNED => "a signed number",
             Mask::ORDERED => "a number or character",
-            Mask::EQUATABLE => "a number, character or boolean",
             _ => {
                 let names: Vec<_> = Prim::ALL
                     .into_iter()
@@ -168,24 +166,83 @@ pub enum Type {
 }
 
 /// What builds a type from others.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Con {
     /// A function. The parts are its parameters, then its result.
     Fn,
+    /// A record or variant.
+    Named(Arc<Named>),
+    Option,
+    /// The parts are the types of a success and of an error.
+    Result,
+    Tuple,
+    Array,
+    String,
+}
+
+/// Identifies a record or variant type. Redefining a type gives it a new identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TypeId(pub(crate) u32);
+
+/// The identity of a type, with its name for messages.
+#[derive(Clone, Debug)]
+pub struct Named {
+    pub id: TypeId,
+    pub name: String,
+}
+
+impl PartialEq for Named {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
+}
+
+impl Eq for Named {}
+
+impl std::hash::Hash for Named {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.id.hash(state);
+    }
 }
 
 impl Con {
     /// Writes the constructor applied to parts that are written already.
-    pub(crate) fn show(self, parts: &[String]) -> String {
-        match (self, parts) {
-            (Con::Fn, [params @ .., ret]) => format!("(Fn [{}] {ret})", params.join(" ")),
+    pub(crate) fn show(&self, parts: &[String]) -> String {
+        let name = match (self, parts) {
+            (Con::Fn, [params @ .., ret]) => return format!("(Fn [{}] {ret})", params.join(" ")),
             (Con::Fn, []) => unreachable!("a function has a result"),
+            (Con::Named(named), _) => &named.name,
+            (Con::Option, _) => "Option",
+            (Con::Result, _) => "Result",
+            (Con::Tuple, _) => "Tuple",
+            (Con::Array, _) => "Array",
+            (Con::String, _) => "string",
+        };
+        match parts {
+            [] => name.to_owned(),
+            parts => format!("({name} {})", parts.join(" ")),
         }
     }
 }
 
 impl Type {
     pub const UNIT: Type = Type::Prim(Prim::Unit);
+
+    pub fn new(con: Con, parts: impl IntoIterator<Item = Type>) -> Self {
+        Type::Con(con, parts.into_iter().collect())
+    }
+
+    pub fn string() -> Self {
+        Type::new(Con::String, [])
+    }
+
+    /// The record or variant it is.
+    pub fn named(&self) -> Option<&Named> {
+        match self {
+            Type::Con(Con::Named(named), _) => Some(named),
+            _ => None,
+        }
+    }
 
     /// The scalar type, for places that allow nothing else.
     pub fn prim(&self) -> Prim {

@@ -82,8 +82,6 @@
 ;=> 81 : s64
 (let [f (fn [x] x)] (f 1 2))
 ;=> error: `f` needs 1 argument, found 2
-(let [f (fn [x] x)] f)
-;=> error: functions can't be used as values yet
 
 (defn unknown [x] x)
 ;=> error: can't infer the type of `x`
@@ -107,7 +105,5 @@
 ;=> error: expected a function to call
 nope
 ;=> error: unknown name `nope`
-"text"
-;=> error: strings aren't supported yet
 [1 2]
 ;=> error: collections aren't supported yet

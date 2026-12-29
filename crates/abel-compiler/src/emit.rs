@@ -5,20 +5,25 @@
 //! definition can be replaced, and imports globals that outlive the module.
 //!
 //! Small integers are kept in an `i32`, sign- or zero-extended to match their type.
+//! See `layout` for how other values are represented.
 
-use crate::ir::{Callee, Code, Expr, ExprKind, LoopId};
-use crate::op::Op;
+mod data;
+mod scalar;
+
+use crate::ir::{Callee, Code, Expr, ExprKind, LoopId, Use};
+use crate::layout::Layouts;
 use crate::runtime::{self, Runtime};
 use crate::state::{DefKind, State};
 use crate::types::{Prim, Signature, Type};
 use crate::{DefId, LocalId, Unit};
 use abel_syntax::Span;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use wasm_encoder::{
-    BlockType, CodeSection, ConstExpr, ElementSection, Elements, EntityType, ExportKind,
-    ExportSection, Function, FunctionSection, GlobalSection, GlobalType, ImportSection,
-    Instruction as I, Module, NameMap, NameSection, RefType, TableType, TypeSection, ValType,
+    BlockType, CodeSection, ConstExpr, DataCountSection, DataSection, ElementSection, Elements,
+    EntityType, ExportKind, ExportSection, Function, FunctionSection, GlobalSection, GlobalType,
+    ImportSection, Instruction as I, Module, NameMap, NameSection, RefType, TableSection,
+    TableType, TypeSection, ValType,
 };
 
 /// Why code emitted by the compiler traps.
@@ -29,6 +34,13 @@ pub enum Trap {
     /// A conversion whose result doesn't fit.
     Conversion(Prim),
     ShiftAmount,
+    /// A position that an array or string doesn't have.
+    Index,
+    /// A position between the bytes of a character.
+    InsideCharacter,
+    OutOfMemory,
+    /// A checked build used memory after freeing it.
+    UseAfterFree,
     /// The function no longer type-checks.
     Broken(DefId),
 }
@@ -41,7 +53,8 @@ pub struct Site {
     /// the start of the function's body. An engine may blame the branch that leads to
     /// the trap.
     pub offsets: (u32, u32),
-    pub span: Span,
+    /// `None` for code that every use of an operation shares.
+    pub span: Option<Span>,
     pub trap: Trap,
 }
 
@@ -49,14 +62,32 @@ pub struct Site {
 pub struct Output {
     pub wasm: Vec<u8>,
     pub sites: Vec<Site>,
+    /// Where a component's memory starts to be used for blocks.
+    pub heap_start: u32,
+    /// Names for the type tags in the headers of allocated blocks.
+    pub tags: BTreeMap<u32, String>,
+    /// For each function in the table that drops an environment, what it finds there.
+    pub captures: Vec<(u32, Vec<Type>)>,
+    /// Slots of a session's table that the module fills, in addition to those of
+    /// functions.
+    pub slots: u32,
 }
 
-/// How a value of a type is held in locals and on the stack. `unit` isn't.
-pub fn repr(ty: &Type) -> Option<ValType> {
-    match ty {
-        Type::Prim(prim) => val_type(*prim),
-        Type::Con(..) => Some(ValType::I32),
-    }
+/// Choices for testing.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Options {
+    /// Overwrites freed memory, and traps when it is used.
+    pub checked: bool,
+    /// A mistake to make, which the checks must find.
+    pub fault: Option<Fault>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fault {
+    /// Values that are no longer needed aren't dropped.
+    Leak,
+    /// They are dropped twice.
+    DropTwice,
 }
 
 fn val_type(prim: Prim) -> Option<ValType> {
@@ -73,18 +104,24 @@ fn val_type(prim: Prim) -> Option<ValType> {
 pub const INIT: &str = "init";
 /// The export of a session module that evaluates an expression.
 pub const EVAL: &str = "eval";
-/// The module name of a session's shared table and globals.
+/// The export of a session module that drops the result of `eval`, if that is needed.
+pub const RELEASE: &str = "release";
+/// How the names of exported globals start that must be zero when no code is running.
+/// A trap can leave them in another state.
+pub const RESET: &str = "reset-";
+/// The module name of what a session's modules share.
 pub const SESSION: &str = "session";
 pub const TABLE: &str = "table";
+pub const MEMORY: &str = "memory";
 
-/// The import name of a session global.
-pub fn global_name(global: u32) -> String {
-    format!("global-{global}")
+/// The import name of a session global, which holds one flat part of a value.
+pub fn global_name(global: u32, part: usize) -> String {
+    format!("global-{global}-{part}")
 }
 
 /// Emits a module that exports `exports` and contains only what they use.
-pub fn component(state: &State, exports: &[(String, DefId)]) -> Output {
-    let mut emitter = Emitter::new(state, false);
+pub fn component(state: &State, exports: &[(String, DefId)], options: Options) -> Output {
+    let mut emitter = Emitter::new(state, false, options);
     let exports: Vec<_> = exports
         .iter()
         .map(|(name, id)| (name.clone(), emitter.function(Key::Def(*id, 0))))
@@ -92,11 +129,28 @@ pub fn component(state: &State, exports: &[(String, DefId)]) -> Output {
     emitter.finish(exports, &[], &[])
 }
 
+/// Like `component`, but for a host that uses the module directly, for testing. For an
+/// export `f` whose result must be dropped, it adds `release-f` to do that.
+pub fn module(state: &State, exports: &[(String, DefId)], options: Options) -> Output {
+    let mut emitter = Emitter::new(state, false, options);
+    let mut all = Vec::new();
+    for (name, id) in exports {
+        all.push((name.clone(), emitter.function(Key::Def(*id, 0))));
+        let ret = &state.signature(*id).ret;
+        if emitter.layouts().is_counted(ret) {
+            let release = emitter.function(Key::Release(ret.clone()));
+            all.push((format!("{RELEASE}-{name}"), release));
+        }
+    }
+    emitter.finish(all, &[], &[])
+}
+
 /// Emits a module that applies one evaluation to a session. Its name appears in
-/// backtraces.
-pub fn session(state: &State, unit: &Unit, name: &str) -> Output {
-    let mut emitter = Emitter::new(state, true);
+/// backtraces. `free_slot` is the first slot of the table that isn't in use.
+pub fn session(state: &State, unit: &Unit, name: &str, free_slot: u32, options: Options) -> Output {
+    let mut emitter = Emitter::new(state, true, options);
     emitter.name = name.to_owned();
+    emitter.free_slot = free_slot;
     let mut slots = Vec::new();
     // A function can be listed twice if it was compiled and then broke.
     for id in unit.functions.iter().copied().collect::<BTreeSet<_>>() {
@@ -108,14 +162,19 @@ pub fn session(state: &State, unit: &Unit, name: &str) -> Output {
         slots.push((*slot, emitter.function(key)));
     }
     let mut exports = Vec::new();
-    if let Some((_, code)) = &unit.entry {
+    if let Some((ty, code)) = &unit.entry {
         emitter.entry = Some(code.clone());
         exports.push((EVAL.to_owned(), emitter.function(Key::Entry(0))));
+        if emitter.layouts().is_counted(ty) {
+            let release = emitter.function(Key::Release(ty.clone()));
+            exports.push((RELEASE.to_owned(), release));
+        }
     }
+    emitter.replaced = unit.replaced.clone();
     emitter.finish(exports, &slots, &unit.values)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 enum Key {
     /// A definition's code, and an index into its functions.
     Def(DefId, usize),
@@ -129,6 +188,47 @@ enum Key {
     },
     /// A function of the memory runtime.
     Runtime(Runtime),
+    /// Reads a variant from memory, given its address.
+    Load(Type),
+    /// Writes a variant to memory, given an address and the value.
+    Store(Type),
+    /// Add or give up the references of a variant.
+    Retain(Type),
+    Drop(Type),
+    /// Gives up the references of any value, for the host.
+    Release(Type),
+    /// Moves a value to a new block and returns its address.
+    Box(Type),
+    /// Gives up a reference to a block that holds a value.
+    DropBox(Type),
+    /// Gives up a reference to a function's environment.
+    DropEnv,
+    /// Frees an environment with these types of values.
+    DropCaptures(Vec<Type>),
+    DropArray(Type),
+    /// Adds references for all items of an array, given its address and count.
+    RetainItems(Type),
+    /// Adds an item to an array.
+    Conj(Type),
+    /// Returns an array with the same items that nothing else refers to.
+    Unique(Type),
+    Equal(Type),
+    /// A function that can be called through a value: a local function of a definition
+    /// or of the entry, or a definition itself.
+    Wrapper(Option<DefId>, Option<usize>),
+    /// Returns the address of a string, by index. Whether it is made only once.
+    Literal(usize, bool),
+}
+
+/// Indices of a module's own globals start here until the number of the others, which
+/// come first, is known.
+const OWN_GLOBALS: u32 = 1 << 24;
+/// The same for globals with old values, which come between the two.
+const OLD_GLOBALS: u32 = 1 << 23;
+
+/// How many globals a helper function needs.
+fn own_count(key: &Key) -> u32 {
+    if matches!(key, Key::Literal(..)) { 1 } else { 2 }
 }
 
 struct Emitter<'a> {
@@ -139,8 +239,27 @@ struct Emitter<'a> {
     types: Vec<(Vec<ValType>, Vec<ValType>)>,
     functions: Vec<Key>,
     index: HashMap<Key, u32>,
-    /// Values in use, with their global index.
-    globals: Vec<DefId>,
+    /// Values in use, with the index of the first global of each.
+    globals: Vec<(DefId, u32)>,
+    global_count: u32,
+    /// Parts of values that were replaced: the session's global, the part and its type.
+    old_globals: Vec<(u32, usize, ValType)>,
+    /// What other globals are for, and their indices.
+    own_globals: Vec<(Key, u32)>,
+    options: Options,
+    tags: BTreeMap<u32, String>,
+    /// Functions in the table, apart from those of a session's definitions.
+    table: Vec<Key>,
+    uses_table: bool,
+    free_slot: u32,
+    uses_memory: bool,
+    /// Strings that a session's module makes when they are needed.
+    literals: Vec<Box<str>>,
+    /// Strings in a component's memory, with their addresses, and that memory.
+    strings: Vec<(Box<str>, u32)>,
+    data: Vec<u8>,
+    /// Globals of a session whose values must be dropped, with their types.
+    replaced: Vec<(u32, Type)>,
 }
 
 /// A function body under construction.
@@ -150,24 +269,19 @@ struct Body {
     params: u32,
     locals: Vec<ValType>,
     free: Vec<(ValType, u32)>,
-    names: HashMap<LocalId, u32>,
+    names: HashMap<LocalId, data::Slots>,
+    types: HashMap<LocalId, Type>,
+    /// Locals to free after the current operation.
+    owned_temps: data::Slots,
     instructions: Vec<I<'static>>,
-    sites: Vec<(usize, Span, Trap)>,
+    sites: Vec<(usize, Option<Span>, Trap)>,
     /// Blocks around the current instruction.
     depth: u32,
     loops: HashMap<LoopId, u32>,
 }
 
-/// The unchecked result of an operation, and what is needed to check it.
-struct Raw {
-    result: u32,
-    /// Operands of a 64-bit operation.
-    operands: Option<(u32, u32)>,
-    ty: ValType,
-}
-
 impl<'a> Emitter<'a> {
-    fn new(state: &'a State, session: bool) -> Self {
+    fn new(state: &'a State, session: bool, options: Options) -> Self {
         Self {
             state,
             session,
@@ -177,13 +291,67 @@ impl<'a> Emitter<'a> {
             functions: Vec::new(),
             index: HashMap::new(),
             globals: Vec::new(),
+            global_count: 0,
+            old_globals: Vec::new(),
+            own_globals: Vec::new(),
+            options,
+            tags: BTreeMap::new(),
+            table: Vec::new(),
+            uses_table: session,
+            free_slot: 1,
+            uses_memory: false,
+            literals: Vec::new(),
+            strings: Vec::new(),
+            data: Vec::new(),
+            replaced: Vec::new(),
         }
+    }
+
+    fn layouts(&self) -> Layouts<'a> {
+        Layouts::new(self.state)
+    }
+
+    fn flat(&self, ty: &Type) -> Vec<ValType> {
+        self.layouts().flat(ty)
+    }
+
+    /// Starts a function, returning its type as well.
+    fn new_function(&mut self, params: Vec<ValType>, results: Vec<ValType>) -> (u32, Body) {
+        let mut body = Body::new(None);
+        body.params = params.len() as u32;
+        (self.type_index(params, results), body)
+    }
+
+    fn runtime_function(&mut self, name: &str) -> u32 {
+        self.uses_memory = true;
+        self.function(Key::Runtime(Runtime::named(name)))
+    }
+
+    /// Puts a function in the table, returning an instruction that pushes its index.
+    fn table_slot(&mut self, key: Key) -> I<'static> {
+        self.function(key.clone());
+        let index = self.table.iter().position(|k| *k == key).unwrap_or_else(|| {
+            self.table.push(key);
+            self.table.len() - 1
+        });
+        self.uses_table = true;
+        I::I32Const((self.free_slot + index as u32) as i32)
+    }
+
+    /// The first global that belongs to a helper function.
+    fn module_global(&mut self, key: Key) -> u32 {
+        if let Some((_, index)) = self.own_globals.iter().find(|(k, _)| *k == key) {
+            return OWN_GLOBALS + index;
+        }
+        let next = self.own_globals.last().map_or(0, |(key, index)| index + own_count(key));
+        self.own_globals.push((key, next));
+        OWN_GLOBALS + next
     }
 
     /// The index of a function, adding it to the module if it is new.
     fn function(&mut self, key: Key) -> u32 {
-        *self.index.entry(key).or_insert_with(|| {
-            self.functions.push(key);
+        *self.index.entry(key).or_insert_with_key(|key| {
+            self.functions.push(key.clone());
             self.functions.len() as u32 - 1
         })
     }
@@ -198,28 +366,63 @@ impl<'a> Emitter<'a> {
     }
 
     fn signature_index(&mut self, signature: &Signature) -> u32 {
-        let params = signature.params.iter().filter_map(repr).collect();
-        self.type_index(params, repr(&signature.ret).into_iter().collect())
+        let params = signature.params.iter().flat_map(|ty| self.flat(ty)).collect();
+        let results = self.flat(&signature.ret);
+        self.type_index(params, results)
     }
 
-    fn global(&mut self, id: DefId) -> u32 {
-        let found = self.globals.iter().position(|g| *g == id).unwrap_or_else(|| {
-            self.globals.push(id);
-            self.globals.len() - 1
+    fn block_type(&mut self, ty: &Type) -> BlockType {
+        match self.flat(ty)[..] {
+            [] => BlockType::Empty,
+            [one] => BlockType::Result(one),
+            ref all => {
+                let all = all.to_vec();
+                BlockType::FunctionType(self.type_index(Vec::new(), all))
+            }
+        }
+    }
+
+    /// The parts of a value definition.
+    fn global(&mut self, id: DefId) -> data::Slots {
+        let flat = self.flat(self.type_of(id));
+        let found = self.globals.iter().find(|(known, _)| *known == id).map(|(_, first)| *first);
+        let first = found.unwrap_or_else(|| {
+            let first = self.global_count;
+            self.globals.push((id, first));
+            self.global_count += flat.len() as u32;
+            first
         });
-        found as u32
+        flat.into_iter().zip(first..).map(|(ty, i)| (I::GlobalGet(i), ty)).collect()
     }
 
     fn code(&self, id: DefId) -> &'a Arc<Code> {
         match self.state.def(id).kind.as_ref().unwrap() {
             DefKind::Function { code, .. } | DefKind::Value { code, .. } => code,
+            DefKind::Type(_) => unreachable!("types have no code"),
         }
     }
 
-    /// The initial value of a global that needs no code to initialize.
-    fn constant(&self, id: DefId) -> Option<ConstExpr> {
+    /// The code of a definition, or of the entry.
+    fn owner_code(&self, owner: Option<DefId>) -> Arc<Code> {
+        match owner {
+            Some(id) => self.code(id).clone(),
+            None => self.entry.clone().unwrap(),
+        }
+    }
+
+    /// The initial values of a component's globals that need no code to initialize.
+    fn constant(&mut self, id: DefId) -> Option<Vec<ConstExpr>> {
         let body = &self.code(id).functions[0].body;
-        constant(body)
+        if let ExprKind::String(text) = &body.kind {
+            self.uses_memory = true;
+            let address = match text.is_empty() {
+                true => runtime::EMPTY,
+                false => self.static_string(text),
+            };
+            let parts = [address, text.len() as u32];
+            return Some(parts.map(|part| ConstExpr::i32_const(part as i32)).to_vec());
+        }
+        constant(body).map(|value| vec![value])
     }
 
     fn finish(
@@ -235,50 +438,87 @@ impl<'a> Emitter<'a> {
         let mut seen_globals = 0;
         // Compiling a function can add others, and so can initializing a value.
         loop {
-            while bodies.len() < self.functions.len() {
-                let key = self.functions[bodies.len()];
-                let body = self.body(key);
-                bodies.push(body);
-            }
+            self.compile(&mut bodies);
             if self.session || seen_globals == self.globals.len() {
                 break;
             }
-            let id = self.globals[seen_globals];
+            let (id, _) = self.globals[seen_globals];
             seen_globals += 1;
-            if repr(self.type_of(id)).is_some() && self.constant(id).is_none() {
+            if !self.flat(self.type_of(id)).is_empty() && self.constant(id).is_none() {
                 self.function(Key::Def(id, 0));
             }
         }
         let mut init: Vec<DefId> = match self.session {
             true => values.to_vec(),
             false => {
-                self.globals.iter().copied().filter(|id| self.constant(*id).is_none()).collect()
+                let all: Vec<_> = self.globals.iter().map(|(id, _)| *id).collect();
+                all.into_iter().filter(|id| self.constant(*id).is_none()).collect()
             }
         };
-        init.retain(|id| repr(self.type_of(*id)).is_some());
+        init.retain(|id| !self.flat(self.type_of(*id)).is_empty());
         init.sort_by_key(|id| match self.state.def(*id).kind {
             Some(DefKind::Value { order, .. }) => order,
             _ => unreachable!(),
         });
-        if !init.is_empty() {
+        let replaced = std::mem::take(&mut self.replaced);
+        let counted = |(_, ty): &&(u32, Type)| self.layouts().is_counted(ty);
+        let replaced: Vec<_> = replaced.iter().filter(counted).cloned().collect();
+        if !init.is_empty() || !replaced.is_empty() {
             let index = self.function(Key::Init);
-            let ty = self.type_index(Vec::new(), Vec::new());
-            let mut body = Body::new(None);
+            let (ty, mut body) = self.new_function(Vec::new(), Vec::new());
+            // Old values are dropped only once nothing can go wrong, so that they can
+            // be restored.
+            let mut old = Vec::new();
+            for (global, ty) in &replaced {
+                let flat = self.flat(ty);
+                for (part, ty) in flat.iter().enumerate() {
+                    let index = self.imported_global(*global, part, *ty);
+                    body.push(I::GlobalGet(index));
+                }
+                old.push(body.pop(&flat));
+            }
             for id in init {
                 let function = self.function(Key::Def(id, 0));
                 body.push(I::Call(function));
-                body.push(I::GlobalSet(self.global(id)));
+                for (get, _) in self.global(id).into_iter().rev() {
+                    let I::GlobalGet(global) = get else { unreachable!() };
+                    body.push(I::GlobalSet(global));
+                }
+            }
+            for (slots, (_, ty)) in old.iter().zip(&replaced) {
+                self.drop(&mut body, slots, ty);
             }
             bodies.push((ty, body));
             // In a session, the initializers themselves are compiled only now.
-            while bodies.len() < self.functions.len() {
-                let key = self.functions[bodies.len()];
-                let body = self.body(key);
-                bodies.push(body);
-            }
+            self.compile(&mut bodies);
             exports.push((if self.session { INIT } else { "_initialize" }.to_owned(), index));
         }
         self.assemble(bodies, exports, slots)
+    }
+
+    /// Compiles the functions that were added and what those add.
+    fn compile(&mut self, bodies: &mut Vec<(u32, Body)>) {
+        while bodies.len() < self.functions.len() {
+            let key = self.functions[bodies.len()].clone();
+            let body = self.body(key);
+            bodies.push(body);
+        }
+    }
+
+    /// The index of a session's global that holds part of a value that was replaced.
+    fn imported_global(&mut self, global: u32, part: usize, ty: ValType) -> u32 {
+        for (id, first) in &self.globals {
+            if matches!(self.state.def(*id).kind, Some(DefKind::Value { global: g, .. }) if g == global)
+            {
+                return first + part as u32;
+            }
+        }
+        let known = self.old_globals.iter().position(|g| (g.0, g.1) == (global, part));
+        let index = known.unwrap_or_else(|| {
+            self.old_globals.push((global, part, ty));
+            self.old_globals.len() - 1
+        });
+        OLD_GLOBALS + index as u32
     }
 
     fn type_of(&self, id: DefId) -> &'a Type {
@@ -286,7 +526,7 @@ impl<'a> Emitter<'a> {
     }
 
     fn assemble(
-        self,
+        mut self,
         bodies: Vec<(u32, Body)>,
         exports: Vec<(String, u32)>,
         slots: &[(u32, u32)],
@@ -298,55 +538,78 @@ impl<'a> Emitter<'a> {
         }
         module.section(&types);
 
+        let table_size = u64::from(self.free_slot) + self.table.len() as u64;
+        let table_type = TableType {
+            element_type: RefType::FUNCREF,
+            table64: false,
+            minimum: if self.session { 0 } else { table_size },
+            maximum: (!self.session).then_some(table_size),
+            shared: false,
+        };
         let mut globals = GlobalSection::new();
+        // Imported and value globals come first, in the order they were numbered.
         if self.session {
             let mut imports = ImportSection::new();
-            let table = TableType {
-                element_type: RefType::FUNCREF,
-                table64: false,
-                minimum: 0,
-                maximum: None,
-                shared: false,
+            imports.import(SESSION, TABLE, EntityType::Table(table_type));
+            if self.uses_memory {
+                imports.import(SESSION, MEMORY, EntityType::Memory(runtime::memory_type()));
+            }
+            let mut import = |global: u32, part: usize, val_type: ValType| {
+                let ty = GlobalType { val_type, mutable: true, shared: false };
+                imports.import(SESSION, &global_name(global, part), EntityType::Global(ty));
             };
-            imports.import(SESSION, TABLE, EntityType::Table(table));
-            for id in &self.globals {
+            for (id, _) in &self.globals {
                 let Some(DefKind::Value { ty, global, .. }) = &self.state.def(*id).kind else {
                     unreachable!()
                 };
-                // A value with no representation is never read.
-                let val_type = repr(ty).unwrap_or(ValType::I32);
-                let ty = GlobalType { val_type, mutable: true, shared: false };
-                imports.import(SESSION, &global_name(*global), EntityType::Global(ty));
+                for (part, val_type) in self.flat(ty).into_iter().enumerate() {
+                    import(*global, part, val_type);
+                }
+            }
+            for (global, part, ty) in &self.old_globals {
+                import(*global, *part, *ty);
             }
             module.section(&imports);
         } else {
-            for id in &self.globals {
-                let val_type = repr(self.type_of(*id)).unwrap_or(ValType::I32);
-                let constant = self.constant(*id);
+            for (id, _) in self.globals.clone() {
+                let flat = self.flat(self.type_of(id));
+                let constant = self.constant(id);
                 let mutable = constant.is_none();
-                let zero = match val_type {
-                    ValType::I64 => ConstExpr::i64_const(0),
-                    ValType::F32 => ConstExpr::f32_const(0.0.into()),
-                    ValType::F64 => ConstExpr::f64_const(0.0.into()),
-                    _ => ConstExpr::i32_const(0),
-                };
-                let ty = GlobalType { val_type, mutable, shared: false };
-                globals.global(ty, &constant.unwrap_or(zero));
+                let zeros = || flat.iter().map(|ty| zero_constant(*ty)).collect();
+                for (val_type, value) in flat.iter().zip(constant.unwrap_or_else(zeros)) {
+                    globals
+                        .global(GlobalType { val_type: *val_type, mutable, shared: false }, &value);
+                }
             }
         }
+        let old_base = self.global_count;
+        let own_base = old_base + self.old_globals.len() as u32;
+        let own: u32 = self.own_globals.iter().map(|(key, _)| own_count(key)).sum();
+        for _ in 0..own {
+            let ty = GlobalType { val_type: ValType::I32, mutable: true, shared: false };
+            globals.global(ty, &ConstExpr::i32_const(0));
+        }
+        let global_index = |index: u32| match index {
+            OWN_GLOBALS.. => index - OWN_GLOBALS + own_base,
+            OLD_GLOBALS.. => index - OLD_GLOBALS + old_base,
+            _ => index,
+        };
 
         let mut functions = FunctionSection::new();
         let mut code = CodeSection::new();
         let mut sites = Vec::new();
         for (index, (ty, body)) in bodies.into_iter().enumerate() {
             functions.function(ty);
-            code.function(&body.encode(index as u32, &mut sites));
+            code.function(&body.encode(index as u32, &mut sites, global_index));
         }
         module.section(&functions);
-        let uses_memory = self.functions.iter().any(|key| matches!(key, Key::Runtime(_)));
-        if uses_memory {
-            assert!(!self.session, "session modules don't share memory yet");
-            module.section(&runtime::memory());
+        if !self.session && self.uses_table {
+            let mut tables = TableSection::new();
+            tables.table(table_type);
+            module.section(&tables);
+        }
+        if self.uses_memory && !self.session {
+            module.section(&runtime::memory(self.data.len() as u32));
         }
         if !globals.is_empty() {
             module.section(&globals);
@@ -355,26 +618,49 @@ impl<'a> Emitter<'a> {
         for (name, index) in &exports {
             section.export(name, ExportKind::Func, *index);
         }
-        if uses_memory {
-            section.export("memory", ExportKind::Memory, 0);
+        if self.uses_memory && !self.session {
+            section.export(MEMORY, ExportKind::Memory, 0);
+        }
+        if self.session {
+            for (key, index) in &self.own_globals {
+                if !matches!(key, Key::Literal(..)) {
+                    for index in *index..index + own_count(key) {
+                        let name = format!("{RESET}{index}");
+                        section.export(&name, ExportKind::Global, own_base + index);
+                    }
+                }
+            }
         }
         module.section(&section);
-        if !slots.is_empty() {
+        let own_slots =
+            (self.table.iter().zip(self.free_slot..)).map(|(key, slot)| (slot, self.index[key]));
+        let all_slots: Vec<_> = slots.iter().copied().chain(own_slots).collect();
+        if !all_slots.is_empty() {
             let mut elements = ElementSection::new();
-            for (slot, function) in slots {
+            for (slot, function) in &all_slots {
                 let offset = ConstExpr::i32_const(*slot as i32);
                 elements.active(None, &offset, Elements::Functions((&[*function][..]).into()));
             }
             module.section(&elements);
         }
-        module.section(&code);
-        if uses_memory {
-            module.section(&runtime::data());
+        if !self.literals.is_empty() {
+            module.section(&DataCountSection { count: self.literals.len() as u32 });
         }
-        if self.session {
+        module.section(&code);
+        if !self.literals.is_empty() {
+            let mut data = DataSection::new();
+            for text in &self.literals {
+                data.passive(text.bytes());
+            }
+            module.section(&data);
+        }
+        if self.uses_memory && !self.session {
+            module.section(&runtime::data(&self.data));
+        }
+        if self.session || self.options.checked {
             let mut names = NameMap::new();
             for (index, key) in self.functions.iter().enumerate() {
-                names.append(index as u32, &self.function_name(*key));
+                names.append(index as u32, &self.function_name(key));
             }
             let mut section = NameSection::new();
             section.module(&self.name);
@@ -385,50 +671,91 @@ impl<'a> Emitter<'a> {
         debug_assert!(
             wasmparser::validate(&wasm).map_err(|e| eprintln!("invalid module: {e}")).is_ok()
         );
-        Output { wasm, sites }
+        let captures = (self.table.iter().zip(self.free_slot..))
+            .filter_map(|(key, slot)| match key {
+                Key::DropCaptures(types) => Some((slot, types.clone())),
+                _ => None,
+            })
+            .collect();
+        let heap_start = runtime::heap_start(self.data.len() as u32);
+        Output {
+            wasm,
+            sites,
+            heap_start,
+            tags: self.tags,
+            captures,
+            slots: self.table.len() as u32,
+        }
     }
 
-    fn function_name(&self, key: Key) -> String {
+    fn function_name(&self, key: &Key) -> String {
         let code = |code: &Code, i: usize| code.functions[i].name.clone();
+        let helper = |what: &str, ty: &Type| format!("{what} {ty}");
         match key {
             Key::Def(id, i) => {
-                format!("{}/{}", self.state.def(id).namespace, code(self.code(id), i))
+                format!("{}/{}", self.state.def(*id).namespace, code(self.code(*id), *i))
             }
-            Key::Broken(id) => self.state.def(id).name.clone(),
-            Key::Entry(i) => code(self.entry.as_ref().unwrap(), i),
+            Key::Broken(id) => self.state.def(*id).name.clone(),
+            Key::Entry(i) => code(self.entry.as_ref().unwrap(), *i),
             Key::Init => "init".into(),
             Key::MulOverflows { .. } => "mul-overflows".into(),
-            Key::Runtime(_) => "runtime".into(),
+            Key::Runtime(function) => function.name().into(),
+            Key::Load(ty) => helper("load", ty),
+            Key::Store(ty) => helper("store", ty),
+            Key::Retain(ty) => helper("retain", ty),
+            Key::Drop(ty) | Key::Release(ty) | Key::DropArray(ty) => helper("drop", ty),
+            Key::Box(ty) => helper("box", ty),
+            Key::DropBox(ty) => helper("drop-box", ty),
+            Key::DropEnv | Key::DropCaptures(_) => "drop-function".into(),
+            Key::RetainItems(ty) => helper("retain-items", ty),
+            Key::Conj(ty) => helper("conj", ty),
+            Key::Unique(ty) => helper("unique", ty),
+            Key::Equal(ty) => helper("equal", ty),
+            Key::Wrapper(owner, local) => match (owner, local) {
+                (Some(id), None) => self.state.def(*id).name.clone(),
+                (owner, local) => code(&self.owner_code(*owner), local.unwrap()),
+            },
+            Key::Literal(..) => "literal".into(),
         }
     }
 
     /// Compiles one function, returning its type index and body.
     fn body(&mut self, key: Key) -> (u32, Body) {
-        let (owner, code, index) = match key {
-            Key::Def(id, index) => (Some(id), self.code(id).clone(), index),
-            Key::Entry(index) => (None, self.entry.clone().unwrap(), index),
+        let (owner, index) = match key {
+            Key::Def(id, index) => (Some(id), index),
+            Key::Entry(index) => (None, index),
             Key::Broken(id) => {
                 let signature = self.state.signature(id).clone();
-                let mut body = Body::new(None);
-                body.params = signature.params.iter().filter(|p| repr(p).is_some()).count() as u32;
+                let params: Vec<_> = signature.params.iter().flat_map(|p| self.flat(p)).collect();
+                let results = self.flat(&signature.ret);
+                let (ty, mut body) = self.new_function(params, results);
                 body.trap(self.state.def(id).span, Trap::Broken(id));
-                return (self.signature_index(&signature), body);
+                return (ty, body);
             }
             Key::MulOverflows { signed } => return self.mul_overflows(signed),
             Key::Runtime(function) => return self.runtime(function),
             Key::Init => unreachable!("built by `finish`"),
+            helper => return self.helper(&helper),
         };
+        let code = self.owner_code(owner);
         let function = &code.functions[index];
-        let mut body = Body::new(owner);
         let mut params = Vec::new();
+        let mut names = Vec::new();
         for local in &function.params {
-            if let Some(ty) = repr(&code.locals[local.0 as usize]) {
-                body.names.insert(*local, params.len() as u32);
-                params.push(ty);
-            }
+            let ty = &code.locals[local.0 as usize];
+            let flat = self.flat(ty);
+            let first = params.len() as u32;
+            let slots = flat.iter().zip(first..).map(|(ty, i)| (I::LocalGet(i), *ty)).collect();
+            names.push((*local, slots, ty.clone()));
+            params.extend(flat);
         }
-        body.params = params.len() as u32;
-        let ty = self.type_index(params, repr(&function.ret).into_iter().collect());
+        let results = self.flat(&function.ret);
+        let (ty, mut body) = self.new_function(params, results);
+        body.owner = owner;
+        for (local, slots, ty) in names {
+            body.names.insert(local, slots);
+            body.types.insert(local, ty);
+        }
         self.expr(&mut body, &function.body, true);
         (ty, body)
     }
@@ -441,26 +768,16 @@ impl<'a> Emitter<'a> {
         body.params = source.params.len() as u32;
         body.locals = source.locals.clone();
         source.copy(|callee| self.function(Key::Runtime(callee)), |i| body.push(i));
-        (ty, body)
-    }
-
-    /// Operands that agree in sign and fit in 32 bits never reach this function.
-    fn mul_overflows(&mut self, signed: bool) -> (u32, Body) {
-        let ty = self.type_index(vec![ValType::I64; 3], vec![ValType::I32]);
-        let mut body = Body::new(None);
-        body.params = 3;
-        let [a, b, r] = [0, 1, 2];
-        let block = BlockType::Result(ValType::I32);
-        body.extend([I::LocalGet(a), I::I64Eqz, I::If(block), I::I32Const(0), I::Else]);
-        if signed {
-            // Dividing by -1 could itself overflow.
-            body.extend([I::LocalGet(a), I::I64Const(-1), I::I64Eq, I::If(block)]);
-            body.extend([I::LocalGet(b), I::I64Const(i64::MIN), I::I64Eq, I::Else]);
-        }
-        let divide = if signed { I::I64DivS } else { I::I64DivU };
-        body.extend([I::LocalGet(r), I::LocalGet(a), divide, I::LocalGet(b), I::I64Ne, I::End]);
-        if signed {
-            body.push(I::End);
+        let trap = match function.name() {
+            "check" => Trap::UseAfterFree,
+            _ => Trap::OutOfMemory,
+        };
+        for at in 0..body.instructions.len() {
+            if let I::Unreachable = body.instructions[at] {
+                // As in `trap_if`.
+                let after_if = at > 0 && matches!(body.instructions[at - 1], I::If(_));
+                body.sites.push((at - after_if as usize, None, trap));
+            }
         }
         (ty, body)
     }
@@ -471,104 +788,127 @@ impl<'a> Emitter<'a> {
             ExprKind::Unit => {}
             ExprKind::Bool(value) => body.push(I::I32Const(*value as i32)),
             ExprKind::Char(c) => body.push(I::I32Const(*c as i32)),
-            ExprKind::Int(value) => body.push(int_constant(*value, expr.ty.prim())),
+            ExprKind::Int(value) => body.push(scalar::int_constant(*value, expr.ty.prim())),
             ExprKind::Float(bits) => body.push(match expr.ty.prim() {
                 Prim::F32 => I::F32Const(f32::from_bits(*bits as u32).into()),
                 _ => I::F64Const(f64::from_bits(*bits).into()),
             }),
-            ExprKind::Local(local) => {
-                if let Some(index) = body.names.get(local) {
-                    body.push(I::LocalGet(*index));
+            ExprKind::String(text) => self.string(body, text),
+            ExprKind::Local(local, usage) => {
+                let slots = body.names[local].clone();
+                if *usage == Use::Copy {
+                    self.retain(body, &slots, &expr.ty);
                 }
+                body.push_slots(&slots, &self.flat(&expr.ty));
             }
             ExprKind::Value(id) => {
-                if repr(&expr.ty).is_some() {
-                    let index = self.global(*id);
-                    body.push(I::GlobalGet(index));
+                let slots = self.global(*id);
+                self.retain(body, &slots, &expr.ty);
+                body.push_slots(&slots, &self.flat(&expr.ty));
+            }
+            ExprKind::Op(op, args) => {
+                let on_data = args.first().is_none_or(|a| !matches!(a.ty, Type::Prim(_)));
+                let on_unit = args.first().is_some_and(|a| a.ty == Type::UNIT);
+                if on_data || on_unit {
+                    self.data_op(body, *op, args, expr);
+                } else {
+                    self.scalar_op(body, *op, args, expr);
                 }
             }
-            ExprKind::Op(op, args) => self.op(body, *op, args, expr),
             ExprKind::Call(callee, args) => {
-                for arg in args {
-                    self.expr(body, arg, false);
-                }
-                match callee {
-                    Callee::Def(id) if self.session => {
-                        let Some(DefKind::Function { signature, slot, .. }) =
-                            &self.state.def(*id).kind
-                        else {
-                            unreachable!()
-                        };
-                        let type_index = self.signature_index(signature);
-                        body.push(I::I32Const(*slot as i32));
-                        body.push(match tail {
-                            true => I::ReturnCallIndirect { type_index, table_index: 0 },
-                            false => I::CallIndirect { type_index, table_index: 0 },
-                        });
-                    }
-                    callee => {
-                        let key = match (callee, body.owner) {
-                            (Callee::Def(id), _) => Key::Def(*id, 0),
-                            (Callee::Local(index), Some(owner)) => Key::Def(owner, *index),
-                            (Callee::Local(index), None) => Key::Entry(*index),
-                        };
-                        let index = self.function(key);
-                        body.push(if tail { I::ReturnCall(index) } else { I::Call(index) });
-                    }
-                }
+                self.args(body, args);
+                self.call_function(body, *callee, tail);
             }
-            ExprKind::Let(bindings, inner) => {
-                self.bindings(body, bindings);
+            ExprKind::CallValue(parts) => self.call_value(body, parts, &expr.ty, tail),
+            ExprKind::Closure(callee, captures) => self.closure(body, *callee, captures),
+            ExprKind::Make(case, args) => self.make(body, &expr.ty, *case, args),
+            ExprKind::Array(items) => self.array(body, &expr.ty, items),
+            ExprKind::Project(place) => self.project(body, place, &expr.ty),
+            ExprKind::Matches(place, pattern) => self.matches(body, place, pattern),
+            ExprKind::Let(local, value, inner) => {
+                self.expr(body, value, false);
+                self.bind(body, *local, &value.ty);
                 self.expr(body, inner, tail);
             }
             ExprKind::Do(first, last) => {
                 for expr in first {
                     self.expr(body, expr, false);
-                    if repr(&expr.ty).is_some() {
-                        body.push(I::Drop);
+                    let flat = self.flat(&expr.ty);
+                    if self.layouts().is_counted(&expr.ty) {
+                        let value = body.pop(&flat);
+                        self.drop(body, &value, &expr.ty);
+                        body.free_slots(value);
+                    } else {
+                        body.extend(flat.iter().map(|_| I::Drop));
                     }
                 }
                 self.expr(body, last, tail);
             }
             ExprKind::If(condition, then, other) => {
                 self.expr(body, condition, false);
-                body.push(I::If(block_type(&expr.ty)));
+                let block = self.block_type(&expr.ty);
+                body.push(I::If(block));
                 self.expr(body, then, tail);
                 body.push(I::Else);
                 self.expr(body, other, tail);
                 body.push(I::End);
             }
-            ExprKind::Loop(id, bindings, inner) => {
-                self.bindings(body, bindings);
-                body.push(I::Loop(block_type(&expr.ty)));
-                body.loops.insert(*id, body.depth);
-                self.expr(body, inner, tail);
+            ExprKind::Loop(l) => {
+                // Without values, these are the function's parameters.
+                for (local, value) in l.params.iter().zip(&l.values) {
+                    self.expr(body, value, false);
+                    self.bind(body, *local, &value.ty);
+                }
+                let block = self.block_type(&expr.ty);
+                body.push(I::Loop(block));
+                body.loops.insert(l.id, body.depth);
+                self.expr(body, &l.body, tail);
                 body.push(I::End);
             }
             ExprKind::Recur(id, params, args) => {
                 // Evaluate everything before changing anything.
-                for arg in args {
-                    self.expr(body, arg, false);
-                }
-                for param in params.iter().rev() {
-                    if let Some(index) = body.names.get(param) {
-                        body.push(I::LocalSet(*index));
-                    }
+                self.args(body, args);
+                for (get, _) in params
+                    .iter()
+                    .rev()
+                    .flat_map(|p| body.names[p].clone().into_iter().rev())
+                    .collect::<Vec<_>>()
+                {
+                    let I::LocalGet(local) = get else { unreachable!() };
+                    body.push(I::LocalSet(local));
                 }
                 body.push(I::Br(body.depth - body.loops[id]));
+            }
+            ExprKind::Return(value) => {
+                self.expr(body, value, true);
+                body.push(I::Return);
+            }
+            ExprKind::Drop(locals, inner) => {
+                let times = match self.options.fault {
+                    None => 1,
+                    Some(Fault::Leak) => 0,
+                    Some(Fault::DropTwice) => 2,
+                };
+                for local in locals.iter().flat_map(|local| std::iter::repeat_n(local, times)) {
+                    let (slots, ty) = (body.names[local].clone(), body.types[local].clone());
+                    self.drop(body, &slots, &ty);
+                }
+                self.expr(body, inner, tail);
             }
         }
     }
 
-    fn bindings(&mut self, body: &mut Body, bindings: &[(LocalId, Expr)]) {
-        for (local, value) in bindings {
-            self.expr(body, value, false);
-            if let Some(ty) = repr(&value.ty) {
-                let index = body.new_local(ty);
-                body.names.insert(*local, index);
-                body.push(I::LocalSet(index));
-            }
+    /// Moves the value on the stack to a local.
+    fn bind(&mut self, body: &mut Body, local: LocalId, ty: &Type) {
+        let flat = self.flat(ty);
+        let slots: data::Slots =
+            flat.iter().map(|ty| (I::LocalGet(body.new_local(*ty)), *ty)).collect();
+        for (get, _) in slots.iter().rev() {
+            let I::LocalGet(index) = get else { unreachable!() };
+            body.push(I::LocalSet(*index));
         }
+        body.names.insert(local, slots);
+        body.types.insert(local, ty.clone());
     }
 
     fn args(&mut self, body: &mut Body, args: &[Expr]) {
@@ -577,292 +917,42 @@ impl<'a> Emitter<'a> {
         }
     }
 
-    fn op(&mut self, body: &mut Body, op: Op, args: &[Expr], expr: &Expr) {
-        let (ty, span) = (args[0].ty.prim(), expr.span);
-        let wide = val_type(ty) == Some(ValType::I64);
-        match op {
-            Op::Add | Op::Sub | Op::Mul if ty.is_float() => {
-                self.args(body, args);
-                body.push(match (op, ty) {
-                    (Op::Add, Prim::F32) => I::F32Add,
-                    (Op::Sub, Prim::F32) => I::F32Sub,
-                    (Op::Mul, Prim::F32) => I::F32Mul,
-                    (Op::Add, _) => I::F64Add,
-                    (Op::Sub, _) => I::F64Sub,
-                    (_, _) => I::F64Mul,
-                });
-            }
-            Op::Add | Op::Sub | Op::Mul => {
-                self.args(body, args);
-                let raw = body.raw(op, ty);
-                self.overflowed(body, op, ty, &raw);
-                body.trap_if(span, Trap::Overflow);
-                body.push(I::LocalGet(raw.result));
-                body.release(raw);
-                if matches!(ty, Prim::S32 | Prim::U32) {
-                    body.push(I::I32WrapI64);
-                }
-            }
-            Op::AddOverflows | Op::SubOverflows | Op::MulOverflows => {
-                let op = match op {
-                    Op::AddOverflows => Op::Add,
-                    Op::SubOverflows => Op::Sub,
-                    _ => Op::Mul,
+    /// Calls a function whose arguments are on the stack.
+    fn call_function(&mut self, body: &mut Body, callee: Callee, tail: bool) {
+        let key = match (callee, body.owner) {
+            (Callee::Def(id), _) if self.session => {
+                let Some(DefKind::Function { signature, slot, .. }) = &self.state.def(id).kind
+                else {
+                    unreachable!()
                 };
-                self.args(body, args);
-                let raw = body.raw(op, ty);
-                self.overflowed(body, op, ty, &raw);
-                body.release(raw);
-            }
-            Op::WrappingAdd | Op::WrappingSub | Op::WrappingMul => {
-                self.args(body, args);
-                body.push(match (op, wide) {
-                    (Op::WrappingAdd, true) => I::I64Add,
-                    (Op::WrappingSub, true) => I::I64Sub,
-                    (_, true) => I::I64Mul,
-                    (Op::WrappingAdd, _) => I::I32Add,
-                    (Op::WrappingSub, _) => I::I32Sub,
-                    (_, _) => I::I32Mul,
-                });
-                body.normalize(ty);
-            }
-            Op::Neg if ty.is_float() => {
-                self.args(body, args);
-                body.push(if ty == Prim::F32 { I::F32Neg } else { I::F64Neg });
-            }
-            Op::Neg => {
-                self.args(body, args);
-                body.negate(ty, span);
-            }
-            Op::Abs if ty.is_float() => {
-                self.args(body, args);
-                body.push(if ty == Prim::F32 { I::F32Abs } else { I::F64Abs });
-            }
-            Op::Abs => {
-                self.args(body, args);
-                let value = body.temp(val_type(ty).unwrap());
-                body.extend([I::LocalTee(value), zero(ty)]);
-                body.push(if wide { I::I64LtS } else { I::I32LtS });
-                body.push(I::If(block_type(&expr.ty)));
-                body.push(I::LocalGet(value));
-                body.negate(ty, span);
-                body.extend([I::Else, I::LocalGet(value), I::End]);
-                body.free.push((val_type(ty).unwrap(), value));
-            }
-            Op::Min | Op::Max if ty.is_float() => {
-                self.args(body, args);
-                body.push(match (op, ty) {
-                    (Op::Min, Prim::F32) => I::F32Min,
-                    (Op::Max, Prim::F32) => I::F32Max,
-                    (Op::Min, _) => I::F64Min,
-                    (_, _) => I::F64Max,
+                let type_index = self.signature_index(signature);
+                body.push(I::I32Const(*slot as i32));
+                return body.push(match tail {
+                    true => I::ReturnCallIndirect { type_index, table_index: 0 },
+                    false => I::CallIndirect { type_index, table_index: 0 },
                 });
             }
-            Op::Min | Op::Max => {
-                self.args(body, args);
-                let (a, b) = body.save_pair(val_type(ty).unwrap());
-                body.extend([I::LocalGet(a), I::LocalGet(b), I::LocalGet(a), I::LocalGet(b)]);
-                body.push(compare(if op == Op::Min { Op::Lt } else { Op::Gt }, ty));
-                body.push(I::Select);
-                body.free_pair(val_type(ty).unwrap(), (a, b));
-            }
-            Op::Div => {
-                self.args(body, args);
-                body.push(if ty == Prim::F32 { I::F32Div } else { I::F64Div });
-            }
-            Op::Quot | Op::Rem | Op::Mod => {
-                self.args(body, args);
-                let val = val_type(ty).unwrap();
-                let (a, b) = body.save_pair(val);
-                body.extend([I::LocalGet(b), if wide { I::I64Eqz } else { I::I32Eqz }]);
-                body.trap_if(span, Trap::DivideByZero);
-                if op == Op::Quot && ty.is_signed() {
-                    // The most negative value has no positive counterpart.
-                    let min = ty.range().0;
-                    body.extend([I::LocalGet(a), int_constant(min, ty)]);
-                    body.push(if wide { I::I64Eq } else { I::I32Eq });
-                    body.extend([I::LocalGet(b), int_constant(-1, ty)]);
-                    body.push(if wide { I::I64Eq } else { I::I32Eq });
-                    body.push(I::I32And);
-                    body.trap_if(span, Trap::Overflow);
-                }
-                body.extend([I::LocalGet(a), I::LocalGet(b)]);
-                body.push(match (op, ty.is_signed(), wide) {
-                    (Op::Quot, true, true) => I::I64DivS,
-                    (Op::Quot, false, true) => I::I64DivU,
-                    (Op::Quot, true, false) => I::I32DivS,
-                    (Op::Quot, false, false) => I::I32DivU,
-                    (_, true, true) => I::I64RemS,
-                    (_, false, true) => I::I64RemU,
-                    (_, true, false) => I::I32RemS,
-                    (_, false, false) => I::I32RemU,
-                });
-                if op == Op::Mod && ty.is_signed() {
-                    // Move a nonzero remainder to the divisor's sign.
-                    let (xor, add, lt, eqz) = match wide {
-                        true => (I::I64Xor, I::I64Add, I::I64LtS, I::I64Eqz),
-                        false => (I::I32Xor, I::I32Add, I::I32LtS, I::I32Eqz),
-                    };
-                    body.extend([I::LocalSet(a), I::LocalGet(a), I::LocalGet(b), add]);
-                    body.push(I::LocalGet(a));
-                    body.extend([I::LocalGet(a), I::LocalGet(b), xor, zero(ty), lt]);
-                    body.extend([I::LocalGet(a), eqz, I::I32Eqz, I::I32And, I::Select]);
-                }
-                body.free_pair(val, (a, b));
-            }
-            Op::Eq | Op::Ne | Op::Lt | Op::Le | Op::Gt | Op::Ge => {
-                self.args(body, args);
-                body.push(compare(op, ty));
-            }
-            Op::BitAnd | Op::BitOr | Op::BitXor => {
-                self.args(body, args);
-                body.push(match (op, wide) {
-                    (Op::BitAnd, true) => I::I64And,
-                    (Op::BitOr, true) => I::I64Or,
-                    (_, true) => I::I64Xor,
-                    (Op::BitAnd, false) => I::I32And,
-                    (Op::BitOr, false) => I::I32Or,
-                    (_, false) => I::I32Xor,
-                });
-            }
-            Op::BitNot => {
-                self.args(body, args);
-                match wide {
-                    true => body.extend([I::I64Const(-1), I::I64Xor]),
-                    false => body.extend([I::I32Const(-1), I::I32Xor]),
-                }
-                body.normalize(ty);
-            }
-            Op::Shl | Op::Shr => {
-                self.args(body, args);
-                let amount_type = repr(&args[1].ty).unwrap();
-                let amount = body.temp(amount_type);
-                body.push(I::LocalTee(amount));
-                // Compared as unsigned, a negative amount is too large as well.
-                match amount_type {
-                    ValType::I64 => body.extend([I::I64Const(ty.bits() as i64), I::I64GeU]),
-                    _ => body.extend([I::I32Const(ty.bits() as i32), I::I32GeU]),
-                }
-                body.trap_if(span, Trap::ShiftAmount);
-                body.push(I::LocalGet(amount));
-                body.free.push((amount_type, amount));
-                match (wide, amount_type == ValType::I64) {
-                    (true, false) => body.push(I::I64ExtendI32U),
-                    (false, true) => body.push(I::I32WrapI64),
-                    _ => {}
-                }
-                body.push(match (op, ty.is_signed(), wide) {
-                    (Op::Shl, _, true) => I::I64Shl,
-                    (Op::Shl, _, false) => I::I32Shl,
-                    (_, true, true) => I::I64ShrS,
-                    (_, false, true) => I::I64ShrU,
-                    (_, true, false) => I::I32ShrS,
-                    (_, false, false) => I::I32ShrU,
-                });
-                body.normalize(ty);
-            }
-            Op::Sqrt | Op::Floor | Op::Ceil | Op::Trunc => {
-                self.args(body, args);
-                body.push(match (op, ty) {
-                    (Op::Sqrt, Prim::F32) => I::F32Sqrt,
-                    (Op::Floor, Prim::F32) => I::F32Floor,
-                    (Op::Ceil, Prim::F32) => I::F32Ceil,
-                    (_, Prim::F32) => I::F32Trunc,
-                    (Op::Sqrt, _) => I::F64Sqrt,
-                    (Op::Floor, _) => I::F64Floor,
-                    (Op::Ceil, _) => I::F64Ceil,
-                    (_, _) => I::F64Trunc,
-                });
-            }
-            Op::Convert(to) => {
-                self.args(body, args);
-                body.convert(ty, to, span);
-            }
-            Op::Wrap(to) => {
-                self.args(body, args);
-                match (wide, val_type(to) == Some(ValType::I64)) {
-                    (true, false) => body.push(I::I32WrapI64),
-                    (false, true) => body.widen(ty),
-                    _ => {}
-                }
-                body.normalize(to);
-            }
-        }
-    }
-
-    /// Leaves whether an operation's true result doesn't fit in `ty`.
-    fn overflowed(&mut self, body: &mut Body, op: Op, ty: Prim, raw: &Raw) {
-        let r = raw.result;
-        let Some((a, b)) = raw.operands else {
-            // The result is exact in a wider type, so check its range.
-            let (narrow, max) = (raw.ty == ValType::I32, ty.range().1 as i64);
-            body.push(I::LocalGet(r));
-            match (ty.is_signed(), narrow) {
-                (true, true) => {
-                    body.push(if ty == Prim::S8 { I::I32Extend8S } else { I::I32Extend16S });
-                    body.extend([I::LocalGet(r), I::I32Ne]);
-                }
-                (false, true) => body.extend([I::I32Const(max as i32), I::I32GtU]),
-                (true, false) => body.extend([I::I64Extend32S, I::LocalGet(r), I::I64Ne]),
-                (false, false) => body.extend([I::I64Const(max), I::I64GtU]),
-            }
-            return;
+            (Callee::Def(id), _) => Key::Def(id, 0),
+            (Callee::Local(index), Some(owner)) => Key::Def(owner, index),
+            (Callee::Local(index), None) => Key::Entry(index),
         };
-        let sign_of = |x: (u32, u32), y: (u32, u32)| {
-            [
-                I::LocalGet(x.0),
-                I::LocalGet(x.1),
-                I::I64Xor,
-                I::LocalGet(y.0),
-                I::LocalGet(y.1),
-                I::I64Xor,
-                I::I64And,
-                I::I64Const(0),
-                I::I64LtS,
-            ]
-        };
-        match (op, ty.is_signed()) {
-            (Op::Add, true) => body.extend(sign_of((a, r), (b, r))),
-            (Op::Sub, true) => body.extend(sign_of((a, b), (a, r))),
-            (Op::Add, false) => body.extend([I::LocalGet(r), I::LocalGet(a), I::I64LtU]),
-            (Op::Sub, false) => body.extend([I::LocalGet(a), I::LocalGet(b), I::I64LtU]),
-            (_, signed) => {
-                // Two 32-bit operands can't overflow, and need no division.
-                if signed {
-                    for x in [a, b] {
-                        body.extend([I::LocalGet(x), I::I64Extend32S, I::LocalGet(x), I::I64Eq]);
-                    }
-                    body.push(I::I32And);
-                } else {
-                    body.extend([I::LocalGet(a), I::LocalGet(b), I::I64Or]);
-                    body.extend([I::I64Const(32), I::I64ShrU, I::I64Eqz]);
-                }
-                body.extend([I::If(BlockType::Result(ValType::I32)), I::I32Const(0), I::Else]);
-                body.extend([I::LocalGet(a), I::LocalGet(b), I::LocalGet(r)]);
-                let function = self.function(Key::MulOverflows { signed });
-                body.extend([I::Call(function), I::End]);
-            }
-        }
+        let index = self.function(key);
+        body.push(if tail { I::ReturnCall(index) } else { I::Call(index) });
     }
 }
 
-fn block_type(ty: &Type) -> BlockType {
-    repr(ty).map_or(BlockType::Empty, BlockType::Result)
-}
-
-fn int_constant(value: i128, ty: Prim) -> I<'static> {
-    match val_type(ty) {
-        Some(ValType::I64) => I::I64Const(value as i64),
-        _ => I::I32Const(value as i32),
+fn zero_constant(ty: ValType) -> ConstExpr {
+    match ty {
+        ValType::I64 => ConstExpr::i64_const(0),
+        ValType::F32 => ConstExpr::f32_const(0.0.into()),
+        ValType::F64 => ConstExpr::f64_const(0.0.into()),
+        _ => ConstExpr::i32_const(0),
     }
-}
-
-fn zero(ty: Prim) -> I<'static> {
-    int_constant(0, ty)
 }
 
 fn constant(expr: &Expr) -> Option<ConstExpr> {
-    Some(match (&expr.kind, repr(&expr.ty)) {
+    let Type::Prim(prim) = expr.ty else { return None };
+    Some(match (&expr.kind, val_type(prim)) {
         (ExprKind::Int(value), Some(ValType::I64)) => ConstExpr::i64_const(*value as i64),
         (ExprKind::Int(value), _) => ConstExpr::i32_const(*value as i32),
         (ExprKind::Bool(value), _) => ConstExpr::i32_const(*value as i32),
@@ -875,84 +965,6 @@ fn constant(expr: &Expr) -> Option<ConstExpr> {
     })
 }
 
-fn compare(op: Op, ty: Prim) -> I<'static> {
-    let unsigned = !ty.is_signed();
-    match (val_type(ty).unwrap(), op) {
-        (ValType::I32, Op::Eq) => I::I32Eq,
-        (ValType::I32, Op::Ne) => I::I32Ne,
-        (ValType::I32, Op::Lt) => {
-            if unsigned {
-                I::I32LtU
-            } else {
-                I::I32LtS
-            }
-        }
-        (ValType::I32, Op::Le) => {
-            if unsigned {
-                I::I32LeU
-            } else {
-                I::I32LeS
-            }
-        }
-        (ValType::I32, Op::Gt) => {
-            if unsigned {
-                I::I32GtU
-            } else {
-                I::I32GtS
-            }
-        }
-        (ValType::I32, _) => {
-            if unsigned {
-                I::I32GeU
-            } else {
-                I::I32GeS
-            }
-        }
-        (ValType::I64, Op::Eq) => I::I64Eq,
-        (ValType::I64, Op::Ne) => I::I64Ne,
-        (ValType::I64, Op::Lt) => {
-            if unsigned {
-                I::I64LtU
-            } else {
-                I::I64LtS
-            }
-        }
-        (ValType::I64, Op::Le) => {
-            if unsigned {
-                I::I64LeU
-            } else {
-                I::I64LeS
-            }
-        }
-        (ValType::I64, Op::Gt) => {
-            if unsigned {
-                I::I64GtU
-            } else {
-                I::I64GtS
-            }
-        }
-        (ValType::I64, _) => {
-            if unsigned {
-                I::I64GeU
-            } else {
-                I::I64GeS
-            }
-        }
-        (ValType::F32, Op::Eq) => I::F32Eq,
-        (ValType::F32, Op::Ne) => I::F32Ne,
-        (ValType::F32, Op::Lt) => I::F32Lt,
-        (ValType::F32, Op::Le) => I::F32Le,
-        (ValType::F32, Op::Gt) => I::F32Gt,
-        (ValType::F32, _) => I::F32Ge,
-        (_, Op::Eq) => I::F64Eq,
-        (_, Op::Ne) => I::F64Ne,
-        (_, Op::Lt) => I::F64Lt,
-        (_, Op::Le) => I::F64Le,
-        (_, Op::Gt) => I::F64Gt,
-        (_, _) => I::F64Ge,
-    }
-}
-
 impl Body {
     fn new(owner: Option<DefId>) -> Self {
         Self {
@@ -961,6 +973,8 @@ impl Body {
             locals: Vec::new(),
             free: Vec::new(),
             names: HashMap::new(),
+            types: HashMap::new(),
+            owned_temps: Vec::new(),
             instructions: Vec::new(),
             sites: Vec::new(),
             depth: 0,
@@ -996,190 +1010,23 @@ impl Body {
         }
     }
 
-    fn save_pair(&mut self, ty: ValType) -> (u32, u32) {
-        let (a, b) = (self.temp(ty), self.temp(ty));
-        self.extend([I::LocalSet(b), I::LocalSet(a)]);
-        (a, b)
-    }
-
-    fn free_pair(&mut self, ty: ValType, (a, b): (u32, u32)) {
-        self.free.extend([(ty, a), (ty, b)]);
-    }
-
-    fn release(&mut self, raw: Raw) {
-        self.free.push((raw.ty, raw.result));
-        if let Some(pair) = raw.operands {
-            self.free_pair(raw.ty, pair);
-        }
-    }
-
     fn trap(&mut self, span: Span, trap: Trap) {
-        self.sites.push((self.instructions.len(), span, trap));
+        self.sites.push((self.instructions.len(), Some(span), trap));
         self.push(I::Unreachable);
     }
 
     /// Traps if the condition on the stack is true.
     fn trap_if(&mut self, span: Span, trap: Trap) {
-        self.sites.push((self.instructions.len(), span, trap));
+        self.sites.push((self.instructions.len(), Some(span), trap));
         self.extend([I::If(BlockType::Empty), I::Unreachable, I::End]);
     }
 
-    /// Extends an `i32` to an `i64` with the same value.
-    fn widen(&mut self, ty: Prim) {
-        if val_type(ty) == Some(ValType::I32) {
-            self.push(if ty.is_signed() { I::I64ExtendI32S } else { I::I64ExtendI32U });
-        }
-    }
-
-    /// Restores the representation of a small integer after its high bits changed.
-    fn normalize(&mut self, ty: Prim) {
-        match ty {
-            Prim::S8 => self.push(I::I32Extend8S),
-            Prim::S16 => self.push(I::I32Extend16S),
-            Prim::U8 => self.extend([I::I32Const(0xff), I::I32And]),
-            Prim::U16 => self.extend([I::I32Const(0xffff), I::I32And]),
-            _ => {}
-        }
-    }
-
-    /// Computes with the two integers on the stack, without checking the result.
-    /// Operands under 64 bits use a type wide enough for any result.
-    fn raw(&mut self, op: Op, ty: Prim) -> Raw {
-        let instruction = |wide: bool| match (op, wide) {
-            (Op::Add, true) => I::I64Add,
-            (Op::Sub, true) => I::I64Sub,
-            (_, true) => I::I64Mul,
-            (Op::Add, false) => I::I32Add,
-            (Op::Sub, false) => I::I32Sub,
-            (_, false) => I::I32Mul,
-        };
-        match ty.bits() {
-            8 | 16 => {
-                let result = self.temp(ValType::I32);
-                self.extend([instruction(false), I::LocalSet(result)]);
-                Raw { result, operands: None, ty: ValType::I32 }
-            }
-            32 => {
-                let b = self.temp(ValType::I32);
-                self.push(I::LocalSet(b));
-                self.widen(ty);
-                self.push(I::LocalGet(b));
-                self.widen(ty);
-                self.free.push((ValType::I32, b));
-                let result = self.temp(ValType::I64);
-                self.extend([instruction(true), I::LocalSet(result)]);
-                Raw { result, operands: None, ty: ValType::I64 }
-            }
-            _ => {
-                let (a, b) = self.save_pair(ValType::I64);
-                let result = self.temp(ValType::I64);
-                self.extend([
-                    I::LocalGet(a),
-                    I::LocalGet(b),
-                    instruction(true),
-                    I::LocalSet(result),
-                ]);
-                Raw { result, operands: Some((a, b)), ty: ValType::I64 }
-            }
-        }
-    }
-
-    /// Negates a signed integer, trapping for the most negative one.
-    fn negate(&mut self, ty: Prim, span: Span) {
-        let val = val_type(ty).unwrap();
-        let wide = val == ValType::I64;
-        let value = self.temp(val);
-        self.extend([I::LocalTee(value), int_constant(ty.range().0, ty)]);
-        self.push(if wide { I::I64Eq } else { I::I32Eq });
-        self.trap_if(span, Trap::Overflow);
-        self.extend([zero(ty), I::LocalGet(value)]);
-        self.push(if wide { I::I64Sub } else { I::I32Sub });
-        self.free.push((val, value));
-    }
-
-    /// Converts the value on the stack, trapping if it doesn't fit.
-    fn convert(&mut self, from: Prim, to: Prim, span: Span) {
-        let trap = Trap::Conversion(to);
-        if from == to {
-            return;
-        }
-        match (from.is_float(), to.is_float()) {
-            (true, true) => self.push(match to {
-                Prim::F32 => I::F32DemoteF64,
-                _ => I::F64PromoteF32,
-            }),
-            (false, true) => {
-                self.widen(from);
-                self.push(match (to, from.is_signed()) {
-                    (Prim::F32, true) => I::F32ConvertI64S,
-                    (Prim::F32, false) => I::F32ConvertI64U,
-                    (_, true) => I::F64ConvertI64S,
-                    (_, false) => I::F64ConvertI64U,
-                });
-            }
-            (true, false) => {
-                // Check first, since Wasm's own trap has no source position. After
-                // rounding toward zero, the bounds are exact in both float types,
-                // except that `max` may round up to a power of two.
-                let val = val_type(from).unwrap();
-                let value = self.temp(val);
-                let (min, max) = to.range();
-                let constant = |x: f64| match from {
-                    Prim::F32 => I::F32Const((x as f32).into()),
-                    _ => I::F64Const(x.into()),
-                };
-                let f32 = from == Prim::F32;
-                self.push(if f32 { I::F32Trunc } else { I::F64Trunc });
-                self.extend([I::LocalTee(value), constant(min as f64)]);
-                self.push(if f32 { I::F32Ge } else { I::F64Ge });
-                self.extend([I::LocalGet(value), constant((max + 1) as f64)]);
-                self.push(if f32 { I::F32Lt } else { I::F64Lt });
-                // NaN fails both comparisons.
-                self.extend([I::I32And, I::I32Eqz]);
-                self.trap_if(span, trap);
-                self.push(I::LocalGet(value));
-                self.free.push((val, value));
-                self.push(match (f32, to == Prim::U64) {
-                    (true, true) => I::I64TruncF32U,
-                    (true, false) => I::I64TruncF32S,
-                    (false, true) => I::I64TruncF64U,
-                    (false, false) => I::I64TruncF64S,
-                });
-                if val_type(to) == Some(ValType::I32) {
-                    self.push(I::I32WrapI64);
-                }
-            }
-            (false, false) => {
-                self.widen(from);
-                let range = |ty: Prim| if ty == Prim::Char { (0, 0x10ffff) } else { ty.range() };
-                let ((from_min, from_max), (min, max)) = (range(from), range(to));
-                let value = self.temp(ValType::I64);
-                self.push(I::LocalSet(value));
-                if from_max > max {
-                    self.extend([I::LocalGet(value), I::I64Const(max as i64)]);
-                    self.push(if from == Prim::U64 { I::I64GtU } else { I::I64GtS });
-                    self.trap_if(span, trap);
-                }
-                if from_min < min {
-                    self.extend([I::LocalGet(value), I::I64Const(min as i64), I::I64LtS]);
-                    self.trap_if(span, trap);
-                }
-                if to == Prim::Char {
-                    // Surrogates aren't characters.
-                    self.extend([I::LocalGet(value), I::I64Const(11), I::I64ShrU]);
-                    self.extend([I::I64Const(0xd800 >> 11), I::I64Eq]);
-                    self.trap_if(span, trap);
-                }
-                self.push(I::LocalGet(value));
-                self.free.push((ValType::I64, value));
-                if val_type(to) == Some(ValType::I32) {
-                    self.push(I::I32WrapI64);
-                }
-            }
-        }
-    }
-
-    fn encode(self, index: u32, sites: &mut Vec<Site>) -> Function {
+    fn encode(
+        self,
+        index: u32,
+        sites: &mut Vec<Site>,
+        global_index: impl Fn(u32) -> u32,
+    ) -> Function {
         let mut function = Function::new_with_locals_types(self.locals);
         let mut pending = self.sites.into_iter().peekable();
         for (i, instruction) in self.instructions.iter().enumerate() {
@@ -1193,7 +1040,11 @@ impl Body {
                 };
                 sites.push(Site { function: index, offsets, span, trap });
             }
-            function.instruction(instruction);
+            function.instruction(&match instruction {
+                I::GlobalGet(index) => I::GlobalGet(global_index(*index)),
+                I::GlobalSet(index) => I::GlobalSet(global_index(*index)),
+                instruction => instruction.clone(),
+            });
         }
         function.instruction(&I::End);
         function
@@ -1204,9 +1055,10 @@ impl Body {
 #[cfg(test)]
 pub(crate) fn runtime_module(functions: &[(&str, Runtime)]) -> Vec<u8> {
     let state = State::default();
-    let mut emitter = Emitter::new(&state, false);
+    let mut emitter = Emitter::new(&state, false, Options::default());
     let exports = (functions.iter())
         .map(|(name, f)| (name.to_string(), emitter.function(Key::Runtime(*f))))
         .collect();
+    emitter.uses_memory = !functions.is_empty();
     emitter.finish(exports, &[], &[]).wasm
 }

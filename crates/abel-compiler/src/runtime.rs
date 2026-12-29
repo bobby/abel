@@ -12,9 +12,11 @@ use wasmparser::{FunctionBody, Operator, Parser, Payload};
 static WASM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/runtime.wasm"));
 
 /// Where the end of the used memory is stored.
-const END: i32 = 8;
+pub const END: u32 = 8;
 /// The first address that isn't reserved for the allocator's state.
-const START: u32 = 256;
+pub const START: u32 = 256;
+/// The address that stands for every empty string, array and environment.
+pub const EMPTY: u32 = 24;
 
 /// A function of the runtime, by index.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -91,10 +93,14 @@ impl<F: FnMut(Runtime) -> u32> Reencode for Linker<F> {
 
 impl Runtime {
     /// Finds an exported function.
-    #[cfg_attr(not(test), expect(dead_code, reason = "records will use it first (M2.2)"))]
     pub fn named(name: &str) -> Self {
         let found = PARSED.exports.iter().find(|(n, _)| *n == name);
         Runtime(found.unwrap_or_else(|| panic!("the runtime has no `{name}`")).1)
+    }
+
+    pub fn name(self) -> &'static str {
+        let found = PARSED.exports.iter().find(|(_, index)| *index == self.0);
+        found.map_or("runtime", |(name, _)| name)
     }
 
     pub fn source(self) -> &'static Source {
@@ -120,24 +126,83 @@ impl Source {
     }
 }
 
-/// The memory of a module that has its own.
-pub fn memory() -> MemorySection {
+/// The memory of a session.
+pub fn memory_type() -> MemoryType {
+    MemoryType { minimum: 1, maximum: None, memory64: false, shared: false, page_size_log2: None }
+}
+
+/// The memory of a module that has its own, with room for data of a certain size.
+pub fn memory(data: u32) -> MemorySection {
     let mut section = MemorySection::new();
-    section.memory(MemoryType {
-        minimum: 1,
-        maximum: None,
-        memory64: false,
-        shared: false,
-        page_size_log2: None,
-    });
+    let minimum = u64::from(START + data).div_ceil(1 << 16);
+    section.memory(MemoryType { minimum, ..memory_type() });
     section
 }
 
-/// Initializes that memory.
-pub fn data() -> DataSection {
+/// Where blocks start in a memory that has data of a certain size first.
+pub fn heap_start(data: u32) -> u32 {
+    (START + data).next_multiple_of(8)
+}
+
+/// Initializes that memory. The data goes before everything that is allocated.
+pub fn data(data: &[u8]) -> DataSection {
     let mut section = DataSection::new();
-    section.active(0, &ConstExpr::i32_const(END), START.to_le_bytes());
+    let end = heap_start(data.len() as u32);
+    section.active(0, &ConstExpr::i32_const(END as i32), end.to_le_bytes());
+    if !data.is_empty() {
+        section.active(0, &ConstExpr::i32_const(START as i32), data.iter().copied());
+    }
     section
+}
+
+/// What a session's memory starts with, as an address and the value of the word there.
+pub const INITIAL: (u32, u32) = (END, START);
+
+/// The size classes of blocks.
+pub const CLASSES: std::ops::RangeInclusive<u32> = 7..=61;
+
+/// A block of memory that was allocated at some time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Block {
+    /// Where its payload starts.
+    pub address: u32,
+    pub class: u32,
+    /// The type of what it holds, as in `Output::tags`.
+    pub tag: u32,
+    pub count: u32,
+}
+
+impl Block {
+    pub fn is_free(&self) -> bool {
+        self.count == u32::MAX
+    }
+
+    /// Whether it is never freed, as string literals aren't.
+    pub fn is_permanent(&self) -> bool {
+        self.count == 0
+    }
+}
+
+/// Finds all blocks, starting at the address `start`. Fails if memory isn't as the
+/// allocator leaves it.
+pub fn blocks(memory: &[u8], start: u32) -> Result<Vec<Block>, String> {
+    let word = |at: u32| -> Result<u32, String> {
+        let bytes = memory.get(at as usize..at as usize + 4);
+        let bytes = bytes.ok_or_else(|| format!("there is no memory at {at}"))?;
+        Ok(u32::from_le_bytes(bytes.try_into().unwrap()))
+    };
+    let end = word(END)?;
+    let (mut blocks, mut at) = (Vec::new(), start);
+    while at < end {
+        let (header, count) = (word(at)?, word(at + 4)?);
+        let class = header & 0xff;
+        if !CLASSES.contains(&class) {
+            return Err(format!("the header of the block at {at} was overwritten"));
+        }
+        blocks.push(Block { address: at + 8, class, tag: header >> 8, count });
+        at += (3 + (class & 1)) << (class / 2 - 1);
+    }
+    Ok(blocks)
 }
 
 #[cfg(test)]
@@ -150,7 +215,7 @@ mod tests {
     struct Heap {
         store: Store<()>,
         memory: Memory,
-        alloc: TypedFunc<u32, u32>,
+        alloc: TypedFunc<(u32, u32), u32>,
         free: TypedFunc<u32, ()>,
         realloc: TypedFunc<(u32, u32, u32, u32), u32>,
         /// The size and contents of each live allocation, by address.
@@ -181,7 +246,7 @@ mod tests {
         }
 
         fn end(&self) -> u32 {
-            self.word(END as u32)
+            self.word(END)
         }
 
         /// Checks a new allocation against the others, and fills it.
@@ -205,7 +270,7 @@ mod tests {
         }
 
         fn alloc(&mut self, size: u32, fill: u8) -> u32 {
-            let pointer = self.alloc.call(&mut self.store, size).unwrap();
+            let pointer = self.alloc.call(&mut self.store, (size, 9)).unwrap();
             self.add(pointer, size, fill);
             pointer
         }
@@ -309,6 +374,11 @@ mod tests {
                     }
                 }
             }
+            // Walking through memory finds exactly these.
+            let mut found = blocks(heap.memory.data(&heap.store), START).unwrap();
+            found.retain(|block| !block.is_free());
+            assert!(found.iter().map(|b| b.address).eq(heap.live.keys().copied()));
+            assert!(found.iter().all(|b| b.count == 1 && (b.tag == 9 || b.tag == 1)));
             // Nothing is lost: the same allocations fit in what was freed.
             let sizes: Vec<_> = heap.live.values().map(|(size, _)| *size).collect();
             for pointer in heap.live.keys().copied().collect::<Vec<_>>() {
@@ -326,13 +396,13 @@ mod tests {
     fn running_out_of_memory_traps() {
         let mut heap = Heap::new();
         for size in [0x7ffffff9, u32::MAX - 7, u32::MAX] {
-            assert!(heap.alloc.call(&mut heap.store, size).is_err(), "{size}");
+            assert!(heap.alloc.call(&mut heap.store, (size, 9)).is_err(), "{size}");
         }
         let small = heap.alloc(8, 1);
         assert!(heap.realloc.call(&mut heap.store, (small, 8, 1, u32::MAX)).is_err());
         // The largest block takes half of memory, so there isn't room for two.
         let alloc = heap.alloc.clone();
-        let results = [0; 2].map(|_| alloc.call(&mut heap.store, 0x7ffffff8).is_ok());
+        let results = [0; 2].map(|_| alloc.call(&mut heap.store, (0x7ffffff8, 9)).is_ok());
         assert_eq!(results, [true, false]);
         // What is left still works.
         heap.alloc(1000, 2);

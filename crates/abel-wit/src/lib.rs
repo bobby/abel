@@ -244,7 +244,7 @@ impl World {
         if !diagnostics.is_empty() {
             return Err(diagnostics);
         }
-        let output = emit::component(state, &exports);
+        let output = emit::component(state, &exports, emit::Options::default());
         let core_size = output.wasm.len();
         let bytes = self
             .encode(output.wasm)

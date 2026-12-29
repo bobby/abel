@@ -1,3 +1,4 @@
+use crate::DefId;
 use crate::types::{Mask, Prim};
 
 /// Operations that compile to WebAssembly instructions. Operands are evaluated in
@@ -46,6 +47,54 @@ pub enum Op {
     Convert(Prim),
     /// Integer conversion that keeps the low bits.
     Wrap(Prim),
+    /// These return an `Option`, which is `none` on overflow.
+    CheckedAdd,
+    CheckedSub,
+    CheckedMul,
+    /// Joins any number of strings.
+    Str,
+    ByteCount,
+    /// The same memory seen as an array of bytes.
+    StringBytes,
+    StringChars,
+    /// `none` if the bytes aren't UTF-8.
+    BytesString,
+    CharsString,
+    Substring,
+    ArrayCount,
+    /// Traps if the index is out of range.
+    ArrayNth,
+    /// `none` if the index is out of range.
+    ArrayGet,
+    ArrayConj,
+    ArrayAssoc,
+    ArrayConcat,
+    ArraySlice,
+}
+
+/// The type of an operand or result, for operations on values with parts.
+#[derive(Clone, Copy, Debug)]
+pub enum Scheme {
+    /// Whatever type the others have.
+    Any,
+    /// Any integer type, the same everywhere.
+    Integer,
+    Prim(Prim),
+    String,
+    Array(&'static Scheme),
+    Option(&'static Scheme),
+}
+
+/// What a constructor makes.
+#[derive(Clone, Copy, Debug)]
+pub enum Maker {
+    /// A record, or a case of a variant.
+    Case(DefId, usize),
+    None,
+    Some,
+    Ok,
+    Err,
+    Tuple,
 }
 
 /// How a built-in name applies its operation.
@@ -64,6 +113,12 @@ pub enum Builtin {
     /// Comparison with zero.
     Zero(Op),
     Not,
+    /// Any number of strings.
+    Str,
+    Array,
+    /// Replaces fields of a record or an element of an array.
+    Assoc,
+    Make(Maker),
 }
 
 pub const BUILTINS: &[(&str, Builtin)] = {
@@ -126,6 +181,29 @@ pub const BUILTINS: &[(&str, Builtin)] = {
         ("wrapping-u16", Exact(Op::Wrap(Prim::U16), 1)),
         ("wrapping-u32", Exact(Op::Wrap(Prim::U32), 1)),
         ("wrapping-u64", Exact(Op::Wrap(Prim::U64), 1)),
+        ("checked-add", Exact(Op::CheckedAdd, 2)),
+        ("checked-sub", Exact(Op::CheckedSub, 2)),
+        ("checked-mul", Exact(Op::CheckedMul, 2)),
+        ("some", Make(Maker::Some)),
+        ("none", Make(Maker::None)),
+        ("ok", Make(Maker::Ok)),
+        ("err", Make(Maker::Err)),
+        ("tuple", Make(Maker::Tuple)),
+        ("str", Str),
+        ("byte-count", Exact(Op::ByteCount, 1)),
+        ("bytes", Exact(Op::StringBytes, 1)),
+        ("chars", Exact(Op::StringChars, 1)),
+        ("bytes->string", Exact(Op::BytesString, 1)),
+        ("chars->string", Exact(Op::CharsString, 1)),
+        ("subs", Exact(Op::Substring, 3)),
+        ("array", Array),
+        ("count", Exact(Op::ArrayCount, 1)),
+        ("nth", Exact(Op::ArrayNth, 2)),
+        ("get", Exact(Op::ArrayGet, 2)),
+        ("conj", Exact(Op::ArrayConj, 2)),
+        ("assoc", Assoc),
+        ("concat", Exact(Op::ArrayConcat, 2)),
+        ("slice", Exact(Op::ArraySlice, 3)),
     ]
 };
 
@@ -133,8 +211,77 @@ pub fn builtin(name: &str) -> Option<Builtin> {
     BUILTINS.iter().find(|(n, _)| *n == name).map(|(_, b)| *b)
 }
 
+impl Builtin {
+    /// How many arguments it takes when used as a value.
+    pub fn arity(self) -> Option<usize> {
+        match self {
+            Builtin::Exact(_, arity) => Some(arity),
+            Builtin::Fold(_) | Builtin::Chain(_) | Builtin::Minus | Builtin::Str => Some(2),
+            Builtin::With(..) | Builtin::Zero(_) | Builtin::Not => Some(1),
+            Builtin::Array | Builtin::Assoc | Builtin::Make(_) => None,
+        }
+    }
+}
+
 impl Op {
-    /// The operand types the operation accepts.
+    /// Whether it compares any two values of one type.
+    pub fn is_equality(self) -> bool {
+        matches!(self, Op::Eq | Op::Ne)
+    }
+
+    pub fn is_comparison(self) -> bool {
+        self.is_equality() || matches!(self, Op::Lt | Op::Le | Op::Gt | Op::Ge)
+    }
+
+    /// Whether it only looks at its operands, so that whoever owns them keeps them.
+    pub fn borrows(self) -> bool {
+        self.is_comparison()
+            || matches!(
+                self,
+                Op::Str
+                    | Op::ByteCount
+                    | Op::StringChars
+                    | Op::CharsString
+                    | Op::Substring
+                    | Op::ArrayCount
+                    | Op::ArrayNth
+                    | Op::ArrayGet
+                    | Op::ArrayConcat
+                    | Op::ArraySlice
+            )
+    }
+
+    /// The types of operands and result, for operations that involve values with parts.
+    /// `Str` repeats its one operand.
+    pub fn scheme(self) -> Option<(&'static [Scheme], Scheme)> {
+        use Scheme::*;
+        const INDEX: Scheme = Prim(crate::types::Prim::S64);
+        const CHARS: Scheme = Array(&Prim(crate::types::Prim::Char));
+        const BYTES: Scheme = Array(&Prim(crate::types::Prim::U8));
+        const ARRAY: Scheme = Array(&Any);
+        Some(match self {
+            Op::CheckedAdd | Op::CheckedSub | Op::CheckedMul => {
+                (&[Integer, Integer], Option(&Integer))
+            }
+            Op::Str => (&[String], String),
+            Op::ByteCount => (&[String], INDEX),
+            Op::StringBytes => (&[String], BYTES),
+            Op::StringChars => (&[String], CHARS),
+            Op::BytesString => (&[BYTES], Option(&String)),
+            Op::CharsString => (&[CHARS], String),
+            Op::Substring => (&[String, INDEX, INDEX], String),
+            Op::ArrayCount => (&[ARRAY], INDEX),
+            Op::ArrayNth => (&[ARRAY, INDEX], Any),
+            Op::ArrayGet => (&[ARRAY, INDEX], Option(&Any)),
+            Op::ArrayConj => (&[ARRAY, Any], ARRAY),
+            Op::ArrayAssoc => (&[ARRAY, INDEX, Any], ARRAY),
+            Op::ArrayConcat => (&[ARRAY, ARRAY], ARRAY),
+            Op::ArraySlice => (&[ARRAY, INDEX, INDEX], ARRAY),
+            _ => return None,
+        })
+    }
+
+    /// The scalar operand types the operation accepts.
     pub fn accepts(self) -> Mask {
         match self {
             Op::Add | Op::Sub | Op::Mul | Op::Min | Op::Max => Mask::NUMBER,
@@ -156,11 +303,10 @@ impl Op {
             | Op::Shl
             | Op::Shr
             | Op::Wrap(_) => Mask::INT,
-            Op::Eq | Op::Ne => Mask::EQUATABLE,
-            Op::Lt | Op::Le | Op::Gt | Op::Ge => Mask::ORDERED,
             Op::Convert(Prim::Char) => Mask::INT,
             Op::Convert(to) if to.is_float() => Mask::NUMBER,
             Op::Convert(_) => Mask::ORDERED,
+            _ => unreachable!("{self:?} has a scheme or is a comparison"),
         }
     }
 
