@@ -8,6 +8,7 @@
 
 use crate::ir::{Callee, Code, Expr, ExprKind, LoopId};
 use crate::op::Op;
+use crate::runtime::{self, Runtime};
 use crate::state::{DefKind, State};
 use crate::types::{Prim, Signature, Type};
 use crate::{DefId, LocalId, Unit};
@@ -126,6 +127,8 @@ enum Key {
     MulOverflows {
         signed: bool,
     },
+    /// A function of the memory runtime.
+    Runtime(Runtime),
 }
 
 struct Emitter<'a> {
@@ -195,7 +198,7 @@ impl<'a> Emitter<'a> {
     }
 
     fn signature_index(&mut self, signature: &Signature) -> u32 {
-        let params = signature.params.iter().filter_map(|p| repr(p)).collect();
+        let params = signature.params.iter().filter_map(repr).collect();
         self.type_index(params, repr(&signature.ret).into_iter().collect())
     }
 
@@ -340,12 +343,20 @@ impl<'a> Emitter<'a> {
             code.function(&body.encode(index as u32, &mut sites));
         }
         module.section(&functions);
+        let uses_memory = self.functions.iter().any(|key| matches!(key, Key::Runtime(_)));
+        if uses_memory {
+            assert!(!self.session, "session modules don't share memory yet");
+            module.section(&runtime::memory());
+        }
         if !globals.is_empty() {
             module.section(&globals);
         }
         let mut section = ExportSection::new();
         for (name, index) in &exports {
             section.export(name, ExportKind::Func, *index);
+        }
+        if uses_memory {
+            section.export("memory", ExportKind::Memory, 0);
         }
         module.section(&section);
         if !slots.is_empty() {
@@ -357,6 +368,9 @@ impl<'a> Emitter<'a> {
             module.section(&elements);
         }
         module.section(&code);
+        if uses_memory {
+            module.section(&runtime::data());
+        }
         if self.session {
             let mut names = NameMap::new();
             for (index, key) in self.functions.iter().enumerate() {
@@ -384,6 +398,7 @@ impl<'a> Emitter<'a> {
             Key::Entry(i) => code(self.entry.as_ref().unwrap(), i),
             Key::Init => "init".into(),
             Key::MulOverflows { .. } => "mul-overflows".into(),
+            Key::Runtime(_) => "runtime".into(),
         }
     }
 
@@ -400,6 +415,7 @@ impl<'a> Emitter<'a> {
                 return (self.signature_index(&signature), body);
             }
             Key::MulOverflows { signed } => return self.mul_overflows(signed),
+            Key::Runtime(function) => return self.runtime(function),
             Key::Init => unreachable!("built by `finish`"),
         };
         let function = &code.functions[index];
@@ -414,6 +430,17 @@ impl<'a> Emitter<'a> {
         body.params = params.len() as u32;
         let ty = self.type_index(params, repr(&function.ret).into_iter().collect());
         self.expr(&mut body, &function.body, true);
+        (ty, body)
+    }
+
+    /// Copies a function of the runtime.
+    fn runtime(&mut self, function: Runtime) -> (u32, Body) {
+        let source = function.source();
+        let ty = self.type_index(source.params.clone(), source.results.clone());
+        let mut body = Body::new(None);
+        body.params = source.params.len() as u32;
+        body.locals = source.locals.clone();
+        source.copy(|callee| self.function(Key::Runtime(callee)), |i| body.push(i));
         (ty, body)
     }
 
@@ -1171,4 +1198,15 @@ impl Body {
         function.instruction(&I::End);
         function
     }
+}
+
+/// A module that exports runtime functions, for testing them as they are used.
+#[cfg(test)]
+pub(crate) fn runtime_module(functions: &[(&str, Runtime)]) -> Vec<u8> {
+    let state = State::default();
+    let mut emitter = Emitter::new(&state, false);
+    let exports = (functions.iter())
+        .map(|(name, f)| (name.to_string(), emitter.function(Key::Runtime(*f))))
+        .collect();
+    emitter.finish(exports, &[], &[]).wasm
 }

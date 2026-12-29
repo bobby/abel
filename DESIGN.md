@@ -287,8 +287,10 @@ allocations by type.
   arrays received from the host without copying them.
 - A closure is a function-table index and a counted environment, whose header names
   its drop function.
-- The allocator uses size classes with free lists. It is linked only when a component
-  needs it.
+- The allocator uses size classes with free lists: powers of two and the sizes halfway
+  between, so at most a third of a block is unused. It is written in WAT, and the
+  compiler copies only the functions a module needs. Its state is in the first 256
+  bytes of memory, which lets every module of a session use its own copy.
 
 ## 5. Asynchronous execution
 

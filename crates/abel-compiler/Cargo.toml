@@ -11,5 +11,11 @@ abel-syntax.workspace = true
 wasm-encoder.workspace = true
 wasmparser.workspace = true
 
+[build-dependencies]
+wat.workspace = true
+
+[dev-dependencies]
+wasmtime.workspace = true
+
 [lints]
 workspace = true

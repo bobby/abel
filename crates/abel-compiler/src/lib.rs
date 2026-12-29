@@ -12,6 +12,7 @@ mod infer;
 pub mod ir;
 mod op;
 mod resolve;
+mod runtime;
 mod state;
 mod types;
 
