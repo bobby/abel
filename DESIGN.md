@@ -82,7 +82,7 @@ parameter vector for the result:
 ```clojure
 (defn total ^s64 [^(Vec Item) items] ...)          ; can't suspend
 (defn fetch-user ^(~> User) [^string id] ...)      ; may suspend
-(defn retry [^s64 times ^(Fn (~> a)) action] ...)  ; takes a suspending function
+(defn retry [^s64 times ^(Fn [] (~> a)) action] ...)  ; takes a suspending function
 (def ^string greeting "hello")
 ```
 
@@ -90,7 +90,7 @@ parameter vector for the result:
   metadata.
 - `(~> r)` marks a result that may suspend. An annotated result without it promises
   that the function never suspends, and the compiler checks this.
-- `(Fn a b r)` is a function type, with the result last.
+- `(Fn [a b] r)` is a function type: parameter types, then the result.
 
 Annotations are optional except where inference needs help. With no result annotation,
 both the type and whether the function suspends are inferred, so there is no separate
@@ -104,7 +104,7 @@ complain about these annotations.
   is not constant time.
 - **Records and variants** are nominal. `(:cents item)` reads a field, checked at
   compile time.
-- **Functions** have type `(Fn a b r)`, or `(Fn a b (~> r))` if they may suspend
+- **Functions** have type `(Fn [a b] r)`, or `(Fn [a b] (~> r))` if they may suspend
   (section 5).
 - **Generics** are inferred for top-level functions, in the Hindley–Milner style.
   Local bindings are not generalized.
