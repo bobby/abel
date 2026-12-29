@@ -2,8 +2,8 @@
 
 Status: revised 2026-12-29 after the milestone 0 prototypes, whose results are in
 [FINDINGS.md](prototypes/m0/FINDINGS.md). The language itself is not implemented yet.
-Choices marked **[proposed]** were made while writing this document and have not
-been discussed; they are collected in [section 14](#14-proposed-choices-to-review).
+Choices marked **[proposed]** are still under discussion; they are collected in
+[section 14](#14-choices-under-discussion).
 
 ## 1. Purpose
 
@@ -54,7 +54,7 @@ does not promise Clojure compatibility.
 
 The reader accepts Clojure's familiar forms: lists, `[]`, `{}`, `#{}`, keywords,
 strings, characters, comments, `#_`, and quote and syntax quote. Source files use
-the `.abel` extension **[proposed]**.
+the `.abel` extension.
 
 ```clojure
 (ns shop.pricing)
@@ -96,7 +96,7 @@ inference needs help and on exports, which are checked against WIT.
 
 Integer literals default to `s64` and decimal literals to `f64` when context doesn't
 decide. There are no implicit numeric conversions. Integer overflow and division by
-zero trap; wrapping and checked variants are separate functions **[proposed]**.
+zero trap; wrapping and checked variants are separate functions.
 
 Conditions must be `bool`. There is no truthiness, because there is no `nil`.
 
@@ -104,7 +104,7 @@ Conditions must be `bool`. There is no truthiness, because there is no `nil`.
 
 `(Option a)` and `(Result a e)` are ordinary variants that map to WIT `option` and
 `result`. `(? expr)` unwraps a success or returns the failure from the enclosing
-function **[proposed]**:
+function:
 
 ```clojure
 (defn load-config [path]
@@ -309,7 +309,8 @@ is still writing the body.
 
 Cancellation arrives only at suspension points. The task's live values are dropped,
 which releases memory and handles; pending reads, writes and calls are cancelled
-first. `(defer expr)` registers other cleanup. It can't suspend **[proposed]**.
+first. `(defer expr)` registers other cleanup. It can't suspend, which
+rules out cleanup such as flushing a stream.
 
 ### 5.5 Streams and futures
 
@@ -496,7 +497,8 @@ can disagree with the real one, so every test runs through both (section 11).
   and resources, because the component store is rebuilt. An atom interrupted during `swap!` is marked invalid until
   `reset!`.
 - WASI capabilities are granted with flags such as `--dir`, as in Wasmtime.
-- `abel repl --listen` for editor connections is planned, with the protocol undecided.
+- `abel repl --listen` for editor connections is planned. It will use a small protocol
+  of its own, not nREPL, so that it can carry types and suspension information.
 
 ## 9. Command line
 
@@ -509,7 +511,7 @@ can disagree with the real one, so every test runs through both (section 11).
 | `abel test` | Run tests in a session |
 
 A project is a directory with an `abel.edn` file naming its source paths, WIT
-world and dependencies **[proposed]**. The first version supports local Abel source
+world and dependencies. The first version supports local Abel source
 and WIT packages. A package registry is out of scope.
 
 ## 10. Performance targets
@@ -531,6 +533,9 @@ in about 17 ms. CI should track all four measures from the first milestone that
 produces them.
 
 ## 11. Testing
+
+Tests and REPL sessions can replace a WIT import with an Abel implementation, such as
+a fake clock or HTTP client.
 
 - **Two paths, one corpus.** Each language test runs both in a session and as a built
   component, and the results must match. This is the main defense against bridge
@@ -575,23 +580,13 @@ M0 comes first because a failure there would change sections 5 or 8.
 | Cycles leak in long-lived services | Compiler warning, `Weak`, live-allocation reports |
 | WASI 0.3 and Wasmtime change | Pin versions; upgrade deliberately |
 
-## 14. Proposed choices to review
-
-These were filled in to make the design complete. None is hard to change before M1.
+## 14. Choices under discussion
 
 1. `:-` for type annotations, and `(~> ...)` for suspending function types.
-2. Integer overflow traps by default.
-3. `(? expr)` for error propagation.
-4. Collection functions are eager.
-5. Top-level initializers can't call WIT imports.
-6. `defer` cleanup can't suspend. This is simple, but rules out cleanup such as
-   flushing a stream.
-7. The `ns` and `export` syntax for WIT.
-8. The `.abel` extension and `abel.edn` project file.
+2. Collection functions are eager.
+3. Top-level initializers can't call WIT imports.
+4. The `ns` and `export` syntax for WIT.
 
-### Open questions
+### Deferred
 
-- Should there be anonymous records, for data that doesn't deserve a named type?
-- Should tests and the REPL be able to replace a WIT import with an Abel
-  implementation?
-- Which editor protocol should the REPL speak: nREPL, or something smaller?
+- Anonymous records, for data that doesn't deserve a named type. Reconsider after M3.
