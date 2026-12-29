@@ -1,0 +1,40 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "prototypes/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+publish = false
+
+[workspace.dependencies]
+abel-syntax = { path = "crates/abel-syntax" }
+abel-compiler = { path = "crates/abel-compiler" }
+abel-wit = { path = "crates/abel-wit" }
+abel-session = { path = "crates/abel-session" }
+
+# These versions are proven together in Suss. Upgrade them as a set.
+wasm-encoder = "=0.258.0"
+wasmparser = "=0.258.0"
+wit-parser = "=0.258.0"
+wit-component = "=0.258.0"
+wat = "=1.264.0"
+wasmtime = "=52.0.1"
+futures = "0.3"
+tokio = { version = "1.53", features = ["rt", "time"] }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+
+# Debug information for Wasmtime and Cranelift takes gigabytes. Optimizing
+# dependencies keeps Wasm compilation in tests fast.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = 0
+opt-level = 2

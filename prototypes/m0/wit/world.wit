@@ -1,0 +1,24 @@
+package demo:bridge;
+
+interface api {
+  record point { x: s32, label: string, tags: list<string> }
+
+  /// Sync, with strings and a record both ways.
+  move-point: func(p: point, by: s32) -> point;
+  greet: func(name: string) -> string;
+
+  /// Async.
+  slow-add: async func(a: u32, b: u32) -> u32;
+  slow-greet: async func(name: string) -> string;
+
+  bytes: async func(n: u32) -> stream<u8>;
+  points: async func(n: u32) -> stream<point>;
+  sum-bytes: async func(s: stream<u8>) -> u32;
+}
+
+world guest {
+  import api;
+  export run: async func(n: u32) -> u32;
+  export run-sync: func(n: u32) -> u32;
+  export produce: async func(n: u32) -> stream<u8>;
+}

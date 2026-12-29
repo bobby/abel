@@ -1,0 +1,18 @@
+[package]
+name = "m0"
+description = "Milestone 0 prototypes: session, WIT bridge and async"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+futures.workspace = true
+tokio.workspace = true
+wasmtime.workspace = true
+wat.workspace = true
+wit-component = { workspace = true, features = ["dummy-module"] }
+wit-parser.workspace = true
+
+[lints]
+workspace = true

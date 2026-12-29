@@ -1,0 +1,15 @@
+[package]
+name = "abel-wit"
+description = "WIT resolution, type mapping and component output for Abel"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+abel-compiler.workspace = true
+wit-component.workspace = true
+wit-parser.workspace = true
+
+[lints]
+workspace = true
