@@ -1,0 +1,568 @@
+# Abel design
+
+Status: initial design, 2026-12-29. Nothing here is implemented yet.
+Choices marked **[proposed]** were made while writing this document and have not
+been discussed; they are collected in [section 14](#14-proposed-choices-to-review).
+
+## 1. Purpose
+
+Abel is a small, statically typed, functional Lisp that compiles to WASI 0.3
+components. It uses bare WebAssembly with linear memory: no WasmGC and no large
+runtime. It can import and export any WIT world, and it has a REPL that starts
+quickly.
+
+Its sibling, [Suss](../suss), brings Clojure's semantics to WasmGC. Abel borrows
+Clojure's surface and its approach to state, but not its dynamic typing, and it
+does not promise Clojure compatibility.
+
+### Goals
+
+- Components that contain only the code they use.
+- WIT types that map directly to Abel types, usually without conversion.
+- Immutable data by default, with state held in a few explicit reference types.
+- Automatic memory management with prompt release of memory and WIT resources.
+- A compiled REPL that is ready in well under a second and keeps its state.
+
+### Non-goals
+
+- Clojure or ClojureScript source compatibility.
+- WasmGC, browser output, or WASI versions before 0.3.
+- Parallel threads within an instance.
+- Exceptions, `nil`, or runtime reflection.
+- Self-hosting. The compiler is written in Rust.
+
+## 2. Decisions
+
+| Area | Decision |
+|---|---|
+| Typing | Static and inferred; annotations mainly at boundaries |
+| Memory | Compiler-inserted reference counting with inferred ownership |
+| Data | Immutable by default; persistent vectors and maps, plus flat arrays |
+| State | Atoms. No STM. Agents may come later as a library |
+| Absence and errors | `Option` and `Result`; no `nil`, no exceptions |
+| Polymorphism | Generics and statically resolved protocols; dynamic dispatch on request |
+| Async | Direct style, suspension tracked in types, structured tasks |
+| Async implementation | State machines over the component callback ABI |
+| Macros | Abel functions over syntax, run at build time in embedded Wasmtime |
+| REPL | Native host, incremental compiled modules in one session |
+| Implementation | Rust, using Wasmtime and the `wasm-tools` crates |
+
+## 3. Language
+
+### 3.1 Syntax
+
+The reader accepts Clojure's familiar forms: lists, `[]`, `{}`, `#{}`, keywords,
+strings, characters, comments, `#_`, and quote and syntax quote. Source files use
+the `.abel` extension **[proposed]**.
+
+```clojure
+(ns shop.pricing)
+
+(defrecord Item
+  [name     :- string
+   cents    :- s64
+   quantity :- s64])
+
+(defvariant Discount
+  (none)
+  (percent s64)
+  (fixed s64))
+
+(defn subtotal [items :- (Vec Item)] :- s64
+  (reduce + 0 (map (fn [i] (* (:cents i) (:quantity i))) items)))
+
+(defn apply-discount [total d]
+  (match d
+    (none)      total
+    (percent p) (- total (quot (* total p) 100))
+    (fixed c)   (max 0 (- total c))))
+```
+
+The `:-` annotation syntax is **[proposed]**. Annotations are optional except where
+inference needs help and on exports, which are checked against WIT.
+
+### 3.2 Types
+
+- **Scalars** use WIT's names: `bool`, `s8`–`s64`, `u8`–`u64`, `f32`, `f64`, `char`.
+- **`string`** is immutable UTF-8, as in the component ABI. Indexing by character
+  is not constant time.
+- **Records and variants** are nominal. `(:cents item)` reads a field, checked at
+  compile time.
+- **Functions** have type `(-> a b r)`, where the last type is the result. A function that may suspend has type
+  `(~> a b r)` (section 5).
+- **Generics** are inferred for top-level functions, in the Hindley–Milner style.
+  Local bindings are not generalized.
+
+Integer literals default to `s64` and decimal literals to `f64` when context doesn't
+decide. There are no implicit numeric conversions. Integer overflow and division by
+zero trap; wrapping and checked variants are separate functions **[proposed]**.
+
+Conditions must be `bool`. There is no truthiness, because there is no `nil`.
+
+### 3.3 Absence and errors
+
+`(Option a)` and `(Result a e)` are ordinary variants that map to WIT `option` and
+`result`. `(? expr)` unwraps a success or returns the failure from the enclosing
+function **[proposed]**:
+
+```clojure
+(defn load-config [path]
+  (let [text (? (read-file path))]
+    (parse-config text)))
+```
+
+Error types must match. `(? expr f)` applies `f` to the error first. `if-let` and
+`when-let` match `some`.
+
+A programming error, such as overflow or a failed assertion, is a **trap**. It
+can't be caught in Abel. In a deployed component a trap ends the instance; in the
+REPL it ends the evaluation (section 8.4).
+
+### 3.4 Protocols
+
+Protocols resemble Rust traits. Calls resolve at compile time, and generic code is
+specialized for each concrete layout it is used with.
+
+```clojure
+(defprotocol Show
+  (show [self] :- string))
+
+(extend Show Item
+  (show [self] (str (:name self) " x" (show (:quantity self)))))
+```
+
+An implementation must live with its protocol or its type, so there is at most one
+per pair. `(Dyn Show)` is an explicit dynamically dispatched value. A protocol method
+that may suspend must say so in its declaration.
+
+### 3.5 Collections
+
+| Type | Literal | Representation |
+|---|---|---|
+| `(Vec a)` | `[1 2 3]` | Persistent wide-branching tree; small vectors are one leaf |
+| `(Map k v)` | `{:a 1 :b 2}` | Persistent hash trie |
+| `(Set a)` | `#{1 2}` | Persistent hash trie |
+| `(Array a)` | `(array 1 2 3)` | Flat and contiguous; same layout as WIT `list<a>` |
+| `Bytes` | — | `(Array u8)` |
+
+All are immutable values. An update copies only what is shared, and happens in place
+when the value has a single owner (section 4.2). Updating a shared `Array` copies all
+of it.
+
+Maps are homogeneous: every value has the same type. Data with a fixed set of
+differently typed fields is a record, not a keyword map. This is the largest change
+in habit for Clojure programmers.
+
+`map`, `filter` and similar functions are eager on collections **[proposed]**.
+Pipelines that should avoid intermediate collections use transducers or iterators,
+to be chosen when the standard library is designed.
+
+### 3.6 State
+
+An atom is the only mutable reference in the core language.
+
+```clojure
+(def hits :- (Atom s64) (atom 0))
+
+(defn record-hit [] (swap! hits inc))
+```
+
+- `deref`/`@`, `reset!`, `swap!` and `compare-and-set!` work as Clojure
+  programmers expect. `compare-and-set!` compares by identity for heap values and by
+  value for scalars.
+- An instance runs one task at a time and switches only at suspension points. A
+  function passed to `swap!` can't suspend, so `swap!` never retries.
+- `swap!` may move the value out while its function runs, which lets the update happen
+  in place. Using the same atom inside that function traps.
+- To change two atoms together, use an `atomic` block (section 5.2). This is why
+  Abel has no refs or STM.
+
+Mutable byte and array buffers exist for low-level code. Like resources, they have
+one owner and can be frozen into an `Array` without copying.
+
+### 3.7 Top-level values
+
+`def` initializers run once, in dependency order, when the component is
+instantiated. They can't suspend or call WIT imports **[proposed]**.
+
+### 3.8 Macros
+
+A macro is an Abel function from syntax to `(Result Syntax MacroError)`. Syntax
+values carry source locations, so type errors in expanded code point to the source.
+
+- Macros are expanded before type checking.
+- They are compiled like any other code and run in a separate Wasmtime store with no
+  WASI capabilities, so builds stay reproducible.
+- Syntax quote qualifies symbols and supports `name#` gensyms, as in Clojure.
+- A macro and its helpers must be in a module compiled before its use. The REPL
+  compiles each form in turn, so a macro is usable in the next form.
+
+The few primitive forms (`fn`, `let`, `if`, `match`, `loop`/`recur`, `def`, `quote`
+and the concurrency forms) are built in. Most others, including threading macros,
+are ordinary macros.
+
+## 4. Memory and ownership
+
+### 4.1 Categories of value
+
+| Category | Examples | Management |
+|---|---|---|
+| Plain | Scalars, records and variants of plain values | Copied; no counts |
+| Counted | Strings, collections, closures, atoms, values containing these | Reference counted |
+| Owned | WIT `own<T>`, stream and future ends, mutable buffers | One owner; moved, then dropped |
+
+Counts are not atomic because an instance never runs Abel code in parallel.
+
+### 4.2 Inferred ownership
+
+Programmers don't write lifetimes or borrow annotations. A pass over the typed
+intermediate representation:
+
+1. Decides whether each parameter is **borrowed** or **consumed**.
+2. Inserts increments and drops, with each drop straight after the last use.
+3. Removes matching pairs and turns final uses into moves.
+4. Adds in-place update paths, guarded by a check that the count is one.
+
+Drop code is generated per layout. Dropping long structures must not recurse
+without a bound, so recursive layouts use a work list.
+
+The naive form of the pass (step 2 alone) comes first and stays available as a
+compiler flag, so tests can compare it with the optimized form.
+
+### 4.3 Owned values
+
+Ownership is visible in one place: using an owned value after it has been consumed is
+a compile error.
+
+- A record, variant or tuple containing an owned value is itself owned.
+- Persistent collections and ordinary closures can't hold owned values. `par` and
+  `spawn` bodies can capture them, because those bodies run once.
+- `(share handle)` converts an owned resource into a counted one. It can be borrowed
+  for calls but never given away, and is dropped with its last reference.
+
+### 4.4 Cycles
+
+Strict immutable data can't form cycles; atoms can. A cycle leaks. The compiler
+warns when an atom's type could reach itself, including through a function type,
+and `Weak` references break cycles. REPL and test sessions can report live
+allocations by type.
+
+### 4.5 Layout
+
+- Counted objects have a small header before the payload. Pointers refer to the
+  payload.
+- Strings and arrays are a pointer and a length, so records in memory match the
+  canonical ABI's layout.
+- `cabi_realloc` reserves space for the header. Abel can therefore adopt strings and
+  arrays received from the host without copying them.
+- A closure is a function-table index and a counted environment, whose header names
+  its drop function.
+- The allocator uses size classes with free lists. It is linked only when a component
+  needs it.
+
+## 5. Asynchronous execution
+
+### 5.1 Direct style
+
+A call that may suspend looks like any other call. There is no `async` or `await`.
+
+```clojure
+(defn load-page [id]
+  (let [user (fetch-user id)]            ; may suspend
+    (par [posts (fetch-posts user)       ; run together, wait for both
+          prefs (fetch-prefs user)]
+      (render user posts prefs))))
+```
+
+Whether a function may suspend is part of its type. It is inferred from the function's
+body, starting from WIT `async func` imports. Higher-order functions are
+generic over it, so there is one `map`, specialized for each case.
+
+### 5.2 Controlling interleaving
+
+State can change under a task only while that task is suspended. Suspension is
+therefore made easy to see and to forbid:
+
+- The REPL, error messages and editor tooling show which functions and calls may
+  suspend.
+- `(atomic body...)` is a compile-time check that its body can't suspend. It has no
+  runtime cost.
+- Functions given to `swap!` are checked in the same way.
+
+### 5.3 Structured tasks
+
+Calls run in order unless the program asks otherwise.
+
+- **`par`** runs its bindings concurrently and waits for all of them. If `?`
+  returns early from one, the others are cancelled.
+- **`spawn`** starts a task in the nearest enclosing scope and returns a handle to
+  `join` or `cancel`.
+- **`with-scope`** creates a scope. Leaving it cancels any tasks not yet joined.
+- **Each async export has a root scope.** It is the exception: it stays open after
+  the export returns its value, until its spawned tasks finish or the caller cancels.
+
+The root scope is what lets an HTTP handler return a response while a spawned task
+is still writing the body.
+
+### 5.4 Cancellation
+
+Cancellation arrives only at suspension points. The task's live values are dropped,
+which releases memory and handles; pending reads, writes and calls are cancelled
+first. `(defer expr)` registers other cleanup. It can't suspend **[proposed]**.
+
+### 5.5 Streams and futures
+
+WIT `stream<T>` and `future<T>` are owned values with separate read and write ends.
+Reads and writes move `Array` chunks, suspend for backpressure, and report the end of
+the stream as `none`. `select` waits for the first of several operations.
+
+CSP channels, `go` blocks and agents are not in the first version. They can be built
+as libraries on `spawn`, atoms and futures.
+
+### 5.6 Implementation
+
+Suspending functions become state machines with their live values saved in heap
+frames. Async exports use the callback ABI: they return to the host to wait and are
+resumed with an event. Non-suspending functions remain plain WebAssembly functions.
+
+In Wasmtime 52, component async is on by default, while stackful async, component
+threading and core stack switching are off, and the first two are documented as very
+incomplete. Direct style hides this choice, so Abel could move to one of them later
+without source changes.
+
+## 6. WIT and components
+
+### 6.1 Type mapping
+
+| WIT | Abel |
+|---|---|
+| Integers, floats, `bool`, `char`, `string` | Same names |
+| `list<T>` | `(Array T)` |
+| `option<T>`, `result<T, E>` | `(Option T)`, `(Result T E)`; nested options are preserved |
+| `tuple<...>` | Tuple |
+| `record`, `variant` | Record, variant |
+| `enum` | Variant with no payloads |
+| `flags` | Generated set-like type, stored as bits |
+| `own<R>`, `borrow<R>` | Owned value, borrowed parameter |
+| `stream<T>`, `future<T>` | Owned read end |
+| `async func` | Function that may suspend |
+
+WIT's kebab-case names are already idiomatic in Lisp and are kept as they are.
+
+### 6.2 Imports and exports
+
+The syntax in this section is **[proposed]**.
+
+```clojure
+(ns hello.core
+  (:wit ["wasi:http/types@0.3.1" :as http]))
+
+(export "wasi:http/handler@0.3.1"
+  (defn handle [request]
+    ...))
+```
+
+The project names its WIT world. Exports are checked against it, and their types
+come from it, so they need no annotations. An import becomes part of the component
+only if reachable code uses it.
+
+A resource exported by Abel is a type that implements the resource's methods. The
+component's handle owns its value.
+
+### 6.3 Output
+
+A build produces one core module, which `wit-component` wraps as a component. Output
+is always validated. The core module uses only features Wasmtime enables by default:
+multi-value, bulk memory and tail calls among them, but not GC, exceptions or threads.
+
+## 7. Compiler
+
+```text
+source → reader → macro expansion → name resolution → type and suspension inference
+  → typed IR → specialization → ownership → suspension lowering → Wasm → component
+```
+
+- **Typed IR** is the last stage that generic code reaches unspecialized. It is what
+  gets cached for each module.
+- **Specialization** creates a copy per concrete layout, sharing copies whose layouts
+  and operations match. Only reachable code is specialized, which also removes dead
+  code.
+- **Ownership** runs before suspension lowering, so saved frames have known owners.
+- **Tail calls** use Wasm tail calls. `loop`/`recur` becomes a Wasm loop.
+
+Every stage keeps source spans. Diagnostics are part of the product: errors about
+types, ownership or suspension must name the user's expression and explain the cause,
+such as the chain of calls that makes a function suspend.
+
+### 7.1 Crates
+
+| Crate | Contents |
+|---|---|
+| `abel-syntax` | Reader, spans, syntax values |
+| `abel-compiler` | Expansion through Wasm emission; no Wasmtime dependency |
+| `abel-wit` | WIT resolution, type mapping, component output |
+| `abel-session` | Wasmtime host for the REPL, macros and tests |
+| `abel-cli` | The `abel` binary |
+
+The compiler reaches macros through a trait that `abel-session` implements. Versions
+start from those Suss has proven together: Wasmtime 52.0.1 and the 0.258 `wasm-tools`
+crates, with WASI 0.3.1.
+
+The runtime itself (allocator, counts, task scheduler) is small. The standard library
+is written in Abel.
+
+## 8. REPL
+
+### 8.1 Session
+
+`abel repl` is a native program embedding Wasmtime. A session owns one store, one
+linear memory and one function table. Each form goes through the normal compiler and
+becomes a small core module that imports them. Nothing is replayed, so state persists
+and effects happen once.
+
+The precompiled standard library ships with the binary as native code, so startup
+involves no compilation.
+
+### 8.2 Redefinition
+
+Every session function has a table slot, and calls go through it. A slot's
+signature never changes, which keeps running code type-safe:
+
+- **Same signature:** the slot is replaced. Existing callers and closures see the new
+  definition.
+- **New signature or suspension:** the function gets a new slot, and its dependents
+  are rechecked and recompiled. Any that no longer type-check are listed, and calling
+  one reports the error.
+- **Redefined type:** this creates a new type. Existing values keep the old one, and
+  messages distinguish the two.
+
+Session functions use one fixed ownership convention, so editing a body can't change
+how its callers must pass arguments. Code replaced during a session is retained until
+reset.
+
+### 8.3 Calling WIT imports
+
+Wasmtime applies the canonical ABI only at component boundaries, but session forms
+are core modules. The session therefore includes a **bridge** in Rust. It calls imports
+through Wasmtime's dynamic component API and translates between those values and
+session memory, implementing the same core signatures the compiler targets in
+components.
+
+This lets the REPL load any WIT dependency, including another component. It is also
+the riskiest part of the design:
+
+- It is a second implementation of the canonical ABI and can disagree with the real
+  one.
+- Wasmtime's dynamic values include streams and futures, but its public API for
+  reading and writing them needs an element type known when the host is compiled.
+  Common element types such as `u8` are straightforward; arbitrary ones may not be.
+
+Milestone 0 tests this. The fallback is to generate a small adapter component for
+each imported interface, exposing streams through operations on plain values.
+
+### 8.4 Behavior
+
+- Results print with their type and, for functions, whether they suspend.
+- Suspending calls work at the prompt. The session runs the event loop until the form
+  completes; spawned tasks continue in a session-wide root scope.
+- Ctrl-C interrupts the running form.
+- A trap or interrupt returns to the prompt and keeps the session. It may leak what
+  the form had allocated. An atom interrupted during `swap!` is marked invalid until
+  `reset!`.
+- WASI capabilities are granted with flags such as `--dir`, as in Wasmtime.
+- `abel repl --listen` for editor connections is planned, with the protocol undecided.
+
+## 9. Command line
+
+| Command | Purpose |
+|---|---|
+| `abel repl` | Start a session, loading the project if there is one |
+| `abel run <file or component>` | Build if needed, then run |
+| `abel build` | Produce a component |
+| `abel check` | Type-check only |
+| `abel test` | Run tests in a session |
+
+A project is a directory with an `abel.edn` file naming its source paths, WIT
+world and dependencies **[proposed]**. The first version supports local Abel source
+and WIT packages. A package registry is out of scope.
+
+## 10. Performance targets
+
+These are goals, not measurements.
+
+| Measure | Target |
+|---|---|
+| `abel repl` to prompt, warm | Under 100 ms |
+| Evaluate a small form | Under 20 ms |
+| Core module for a scalar-only component | Under 2 KB, with no allocator |
+| HTTP "hello" core module | Under 50 KB |
+
+For context, on the author's Mac on 2026-12-29, `suss -e '(+ 1 2)'` took about 5 s
+warm and 33 s on its first run. The installed Wasmtime CLI ran an empty core module
+in about 17 ms. CI should track all four measures from the first milestone that
+produces them.
+
+## 11. Testing
+
+- **Two paths, one corpus.** Each language test runs both in a session and as a built
+  component, and the results must match. This is the main defense against bridge
+  errors.
+- **Leak checks.** Every test that finishes normally must end with no live
+  allocations or handles beyond those reachable from top-level values.
+- **Ownership comparison.** The corpus runs with naive and optimized reference
+  counting, plus a debug mode that fills freed memory with a marker.
+- **WIT round trips.** Generated types and values pass through Abel and a Rust
+  component and must return unchanged.
+- **Async.** Tests cover cancellation at each suspension point, early return from
+  `par`, and work that continues after an export returns.
+- **Diagnostics.** Error messages have expected-output tests.
+
+## 12. Milestones
+
+Each milestone ends with something that runs. The work is tracked
+as git issues: run `git issue ls`, or `git issue ls -l M0` for one milestone.
+
+| Milestone | Result |
+|---|---|
+| **M0: Prototypes** | Hand-written modules prove the REPL bridge with a `stream<u8>` and a stream of records, a callback-ABI state machine, and startup from precompiled code |
+| **M1: Scalars** | Reader, inference, functions and WIT exports for scalar types; the REPL and `abel build` share one compiler |
+| **M2: Data** | Records, variants, `match`, strings, arrays, closures, naive reference counting, synchronous WIT imports |
+| **M3: Abstraction** | Generics, protocols, macros, atoms, persistent collections, core library |
+| **M4: Async** | Suspension inference, `par`, `spawn`, scopes, cancellation, streams and futures |
+| **M5: WASI** | Resources, CLI, filesystem, clocks, sockets and an HTTP service, in both the REPL and components |
+| **M6: Refinement** | Ownership optimization, in-place updates, size and startup targets, editor support |
+
+M0 comes first because a failure there would change sections 5 or 8.
+
+## 13. Risks
+
+| Risk | Response |
+|---|---|
+| The REPL bridge can't support arbitrary streams | Test in M0; fall back to generated adapters |
+| Bridge and component behavior drift apart | Run the whole corpus through both |
+| Specialization makes components large | Share identical layouts; track size in CI |
+| Hidden suspension causes surprising races | `atomic`, types that show suspension, tooling |
+| Inference errors are hard to understand | Annotated boundaries, nominal types, tested diagnostics |
+| Cycles leak in long-lived services | Compiler warning, `Weak`, live-allocation reports |
+| WASI 0.3 and Wasmtime change | Pin versions; upgrade deliberately |
+
+## 14. Proposed choices to review
+
+These were filled in to make the design complete. None is hard to change before M1.
+
+1. `:-` for type annotations, and `(~> ...)` for suspending function types.
+2. Integer overflow traps by default.
+3. `(? expr)` for error propagation.
+4. Collection functions are eager.
+5. Top-level initializers can't call WIT imports.
+6. `defer` cleanup can't suspend. This is simple, but rules out cleanup such as
+   flushing a stream.
+7. The `ns` and `export` syntax for WIT.
+8. The `.abel` extension and `abel.edn` project file.
+
+### Open questions
+
+- Should there be anonymous records, for data that doesn't deserve a named type?
+- Should tests and the REPL be able to replace a WIT import with an Abel
+  implementation?
+- Which editor protocol should the REPL speak: nREPL, or something smaller?
