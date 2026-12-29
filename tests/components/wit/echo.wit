@@ -1,0 +1,88 @@
+package demo:echo@1.0.0;
+
+/// Data of every kind.
+interface types {
+  /// A place with a name.
+  record point { x: s32, label: string, tags: list<string> }
+  record mixed { a: bool, b: s8, c: u16, d: char, e: f32, f: s64, g: option<u8>, h: f64 }
+  enum color { red, green, blue }
+  variant shape {
+    empty,
+    circle(f32),
+    line(tuple<point, point>),
+    many(list<color>),
+    named(string),
+    area(f64),
+    deep(result<option<s64>, string>),
+  }
+  type points = list<point>;
+}
+
+/// Functions that return what they are given.
+interface echo {
+  use types.{point, mixed, color, shape, points as places};
+
+  nothing: func();
+  /// Returns the text.
+  same-text: func(value: string) -> string;
+  same-small: func(value: s8) -> s8;
+  same-letter: func(value: char) -> char;
+  same-single: func(value: f32) -> f32;
+  same-color: func(value: color) -> color;
+  same-numbers: func(value: list<s64>) -> list<s64>;
+  same-bytes: func(value: list<u8>) -> list<u8>;
+  same-lists: func(value: list<list<string>>) -> list<list<string>>;
+  same-point: func(value: point) -> point;
+  same-mixed: func(value: mixed) -> mixed;
+  same-points: func(value: places) -> places;
+  same-shape: func(value: shape) -> shape;
+  same-shapes: func(value: list<shape>) -> list<shape>;
+  same-maybe: func(value: option<option<string>>) -> option<option<string>>;
+  same-outcome: func(value: result<point, color>) -> result<point, color>;
+  same-success: func(value: result<string>) -> result<string>;
+  same-failure: func(value: result<_, f64>) -> result<_, f64>;
+  same-plain: func(value: result) -> result;
+  same-pair: func(value: tuple<u8, shape, bool>) -> tuple<u8, shape, bool>;
+  /// Its parameters are too many to pass directly.
+  same-all: func(a: point, b: mixed, c: shape, d: list<point>, e: u64)
+    -> tuple<point, mixed, shape, list<point>, u64>;
+}
+
+/// The same functions under another name.
+interface relay {
+  use types.{point, mixed, color, shape, points as places};
+
+  nothing: func();
+  same-text: func(value: string) -> string;
+  same-small: func(value: s8) -> s8;
+  same-letter: func(value: char) -> char;
+  same-single: func(value: f32) -> f32;
+  same-color: func(value: color) -> color;
+  same-numbers: func(value: list<s64>) -> list<s64>;
+  same-bytes: func(value: list<u8>) -> list<u8>;
+  same-lists: func(value: list<list<string>>) -> list<list<string>>;
+  same-point: func(value: point) -> point;
+  same-mixed: func(value: mixed) -> mixed;
+  same-points: func(value: places) -> places;
+  same-shape: func(value: shape) -> shape;
+  same-shapes: func(value: list<shape>) -> list<shape>;
+  same-maybe: func(value: option<option<string>>) -> option<option<string>>;
+  same-outcome: func(value: result<point, color>) -> result<point, color>;
+  same-success: func(value: result<string>) -> result<string>;
+  same-failure: func(value: result<_, f64>) -> result<_, f64>;
+  same-plain: func(value: result) -> result;
+  same-pair: func(value: tuple<u8, shape, bool>) -> tuple<u8, shape, bool>;
+  same-all: func(a: point, b: mixed, c: shape, d: list<point>, e: u64)
+    -> tuple<point, mixed, shape, list<point>, u64>;
+}
+
+interface trouble {
+  /// Counts its calls.
+  next: func() -> u32;
+  crash: func(message: string) -> string;
+  spin: func();
+}
+
+world direct { export echo; }
+world relayed { import echo; import trouble; export relay; }
+world rust { export echo; export trouble; }

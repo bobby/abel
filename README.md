@@ -1,8 +1,9 @@
 # Abel
 
-A small, statically typed Lisp that compiles to WASI 0.3 components. So far it has
-numbers, characters, booleans and functions; [DESIGN.md](DESIGN.md) describes where it
-is going.
+A small, statically typed Lisp that compiles to WebAssembly components. So far it has
+records, variants, strings, arrays, functions as values, and synchronous calls to other
+components through WIT. [DESIGN.md](DESIGN.md) describes where it is going, including
+generics, persistent collections and WASI 0.3.
 
 ## Use
 
@@ -20,19 +21,41 @@ abel check fact.abel                     # only reports errors
 abel repl                                # evaluates forms as you type them
 ```
 
+Records and variants are checked, and pass to other components as they are:
+
+```clojure
+; shop.abel
+(defrecord Item [^string name ^s64 cents])
+(defvariant Discount (full-price) (percent s64))
+
+(defn ^:export price [^Item item ^Discount discount]
+  (match discount
+    (full-price) (:cents item)
+    (percent p)  (- (:cents item) (quot (* (:cents item) p) 100))))
+```
+
+```sh
+abel run shop.abel --invoke 'price({name: "tea", cents: 450}, percent(10))'   # 405
+```
+
 [examples/math](examples/math) is a project that implements a WIT world. In its
-directory, the same commands work without a file name.
+directory, the same commands work without a file name. A project can also use other
+components: `(:require ["demo:shop/stock" :as stock])` imports a WIT interface, and
+`:components` in `abel.edn` lists what implements it in `abel repl` and `abel run`.
 
 ## Development
 
-Abel needs Rust 1.99 or later. Run every check with:
+Abel needs Rust 1.99 or later. The tests also build a Rust component. Run every check
+with:
 
 ```sh
+rustup target add wasm32-unknown-unknown
 ./check.sh
 ```
 
 `tests/corpus` holds language tests, each of which runs both in a session and as a
-component. `tests/diagnostics` holds expected error messages; accept changes to them
+component. `tests/components` has an interface with every kind of type, implemented in
+Rust and in Abel. `tests/diagnostics` holds expected error messages; accept changes to them
 with `UPDATE_EXPECTED=1 cargo test -p abel-session --test diagnostics`.
 
 Work is tracked as git issues. List them with `git issue ls`.

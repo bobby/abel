@@ -1,0 +1,67 @@
+; Returns what it is given, taking most of it apart on the way.
+(ns echo (:require ["demo:echo/types" :as t]))
+
+(defn copy-numbers [^(Array s64) items]
+  (loop [i 0 all (array)]
+    (if (= i (count items)) all (recur (inc i) (conj all (nth items i))))))
+
+(defn copy-strings ^(Array string) [^(Array string) items]
+  (loop [i 0 all (array)]
+    (if (= i (count items)) all (recur (inc i) (conj all (nth items i))))))
+
+(defn copy-point ^t/point [^t/point p]
+  (t/->point (:x p) (chars->string (chars (:label p))) (copy-strings (:tags p))))
+
+(defn copy-points ^t/points [^t/points all]
+  (loop [i 0 all all]
+    (if (= i (count all))
+      all
+      (recur (inc i) (assoc all i (copy-point (nth all i)))))))
+
+(defn copy-shape ^t/shape [^t/shape s]
+  (match s
+    (t/empty) (t/empty)
+    (t/circle radius) (t/circle radius)
+    (t/line (tuple a b)) (t/line (tuple (copy-point a) (copy-point b)))
+    (t/many colors) (t/many (concat colors (array)))
+    (t/named name) (t/named (str name ""))
+    (t/area size) (t/area size)
+    (t/deep (ok (some n))) (t/deep (ok (some n)))
+    (t/deep (ok (none))) (t/deep (ok (none)))
+    (t/deep (err text)) (t/deep (err text))))
+
+(defn ^:export nothing [] ())
+(defn ^:export same-text [value] (str (subs value 0 0) value))
+(defn ^:export same-small [value] value)
+(defn ^:export same-letter [value] value)
+(defn ^:export same-single [value] value)
+(defn ^:export same-color [value]
+  (match value
+    (t/red) (t/red)
+    (t/green) (t/green)
+    (t/blue) (t/blue)))
+(defn ^:export same-numbers [value] (copy-numbers value))
+(defn ^:export same-bytes [value] value)
+(defn ^:export same-lists [value]
+  (loop [i 0 all (array)]
+    (if (= i (count value)) all (recur (inc i) (conj all (copy-strings (nth value i)))))))
+(defn ^:export same-point [value] (copy-point value))
+(defn ^:export same-mixed [value] (assoc value :c (:c value) :g (:g value)))
+(defn ^:export same-points [value] (copy-points value))
+(defn ^:export same-shape [value] (copy-shape value))
+(defn ^:export same-shapes [value]
+  (loop [i 0 all (array)]
+    (if (= i (count value)) all (recur (inc i) (conj all (copy-shape (nth value i)))))))
+(defn ^:export same-maybe [value]
+  (match value
+    (some (some text)) (some (some text))
+    (some (none)) (some (none))
+    (none) (none)))
+(defn ^:export same-outcome [value] (ok (copy-point (? value))))
+(defn ^:export same-success [value] (ok (str "" (? value))))
+(defn ^:export same-failure [value] value)
+(defn ^:export same-plain [value] value)
+(defn ^:export same-pair [value]
+  (match value (tuple a b c) (tuple a (copy-shape b) c)))
+(defn ^:export same-all [a b c d e]
+  (tuple (copy-point a) b (copy-shape c) (copy-points d) e))

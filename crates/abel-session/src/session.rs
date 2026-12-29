@@ -1,17 +1,21 @@
+use crate::bridge::{self, core_value};
 use crate::heap::Heap;
+use crate::host::{Host, ImportFailed, Running};
 use crate::trap::explain;
 use crate::value::{Value, bits};
 use abel_compiler::emit::{
-    self, EVAL, INIT, MEMORY, Options, RELEASE, RESET, SESSION, Site, TABLE, global_name,
+    self, EVAL, INIT, MEMORY, Options, REALLOC, RELEASE, RESET, SESSION, Site, TABLE, global_name,
 };
 use abel_compiler::layout::Layouts;
-use abel_compiler::{Compiler, DefKind, Exports, Loader, Type, Unit, runtime};
+use abel_compiler::wit::Import;
+use abel_compiler::{Compiler, DefKind, Loader, Type, Unit, runtime};
 use abel_syntax::{Diagnostic, Form, Sources};
+use abel_wit::Packages;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use wasmtime::{
-    Config, Engine, Extern, Global, GlobalType, Instance, Memory, MemoryType, Module, Mutability,
-    Ref, RefType, Store, Table, TableType, Val, ValType,
+    Caller, Config, Engine, Extern, Func, FuncType, Global, GlobalType, Instance, Memory,
+    MemoryType, Module, Mutability, Ref, RefType, Store, Table, TableType, Val, ValType,
 };
 
 /// An evaluation that failed. The session is as it was before.
@@ -62,11 +66,11 @@ impl fmt::Display for Evaluated {
 
 /// A running program that grows one form at a time.
 ///
-/// This store must never hold components: Wasmtime disables a store that has them
-/// after any trap (see `prototypes/m0/FINDINGS.md`).
+/// Its store must never hold components: Wasmtime disables a store that has them after
+/// any trap (see `prototypes/m0/FINDINGS.md`). Those that are imported are in another.
 pub struct Session {
     pub compiler: Compiler,
-    store: Store<()>,
+    store: Store<Outside>,
     table: Table,
     memory: Memory,
     /// The parts of top-level values, by import name.
@@ -75,31 +79,124 @@ pub struct Session {
     resets: Vec<Global>,
     tags: BTreeMap<u32, String>,
     captures: HashMap<u32, Vec<Type>>,
+    /// The functions that stand for imports.
+    imports: HashMap<Import, Func>,
     options: Options,
     /// Where each module can trap, by module number.
     sites: Vec<Vec<Site>>,
 }
 
+/// What imported functions need.
+struct Outside {
+    packages: Packages,
+    host: Host,
+    /// The components, once an import has been called.
+    running: Option<Running>,
+    memory: Option<Memory>,
+    /// The session's `cabi_realloc`, once there are imports.
+    allocate: Option<Func>,
+}
+
+/// Session memory while an import is called.
+struct Guest<'a, 'b> {
+    caller: &'a mut Caller<'b, Outside>,
+    memory: Memory,
+    allocate: Func,
+}
+
+impl bridge::Memory for Guest<'_, '_> {
+    fn data(&mut self) -> &mut [u8] {
+        self.memory.data_mut(&mut *self.caller)
+    }
+
+    fn allocate(&mut self, size: u32, align: u32) -> wasmtime::Result<u32> {
+        let args = [0, 0, align, size].map(|word| Val::I32(word as i32));
+        let mut result = [Val::I32(0)];
+        self.allocate.call(&mut *self.caller, &args, &mut result)?;
+        Ok(result[0].unwrap_i32() as u32)
+    }
+}
+
+impl Outside {
+    /// Runs `action` with the components, which are started if necessary.
+    fn with<T>(
+        &mut self,
+        action: impl FnOnce(&mut Host, &mut Running, &Packages) -> wasmtime::Result<T>,
+    ) -> wasmtime::Result<T> {
+        let mut running = match self.running.take() {
+            Some(running) => running,
+            None => self.host.start()?,
+        };
+        let result = action(&mut self.host, &mut running, &self.packages)?;
+        // After a failure they can't be used again, so they aren't kept.
+        self.running = Some(running);
+        Ok(result)
+    }
+}
+
+/// Calls an import for the session's code.
+fn call_import(
+    mut caller: Caller<'_, Outside>,
+    import: &Import,
+    ty: &FuncType,
+    params: &[Val],
+    results: &mut [Val],
+) -> wasmtime::Result<()> {
+    let outside = caller.data();
+    let (memory, allocate) = (outside.memory.unwrap(), outside.allocate.unwrap());
+    let params: Vec<_> = params.iter().map(bits).collect();
+    let find = |host: &mut Host, running: &mut Running, packages: &Packages| {
+        host.find(running, import, packages)
+    };
+    let (func, signature) = caller.data_mut().with(find)?;
+    let args = signature.lift(memory.data(&caller), &params)?;
+    let mut values = vec![wasmtime::component::Val::Bool(false); signature.has_result() as usize];
+    caller.data_mut().with(|_, running, _| {
+        running.store.set_epoch_deadline(1);
+        func.call(&mut running.store, &args, &mut values).map_err(|e| failed(import, e))
+    })?;
+    let mut guest = Guest { caller: &mut caller, memory, allocate };
+    let direct = signature.lower(&mut guest, &params, values.first())?;
+    if let (Some(bits), [result]) = (direct, results) {
+        *result = core_value(&ty.result(0).unwrap(), bits);
+    }
+    Ok(())
+}
+
+/// Explains a failure in another component, unless it is an interrupt.
+fn failed(import: &Import, error: wasmtime::Error) -> wasmtime::Error {
+    if let Some(wasmtime::Trap::Interrupt) = error.downcast_ref() {
+        return wasmtime::Trap::Interrupt.into();
+    }
+    let message = format!("the import `{}` failed: {}", import.name, error.root_cause());
+    let notes = vec![format!("it belongs to `{}`, which will be started again", import.module)];
+    ImportFailed { message, notes }.into()
+}
+
 impl Session {
-    pub fn new(loader: Box<dyn Loader>, exports: Box<dyn Exports>) -> wasmtime::Result<Self> {
-        Self::with_options(loader, exports, Options::default())
+    pub fn new(loader: Box<dyn Loader>, packages: Packages) -> wasmtime::Result<Self> {
+        Self::with_options(loader, packages, Options::default())
     }
 
     pub fn with_options(
         loader: Box<dyn Loader>,
-        exports: Box<dyn Exports>,
+        packages: Packages,
         options: Options,
     ) -> wasmtime::Result<Self> {
         let mut config = Config::new();
         config.epoch_interruption(true);
         let engine = Engine::new(&config)?;
-        let mut store = Store::new(&engine, ());
+        let host = Host::new(&engine);
+        let wit = Box::new(packages.clone());
+        let outside = Outside { packages, host, running: None, memory: None, allocate: None };
+        let mut store = Store::new(&engine, outside);
         let ty = TableType::new(RefType::FUNCREF, 0, None)?;
         let table = Table::new(&mut store, ty, Ref::Func(None))?;
         let memory = Memory::new(&mut store, MemoryType::new(1, None)?)?;
+        store.data_mut().memory = Some(memory);
         let (address, word) = runtime::INITIAL;
         memory.write(&mut store, address as usize, &word.to_le_bytes())?;
-        let mut compiler = Compiler::new(loader, exports);
+        let mut compiler = Compiler::new(loader, wit);
         // An index of zero means that a function has nothing to drop.
         compiler.reserve_slots(1);
         Ok(Self {
@@ -111,6 +208,7 @@ impl Session {
             resets: Vec::new(),
             tags: BTreeMap::new(),
             captures: HashMap::new(),
+            imports: HashMap::new(),
             options,
             sites: Vec::new(),
         })
@@ -119,6 +217,14 @@ impl Session {
     /// Incrementing this engine's epoch from another thread interrupts evaluation.
     pub fn engine(&self) -> &Engine {
         self.store.engine()
+    }
+
+    /// The components and host functions that the session can import. Those that are
+    /// running are stopped.
+    pub fn host(&mut self) -> &mut Host {
+        let outside = self.store.data_mut();
+        outside.running = None;
+        &mut outside.host
     }
 
     /// Loads a file, and makes its namespace the current one.
@@ -253,7 +359,13 @@ impl Session {
         let mut imports: Vec<Extern> = Vec::new();
         let mut saved = Vec::new();
         for import in module.imports() {
-            debug_assert_eq!(import.module(), SESSION);
+            if import.module() != SESSION {
+                let name = import.name().to_owned();
+                let name = Import { module: import.module().to_owned(), name };
+                let ty = import.ty().unwrap_func().clone();
+                imports.push(self.import(name, ty)?.into());
+                continue;
+            }
             imports.push(match import.name() {
                 TABLE => self.table.into(),
                 MEMORY => self.memory.into(),
@@ -289,6 +401,31 @@ impl Session {
             release.call(&mut self.store, &results, &mut [])?;
         }
         Ok(Some(value))
+    }
+
+    /// The function that stands for an import in the session's modules.
+    fn import(&mut self, import: Import, ty: FuncType) -> wasmtime::Result<Func> {
+        if let Some(func) = self.imports.get(&import) {
+            return Ok(*func);
+        }
+        if self.store.data().allocate.is_none() {
+            let module = Module::new(self.store.engine(), emit::allocator())?;
+            let imports: Vec<Extern> = module
+                .imports()
+                .map(|import| match import.name() {
+                    TABLE => self.table.into(),
+                    _ => self.memory.into(),
+                })
+                .collect();
+            let instance = Instance::new(&mut self.store, &module, &imports)?;
+            self.store.data_mut().allocate = instance.get_func(&mut self.store, REALLOC);
+        }
+        let name = import.clone();
+        let func = Func::new(&mut self.store, ty.clone(), move |caller, params, results| {
+            call_import(caller, &import, &ty, params, results)
+        });
+        self.imports.insert(name, func);
+        Ok(func)
     }
 
     fn global(&mut self, name: &str, ty: ValType) -> wasmtime::Result<Global> {

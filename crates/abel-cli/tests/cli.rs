@@ -170,3 +170,43 @@ fn the_example_works() {
     assert_eq!(run("gcd(48, 18)"), "6\n");
     assert_eq!(run("is-prime(91)"), "false\n");
 }
+
+/// One project implements an interface that the other imports.
+#[test]
+fn a_project_that_uses_a_component() {
+    let wit = "package demo:shop;
+interface stock {
+  record item { name: string, cents: s64 }
+  find: func(name: string) -> option<item>;
+}
+world shop { export stock; }
+world till { import stock; export price: func(name: string) -> string; }";
+    let shop = Project::empty();
+    shop.write("abel.edn", "{:wit [\"shop.wit\"] :world \"shop\"}");
+    shop.write("shop.wit", wit);
+    shop.write(
+        "src/shop.abel",
+        "(ns shop (:require [\"demo:shop/stock\" :as stock]))
+         (def tea (stock/->item \"tea\" 450))
+         (defn ^:export find [name] (if (= name (:name tea)) (some tea) (none)))",
+    );
+    stdout(shop.abel(&["build", "--output", "shop.wasm"]));
+
+    let till = Project::empty();
+    till.write("till.wit", wit);
+    std::fs::copy(shop.path().join("shop.wasm"), till.path().join("shop.wasm")).unwrap();
+    till.write("abel.edn", "{:wit [\"till.wit\"] :world \"till\" :components [\"shop.wasm\"]}");
+    till.write(
+        "src/till.abel",
+        "(ns till (:require [\"demo:shop/stock\" :as stock]))
+         (defn ^:export price [name]
+           (if-let [item (stock/find name)] (if (> (:cents item) 400) \"high\" \"low\") \"unknown\"))",
+    );
+    assert_eq!(stdout(till.abel(&["run", "--invoke", "price(\"tea\")"])), "\"high\"\n");
+    assert_eq!(stdout(till.abel(&["run", "--invoke", "price(\"pie\")"])), "\"unknown\"\n");
+    let input = "(ns user (:require [\"demo:shop/stock\" :as s] [till]))
+(s/find \"tea\")
+(till/price \"tea\")";
+    let expected = "in user\n(some (s/->item \"tea\" 450)) : (Option item)\n\"high\" : string\n";
+    assert_eq!(stdout(till.abel_with(&["repl"], input)), expected);
+}

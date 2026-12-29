@@ -5,6 +5,7 @@
 
 use crate::op::Op;
 use crate::types::Type;
+use crate::wit::Import;
 use crate::{DefId, LocalId};
 use abel_syntax::Span;
 use std::sync::Arc;
@@ -81,6 +82,9 @@ pub enum ExprKind {
     Recur(LoopId, Vec<LocalId>, Vec<Expr>),
     /// Leaves the function.
     Return(Box<Expr>),
+    /// Calls an import with the function's parameters, which it drops. Nothing else is
+    /// in such a function.
+    Import(Arc<Import>),
     /// Drops locals, then evaluates the expression.
     Drop(Vec<LocalId>, Box<Expr>),
 }
@@ -165,6 +169,7 @@ impl Expr {
             | ExprKind::String(_)
             | ExprKind::Local(..)
             | ExprKind::Value(_)
+            | ExprKind::Import(_)
             | ExprKind::Project(_)
             | ExprKind::Matches(..) => {}
         }

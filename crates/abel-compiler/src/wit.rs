@@ -1,0 +1,362 @@
+//! Namespaces for WIT interfaces.
+//!
+//! The compiler doesn't read WIT itself. The [`Wit`] trait describes interfaces, and
+//! each one that is used becomes a namespace with its types and functions. An imported
+//! function is a function whose code is only the call of the import.
+
+use crate::compiler::{Compiler, one};
+use crate::ir::{Code, Expr, ExprKind, Function};
+use crate::state::{Case, Class, Def, DefKind, Export, Field, Namespace, State, TypeDef, TypeKind};
+use crate::types::{Con, Prim, Signature, Type, TypeId};
+use crate::{DefId, LocalId};
+use abel_syntax::{Diagnostic, Form, Kind, Span};
+use std::collections::BTreeSet;
+use std::ops::Range;
+use std::sync::Arc;
+
+/// A type in a WIT package.
+#[derive(Clone, Debug, PartialEq)]
+pub enum WitType {
+    Prim(Prim),
+    String,
+    List(Box<WitType>),
+    Option(Box<WitType>),
+    /// A missing type is `unit`.
+    Result(Box<WitType>, Box<WitType>),
+    Tuple(Vec<WitType>),
+    /// A record, variant or enum, by the full name of its interface and its own name.
+    Named(String, String),
+}
+
+#[derive(Clone, Debug)]
+pub struct WitSignature {
+    pub params: Vec<WitType>,
+    pub ret: WitType,
+}
+
+/// What a WIT world says about an exported function.
+pub struct ExportType {
+    /// The name that `wit-component` expects the core function to have.
+    pub core_name: String,
+    pub signature: WitSignature,
+    /// Names the WIT function in messages.
+    pub description: String,
+}
+
+/// An interface, or a world with the types and functions that it has outside of
+/// interfaces.
+pub struct Interface {
+    /// The name with its version.
+    pub name: String,
+    /// The items as text, for messages to point at.
+    pub text: String,
+    pub items: Vec<Item>,
+}
+
+pub struct Item {
+    pub name: String,
+    /// Where the name is in the text.
+    pub at: Range<u32>,
+    pub docs: Option<String>,
+    pub kind: ItemKind,
+}
+
+pub enum ItemKind {
+    Record(Vec<(String, WitType)>),
+    /// Cases with what they hold. An enum is a variant whose cases hold nothing.
+    Variant(Vec<(String, Option<WitType>)>),
+    /// Another name for a type.
+    Alias(WitType),
+    Function {
+        import: Import,
+        signature: WitSignature,
+        /// Where the parameters are in the text.
+        params: Vec<Range<u32>>,
+    },
+    /// Something that Abel can't use yet, with the reason.
+    Unsupported(String),
+}
+
+/// An imported function, by its names in a core module.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Import {
+    pub module: String,
+    pub name: String,
+}
+
+/// The WIT packages that a program can use.
+pub trait Wit {
+    /// Matches an `^:export` mark with a function of the program's world. Without a
+    /// world, the types of exports are inferred.
+    fn export(
+        &self,
+        name: &str,
+        export: &Export,
+        arity: usize,
+    ) -> Result<Option<ExportType>, Diagnostic>;
+
+    /// Describes an interface. Its version can be left out if there is only one. The
+    /// error has no source position yet.
+    fn interface(&self, name: &str) -> Result<Interface, Diagnostic>;
+}
+
+/// No WIT packages at all.
+pub struct NoWit;
+
+impl Wit for NoWit {
+    fn export(&self, _: &str, _: &Export, _: usize) -> Result<Option<ExportType>, Diagnostic> {
+        Ok(None)
+    }
+
+    fn interface(&self, name: &str) -> Result<Interface, Diagnostic> {
+        Err(Diagnostic::new(format!("can't find the WIT interface `{name}`"))
+            .note("only a project can use WIT; name its packages with `:wit` in `abel.edn`"))
+    }
+}
+
+impl State {
+    /// The import that a definition stands for.
+    pub fn import(&self, id: DefId) -> Option<&Import> {
+        let Some(DefKind::Function { code, .. }) = &self.def(id).kind else { return None };
+        match &code.functions[0].body.kind {
+            ExprKind::Import(import) => Some(import),
+            _ => None,
+        }
+    }
+}
+
+impl Compiler {
+    /// Makes a namespace for an interface, unless there is one. Returns its full name.
+    pub(crate) fn require_interface(
+        &mut self,
+        name: &str,
+        span: Span,
+    ) -> Result<String, Vec<Diagnostic>> {
+        if self.state.namespaces.contains_key(name) {
+            return Ok(name.to_owned());
+        }
+        let interface = self.wit.interface(name).map_err(|mut diagnostic| {
+            let label = abel_syntax::Label { span, text: String::new() };
+            diagnostic.labels.insert(0, label);
+            one(diagnostic)
+        })?;
+        let full = interface.name;
+        if self.state.namespaces.contains_key(&full) {
+            return Ok(full);
+        }
+        self.state.namespaces.insert(full.clone(), Namespace::default());
+        let file = self.sources.add(full.clone(), interface.text);
+        let place = |at: &Range<u32>| Span { file, start: at.start, end: at.end };
+
+        // The names of cases must differ from all others in a namespace, but not in
+        // WIT. Those that don't are written with the type's name as well.
+        let (mut names, mut repeated) = (BTreeSet::new(), BTreeSet::new());
+        for item in &interface.items {
+            let cases = match &item.kind {
+                ItemKind::Variant(cases) => &cases[..],
+                _ => &[],
+            };
+            for name in cases.iter().map(|(name, _)| name).chain([&item.name]) {
+                if !names.insert(name.clone()) {
+                    repeated.insert(name.clone());
+                }
+            }
+        }
+        for item in interface.items {
+            let at = place(&item.at);
+            let kind = match item.kind {
+                ItemKind::Record(fields) => {
+                    let field = |(name, ty): (String, WitType)| {
+                        self.wit_type(&ty, span).map(|ty| Field { name, ty, span: at })
+                    };
+                    TypeKind::Record(fields.into_iter().map(field).collect::<Result<_, _>>()?)
+                }
+                ItemKind::Variant(cases) => {
+                    let case = |(name, ty): (String, Option<WitType>)| {
+                        let name = match repeated.contains(&name) {
+                            true => format!("{}.{name}", item.name),
+                            false => name,
+                        };
+                        let fields = ty.iter().map(|ty| self.wit_type(ty, span));
+                        let fields = fields.collect::<Result<_, Vec<Diagnostic>>>()?;
+                        Ok::<_, Vec<Diagnostic>>(Case { name, fields, span: at })
+                    };
+                    TypeKind::Variant(cases.into_iter().map(case).collect::<Result<_, _>>()?)
+                }
+                ItemKind::Alias(ty) => {
+                    let ty = self.wit_type(&ty, span)?;
+                    match ty.named().map(|named| self.state.type_def(named.id).def) {
+                        Some(def) => {
+                            self.add_cases(&full, def);
+                            let namespace = self.state.namespaces.get_mut(&full).unwrap();
+                            namespace.defs.insert(item.name, def);
+                        }
+                        None => {
+                            let namespace = self.state.namespaces.get_mut(&full).unwrap();
+                            namespace.type_names.insert(item.name, ty);
+                        }
+                    }
+                    continue;
+                }
+                ItemKind::Unsupported(reason) => {
+                    let namespace = self.state.namespaces.get_mut(&full).unwrap();
+                    namespace.unsupported.insert(item.name, reason);
+                    continue;
+                }
+                ItemKind::Function { import, signature, params } => {
+                    let signature = self.wit_signature(&signature, span)?;
+                    let kind = DefKind::Function {
+                        slot: self.slots(),
+                        code: Arc::new(import_code(import, &signature, at)),
+                        signature,
+                    };
+                    self.reserve_slots(1);
+                    let params = params.iter().map(place).collect();
+                    self.add_wit_def(&full, item.name, at, item.docs, kind, params);
+                    continue;
+                }
+            };
+            let type_id = TypeId(self.state.types.len() as u32);
+            let kind_of_def = DefKind::Type(type_id);
+            let name = item.name.clone();
+            let def = self.add_wit_def(&full, item.name, at, item.docs, kind_of_def, Vec::new());
+            self.state.types.push(Arc::new(TypeDef { name, def, kind }));
+            self.add_cases(&full, def);
+        }
+        Ok(full)
+    }
+
+    fn add_wit_def(
+        &mut self,
+        namespace: &str,
+        name: String,
+        span: Span,
+        docs: Option<String>,
+        kind: DefKind,
+        param_spans: Vec<Span>,
+    ) -> DefId {
+        let id = DefId(self.state.defs.len() as u32);
+        let class = match kind {
+            DefKind::Type(_) => Class::Type,
+            _ => Class::Function,
+        };
+        self.state.namespaces.get_mut(namespace).unwrap().defs.insert(name.clone(), id);
+        self.state.defs.push(Def {
+            namespace: namespace.to_owned(),
+            name,
+            span,
+            // It can't be redefined and uses no definitions, so this is never read.
+            form: Arc::new(Form::new(Kind::Vector(Vec::new()), span)),
+            param_spans,
+            docs: docs.map(Into::into),
+            export: None,
+            export_name: None,
+            deps: BTreeSet::new(),
+            kind: Some(kind),
+            class,
+            broken: None,
+        });
+        id
+    }
+
+    /// Makes the cases of a type available in a namespace, except for taken names.
+    fn add_cases(&mut self, namespace: &str, def: DefId) {
+        let Some(DefKind::Type(id)) = self.state.def(def).kind else { unreachable!() };
+        let TypeKind::Variant(cases) = &self.state.type_def(id).kind else { return };
+        let names: Vec<_> = cases.iter().map(|case| case.name.clone()).collect();
+        let namespace = self.state.namespaces.get_mut(namespace).unwrap();
+        for (index, name) in names.into_iter().enumerate() {
+            namespace.cases.entry(name).or_insert((def, index));
+        }
+    }
+
+    pub(crate) fn wit_signature(
+        &mut self,
+        signature: &WitSignature,
+        span: Span,
+    ) -> Result<Signature, Vec<Diagnostic>> {
+        let params = signature.params.iter().map(|ty| self.wit_type(ty, span));
+        let params = params.collect::<Result<_, _>>()?;
+        Ok(Signature { params, ret: self.wit_type(&signature.ret, span)? })
+    }
+
+    /// The Abel type for a WIT type, whose interface becomes a namespace if needed.
+    fn wit_type(&mut self, ty: &WitType, span: Span) -> Result<Type, Vec<Diagnostic>> {
+        Ok(match ty {
+            WitType::Prim(prim) => (*prim).into(),
+            WitType::String => Type::string(),
+            WitType::List(item) => Type::new(Con::Array, [self.wit_type(item, span)?]),
+            WitType::Option(some) => Type::new(Con::Option, [self.wit_type(some, span)?]),
+            WitType::Result(ok, err) => {
+                Type::new(Con::Result, [self.wit_type(ok, span)?, self.wit_type(err, span)?])
+            }
+            WitType::Tuple(parts) => {
+                let parts = parts.iter().map(|part| self.wit_type(part, span));
+                Type::new(Con::Tuple, parts.collect::<Result<Vec<_>, _>>()?)
+            }
+            WitType::Named(interface, name) => {
+                let interface = self.require_interface(interface, span)?;
+                self.state.type_of_def(self.state.namespaces[&interface].defs[name])
+            }
+        })
+    }
+
+    /// Adds the imports that a change uses for the first time to what must take effect.
+    pub(crate) fn install_imports(&mut self, entry: &BTreeSet<DefId>) {
+        let changed = self.unit.functions.iter().chain(&self.unit.values);
+        let deps = changed.flat_map(|id| &self.state.def(*id).deps).chain(entry);
+        let new: BTreeSet<_> = deps
+            .copied()
+            .filter(|id| !self.state.installed.contains(id) && self.state.import(*id).is_some())
+            .collect();
+        self.unit.functions.extend(&new);
+        self.state.installed.extend(new);
+    }
+
+    /// A value in a file is initialized before the program can call other components.
+    pub(crate) fn check_initializer(&self, value: DefId) -> Option<Diagnostic> {
+        // Each definition that was reached, with the position of the one that uses it.
+        let mut reached = vec![(value, 0)];
+        let mut next = 0;
+        while next < reached.len() {
+            let id = reached[next].0;
+            if let Some(import) = self.state.import(id) {
+                let (def, name) = (self.state.def(value), &self.state.def(id).name);
+                let message = format!("the value of `{}` can't use an import", def.name);
+                let mut diagnostic = Diagnostic::at(def.span, message, "");
+                let mut at = reached[next].1;
+                while at != 0 {
+                    let user = self.state.def(reached[at].0);
+                    diagnostic = diagnostic.label(user.span, format!("through `{}`", user.name));
+                    at = reached[at].1;
+                }
+                return Some(
+                    diagnostic
+                        .note(format!("`{name}` is imported from `{}`", import.module))
+                        .note("values in files are initialized before imports can be called")
+                        .note("call it in a function, or define this at the REPL prompt"),
+                );
+            }
+            for dep in &self.state.def(id).deps {
+                if !reached.iter().any(|(known, _)| known == dep) {
+                    reached.push((*dep, next));
+                }
+            }
+            next += 1;
+        }
+        None
+    }
+}
+
+fn import_code(import: Import, signature: &Signature, span: Span) -> Code {
+    let name = import.name.clone();
+    let ret = signature.ret.clone();
+    let function = Function {
+        name,
+        captures: 0,
+        params: (0..signature.params.len() as u32).map(LocalId).collect(),
+        ret: ret.clone(),
+        body: Expr::new(ret, span, ExprKind::Import(Arc::new(import))),
+    };
+    Code { functions: vec![function], locals: signature.params.clone() }
+}

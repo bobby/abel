@@ -1,3 +1,4 @@
+use crate::host::ImportFailed;
 use abel_compiler::State;
 use abel_compiler::emit::{Site, Trap};
 use abel_syntax::Diagnostic;
@@ -10,6 +11,9 @@ pub fn explain<'a>(
     state: &State,
     find: impl Fn(Option<&str>) -> Option<&'a [Site]>,
 ) -> Diagnostic {
+    if let Some(ImportFailed { message, notes }) = error.downcast_ref() {
+        return notes.iter().fold(Diagnostic::new(message), |d, note| d.note(note));
+    }
     let frame = error.downcast_ref::<WasmBacktrace>().and_then(|b| b.frames().first());
     let site = frame.and_then(|frame| {
         let sites = find(frame.module().name())?;

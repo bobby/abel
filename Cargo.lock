@@ -35,6 +35,7 @@ dependencies = [
  "abel-syntax",
  "abel-wit",
  "wasmtime",
+ "wit-component 0.258.0",
 ]
 
 [[package]]

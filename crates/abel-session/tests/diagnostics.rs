@@ -1,7 +1,7 @@
 //! Compares the errors for each file in `tests/diagnostics` with the text file next to
 //! it. Run with `UPDATE_EXPECTED=1` to accept what is printed.
 
-use abel_compiler::{Compiler, NoExports, NoLoader};
+use abel_compiler::{Compiler, NoLoader, NoWit};
 use abel_session::Error;
 use std::path::Path;
 
@@ -16,7 +16,7 @@ fn diagnostics() {
         }
         let name = path.file_name().unwrap().to_str().unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
-        let mut compiler = Compiler::new(Box::new(NoLoader), Box::new(NoExports));
+        let mut compiler = Compiler::new(Box::new(NoLoader), Box::new(NoWit));
         let errors = compiler.load_file(name, &text).err().expect("the file has errors");
         let found = Error::Compile(errors).render(&compiler.sources, false);
         let expected = path.with_extension("txt");

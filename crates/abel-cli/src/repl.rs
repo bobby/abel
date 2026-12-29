@@ -1,9 +1,10 @@
 //! The interactive session.
 
 use crate::{Result, plain, use_color};
-use abel_compiler::{NoExports, NoLoader};
+use abel_compiler::NoLoader;
 use abel_session::{Evaluated, Project, Session};
 use abel_syntax::{Kind, Sources, read_all, read_one};
+use abel_wit::Packages;
 use rustyline::error::ReadlineError;
 use rustyline::history::DefaultHistory;
 use rustyline::validate::{ValidationContext, ValidationResult, Validator};
@@ -40,7 +41,7 @@ fn open_session(color: bool) -> Result<Session> {
     let error = |e| plain(format!("{e:#}"));
     let current = std::env::current_dir().map_err(plain)?;
     let Some(root) = Project::find(&current) else {
-        return Session::new(Box::new(NoLoader), Box::new(NoExports)).map_err(error);
+        return Session::new(Box::new(NoLoader), Packages::default()).map_err(error);
     };
     let project = Project::open(&root, color)?;
     let mut session = project.session().map_err(error)?;

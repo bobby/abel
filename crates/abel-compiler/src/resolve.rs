@@ -244,6 +244,13 @@ pub fn parse_type(
                 Diagnostic::at(form.span, message, "").label(state.def(id).span, "defined here")
             );
         }
+        if let Some(ty) = state.lookup_type_name(ns, symbol, form.span) {
+            return Ok(ty.clone());
+        }
+        if let Some(reason) = state.lookup_unsupported(ns, symbol, form.span) {
+            let message = format!("`{symbol}` can't be used: {reason}");
+            return Err(Diagnostic::at(form.span, message, ""));
+        }
         if let Some(prim) = form.name().and_then(Prim::from_name) {
             return Ok(prim.into());
         }
@@ -683,6 +690,10 @@ impl<'a> Resolver<'a> {
                 builtin => Found::Builtin(builtin),
             });
         }
+        if let Some(reason) = self.state.lookup_unsupported(self.ns, symbol, form.span) {
+            let message = format!("`{symbol}` can't be used: {reason}");
+            return Err(Diagnostic::at(form.span, message, ""));
+        }
         let mut diagnostic = Diagnostic::at(form.span, format!("unknown name `{symbol}`"), "");
         if name == "nil" {
             diagnostic = Diagnostic::at(form.span, "Abel has no `nil`", "")
@@ -804,8 +815,12 @@ impl<'a> Resolver<'a> {
                 let arity = self.state.arity(id);
                 if arity != args.len() {
                     let name = head.to_string();
-                    let diagnostic = arity_error(form.span, &name, arity, args.len())
-                        .label(self.state.def(id).span, "defined here");
+                    let def = self.state.def(id);
+                    let mut diagnostic = arity_error(form.span, &name, arity, args.len())
+                        .label(def.span, "defined here");
+                    if let Some(docs) = &def.docs {
+                        diagnostic = diagnostic.note(docs.lines().next().unwrap_or(""));
+                    }
                     self.args(args);
                     return self.report(diagnostic);
                 }

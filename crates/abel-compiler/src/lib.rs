@@ -18,10 +18,12 @@ mod resolve;
 pub mod runtime;
 mod state;
 mod types;
+pub mod wit;
 
-pub use compiler::{Compiler, ExportType, Exports, Loader, NoExports, NoLoader, Saved, Unit};
+pub use compiler::{Compiler, Loader, NoLoader, Saved, Unit};
 pub use state::{Broken, Case, Class, Def, DefKind, Export, Field, State, TypeDef, TypeKind};
 pub use types::{Con, Named, Prim, Signature, Type, TypeId};
+pub use wit::{NoWit, Wit};
 
 /// A top-level definition. Redefining a name keeps its identity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

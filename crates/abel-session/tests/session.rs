@@ -1,8 +1,9 @@
 //! Behavior that only a session has: state, redefinition and recovery.
 
-use abel_compiler::{Loader, NoExports};
+use abel_compiler::Loader;
 use abel_session::{Error, Evaluated, Session};
 use abel_syntax::read_all;
+use abel_wit::Packages;
 use std::time::Duration;
 
 struct Files(&'static [(&'static str, &'static str)]);
@@ -15,7 +16,7 @@ impl Loader for Files {
 }
 
 fn session(files: &'static [(&'static str, &'static str)]) -> Session {
-    Session::new(Box::new(Files(files)), Box::new(NoExports)).unwrap()
+    Session::new(Box::new(Files(files)), Packages::default()).unwrap()
 }
 
 /// Evaluates forms, returning the last result.
@@ -206,7 +207,7 @@ fn namespace_errors() {
     let refer = "(ns user (:require [shop.tax :refer [nope]]))";
     assert!(fail(s, refer).contains("`shop.tax` has no `nope`"));
     let wit = "(ns user (:require [\"wasi:clocks/monotonic-clock\" :as clock]))";
-    assert!(fail(s, wit).contains("isn't supported yet"));
+    assert!(fail(s, wit).contains("can't find the WIT interface"));
     // The namespace still works afterwards.
     assert_eq!(eval(s, "(+ 1 1)"), "2 : s64");
 }

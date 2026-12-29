@@ -1,0 +1,18 @@
+# A component in Rust, for testing calls between it and Abel. The tests build it.
+[package]
+name = "echo"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+wit-bindgen = "=0.62.0"
+
+[profile.release]
+panic = "abort"
+strip = true
+
+[workspace]

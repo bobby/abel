@@ -6,7 +6,8 @@ use crate::resolve::{FnSyntax, Resolver, SPECIAL, annotation_form, fn_syntax, pa
 use crate::state::{
     Broken, Case, Class, Def, DefKind, Export, Field, Namespace, State, TypeDef, TypeKind,
 };
-use crate::types::{Con, Signature, Type, TypeId};
+use crate::types::{Con, Type, TypeId};
+use crate::wit::Wit;
 use abel_syntax::{Diagnostic, Form, Kind, Sources, Span, read_all};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
@@ -23,39 +24,6 @@ pub struct NoLoader;
 
 impl Loader for NoLoader {
     fn load(&self, _: &str) -> std::result::Result<Option<(String, String)>, String> {
-        Ok(None)
-    }
-}
-
-/// What a WIT world says about an exported function.
-pub struct ExportType {
-    /// The name that `wit-component` expects the core function to have.
-    pub core_name: String,
-    pub signature: Signature,
-    /// Names the WIT function in messages.
-    pub description: String,
-}
-
-/// Matches `^:export` marks with a WIT world.
-pub trait Exports {
-    fn find(
-        &self,
-        name: &str,
-        export: &Export,
-        arity: usize,
-    ) -> std::result::Result<Option<ExportType>, Diagnostic>;
-}
-
-/// Leaves the types of exports to inference.
-pub struct NoExports;
-
-impl Exports for NoExports {
-    fn find(
-        &self,
-        _: &str,
-        _: &Export,
-        _: usize,
-    ) -> std::result::Result<Option<ExportType>, Diagnostic> {
         Ok(None)
     }
 }
@@ -85,17 +53,19 @@ pub struct Saved {
 
 pub struct Compiler {
     pub sources: Sources,
-    state: State,
+    pub(crate) state: State,
     /// The namespace that evaluated forms belong to.
     namespace: String,
     loader: Box<dyn Loader>,
-    exports: Box<dyn Exports>,
-    unit: Unit,
+    pub(crate) wit: Box<dyn Wit>,
+    pub(crate) unit: Unit,
     /// Namespaces being loaded, with where each was required.
     loading: Vec<(String, Option<Span>)>,
     slots: u32,
     globals: u32,
     order: u32,
+    /// What the expression being evaluated uses.
+    entry_deps: BTreeSet<DefId>,
     /// The types that names stood for before the current change.
     previous: HashMap<DefId, TypeId>,
 }
@@ -132,7 +102,7 @@ fn is_definition(form: &Form) -> bool {
     head(form).is_some_and(|name| DEFINING.contains(&name))
 }
 
-fn one(diagnostic: Diagnostic) -> Vec<Diagnostic> {
+pub(crate) fn one(diagnostic: Diagnostic) -> Vec<Diagnostic> {
     vec![diagnostic]
 }
 
@@ -256,7 +226,7 @@ fn def_syntax(form: &Form) -> std::result::Result<DefSyntax<'_>, Diagnostic> {
 }
 
 impl Compiler {
-    pub fn new(loader: Box<dyn Loader>, exports: Box<dyn Exports>) -> Self {
+    pub fn new(loader: Box<dyn Loader>, wit: Box<dyn Wit>) -> Self {
         let mut state = State::default();
         state.namespaces.insert("user".into(), Namespace::default());
         Self {
@@ -264,12 +234,13 @@ impl Compiler {
             state,
             namespace: "user".into(),
             loader,
-            exports,
+            wit,
             unit: Unit::default(),
             loading: Vec::new(),
             slots: 0,
             globals: 0,
             order: 0,
+            entry_deps: BTreeSet::new(),
             previous: HashMap::new(),
         }
     }
@@ -318,8 +289,13 @@ impl Compiler {
             _ => None,
         };
         self.previous = self.state.defs().filter_map(current).collect();
+        self.entry_deps.clear();
         match change(self) {
-            Ok(()) => Ok(std::mem::take(&mut self.unit)),
+            Ok(()) => {
+                let deps = std::mem::take(&mut self.entry_deps);
+                self.install_imports(&deps);
+                Ok(std::mem::take(&mut self.unit))
+            }
             Err(diagnostics) => {
                 self.restore(saved, &Unit::default());
                 Err(diagnostics)
@@ -360,6 +336,7 @@ impl Compiler {
                 _ => {
                     let resolver = Resolver::new(&c.state, &ns);
                     let body = resolver.value("result", None, form)?;
+                    c.entry_deps = body.deps.clone();
                     let input = Input { id: None, name: "result".into(), body, expected: None };
                     let output = infer(&c.state, &[input])?.pop().unwrap();
                     c.unit.entry = Some((output.signature.ret, Arc::new(output.code)));
@@ -448,7 +425,11 @@ impl Compiler {
         let result = match self.define_types(&types) {
             // Nothing that uses a broken type can be checked.
             Err(errors) => Err(errors),
-            Ok(_) => self.compile(&others, false),
+            Ok(_) => self.compile(&others, false).and_then(|_| {
+                let values = others.iter().filter(|id| !self.state.is_function(**id));
+                let errors: Vec<_> = values.filter_map(|id| self.check_initializer(*id)).collect();
+                if errors.is_empty() { Ok(()) } else { Err(errors) }
+            }),
         };
         if let Err(errors) = result {
             let unknown: Vec<_> = (undeclared.iter())
@@ -523,14 +504,17 @@ impl Compiler {
                 return Err(one(Diagnostic::at(spec.span, "expected `[namespace :as alias]`", "")));
             }
         };
-        if let Kind::String(name) = &target.kind {
-            let message = format!("importing \"{name}\" isn't supported yet");
-            return Err(one(Diagnostic::at(target.span, message, "this is a WIT interface")));
-        }
-        let Some(namespace) = target.name() else {
-            return Err(one(Diagnostic::at(target.span, "expected a namespace", "")));
+        let interface;
+        let namespace = if let Kind::String(name) = &target.kind {
+            interface = self.require_interface(name, target.span)?;
+            &interface
+        } else {
+            let Some(namespace) = target.name() else {
+                return Err(one(Diagnostic::at(target.span, "expected a namespace", "")));
+            };
+            self.require_from(namespace, Some(target.span))?;
+            namespace
         };
-        self.require_from(namespace, Some(target.span))?;
         aliases.insert(namespace.to_owned(), namespace.to_owned());
         if options.len() % 2 == 1 {
             let span = options.last().unwrap().span;
@@ -551,7 +535,12 @@ impl Compiler {
                         let text = name.to_string();
                         let Some(id) = self.state.namespaces[namespace].defs.get(&text) else {
                             let message = format!("`{namespace}` has no `{text}`");
-                            return Err(one(Diagnostic::at(name.span, message, "")));
+                            let diagnostic = Diagnostic::at(name.span, message, "");
+                            let namespace = &self.state.namespaces[namespace];
+                            return Err(one(match namespace.unsupported.get(&text) {
+                                Some(reason) => diagnostic.note(reason),
+                                None => diagnostic,
+                            }));
                         };
                         if refers.insert(text.clone(), *id).is_some_and(|old| old != *id) {
                             let message = format!("`{text}` is already referred");
@@ -603,6 +592,7 @@ impl Compiler {
             span: syntax.span,
             form: Arc::new(form.clone()),
             param_spans,
+            docs: None,
             export: syntax.export,
             export_name: None,
             deps: BTreeSet::new(),
@@ -853,7 +843,7 @@ impl Compiler {
     }
 
     /// Resolves a definition's names, returning what `infer` needs.
-    fn resolve(&self, id: DefId) -> Result<(Input, Option<String>)> {
+    fn resolve(&mut self, id: DefId) -> Result<(Input, Option<String>)> {
         let def = self.state.def(id);
         let form = def.form.clone();
         let syntax = def_syntax(&form).map_err(one)?;
@@ -864,14 +854,15 @@ impl Compiler {
             Content::Value(ty, init) => resolver.value(&name, *ty, init)?,
             Content::Type(_) => unreachable!("types are defined before functions"),
         };
-        let export = match &def.export {
-            Some(export) => self.exports.find(&name, export, def.param_spans.len()).map_err(one)?,
-            None => None,
-        };
-        let (expected, core_name) = match export {
-            Some(e) => (Some((e.signature, e.description)), Some(e.core_name)),
-            None => (None, None),
-        };
+        let (mut expected, mut core_name) = (None, None);
+        if let Some(export) = def.export.clone()
+            && let Some(found) =
+                self.wit.export(&name, &export, def.param_spans.len()).map_err(one)?
+        {
+            let signature = self.wit_signature(&found.signature, export.span)?;
+            expected = Some((signature, found.description));
+            core_name = Some(found.core_name);
+        }
         Ok((Input { id: Some(id), name, body, expected }, core_name))
     }
 

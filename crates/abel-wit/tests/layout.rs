@@ -1,7 +1,7 @@
 //! Compares how Abel lays out values with the canonical ABI, as `wit-parser` has it.
 
 use abel_compiler::layout::Layouts;
-use abel_compiler::{Compiler, NoExports, NoLoader};
+use abel_compiler::{Compiler, NoLoader, NoWit};
 use std::fmt::Write;
 use wit_parser::abi::{FlatTypes, WasmType};
 use wit_parser::{Resolve, SizeAlign, Type, TypeDefKind};
@@ -98,7 +98,7 @@ fn layouts_match_the_canonical_abi() {
         resolve.push_source("a.wit", &wit).unwrap_or_else(|e| panic!("{e:?}\n{wit}"));
         let mut sizes = SizeAlign::default();
         sizes.fill(&resolve);
-        let mut compiler = Compiler::new(Box::new(NoLoader), Box::new(NoExports));
+        let mut compiler = Compiler::new(Box::new(NoLoader), Box::new(NoWit));
         if let Err(errors) = compiler.load_file("types", &abel) {
             // Some are larger than Abel allows.
             assert!(errors.iter().all(|e| e.message.contains("too many values")), "{errors:?}");

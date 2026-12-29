@@ -1,9 +1,9 @@
 //! Checks every integer operation and conversion at the boundaries of every type,
 //! against the same calculation in 128 bits.
 
-use abel_compiler::{Compiler, NoExports, NoLoader};
+use abel_compiler::{Compiler, NoLoader, NoWit};
 use abel_session::{Error, Program};
-use abel_wit::{Component, World};
+use abel_wit::{Component, Packages};
 use std::fmt::Write;
 use wasmtime::component::Val;
 
@@ -75,16 +75,15 @@ struct Built {
 
 impl Built {
     fn new(text: &str) -> Self {
-        let mut compiler = Compiler::new(Box::new(NoLoader), Box::new(NoExports));
+        let mut compiler = Compiler::new(Box::new(NoLoader), Box::new(NoWit));
         fn render(c: &Compiler, e: Vec<abel_syntax::Diagnostic>) -> ! {
             panic!("{}", Error::Compile(e).render(&c.sources, false))
         }
         if let Err(e) = compiler.load_file("numbers", text) {
             render(&compiler, e)
         }
-        let component = World::for_exports(compiler.state())
-            .and_then(|w| w.build(&compiler))
-            .unwrap_or_else(|e| render(&compiler, e));
+        let component =
+            Packages::default().build(&compiler).unwrap_or_else(|e| render(&compiler, e));
         let program = Program::new(&component.bytes).unwrap();
         Self { compiler, component, program }
     }

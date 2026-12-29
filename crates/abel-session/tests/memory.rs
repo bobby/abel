@@ -1,10 +1,11 @@
 //! Checks that values are freed: exactly once, without using stack, and after traps.
 //! Deliberate mistakes show that the checks find what they should.
 
+use abel_compiler::NoLoader;
 use abel_compiler::emit::{Fault, Options};
-use abel_compiler::{NoExports, NoLoader};
 use abel_session::{Error, Session};
 use abel_syntax::read_all;
+use abel_wit::Packages;
 
 const TYPES: &str = "
 (defrecord Item [^string name ^s64 cents])
@@ -24,7 +25,7 @@ const TYPES: &str = "
 
 fn session(checked: bool, fault: Option<Fault>) -> Session {
     let options = Options { checked, fault };
-    Session::with_options(Box::new(NoLoader), Box::new(NoExports), options).unwrap()
+    Session::with_options(Box::new(NoLoader), Packages::default(), options).unwrap()
 }
 
 fn eval(session: &mut Session, text: &str) -> Result<String, String> {

@@ -1,16 +1,19 @@
+use crate::host::Host;
 use crate::session::Error;
 use crate::trap::explain;
 use abel_compiler::State;
 use abel_compiler::emit::Site;
 use abel_syntax::Diagnostic;
 use wasmtime::component::types::ComponentFunc;
-use wasmtime::component::{Component, Func, Linker, Val};
+use wasmtime::component::{Component, Func, Val};
 use wasmtime::{Config, Engine, Store};
 
 /// A component that can be called from the command line and from tests.
 pub struct Program {
     engine: Engine,
     component: Component,
+    /// What the component can import.
+    pub host: Host,
 }
 
 impl Program {
@@ -19,7 +22,8 @@ impl Program {
         config.epoch_interruption(true);
         let engine = Engine::new(&config)?;
         let component = Component::new(&engine, bytes)?;
-        Ok(Self { engine, component })
+        let host = Host::new(&engine);
+        Ok(Self { engine, component, host })
     }
 
     /// Incrementing this engine's epoch from another thread interrupts a call.
@@ -74,9 +78,6 @@ impl Program {
         args: impl FnOnce(&str, &ComponentFunc) -> Result<Vec<Val>, Error>,
     ) -> Result<Option<Val>, Error> {
         let fail = |message: String| Error::Trap(Diagnostic::new(message));
-        let mut store = Store::new(&self.engine, ());
-        store.set_epoch_deadline(1);
-        let linker = Linker::new(&self.engine);
         let explained = |e: wasmtime::Error| match source {
             Some((state, sites)) => Error::Trap(explain(&e, state, |_| Some(sites))),
             None => match e.root_cause().downcast_ref::<wasmtime::Trap>() {
@@ -84,12 +85,15 @@ impl Program {
                 None => fail(format!("{e:#}")),
             },
         };
-        let instance = linker.instantiate(&mut store, &self.component).map_err(explained)?;
-        let func = self.find(&mut store, &instance, path).map_err(fail)?;
-        let ty = func.ty(&store);
+        let mut running = self.host.start().map_err(|e| fail(format!("{e:#}")))?;
+        let store = &mut running.store;
+        let instance =
+            running.linker.instantiate(&mut *store, &self.component).map_err(explained)?;
+        let func = self.find(store, &instance, path).map_err(fail)?;
+        let ty = func.ty(&*store);
         let args = args(path, &ty)?;
         let mut results = vec![Val::Bool(false); ty.results().len()];
-        func.call(&mut store, &args, &mut results).map_err(explained)?;
+        func.call(&mut *store, &args, &mut results).map_err(explained)?;
         Ok(results.pop())
     }
 
@@ -129,16 +133,23 @@ impl Program {
     }
 }
 
-/// Splits at commas outside quotes, which is enough for scalars.
+/// Splits at commas outside quotes and brackets.
 fn split_args(text: &str) -> Vec<&str> {
     let mut args = Vec::new();
-    let (mut start, mut quoted, mut escaped) = (0, false, false);
+    let (mut start, mut quoted, mut escaped, mut depth) = (0, None, false, 0);
     for (i, c) in text.char_indices() {
         match c {
             _ if escaped => escaped = false,
-            '\\' if quoted => escaped = true,
-            '\'' | '"' => quoted = !quoted,
-            ',' if !quoted => {
+            '\\' if quoted.is_some() => escaped = true,
+            '\'' | '"' if quoted.is_none() => quoted = Some(c),
+            _ if quoted.is_some() => {
+                if quoted == Some(c) {
+                    quoted = None;
+                }
+            }
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            ',' if depth == 0 => {
                 args.push(text[start..i].trim());
                 start = i + 1;
             }

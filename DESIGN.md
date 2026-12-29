@@ -63,7 +63,7 @@ the `.abel` extension.
    ^s64    quantity])
 
 (defvariant Discount
-  (none)
+  (full-price)
   (percent s64)
   (fixed s64))
 
@@ -72,9 +72,9 @@ the `.abel` extension.
 
 (defn apply-discount [total d]
   (match d
-    (none)      total
-    (percent p) (- total (quot (* total p) 100))
-    (fixed c)   (max 0 (- total c))))
+    (full-price) total
+    (percent p)  (- total (quot (* total p) 100))
+    (fixed c)    (max 0 (- total c))))
 ```
 
 Type annotations use Clojure's metadata syntax, on parameters and fields, and on the
@@ -103,18 +103,33 @@ complain about these annotations.
 - **Scalars** use WIT's names: `bool`, `s8`–`s64`, `u8`–`u64`, `f32`, `f64`, `char`.
 - **`string`** is immutable UTF-8, as in the component ABI. Indexing by character
   is not constant time.
-- **Records and variants** are nominal. `(:cents item)` reads a field, checked at
-  compile time.
+- **Records and variants** are nominal and can refer to themselves. Reading a field is
+  checked at compile time. The types of fields must be given.
 - **Functions** have type `(Fn [a b] r)`, or `(Fn [a b] (~> r))` if they may suspend
   (section 5).
 - **Generics** are inferred for top-level functions, in the Hindley–Milner style.
   Local bindings are not generalized.
 
+```clojure
+(->Item "tea" 450 2)                          ; fields in order
+(map->Item {:name "tea" :cents 450 :quantity 2})
+(:cents item)
+(assoc item :cents 500 :quantity 1)           ; a changed copy
+(percent 10)                                  ; a case is called like a function
+(tuple 1 "a")                                 ; a (Tuple s64 string)
+```
+
+`match` takes patterns that can be nested: a case or `tuple` with patterns for its
+parts, `{:cents c}` for some fields of a record, literals, a name, which matches
+anything, or `_`. A missing case is an error with an example of what isn't covered, and
+so is a pattern that can never match. Constructors and built-in operations can be
+passed as functions.
+
 Integer literals default to `s64` and decimal literals to `f64` when context doesn't
 decide. There are no implicit numeric conversions. Integer overflow and division by
 zero trap; wrapping and checked variants are separate functions. `(wrapping-add a b)`
 keeps the low bits, and `(add-overflows? a b)` tells whether `(+ a b)` would trap.
-`checked-add` and the like, which return an `Option`, come with `Option` itself.
+`checked-add` and the like return an `Option`.
 
 A numeric type's name converts to it, as in `(u8 n)`, and traps if the value doesn't
 fit; `(wrapping-u8 n)` never does. Decimals are cut off toward zero.
@@ -134,7 +149,8 @@ function:
 ```
 
 Error types must match. `(? expr f)` applies `f` to the error first. `if-let` and
-`when-let` match `some`.
+`when-let` match `some`, and accept a pattern for what is inside. `when` and `when-let`
+return nothing.
 
 A programming error, such as overflow or a failed assertion, is a **trap**. It
 can't be caught in Abel. In a deployed component a trap ends the instance; in the
@@ -170,6 +186,12 @@ that may suspend must say so in its declaration.
 All are immutable values. An update copies only what is shared, and happens in place
 when the value has a single owner (section 4.2). Updating a shared `Array` copies all
 of it.
+
+Reading past the end of an array with `nth` traps, and `get` returns an `Option`.
+`conj`, `assoc`, `concat` and `slice` make new arrays. Strings are joined with `str`,
+which takes only strings, and cut with `subs`, whose positions are in bytes and must be
+between characters. `chars` and `bytes` turn a string into an array;
+`(bytes->string b)` returns an `Option`, because not all bytes are valid text.
 
 Maps are homogeneous: every value has the same type. Data with a fixed set of
 differently typed fields is a record, not a keyword map. This is the largest change
@@ -254,7 +276,8 @@ intermediate representation:
 4. Adds in-place update paths, guarded by a check that the count is one.
 
 Drop code is generated per layout. Dropping long structures must not recurse
-without a bound, so recursive layouts use a work list.
+without a bound, so recursive layouts use a work list: blocks that are waiting to be
+freed are linked to each other.
 
 The naive form of the pass (step 2 alone) comes first and stays available as a
 compiler flag, so tests can compare it with the optimized form.
@@ -279,14 +302,20 @@ allocations by type.
 
 ### 4.5 Layout
 
-- Counted objects have a small header before the payload. Pointers refer to the
-  payload.
+- Counted objects have a header of two words before the payload: the size class with a
+  number for the type, and the count. Pointers refer to the payload. A count of zero
+  marks a literal, which is never freed.
+- In locals and between functions, a value is the list of core values into which the
+  canonical ABI would flatten it.
+- A field whose type contains the record or variant itself is a pointer to a counted
+  block. WIT has no such types, so this affects no interface.
 - Strings and arrays are a pointer and a length, so records in memory match the
   canonical ABI's layout.
 - `cabi_realloc` reserves space for the header. Abel can therefore adopt strings and
   arrays received from the host without copying them.
-- A closure is a function-table index and a counted environment, whose header names
-  its drop function.
+- A closure is a function-table index and a counted environment, which starts with the
+  index of its drop function. A local function that is only called needs neither: what
+  it captures is passed as arguments, so a recursive one doesn't refer to itself.
 - The allocator uses size classes with free lists: powers of two and the sizes halfway
   between, so at most a third of a block is unused. It is written in WAT, and the
   compiler copies only the functions a module needs. Its state is in the first 256
@@ -388,7 +417,12 @@ The prototypes add these rules for generated code:
 | `stream<T>`, `future<T>` | Owned read end |
 | `async func` | Function that may suspend |
 
-WIT's kebab-case names are already idiomatic in Lisp and are kept as they are.
+WIT's kebab-case names are already idiomatic in Lisp and are kept as they are. If a
+case has the name of something else in its interface, it is written with its type, as in
+`(http/error-code.timeout)`.
+
+An interface's types are the same Abel types wherever the interface is used, and values
+cross the boundary in place: lists and strings that arrive are used where they are.
 
 ### 6.2 Imports and exports
 
@@ -405,7 +439,9 @@ WIT's kebab-case names are already idiomatic in Lisp and are kept as they are.
 Imports share one list: a symbol names an Abel namespace and a string names a WIT
 interface. An import becomes part of the component only if reachable code uses it.
 Versions come from the project's WIT packages. Source gives one, as in
-`"wasi:http/types@0.3.1"`, only when the project has more than one.
+`"wasi:http/types@0.3.1"`, only when the project has more than one. Requiring a world by
+its name gives access to the types and functions it has outside of interfaces. Anything
+Abel doesn't support yet is reported only when it is used.
 
 The project names its WIT world, and exports are checked against it:
 
@@ -413,6 +449,10 @@ The project names its WIT world, and exports are checked against it:
   interfaces have one, the build fails and lists them.
 - `^{:export "interface#function"}` chooses one, and allows a different Abel name.
 - Exported functions get their types from WIT, so they need no annotations.
+
+A program that names no world gets one from its exports and their inferred types.
+Records and variants are included under kebab-case names, and a case that holds several
+values holds a tuple in WIT.
 
 A resource exported by Abel is a type that implements the resource's methods. The
 component's handle owns its value.
@@ -504,14 +544,15 @@ compiled form works in both.
 
 The bridge calls imports through small **generated components**:
 
-- **A forwarder for each imported interface.** Wasmtime can't call a host function
-  directly through its component API, and a forwarder can also cancel a call, which
-  the host can't.
+- **A forwarder for each interface that the host implements.** The exports of another
+  component can be called directly, but Wasmtime can't call a host function through
+  its component API. A forwarder can also cancel a call, which the host can't.
 - **A stream component for each element type.** Wasmtime's host API needs a stream's
   element type when the host is compiled. The generated component reads and writes
   chunks as `list<T>` instead, which works for any type.
 
-Both depend only on layouts, so they are simple to generate. Compiling them is slow
+Both depend only on layouts, so they are simple to generate. A forwarder is compiled like
+any Abel program: it exports the functions that it imports. Compiling them is slow
 (hundreds of milliseconds for all of WASI), so those for WASI are precompiled and
 those for other interfaces are generated on first use and cached.
 
@@ -530,8 +571,8 @@ can disagree with the real one, so every test runs through both (section 11).
   completes; spawned tasks continue in a session-wide root scope.
 - Ctrl-C interrupts the running form. If the form is waiting for a call, the bridge
   cancels the call through its forwarder.
-- A trap or interrupt returns to the prompt and keeps the session. It may leak what
-  the form had allocated. A trap inside a component also closes open streams, calls
+- A trap or interrupt returns to the prompt and keeps the session. The host then frees
+  what the form had allocated, by following references from the top-level values. A trap inside a component also closes open streams, calls
   and resources, because the component store is rebuilt. An atom interrupted during `swap!` is marked invalid until
   `reset!`.
 - WASI capabilities are granted with flags such as `--dir`, as in Wasmtime.
@@ -554,7 +595,8 @@ world and dependencies:
 ```clojure
 {:paths ["src"]             ; where namespaces are found, "src" by default
  :wit ["wit"]               ; WIT packages, as files or directories
- :world "demo:math/math"}   ; can be left out if there is only one
+ :world "demo:math/math"    ; can be left out if there is only one
+ :components ["shop.wasm"]} ; implement imports in `abel repl` and `abel run`
 ```
 
 The namespace `shop.pricing` is in `shop/pricing.abel`. A file can also be built or run
@@ -590,7 +632,10 @@ a fake clock or HTTP client.
   component, and the results must match. This is the main defense against bridge
   errors.
 - **Leak checks.** Every test that finishes normally must end with no live
-  allocations or handles beyond those reachable from top-level values.
+  allocations or handles beyond those reachable from top-level values. In a session,
+  every count must equal the number of references to the block. Random programs are
+  checked in the same way, and compilers that are told to forget or repeat a drop must
+  be caught.
 - **Ownership comparison.** The corpus runs with naive and optimized reference
   counting, plus a debug mode that fills freed memory with a marker.
 - **WIT round trips.** Generated types and values pass through Abel and a Rust

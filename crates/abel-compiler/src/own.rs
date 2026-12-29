@@ -206,6 +206,7 @@ impl Pass<'_> {
             | ExprKind::String(_)
             | ExprKind::Value(_) => {}
             ExprKind::Drop(..) => unreachable!("this pass runs once"),
+            ExprKind::Import(_) => unreachable!("imports aren't compiled from source"),
         }
     }
 }

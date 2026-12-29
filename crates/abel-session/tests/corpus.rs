@@ -6,10 +6,10 @@
 //! type, `error: ...` or `trap: ...`. Forms without one are definitions that must work.
 
 use abel_compiler::emit::{self, Options};
-use abel_compiler::{Compiler, NoExports, NoLoader, Type, runtime};
+use abel_compiler::{Compiler, NoLoader, NoWit, State, Type, TypeKind, runtime};
 use abel_session::{Error, Program, Session, Value, explain, heap};
 use abel_syntax::{Form, read_one};
-use abel_wit::World;
+use abel_wit::Packages;
 use std::path::Path;
 use wasmtime::{Engine, Instance, Module, Store, Val, component};
 
@@ -60,7 +60,7 @@ fn read(sources: &mut abel_syntax::Sources, text: &str) -> Form {
 
 fn session_results(cases: &[Case]) -> Vec<String> {
     let mut session =
-        Session::with_options(Box::new(NoLoader), Box::new(NoExports), CHECKED).unwrap();
+        Session::with_options(Box::new(NoLoader), Packages::default(), CHECKED).unwrap();
     (cases.iter())
         .map(|case| {
             let form = read(&mut session.compiler.sources, &case.source);
@@ -78,7 +78,7 @@ fn session_results(cases: &[Case]) -> Vec<String> {
 }
 
 fn compile(text: &str) -> Result<Compiler, Error> {
-    let mut compiler = Compiler::new(Box::new(NoLoader), Box::new(NoExports));
+    let mut compiler = Compiler::new(Box::new(NoLoader), Box::new(NoWit));
     compiler.load_file("corpus", text).map_err(Error::Compile)?;
     Ok(compiler)
 }
@@ -174,41 +174,113 @@ fn module_results(cases: &[Case], compiler: &Compiler, results: &mut [String]) {
     }
 }
 
-fn component_results(cases: &[Case], compiler: &Compiler, results: &mut [String]) {
-    let component = World::for_exports(compiler.state())
-        .and_then(|world| world.build(compiler))
-        .unwrap_or_else(|e| panic!("{}", Error::Compile(e).render(&compiler.sources, false)));
+/// Runs the cases as exports of a component. Those with results that WIT can't express
+/// aren't exported, and get the expected result.
+fn component_results(cases: &[Case], program: &str, results: &mut [String]) {
+    let render =
+        |compiler: &Compiler, errors| Error::Compile(errors).render(&compiler.sources, false);
+    let mut compiler = compile(program).unwrap();
+    let mut built = Packages::default().build(&compiler);
+    if let Err(errors) = &built {
+        let mut program = program.to_owned();
+        for error in errors {
+            let message = &error.message;
+            let reasons = ["functions can't be", "contains itself", "no `unit` values", "is empty"];
+            assert!(reasons.iter().any(|reason| message.contains(reason)), "{message}");
+            let name = message.split('`').nth(1).unwrap();
+            let index: usize = name.strip_prefix("case-").unwrap().parse().unwrap();
+            results[index] = cases[index].expected.clone().unwrap();
+            program = program.replace(&format!("^:export {name} "), &format!("{name} "));
+        }
+        compiler = compile(&program).unwrap();
+        built = Packages::default().build(&compiler);
+    }
+    let component = built.unwrap_or_else(|e| panic!("{}", render(&compiler, e)));
+    let state = compiler.state();
     let running = Program::new(&component.bytes).unwrap();
+    let source = Some((state, &component.sites[..]));
     for (i, _) in cases.iter().enumerate().filter(|(_, case)| runs(case)) {
-        let source = Some((compiler.state(), &component.sites[..]));
-        results[i] = match running.invoke(&format!("case-{i}"), &[], source) {
-            Ok(value) => scalar(value),
+        let name = format!("case-{i}");
+        let (id, def) = state.defs().find(|(_, def)| def.name == name).unwrap();
+        if def.export.is_none() {
+            continue;
+        }
+        let ret = &state.signature(id).ret;
+        results[i] = match running.invoke(&name, &[], source) {
+            Ok(None) => "() : unit".to_owned(),
+            Ok(Some(value)) => format!("{} : {ret}", show(state, ret, Some(&value))),
             Err(error) => describe(&error),
         };
     }
 }
 
-fn scalar(value: Option<component::Val>) -> String {
-    use abel_compiler::Prim;
+/// Writes a component's value as Abel does, for a type that WIT can express.
+fn show(state: &State, ty: &Type, value: Option<&component::Val>) -> String {
     use component::Val as V;
-    let (prim, val) = match value {
-        None => return "() : unit".to_owned(),
-        Some(V::Bool(v)) => (Prim::Bool, Val::I32(v.into())),
-        Some(V::Char(v)) => (Prim::Char, Val::I32(v as i32)),
-        Some(V::S8(v)) => (Prim::S8, Val::I32(v.into())),
-        Some(V::S16(v)) => (Prim::S16, Val::I32(v.into())),
-        Some(V::S32(v)) => (Prim::S32, Val::I32(v)),
-        Some(V::S64(v)) => (Prim::S64, Val::I64(v)),
-        Some(V::U8(v)) => (Prim::U8, Val::I32(v.into())),
-        Some(V::U16(v)) => (Prim::U16, Val::I32(v.into())),
-        Some(V::U32(v)) => (Prim::U32, Val::I32(v as i32)),
-        Some(V::U64(v)) => (Prim::U64, Val::I64(v as i64)),
-        Some(V::Float32(v)) => (Prim::F32, Val::F32(v.to_bits())),
-        Some(V::Float64(v)) => (Prim::F64, Val::F64(v.to_bits())),
-        Some(other) => panic!("{other:?} isn't a scalar"),
+    let scalar = |val: Val| Value::read(state, "", ty, &[val], &[]).to_string();
+    let call = |name: &str, args: Vec<String>| {
+        format!("({name}{})", args.iter().map(|arg| format!(" {arg}")).collect::<String>())
     };
-    let value = Value::read(&Default::default(), "", &prim.into(), &[val], &[]);
-    format!("{value} : {}", value.shown_type())
+    let Some(value) = value else { return "()".to_owned() };
+    let val = match value {
+        V::Bool(v) => Val::I32((*v).into()),
+        V::Char(v) => Val::I32(*v as i32),
+        V::S8(v) => Val::I32((*v).into()),
+        V::S16(v) => Val::I32((*v).into()),
+        V::S32(v) => Val::I32(*v),
+        V::S64(v) => Val::I64(*v),
+        V::U8(v) => Val::I32((*v).into()),
+        V::U16(v) => Val::I32((*v).into()),
+        V::U32(v) => Val::I32(*v as i32),
+        V::U64(v) => Val::I64(*v as i64),
+        V::Float32(v) => Val::F32(v.to_bits()),
+        V::Float64(v) => Val::F64(v.to_bits()),
+        V::String(text) => {
+            let flat = [Val::I32(0), Val::I32(text.len() as i32)];
+            return Value::read(state, "", ty, &flat, text.as_bytes()).to_string();
+        }
+        _ => {
+            let Type::Con(con, parts) = ty else { panic!("{value:?} isn't `{ty}`") };
+            let tuple = |types: &[Type], values: &[V]| -> Vec<String> {
+                types.iter().zip(values).map(|(ty, v)| show(state, ty, Some(v))).collect()
+            };
+            return match value {
+                V::List(items) if items.len() > 100 => panic!("too long to compare"),
+                V::List(items) => {
+                    call("array", items.iter().map(|v| show(state, &parts[0], Some(v))).collect())
+                }
+                V::Tuple(values) => call("tuple", tuple(parts, values)),
+                V::Option(None) => call("none", vec![]),
+                V::Option(some) => call("some", vec![show(state, &parts[0], some.as_deref())]),
+                V::Result(Ok(v)) => call("ok", vec![show(state, &parts[0], v.as_deref())]),
+                V::Result(Err(v)) => call("err", vec![show(state, &parts[1], v.as_deref())]),
+                V::Record(values) => {
+                    let fields = state.record(ty).unwrap().iter().zip(values);
+                    let args = fields.map(|(field, (_, v))| show(state, &field.ty, Some(v)));
+                    call(&state.case_name(con, 0), args.collect())
+                }
+                V::Enum(name) => call(name, vec![]),
+                V::Variant(name, payload) => {
+                    let TypeKind::Variant(cases) = &state.type_def(ty.named().unwrap().id).kind
+                    else {
+                        panic!("`{ty}` isn't a variant")
+                    };
+                    let case = cases.iter().find(|case| case.name == *name).unwrap();
+                    call(
+                        name,
+                        match (&case.fields[..], payload.as_deref()) {
+                            (types @ [_, _, ..], Some(V::Tuple(values))) => tuple(types, values),
+                            (types, payload) => {
+                                types.iter().map(|ty| show(state, ty, payload)).collect()
+                            }
+                        },
+                    )
+                }
+                _ => panic!("unexpected value {value:?}"),
+            };
+        }
+    };
+    scalar(val)
 }
 
 /// The results for each way of running the cases, with its name.
@@ -225,13 +297,9 @@ fn run(cases: &[Case]) -> Vec<(&'static str, Vec<String>)> {
     let mut module = results.clone();
     module_results(cases, &compiler, &mut module);
     all.push(("module", module));
-    let exports = compiler.state().defs().filter(|(_, def)| def.export.is_some());
-    let mut types = exports.map(|(id, _)| &compiler.state().signature(id).ret);
-    if types.all(|ty| matches!(ty, Type::Prim(_))) {
-        let mut component = results;
-        component_results(cases, &compiler, &mut component);
-        all.push(("component", component));
-    }
+    let mut component = results;
+    component_results(cases, &program, &mut component);
+    all.push(("component", component));
     all
 }
 

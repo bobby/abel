@@ -1,7 +1,7 @@
 //! What generated modules contain, and what they leave out.
 
 use abel_compiler::emit::{self, Options};
-use abel_compiler::{Compiler, NoExports, NoLoader};
+use abel_compiler::{Compiler, NoLoader, NoWit};
 use std::collections::BTreeSet;
 use wasmparser::{Operator, Parser, Payload};
 
@@ -15,7 +15,7 @@ struct Contents {
 
 /// Compiles definitions of which the one named `main` is exported.
 fn compile(text: &str) -> Contents {
-    let mut compiler = Compiler::new(Box::new(NoLoader), Box::new(NoExports));
+    let mut compiler = Compiler::new(Box::new(NoLoader), Box::new(NoWit));
     compiler.load_file("test", text).unwrap_or_else(|e| panic!("{e:?}"));
     let state = compiler.state();
     let main = state.defs().find(|(_, def)| def.name == "main").unwrap().0;

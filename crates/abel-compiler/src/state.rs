@@ -11,6 +11,8 @@ pub struct State {
     pub(crate) namespaces: BTreeMap<String, Namespace>,
     pub(crate) defs: Vec<Def>,
     pub(crate) types: Vec<Arc<TypeDef>>,
+    /// Imports that a session has code for already.
+    pub(crate) installed: BTreeSet<DefId>,
 }
 
 /// A record or variant type. It never changes: redefining a name makes a new type.
@@ -56,6 +58,10 @@ pub(crate) struct Namespace {
     pub defs: BTreeMap<String, DefId>,
     /// The cases of its variants, with the variant and the position in it.
     pub cases: BTreeMap<String, (DefId, usize)>,
+    /// Names that a WIT interface gives to types that aren't its own definitions.
+    pub type_names: BTreeMap<String, Type>,
+    /// Parts of a WIT interface that can't be used, with the reasons.
+    pub unsupported: BTreeMap<String, String>,
 }
 
 /// An `^:export` mark.
@@ -74,7 +80,9 @@ pub struct Def {
     pub span: Span,
     /// The whole definition, for checking it again.
     pub(crate) form: Arc<Form>,
-    pub(crate) param_spans: Vec<Span>,
+    pub param_spans: Vec<Span>,
+    /// What a WIT package says about it.
+    pub docs: Option<Arc<str>>,
     pub export: Option<Export>,
     /// The core export name that a WIT world gives it.
     pub export_name: Option<String>,
@@ -188,8 +196,24 @@ impl State {
         if is_visible {
             return plain;
         }
-        let alias = current.aliases.iter().find(|(_, target)| *target == home);
-        format!("{}/{plain}", alias.map_or(home, |(alias, _)| alias))
+        // A namespace made from WIT can have types of another, even with other names.
+        let through = |(alias, target): (&String, &String)| {
+            let target = &self.namespaces[target];
+            let (name, _) = target.defs.iter().find(|(_, id)| **id == def)?;
+            match &self.type_def(named.id).kind {
+                TypeKind::Record(_) => Some(format!("{alias}/->{name}")),
+                TypeKind::Variant(_) => {
+                    let known = target.cases.get(&plain) == Some(&(def, case));
+                    known.then(|| format!("{alias}/{plain}"))
+                }
+            }
+        };
+        let is_home = |(_, target): &(&String, &String)| *target == home;
+        // Every namespace is an alias of itself too.
+        let shortest = |name: &String| name.len();
+        (current.aliases.iter().filter(is_home).filter_map(through).min_by_key(shortest))
+            .or_else(|| current.aliases.iter().filter_map(through).min_by_key(shortest))
+            .unwrap_or_else(|| format!("{home}/{plain}"))
     }
 
     /// Finds a case of a type by name.
@@ -215,6 +239,11 @@ impl State {
             TypeKind::Record(fields) => Some(fields),
             TypeKind::Variant(_) => None,
         }
+    }
+
+    /// The definitions that a definition uses itself.
+    pub fn dependencies(&self, id: DefId) -> impl Iterator<Item = DefId> {
+        self.def(id).deps.iter().copied()
     }
 
     pub(crate) fn arity(&self, id: DefId) -> usize {
@@ -253,6 +282,19 @@ impl State {
             return Ok(current.defs.get(name).or(current.refers.get(name)).copied());
         }
         Ok(self.required(ns, symbol, span)?.defs.get(name).copied())
+    }
+
+    /// Finds the type that a WIT interface has another name for.
+    pub(crate) fn lookup_type_name(&self, ns: &str, symbol: &Symbol, span: Span) -> Option<&Type> {
+        symbol.namespace.as_ref()?;
+        self.required(ns, symbol, span).ok()?.type_names.get(&*symbol.name)
+    }
+
+    /// Why a part of a WIT interface can't be used, if that is so.
+    pub(crate) fn lookup_unsupported(&self, ns: &str, symbol: &Symbol, span: Span) -> Option<&str> {
+        symbol.namespace.as_ref()?;
+        let namespace = self.required(ns, symbol, span).ok()?;
+        namespace.unsupported.get(&*symbol.name).map(String::as_str)
     }
 
     /// Finds the variant case that a symbol refers to from `ns`. Referring to a variant

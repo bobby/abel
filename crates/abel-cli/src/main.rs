@@ -2,10 +2,10 @@
 
 mod repl;
 
-use abel_compiler::{Compiler, Loader, NoExports};
+use abel_compiler::{Compiler, Loader, NoWit};
 use abel_session::{Error, Program, Project};
 use abel_syntax::{Kind, Sources, read_one};
-use abel_wit::{Component, World};
+use abel_wit::Component;
 use clap::{Parser, Subcommand};
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
@@ -75,8 +75,11 @@ fn run(command: Command) -> Result<ExitCode> {
         }
         Command::Run { file, invoke } => {
             let built = Built::new(file.as_deref())?;
-            let program =
+            let mut program =
                 Program::new(&built.component.bytes).map_err(|e| plain(format!("{e:#}")))?;
+            if let Some(project) = &built.project {
+                project.provide(&mut program.host).map_err(|e| plain(format!("{e:#}")))?;
+            }
             let source = Some((built.compiler.state(), &built.component.sites[..]));
             print_result(program.call(&invoke, source), &built.compiler.sources)?;
         }
@@ -139,6 +142,7 @@ fn print_result(
 struct Built {
     compiler: Compiler,
     component: Component,
+    project: Option<Project>,
     /// Where `abel build` writes it by default.
     output: PathBuf,
 }
@@ -166,13 +170,10 @@ impl Built {
         }
     }
 
-    fn finish(compiler: Compiler, world: Option<World>, output: PathBuf) -> Result<Self> {
-        let component = match world {
-            Some(world) => world.build(&compiler),
-            None => World::for_exports(compiler.state()).and_then(|world| world.build(&compiler)),
-        };
-        match component {
-            Ok(component) => Ok(Self { compiler, component, output }),
+    fn finish(compiler: Compiler, project: Option<Project>, output: PathBuf) -> Result<Self> {
+        let packages = project.as_ref().map(|p| p.packages.clone()).unwrap_or_default();
+        match packages.build(&compiler) {
+            Ok(component) => Ok(Self { compiler, component, project, output }),
             Err(errors) => Err(render(&compiler, errors)),
         }
     }
@@ -181,7 +182,7 @@ impl Built {
         let text = String::from_utf8(read(file)?)
             .map_err(|_| plain(format!("{} isn't UTF-8", file.display())))?;
         let directory = source_root(file, &text);
-        let mut compiler = Compiler::new(Box::new(Directory(directory)), Box::new(NoExports));
+        let mut compiler = Compiler::new(Box::new(Directory(directory)), Box::new(NoWit));
         compiler
             .load_file(&file.display().to_string(), &text)
             .map_err(|errors| render(&compiler, errors))?;
@@ -199,7 +200,7 @@ impl Built {
         }
         let name = root.file_name().unwrap_or("program".as_ref());
         let output = root.join("target").join(name).with_added_extension("wasm");
-        Self::finish(compiler, project.world.clone(), output)
+        Self::finish(compiler, Some(project), output)
     }
 }
 

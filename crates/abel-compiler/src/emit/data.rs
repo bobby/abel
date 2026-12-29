@@ -141,7 +141,7 @@ impl Emitter<'_> {
     }
 
     /// Calls a function that has another version for checked builds.
-    fn counted_call(&mut self, body: &mut Body, name: &str) {
+    pub(super) fn counted_call(&mut self, body: &mut Body, name: &str) {
         match self.options.checked {
             true => self.runtime_call(body, &format!("checked_{name}")),
             false => self.runtime_call(body, name),
@@ -162,7 +162,7 @@ impl Emitter<'_> {
     }
 
     /// A number that names a type in the header of its blocks.
-    fn tag(&mut self, ty: &Type) -> i32 {
+    pub(super) fn tag(&mut self, ty: &Type) -> i32 {
         let name = ty.to_string();
         // FNV-1a. The first numbers are reserved.
         let hash = name.bytes().fold(0x811c_9dc5u32, |h, b| (h ^ b as u32).wrapping_mul(16777619));
@@ -260,7 +260,7 @@ impl Emitter<'_> {
     }
 
     /// Writes a value to memory, which takes over its references.
-    fn store(
+    pub(super) fn store(
         &mut self,
         body: &mut Body,
         (base, offset): (u32, u32),
@@ -1457,6 +1457,6 @@ fn env_type(captures: &[Type]) -> (Type, Cases) {
 }
 
 /// A value in a function's parameters, starting at `first`.
-fn parameters(types: &[ValType], first: u32) -> Slots {
+pub(super) fn parameters(types: &[ValType], first: u32) -> Slots {
     (types.iter().enumerate()).map(|(i, ty)| (I::LocalGet(first + i as u32), *ty)).collect()
 }

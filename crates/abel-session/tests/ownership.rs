@@ -1,10 +1,11 @@
 //! Runs random programs that use counted values in every way, and checks after each
 //! that memory holds exactly what it should.
 
+use abel_compiler::NoLoader;
 use abel_compiler::emit::{Fault, Options};
-use abel_compiler::{NoExports, NoLoader};
 use abel_session::{Error, Session};
 use abel_syntax::read_all;
+use abel_wit::Packages;
 
 const TYPES: &str = "
 (defrecord Item [^string name ^s64 cents ^(Option Item) next])
@@ -244,7 +245,7 @@ fn eval(session: &mut Session, text: &str) -> Result<String, String> {
 fn run(seeds: std::ops::Range<u64>, fault: Option<Fault>) -> Result<(), String> {
     let options = Options { checked: true, fault };
     let mut session =
-        Session::with_options(Box::new(NoLoader), Box::new(NoExports), options).unwrap();
+        Session::with_options(Box::new(NoLoader), Packages::default(), options).unwrap();
     eval(&mut session, TYPES).unwrap();
     for seed in seeds {
         let mut generator = Generator {

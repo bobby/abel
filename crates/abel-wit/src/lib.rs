@@ -1,27 +1,29 @@
 //! WIT resolution, type mapping and component output.
 
+mod describe;
+mod program;
+
 use abel_compiler::emit::{self, Site};
-use abel_compiler::{
-    Compiler, DefId, Export, ExportType, Exports, Prim, Signature, State, Type as AbelType,
-};
-use abel_syntax::Diagnostic;
-use std::fmt::Write;
+use abel_compiler::wit::{ExportType, Import, Interface, Wit, WitSignature};
+use abel_compiler::{Compiler, DefId, Export, NoLoader, State};
+use abel_syntax::{Diagnostic, read_one};
 use std::path::Path;
 use std::sync::Arc;
-use wit_component::{ComponentEncoder, StringEncoding, embed_component_metadata};
-use wit_parser::{
-    Function, FunctionKind, Mangling, Resolve, Type, TypeDefKind, WorldId, WorldItem,
-};
+use wit_component::{ComponentEncoder, DecodedWasm, StringEncoding, embed_component_metadata};
+use wit_parser::{Function, Mangling, Resolve, WorldId, WorldItem};
 
-/// The WIT world that a project targets.
-#[derive(Clone)]
-pub struct World {
+pub use describe::structure;
+
+/// The WIT packages that a program uses, and the world that it targets if it names one.
+#[derive(Clone, Default)]
+pub struct Packages {
     inner: Arc<Inner>,
 }
 
+#[derive(Default)]
 struct Inner {
     resolve: Resolve,
-    id: WorldId,
+    world: Option<WorldId>,
     exports: Vec<WitFunction>,
 }
 
@@ -31,7 +33,7 @@ struct WitFunction {
     name: String,
     core_name: String,
     /// The mapped type, or what isn't supported about it.
-    signature: Result<Signature, String>,
+    signature: Result<WitSignature, String>,
 }
 
 impl WitFunction {
@@ -62,52 +64,14 @@ pub struct Component {
     pub sites: Vec<Site>,
 }
 
-fn map_type(resolve: &Resolve, ty: &Type) -> Result<Prim, String> {
-    Ok(match ty {
-        Type::Bool => Prim::Bool,
-        Type::U8 => Prim::U8,
-        Type::U16 => Prim::U16,
-        Type::U32 => Prim::U32,
-        Type::U64 => Prim::U64,
-        Type::S8 => Prim::S8,
-        Type::S16 => Prim::S16,
-        Type::S32 => Prim::S32,
-        Type::S64 => Prim::S64,
-        Type::F32 => Prim::F32,
-        Type::F64 => Prim::F64,
-        Type::Char => Prim::Char,
-        Type::String => return Err("`string` isn't supported yet".into()),
-        Type::ErrorContext => return Err("`error-context` isn't supported yet".into()),
-        Type::Id(id) => match &resolve.types[*id].kind {
-            TypeDefKind::Type(ty) => return map_type(resolve, ty),
-            kind => return Err(format!("{} types aren't supported yet", kind.as_str())),
-        },
-    })
-}
-
-fn map_function(resolve: &Resolve, function: &Function) -> Result<Signature, String> {
-    match function.kind {
-        FunctionKind::Freestanding => {}
-        FunctionKind::AsyncFreestanding => {
-            return Err("async functions aren't supported yet".into());
-        }
-        _ => return Err("resources aren't supported yet".into()),
-    }
-    Ok(Signature {
-        params: (function.params.iter())
-            .map(|p| map_type(resolve, &p.ty).map(AbelType::from))
-            .collect::<Result<_, _>>()?,
-        ret: match &function.result {
-            Some(ty) => map_type(resolve, ty)?.into(),
-            None => AbelType::UNIT,
-        },
-    })
-}
-
-impl World {
-    /// Reads WIT packages and selects a world, which can be left out if there is only
-    /// one.
-    pub fn load(packages: &[impl AsRef<Path>], world: Option<&str>) -> Result<Self, String> {
+impl Packages {
+    /// Reads WIT packages, and the WIT of components, which are given with their names.
+    /// The world can be left out if there is only one, or none at all.
+    pub fn load(
+        packages: &[impl AsRef<Path>],
+        components: &[(String, Vec<u8>)],
+        world: Option<&str>,
+    ) -> Result<Self, String> {
         let mut resolve = Resolve::default();
         let mut ids = Vec::new();
         for path in packages {
@@ -117,30 +81,49 @@ impl World {
                 .map_err(|e| format!("reading {}: {e:?}", path.display()))?;
             ids.push(id);
         }
-        let id = resolve.select_world(&ids, world).map_err(|e| format!("{e:#}"))?;
+        let has_world = ids.iter().any(|id| !resolve.packages[*id].worlds.is_empty());
+        let id = match world.is_some() || has_world {
+            true => Some(resolve.select_world(&ids, world).map_err(|e| format!("{e:#}"))?),
+            false => None,
+        };
+        for (name, bytes) in components {
+            let error = |e| format!("reading the WIT of {name}: {e:?}");
+            match wit_component::decode(bytes).map_err(error)? {
+                DecodedWasm::Component(other, _) => resolve.merge(other).map_err(error)?,
+                DecodedWasm::WitPackage(..) => return Err(format!("{name} isn't a component")),
+            };
+        }
         Ok(Self::new(resolve, id))
     }
 
-    /// Reads a world from WIT text.
-    pub fn parse(text: &str, world: &str) -> Result<Self, String> {
-        let mut resolve = Resolve::default();
+    /// Reads a package from WIT text.
+    pub fn parse(text: &str, world: Option<&str>) -> Result<Self, String> {
+        Self::add(Resolve::default(), text, world)
+    }
+
+    fn add(mut resolve: Resolve, text: &str, world: Option<&str>) -> Result<Self, String> {
         let package = resolve.push_source("world.wit", text).map_err(|e| format!("{e:?}"))?;
-        let id = resolve.select_world(&[package], Some(world)).map_err(|e| format!("{e:#}"))?;
+        let select = |world| resolve.select_world(&[package], Some(world));
+        let id = world.map(select).transpose().map_err(|e| format!("{e:#}"))?;
         Ok(Self::new(resolve, id))
     }
 
-    fn new(resolve: Resolve, id: WorldId) -> Self {
+    pub fn resolve(&self) -> &Resolve {
+        &self.inner.resolve
+    }
+
+    fn new(resolve: Resolve, world: Option<WorldId>) -> Self {
         let mut exports = Vec::new();
         let mut add = |interface: Option<String>, function: &Function| {
             let core_name = function.core_export_name(interface.as_deref(), Mangling::Legacy);
             exports.push(WitFunction {
                 name: function.name.clone(),
                 core_name: core_name.into_owned(),
-                signature: map_function(&resolve, function),
+                signature: describe::map_function(&resolve, function),
                 interface,
             });
         };
-        for (key, item) in &resolve.worlds[id].exports {
+        for (key, item) in world.iter().flat_map(|id| &resolve.worlds[*id].exports) {
             match item {
                 WorldItem::Function(function) => add(None, function),
                 WorldItem::Interface { id, .. } => {
@@ -151,65 +134,28 @@ impl World {
                 WorldItem::Type { .. } => {}
             }
         }
-        Self { inner: Arc::new(Inner { resolve, id, exports }) }
+        Self { inner: Arc::new(Inner { resolve, world, exports }) }
     }
 
-    /// Describes the exported functions of a program that has no WIT of its own.
-    pub fn for_exports(state: &State) -> Result<Self, Vec<Diagnostic>> {
-        let mut text = "package abel:program;\nworld program {\n".to_owned();
-        let mut diagnostics = Vec::new();
-        for (id, def) in state.defs() {
-            let Some(export) = &def.export else { continue };
-            let name = export.path.as_deref().unwrap_or(&def.name);
-            if name.contains('#') {
-                diagnostics.push(
-                    Diagnostic::at(export.span, "exporting to an interface needs a WIT world", "")
-                        .note("name the project's world in `abel.edn`"),
-                );
-                continue;
-            }
-            if wit_parser::validate_id(name).is_err() {
-                diagnostics.push(
-                    Diagnostic::at(export.span, format!("`{name}` isn't a valid WIT name"), "")
-                        .note("WIT names are words of letters and digits joined by hyphens")
-                        .note("choose another with `^{:export \"name\"}`"),
-                );
-                continue;
-            }
-            let signature = state.signature(id);
-            let params: Vec<_> = (signature.params.iter().enumerate())
-                .map(|(i, ty)| format!("p{i}: {ty}"))
-                .collect();
-            if signature.params.contains(&AbelType::UNIT) {
-                let message = "WIT has no `unit` parameters";
-                diagnostics.push(Diagnostic::at(export.span, message, ""));
-                continue;
-            }
-            write!(text, "  export %{name}: func({})", params.join(", ")).unwrap();
-            if signature.ret != AbelType::UNIT {
-                write!(text, " -> {}", signature.ret).unwrap();
-            }
-            text.push_str(";\n");
-        }
-        text.push_str("}\n");
-        if !diagnostics.is_empty() {
-            return Err(diagnostics);
-        }
-        Self::parse(&text, "program").map_err(|e| vec![Diagnostic::new(e)])
-    }
-
+    /// The world's name.
     fn name(&self) -> &str {
-        &self.inner.resolve.worlds[self.inner.id].name
+        self.inner.world.map_or("", |id| &self.inner.resolve.worlds[id].name)
     }
 
-    /// Compiles the program's exports and wraps them as a component.
+    /// Compiles the program's exports and wraps them as a component. A program without
+    /// a world gets one with the inferred types of its exports.
     pub fn build(&self, compiler: &Compiler) -> Result<Component, Vec<Diagnostic>> {
+        if self.inner.world.is_none() {
+            let text = program::describe(self.resolve(), compiler)?;
+            let program = Self::add(self.resolve().clone(), &text, Some("program"));
+            return program.map_err(|e| vec![Diagnostic::new(e)])?.build(compiler);
+        }
         let state = compiler.state();
         let mut exports: Vec<(String, DefId)> = Vec::new();
         let mut diagnostics = Vec::new();
         for (id, def) in state.defs() {
             let Some(export) = &def.export else { continue };
-            // A world made by `for_exports` has the functions' own names.
+            // An inferred world has the functions' own names.
             let name = (def.export_name.clone())
                 .unwrap_or_else(|| export.path.clone().unwrap_or(def.name.clone()));
             if let Some((_, first)) = exports.iter().find(|(n, _)| *n == name) {
@@ -244,28 +190,91 @@ impl World {
         if !diagnostics.is_empty() {
             return Err(diagnostics);
         }
-        let output = emit::component(state, &exports, emit::Options::default());
+        self.emit(state, &exports)
+    }
+
+    fn emit(
+        &self,
+        state: &State,
+        exports: &[(String, DefId)],
+    ) -> Result<Component, Vec<Diagnostic>> {
+        let output = emit::component(state, exports, emit::Options::default());
+        let world = self.inner.world.expect("a component has a world");
+        let known = describe::world_imports(self.resolve(), world);
+        let missing = output.imports.iter().filter(|import| !known.contains(import));
+        let missing: Vec<_> = missing.map(|import| self.missing_import(state, import)).collect();
+        if !missing.is_empty() {
+            return Err(missing);
+        }
         let core_size = output.wasm.len();
         let bytes = self
-            .encode(output.wasm)
+            .encode(output.wasm, world)
             .map_err(|e| vec![Diagnostic::new(format!("can't encode the component: {e:?}"))])?;
         Ok(Component { bytes, core_size, sites: output.sites })
     }
 
-    fn encode(&self, mut module: Vec<u8>) -> Result<Vec<u8>, impl std::fmt::Debug> {
-        let Inner { resolve, id, .. } = &*self.inner;
-        embed_component_metadata(&mut module, resolve, *id, StringEncoding::UTF8)?;
+    fn missing_import(&self, state: &State, import: &Import) -> Diagnostic {
+        let Import { module, name } = import;
+        let message = format!("the world `{}` doesn't import `{module}#{name}`", self.name());
+        let diagnostic = Diagnostic::new(message);
+        let is_user = |id: DefId| {
+            let mut deps = state.dependencies(id);
+            deps.any(|dep| state.import(dep) == Some(import))
+        };
+        let diagnostic = match state.defs().find(|(id, _)| is_user(*id)) {
+            Some((_, def)) => diagnostic.label(def.span, "used here"),
+            None => diagnostic,
+        };
+        diagnostic.note(format!("add `import {module};` to the world"))
+    }
+
+    fn encode(
+        &self,
+        mut module: Vec<u8>,
+        world: WorldId,
+    ) -> Result<Vec<u8>, impl std::fmt::Debug + use<>> {
+        embed_component_metadata(&mut module, self.resolve(), world, StringEncoding::UTF8)?;
         ComponentEncoder::default().validate(true).module(&module)?.encode()
+    }
+
+    /// Makes a component that imports an interface and exports it again. Wasmtime can
+    /// call the functions of a component, but not those that a host defines for one.
+    pub fn forwarder(&self, interface: &str) -> Result<Vec<u8>, Vec<Diagnostic>> {
+        let text = format!(
+            "package abel:forwarder;\nworld forwarder {{ import {interface}; export {interface}; }}"
+        );
+        let packages = Self::add(self.resolve().clone(), &text, Some("forwarder"))
+            .map_err(|e| vec![Diagnostic::new(e)])?;
+        let mut compiler = Compiler::new(Box::new(NoLoader), Box::new(packages.clone()));
+        let text = format!("(ns forwarder (:require [\"{interface}\"]))");
+        let file = compiler.sources.add("forwarder", &*text);
+        let (form, _) = read_one(file, &text, 0).unwrap().unwrap();
+        compiler.eval(&form)?;
+        let state = compiler.state();
+        let mut exports = Vec::new();
+        for function in &packages.inner.exports {
+            if let Err(reason) = &function.signature {
+                let message = format!("can't call `{}`: {reason}", function.path());
+                return Err(vec![Diagnostic::new(message)]);
+            }
+            let is_same = |id| state.import(id).is_some_and(|import| import.name == function.name);
+            let (id, _) = state.defs().find(|(id, _)| is_same(*id)).unwrap();
+            exports.push((function.core_name.clone(), id));
+        }
+        packages.emit(state, &exports).map(|component| component.bytes)
     }
 }
 
-impl Exports for World {
-    fn find(
+impl Wit for Packages {
+    fn export(
         &self,
         name: &str,
         export: &Export,
         arity: usize,
     ) -> Result<Option<ExportType>, Diagnostic> {
+        if self.inner.world.is_none() {
+            return Ok(None);
+        }
         let wanted = export.path.as_deref().unwrap_or(name);
         let found: Vec<_> = match &export.path {
             Some(path) => self.inner.exports.iter().filter(|f| f.matches(path)).collect(),
@@ -309,5 +318,8 @@ impl Exports for World {
                 )))
             }
         }
+    }
+    fn interface(&self, name: &str) -> Result<Interface, Diagnostic> {
+        describe::interface(self.resolve(), name)
     }
 }

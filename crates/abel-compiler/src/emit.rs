@@ -9,12 +9,14 @@
 
 mod data;
 mod scalar;
+mod wit;
 
 use crate::ir::{Callee, Code, Expr, ExprKind, LoopId, Use};
 use crate::layout::Layouts;
 use crate::runtime::{self, Runtime};
 use crate::state::{DefKind, State};
 use crate::types::{Prim, Signature, Type};
+use crate::wit::Import;
 use crate::{DefId, LocalId, Unit};
 use abel_syntax::Span;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -71,6 +73,8 @@ pub struct Output {
     /// Slots of a session's table that the module fills, in addition to those of
     /// functions.
     pub slots: u32,
+    /// The imported functions, in order.
+    pub imports: Vec<Import>,
 }
 
 /// Choices for testing.
@@ -102,6 +106,8 @@ fn val_type(prim: Prim) -> Option<ValType> {
 
 /// The export of a session module that initializes values.
 pub const INIT: &str = "init";
+/// The canonical ABI's allocation function.
+pub const REALLOC: &str = "cabi_realloc";
 /// The export of a session module that evaluates an expression.
 pub const EVAL: &str = "eval";
 /// The export of a session module that drops the result of `eval`, if that is needed.
@@ -122,11 +128,16 @@ pub fn global_name(global: u32, part: usize) -> String {
 /// Emits a module that exports `exports` and contains only what they use.
 pub fn component(state: &State, exports: &[(String, DefId)], options: Options) -> Output {
     let mut emitter = Emitter::new(state, false, options);
-    let exports: Vec<_> = exports
-        .iter()
-        .map(|(name, id)| (name.clone(), emitter.function(Key::Def(*id, 0))))
-        .collect();
+    let exports = exports.iter().flat_map(|(name, id)| emitter.export(name, *id)).collect();
     emitter.finish(exports, &[], &[])
+}
+
+/// Emits a session's module that exports `cabi_realloc`, for the host to make values.
+pub fn allocator() -> Vec<u8> {
+    let state = State::default();
+    let mut emitter = Emitter::new(&state, true, Options::default());
+    let function = emitter.runtime_function(REALLOC);
+    emitter.finish(vec![(REALLOC.to_owned(), function)], &[], &[]).wasm
 }
 
 /// Like `component`, but for a host that uses the module directly, for testing. For an
@@ -216,6 +227,10 @@ enum Key {
     /// A function that can be called through a value: a local function of a definition
     /// or of the entry, or a definition itself.
     Wrapper(Option<DefId>, Option<usize>),
+    /// A definition as the canonical ABI calls it.
+    Export(DefId),
+    /// Drops a result of this type that was returned in memory.
+    PostReturn(Type),
     /// Returns the address of a string, by index. Whether it is made only once.
     Literal(usize, bool),
 }
@@ -223,6 +238,8 @@ enum Key {
 /// Indices of a module's own globals start here until the number of the others, which
 /// come first, is known.
 const OWN_GLOBALS: u32 = 1 << 24;
+/// The same for imported functions, which come before the module's own.
+const IMPORTED: u32 = 1 << 24;
 /// The same for globals with old values, which come between the two.
 const OLD_GLOBALS: u32 = 1 << 23;
 
@@ -238,6 +255,10 @@ struct Emitter<'a> {
     entry: Option<Arc<Code>>,
     types: Vec<(Vec<ValType>, Vec<ValType>)>,
     functions: Vec<Key>,
+    /// Imported functions with their types.
+    imports: Vec<(Import, u32)>,
+    /// Whether other components pass data that must be allocated here.
+    uses_realloc: bool,
     index: HashMap<Key, u32>,
     /// Values in use, with the index of the first global of each.
     globals: Vec<(DefId, u32)>,
@@ -289,6 +310,8 @@ impl<'a> Emitter<'a> {
             entry: None,
             types: Vec::new(),
             functions: Vec::new(),
+            imports: Vec::new(),
+            uses_realloc: false,
             index: HashMap::new(),
             globals: Vec::new(),
             global_count: 0,
@@ -325,6 +348,15 @@ impl<'a> Emitter<'a> {
     fn runtime_function(&mut self, name: &str) -> u32 {
         self.uses_memory = true;
         self.function(Key::Runtime(Runtime::named(name)))
+    }
+
+    fn imported_function(&mut self, import: &Import, ty: u32) -> u32 {
+        let index = self.imports.iter().position(|(known, _)| known == import);
+        IMPORTED
+            + index.unwrap_or_else(|| {
+                self.imports.push((import.clone(), ty));
+                self.imports.len() - 1
+            }) as u32
     }
 
     /// Puts a function in the table, returning an instruction that pushes its index.
@@ -493,6 +525,10 @@ impl<'a> Emitter<'a> {
             self.compile(&mut bodies);
             exports.push((if self.session { INIT } else { "_initialize" }.to_owned(), index));
         }
+        if self.uses_realloc && !self.session {
+            exports.push((REALLOC.to_owned(), self.runtime_function(REALLOC)));
+            self.compile(&mut bodies);
+        }
         self.assemble(bodies, exports, slots)
     }
 
@@ -547,9 +583,12 @@ impl<'a> Emitter<'a> {
             shared: false,
         };
         let mut globals = GlobalSection::new();
+        let mut imports = ImportSection::new();
+        for (import, ty) in &self.imports {
+            imports.import(&import.module, &import.name, EntityType::Function(*ty));
+        }
         // Imported and value globals come first, in the order they were numbered.
         if self.session {
-            let mut imports = ImportSection::new();
             imports.import(SESSION, TABLE, EntityType::Table(table_type));
             if self.uses_memory {
                 imports.import(SESSION, MEMORY, EntityType::Memory(runtime::memory_type()));
@@ -569,7 +608,6 @@ impl<'a> Emitter<'a> {
             for (global, part, ty) in &self.old_globals {
                 import(*global, *part, *ty);
             }
-            module.section(&imports);
         } else {
             for (id, _) in self.globals.clone() {
                 let flat = self.flat(self.type_of(id));
@@ -581,6 +619,9 @@ impl<'a> Emitter<'a> {
                         .global(GlobalType { val_type: *val_type, mutable, shared: false }, &value);
                 }
             }
+        }
+        if !imports.is_empty() {
+            module.section(&imports);
         }
         let old_base = self.global_count;
         let own_base = old_base + self.old_globals.len() as u32;
@@ -595,12 +636,19 @@ impl<'a> Emitter<'a> {
             _ => index,
         };
 
+        let own_functions = self.imports.len() as u32;
+        let function_index = |index: u32| match index {
+            IMPORTED.. => index - IMPORTED,
+            _ => index + own_functions,
+        };
+
         let mut functions = FunctionSection::new();
         let mut code = CodeSection::new();
         let mut sites = Vec::new();
         for (index, (ty, body)) in bodies.into_iter().enumerate() {
             functions.function(ty);
-            code.function(&body.encode(index as u32, &mut sites, global_index));
+            let index = function_index(index as u32);
+            code.function(&body.encode(index, &mut sites, global_index, function_index));
         }
         module.section(&functions);
         if !self.session && self.uses_table {
@@ -616,7 +664,7 @@ impl<'a> Emitter<'a> {
         }
         let mut section = ExportSection::new();
         for (name, index) in &exports {
-            section.export(name, ExportKind::Func, *index);
+            section.export(name, ExportKind::Func, function_index(*index));
         }
         if self.uses_memory && !self.session {
             section.export(MEMORY, ExportKind::Memory, 0);
@@ -639,7 +687,11 @@ impl<'a> Emitter<'a> {
             let mut elements = ElementSection::new();
             for (slot, function) in &all_slots {
                 let offset = ConstExpr::i32_const(*slot as i32);
-                elements.active(None, &offset, Elements::Functions((&[*function][..]).into()));
+                elements.active(
+                    None,
+                    &offset,
+                    Elements::Functions((&[function_index(*function)][..]).into()),
+                );
             }
             module.section(&elements);
         }
@@ -659,8 +711,11 @@ impl<'a> Emitter<'a> {
         }
         if self.session || self.options.checked {
             let mut names = NameMap::new();
+            for (index, (import, _)) in self.imports.iter().enumerate() {
+                names.append(index as u32, &format!("{}#{}", import.module, import.name));
+            }
             for (index, key) in self.functions.iter().enumerate() {
-                names.append(index as u32, &self.function_name(key));
+                names.append(function_index(index as u32), &self.function_name(key));
             }
             let mut section = NameSection::new();
             section.module(&self.name);
@@ -685,6 +740,7 @@ impl<'a> Emitter<'a> {
             tags: self.tags,
             captures,
             slots: self.table.len() as u32,
+            imports: self.imports.into_iter().map(|(import, _)| import).collect(),
         }
     }
 
@@ -715,6 +771,8 @@ impl<'a> Emitter<'a> {
                 (Some(id), None) => self.state.def(*id).name.clone(),
                 (owner, local) => code(&self.owner_code(*owner), local.unwrap()),
             },
+            Key::Export(id) => format!("export {}", self.state.def(*id).name),
+            Key::PostReturn(ty) => helper("post-return", ty),
             Key::Literal(..) => "literal".into(),
         }
     }
@@ -734,6 +792,8 @@ impl<'a> Emitter<'a> {
             }
             Key::MulOverflows { signed } => return self.mul_overflows(signed),
             Key::Runtime(function) => return self.runtime(function),
+            Key::Export(id) => return self.export_wrapper(id),
+            Key::PostReturn(ty) => return self.post_return(&ty),
             Key::Init => unreachable!("built by `finish`"),
             helper => return self.helper(&helper),
         };
@@ -878,6 +938,13 @@ impl<'a> Emitter<'a> {
                     body.push(I::LocalSet(local));
                 }
                 body.push(I::Br(body.depth - body.loops[id]));
+            }
+            ExprKind::Import(import) => {
+                let code = self.owner_code(body.owner);
+                let params: Vec<_> = (code.functions[0].params.iter())
+                    .map(|local| (body.names[local].clone(), body.types[local].clone()))
+                    .collect();
+                self.call_import(body, import, &params, &expr.ty);
             }
             ExprKind::Return(value) => {
                 self.expr(body, value, true);
@@ -1026,6 +1093,7 @@ impl Body {
         index: u32,
         sites: &mut Vec<Site>,
         global_index: impl Fn(u32) -> u32,
+        function_index: impl Fn(u32) -> u32,
     ) -> Function {
         let mut function = Function::new_with_locals_types(self.locals);
         let mut pending = self.sites.into_iter().peekable();
@@ -1043,6 +1111,8 @@ impl Body {
             function.instruction(&match instruction {
                 I::GlobalGet(index) => I::GlobalGet(global_index(*index)),
                 I::GlobalSet(index) => I::GlobalSet(global_index(*index)),
+                I::Call(index) => I::Call(function_index(*index)),
+                I::ReturnCall(index) => I::ReturnCall(function_index(*index)),
                 instruction => instruction.clone(),
             });
         }

@@ -12,6 +12,9 @@ use crate::types::{Con, Prim, Type, TypeId};
 use std::collections::BTreeSet;
 use wasm_encoder::ValType;
 
+/// The type of a flat part.
+pub use wasm_encoder::ValType as Flat;
+
 /// A field of a record, tuple or case.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Slot {

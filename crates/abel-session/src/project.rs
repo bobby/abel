@@ -1,7 +1,7 @@
-use crate::Session;
-use abel_compiler::{Compiler, Exports, Loader, NoExports};
+use crate::{Host, Session};
+use abel_compiler::{Compiler, Loader};
 use abel_syntax::{Diagnostic, Form, Kind, Sources, read_all};
-use abel_wit::World;
+use abel_wit::Packages;
 use std::path::{Path, PathBuf};
 
 pub const FILE: &str = "abel.edn";
@@ -11,13 +11,16 @@ pub const FILE: &str = "abel.edn";
 /// ```clojure
 /// {:paths ["src"]              ; where namespaces are found
 ///  :wit ["wit"]                ; WIT packages, as files or directories
-///  :world "demo:math/math"}    ; the world to build
+///  :world "demo:math/math"     ; the world to build
+///  :components ["shop.wasm"]}  ; what implements its imports when it runs here
 /// ```
 #[derive(Clone)]
 pub struct Project {
     pub root: PathBuf,
     paths: Vec<PathBuf>,
-    pub world: Option<World>,
+    pub packages: Packages,
+    /// Their names and contents.
+    components: Vec<(String, Vec<u8>)>,
 }
 
 impl Project {
@@ -59,58 +62,62 @@ impl Project {
                 .collect()
         };
         let (mut source, mut wit, mut world) = (None, Vec::new(), None);
+        let mut components = Vec::new();
         for entry in entries.chunks(2) {
             let (key, value) = (&entry[0], &entry[1]);
             match key.to_string().as_str() {
                 ":paths" => source = Some(paths(value)?),
                 ":wit" => wit = paths(value)?,
+                ":components" => {
+                    for path in paths(value)? {
+                        let name = path.strip_prefix(root).unwrap_or(&path).display().to_string();
+                        let bytes = std::fs::read(&path)
+                            .map_err(|e| Diagnostic::at(value.span, format!("{name}: {e}"), ""))?;
+                        components.push((name, bytes));
+                    }
+                }
                 ":world" => match &value.kind {
                     Kind::String(name) => world = Some((name.to_string(), value.span)),
                     _ => return Err(Diagnostic::at(value.span, "expected a string", "")),
                 },
                 _ => {
                     return Err(Diagnostic::at(key.span, format!("unknown setting `{key}`"), "")
-                        .note("the settings are `:paths`, `:wit` and `:world`"));
+                        .note("the settings are `:paths`, `:wit`, `:world` and `:components`"));
                 }
             }
         }
-        let world = match (&wit[..], world) {
-            ([], None) => None,
-            ([], Some((_, span))) => {
-                return Err(Diagnostic::at(
-                    span,
-                    "`:world` needs `:wit`, which names WIT packages",
-                    "",
-                ));
-            }
-            (wit, world) => {
-                let name = world.as_ref().map(|(name, _)| &**name);
-                Some(World::load(wit, name).map_err(|e| match world {
-                    Some((_, span)) => Diagnostic::at(span, e, ""),
-                    None => Diagnostic::new(e),
-                })?)
-            }
-        };
+        if let ([], Some((_, span))) = (&wit[..], &world) {
+            let message = "`:world` needs `:wit`, which names WIT packages";
+            return Err(Diagnostic::at(*span, message, ""));
+        }
+        let name = world.as_ref().map(|(name, _)| &**name);
+        let packages = Packages::load(&wit, &components, name).map_err(|e| match world {
+            Some((_, span)) => Diagnostic::at(span, e, ""),
+            None => Diagnostic::new(e),
+        })?;
         let paths = match source {
             Some(paths) => paths,
             None => vec![root.join("src")],
         };
-        Ok(Self { root: root.to_owned(), paths, world })
-    }
-
-    fn exports(&self) -> Box<dyn Exports> {
-        match &self.world {
-            Some(world) => Box::new(world.clone()),
-            None => Box::new(NoExports),
-        }
+        Ok(Self { root: root.to_owned(), paths, packages, components })
     }
 
     pub fn compiler(&self) -> Compiler {
-        Compiler::new(Box::new(self.clone()), self.exports())
+        Compiler::new(Box::new(self.clone()), Box::new(self.packages.clone()))
     }
 
     pub fn session(&self) -> wasmtime::Result<Session> {
-        Session::new(Box::new(self.clone()), self.exports())
+        let mut session = Session::new(Box::new(self.clone()), self.packages.clone())?;
+        self.provide(session.host())?;
+        Ok(session)
+    }
+
+    /// Adds the project's components to those that can be imported.
+    pub fn provide(&self, host: &mut Host) -> wasmtime::Result<()> {
+        for (name, bytes) in &self.components {
+            host.add(name, bytes).map_err(|e| e.context(name.clone()))?;
+        }
+        Ok(())
     }
 
     /// Every namespace that the source paths contain, in a fixed order.

@@ -12,5 +12,8 @@ abel-syntax.workspace = true
 abel-wit.workspace = true
 wasmtime = { workspace = true, features = ["wave"] }
 
+[dev-dependencies]
+wit-component.workspace = true
+
 [lints]
 workspace = true
