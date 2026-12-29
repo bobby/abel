@@ -23,10 +23,7 @@ type Uses = BTreeMap<InterfaceId, BTreeSet<String>>;
 
 pub fn is_async(func: &Function) -> bool {
     use wit_parser::FunctionKind::*;
-    matches!(
-        func.kind,
-        AsyncFreestanding | AsyncMethod(_) | AsyncStatic(_)
-    )
+    matches!(func.kind, AsyncFreestanding | AsyncMethod(_) | AsyncStatic(_))
 }
 
 /// Writes a type as WIT, recording the named types it uses.
@@ -156,15 +153,9 @@ pub fn interface_component(abi: &Abi, interface: InterfaceId) -> Result<Vec<u8>>
         let name = &func.name;
         let mut params: Vec<String> = Vec::new();
         for (p, param) in func.params.iter().enumerate() {
-            params.push(format!(
-                "p{p}: {}",
-                type_text(resolve, &param.ty, &mut uses)
-            ));
+            params.push(format!("p{p}: {}", type_text(resolve, &param.ty, &mut uses)));
         }
-        let result = func
-            .result
-            .as_ref()
-            .map(|ty| type_text(resolve, ty, &mut uses));
+        let result = func.result.as_ref().map(|ty| type_text(resolve, ty, &mut uses));
         let (size, align) = match &func.result {
             Some(ty) => (abi.size(ty).max(1), abi.align(ty)),
             None => (1, 1),
@@ -175,15 +166,8 @@ pub fn interface_component(abi: &Abi, interface: InterfaceId) -> Result<Vec<u8>>
 
         if !is_async(func) {
             let sig = resolve.wasm_signature(AbiVariant::GuestImport, func);
-            let arrow = result
-                .as_ref()
-                .map(|r| format!(" -> {r}"))
-                .unwrap_or_default();
-            writeln!(
-                exports,
-                "  export f{i}: func({}){arrow};",
-                params.join(", ")
-            )?;
+            let arrow = result.as_ref().map(|r| format!(" -> {r}")).unwrap_or_default();
+            writeln!(exports, "  export f{i}: func({}){arrow};", params.join(", "))?;
             writeln!(
                 imports,
                 "  (import \"{module}\" \"{name}\" (func $i{i} (param {}) (result {})))",
@@ -215,10 +199,7 @@ pub fn interface_component(abi: &Abi, interface: InterfaceId) -> Result<Vec<u8>>
         // Too many parameters to pass flat: take them as a one-element list, which
         // puts them in memory exactly as the import wants them.
         let (params, core_params, args) = if sig.indirect_params {
-            let types: Vec<_> = params
-                .iter()
-                .map(|p| p.split_once(": ").unwrap().1)
-                .collect();
+            let types: Vec<_> = params.iter().map(|p| p.split_once(": ").unwrap().1).collect();
             let list = format!("args: list<tuple<{}>>", types.join(", "));
             (list, "i32 i32".to_owned(), "(local.get 0)".to_owned())
         } else {
@@ -226,10 +207,7 @@ pub fn interface_component(abi: &Abi, interface: InterfaceId) -> Result<Vec<u8>>
             let args = (0..own.len()).map(|p| format!("(local.get {p})")).collect();
             (params.join(", "), wasm(own), args)
         };
-        let arrow = result
-            .as_ref()
-            .map(|r| format!(" -> list<{r}>"))
-            .unwrap_or_default();
+        let arrow = result.as_ref().map(|r| format!(" -> list<{r}>")).unwrap_or_default();
         writeln!(exports, "  export f{i}: async func({params}){arrow};")?;
         writeln!(
             imports,
@@ -239,10 +217,7 @@ pub fn interface_component(abi: &Abi, interface: InterfaceId) -> Result<Vec<u8>>
             if result.is_some() { "i32 i32" } else { "" },
         )?;
         let (ret_arg, ret) = match result {
-            Some(_) => (
-                "(i32.load (local.get $s))",
-                "(i32.load (local.get $s)) (i32.const 1)",
-            ),
+            Some(_) => ("(i32.load (local.get $s))", "(i32.load (local.get $s)) (i32.const 1)"),
             None => ("", ""),
         };
         // State: result pointer, subtask, unused, waitable set.
@@ -349,10 +324,7 @@ pub fn stream_component(abi: &Abi, elem: &Type) -> Result<Vec<u8>> {
 fn build(abi: &Abi, uses: &Uses, exports: &str, imports: &str, code: &str) -> Result<Vec<u8>> {
     let mut world = "package abel:forward;\nworld forward {\n".to_owned();
     for (interface, names) in uses {
-        let id = abi
-            .resolve
-            .id_of(*interface)
-            .context("interface has no name")?;
+        let id = abi.resolve.id_of(*interface).context("interface has no name")?;
         writeln!(world, "  import {id};")?;
         if !names.is_empty() {
             let names: Vec<_> = names.iter().map(|n| format!("%{n}")).collect();
@@ -362,9 +334,8 @@ fn build(abi: &Abi, uses: &Uses, exports: &str, imports: &str, code: &str) -> Re
     world.push_str(exports);
     world.push_str("}\n");
     let mut resolve = abi.resolve.clone();
-    let package = resolve
-        .push_source("forward.wit", &world)
-        .map_err(|e| format_err!("{e:?}\n{world}"))?;
+    let package =
+        resolve.push_source("forward.wit", &world).map_err(|e| format_err!("{e:?}\n{world}"))?;
     let id = resolve.packages[package].worlds["forward"];
     let module = format!("(module {ROOT_IMPORTS} {imports} {RUNTIME} {code})");
     let mut module = wat::parse_str(&module)?;

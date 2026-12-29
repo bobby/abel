@@ -4,17 +4,22 @@
 //! Modules import exactly the names and signatures `wit-component` expects, so the
 //! same module can also be wrapped as a component.
 //!
-//! Wasmtime allows neither plain sync calls once async host functions are linked,
-//! nor a nested event loop. The session therefore alternates two phases:
+//! Session code and components live in **separate stores**. Wasmtime refuses to run
+//! anything in a store that contains components once any code in it traps, so sharing
+//! one would end the session at the first overflow or Ctrl-C. The bridge copies
+//! values between the two anyway.
 //!
-//! - **Guest:** session code runs on a fiber, outside the event loop. Its host
-//!   functions are async, so a sync WIT import just awaits the component call.
-//! - **Events:** the event loop runs until a session task can continue. Calls and
-//!   stream operations in the background only deposit their results. Session memory
-//!   is written later, in the guest phase, when the event is delivered.
+//! Work alternates between two phases:
+//!
+//! - **Guest:** session code runs on a fiber, so a sync WIT import can await the
+//!   component call.
+//! - **Events:** the component store's event loop runs until a session task can
+//!   continue. Background calls only deposit their results; session memory is written
+//!   when the event is delivered.
 
 use crate::abi::{Abi, Heap};
 use crate::forward::{self, is_async};
+use futures::lock::Mutex;
 use std::collections::{HashMap, VecDeque};
 use std::future::poll_fn;
 use std::sync::Arc;
@@ -61,7 +66,9 @@ const SHARED: &str = r#"(module
 struct Bridge {
     abi: Abi,
     world: WorldId,
-    interfaces: HashMap<InterfaceId, component::Instance>,
+    /// Compiled forwarders, kept so the component store can be rebuilt.
+    interfaces: HashMap<InterfaceId, Component>,
+    streams: HashMap<String, Component>,
 }
 
 #[derive(Clone, Copy)]
@@ -92,20 +99,9 @@ enum Kind {
 
 /// A finished background operation whose result hasn't reached session memory.
 enum Completion {
-    Call {
-        func: Arc<Function>,
-        result: WitVal,
-        at: u32,
-    },
-    Read {
-        elem: Type,
-        items: Vec<WitVal>,
-        status: u32,
-        at: u32,
-    },
-    Write {
-        code: u32,
-    },
+    Call { func: Arc<Function>, result: WitVal, at: u32 },
+    Read { elem: Type, items: Vec<WitVal>, status: u32, at: u32 },
+    Write { code: u32 },
 }
 
 struct Handle {
@@ -125,17 +121,89 @@ struct Task {
     returned: Option<WitVal>,
 }
 
+/// Data of the store that holds session code.
 #[derive(Default)]
 pub struct State {
     shared: Option<(Memory, TypedFunc<(i32, i32, i32, i32), i32>)>,
+    wit: Option<Arc<Mutex<Wit>>>,
     bridge: Option<Arc<Bridge>>,
-    streams: HashMap<String, StreamOps>,
     handles: Vec<Option<Handle>>,
     tasks: Vec<Task>,
     current: TaskId,
+}
+
+/// Data of the store that holds components.
+#[derive(Default)]
+pub struct WitState {
+    /// Finished background operations, by session handle.
+    finished: Vec<(u32, Completion)>,
     waker: Option<Waker>,
     /// For host functions defined by tests.
     pub log: Vec<String>,
+}
+
+impl WitState {
+    fn finish(&mut self, index: u32, completion: Completion) {
+        self.finished.push((index, completion));
+        if let Some(waker) = self.waker.take() {
+            waker.wake();
+        }
+    }
+}
+
+/// The component side of a session.
+pub struct Wit {
+    pub store: Store<WitState>,
+    linker: Linker<WitState>,
+    interfaces: HashMap<InterfaceId, component::Instance>,
+    streams: HashMap<String, StreamOps>,
+}
+
+impl Wit {
+    async fn new(engine: &Engine, linker: Linker<WitState>, bridge: &Bridge) -> Result<Self> {
+        let mut store = Store::new(engine, WitState::default());
+        store.set_epoch_deadline(u64::MAX / 2);
+        let (interfaces, streams) = Default::default();
+        let mut wit = Self { store, linker, interfaces, streams };
+        for (id, component) in &bridge.interfaces {
+            let instance = wit.linker.instantiate_async(&mut wit.store, component).await?;
+            wit.interfaces.insert(*id, instance);
+        }
+        for (key, component) in &bridge.streams {
+            let ops = wit.instantiate_streams(component).await?;
+            wit.streams.insert(key.clone(), ops);
+        }
+        Ok(wit)
+    }
+
+    async fn instantiate_streams(&mut self, component: &Component) -> Result<StreamOps> {
+        let instance = self.linker.instantiate_async(&mut self.store, component).await?;
+        let mut get = |name: &str| {
+            instance.get_func(&mut self.store, name).with_context(|| format!("missing {name}"))
+        };
+        Ok(StreamOps {
+            open: get("open")?,
+            take: get("take")?,
+            create: get("create")?,
+            read: get("read")?,
+            write: get("write")?,
+            close: get("close")?,
+            close_writer: get("close-writer")?,
+        })
+    }
+
+    fn function(&mut self, interface: InterfaceId, index: usize) -> Result<component::Func> {
+        self.interfaces[&interface]
+            .get_func(&mut self.store, &format!("f{index}"))
+            .context("forwarder is missing a function")
+    }
+
+    /// Calls a component function with at most one result, from the guest phase.
+    async fn call(&mut self, func: component::Func, args: &[WitVal]) -> Result<WitVal> {
+        let mut results = vec![WitVal::Bool(false); func.ty(&self.store).results().len()];
+        func.call_async(&mut self.store, args, &mut results).await?;
+        Ok(results.pop().unwrap_or(WitVal::Bool(false)))
+    }
 }
 
 impl State {
@@ -152,11 +220,7 @@ impl State {
             // Index 0 is never a valid handle.
             self.handles.push(None);
         }
-        let handle = Some(Handle {
-            kind,
-            set: None,
-            completion: None,
-        });
+        let handle = Some(Handle { kind, set: None, completion: None });
         match self.handles.iter().skip(1).position(Option::is_none) {
             Some(i) => {
                 self.handles[i + 1] = handle;
@@ -182,22 +246,15 @@ impl State {
         Ok(kind)
     }
 
-    fn complete(&mut self, index: u32, completion: Completion) -> Result<()> {
-        self.handle(index)?.completion = Some(completion);
-        if let Some(waker) = self.waker.take() {
-            waker.wake();
-        }
-        Ok(())
+    fn wit(&self) -> Arc<Mutex<Wit>> {
+        self.wit.clone().expect("session has no WIT world")
     }
 
     /// The handle in `set` with something to deliver, if any.
     fn ready_in(&self, set: u32) -> Option<u32> {
         self.handles
             .iter()
-            .position(|h| {
-                h.as_ref()
-                    .is_some_and(|h| h.set == Some(set) && h.completion.is_some())
-            })
+            .position(|h| h.as_ref().is_some_and(|h| h.set == Some(set) && h.completion.is_some()))
             .map(|i| i as u32)
     }
 
@@ -216,20 +273,9 @@ impl State {
     }
 }
 
-/// Calls a component function with at most one result, from the guest phase.
-async fn call(
-    store: &mut StoreContextMut<'_, State>,
-    func: component::Func,
-    args: &[WitVal],
-) -> Result<WitVal> {
-    let mut results = vec![WitVal::Bool(false); func.ty(&*store).results().len()];
-    func.call_async(&mut *store, args, &mut results).await?;
-    Ok(results.pop().unwrap_or(WitVal::Bool(false)))
-}
-
 /// Calls a component function with at most one result, from the event phase.
 async fn call_in_background(
-    accessor: &Accessor<State>,
+    accessor: &Accessor<WitState>,
     func: component::Func,
     args: &[WitVal],
 ) -> Result<WitVal> {
@@ -266,7 +312,8 @@ fn replace_streams(abi: &Abi, ty: &Type, val: &mut WitVal, with: Vec<WitVal>) ->
 
 /// Replaces session stream handles with real streams, giving them up.
 async fn export_streams(
-    store: &mut StoreContextMut<'_, State>,
+    state: &mut State,
+    wit: &mut Wit,
     abi: &Abi,
     ty: &Type,
     val: &mut WitVal,
@@ -274,28 +321,27 @@ async fn export_streams(
     let mut real = Vec::new();
     for (_, handle) in streams_in(abi, ty, val)? {
         let index = as_u32(&handle);
-        let Kind::Reader { ops, h } = store.data_mut().remove(index)? else {
+        let Kind::Reader { ops, h } = state.remove(index)? else {
             bail!("handle {index} is not a readable stream")
         };
-        real.push(call(store, ops.take, &[WitVal::U32(h)]).await?);
+        real.push(wit.call(ops.take, &[WitVal::U32(h)]).await?);
     }
     replace_streams(abi, ty, val, real)
 }
 
 /// Replaces real streams with session stream handles.
 async fn import_streams(
-    store: &mut StoreContextMut<'_, State>,
+    state: &mut State,
+    wit: &mut Wit,
     abi: &Abi,
     ty: &Type,
     val: &mut WitVal,
 ) -> Result<()> {
     let mut handles = Vec::new();
     for (elem, stream) in streams_in(abi, ty, val)? {
-        let ops = store.data().streams[&stream_key(abi, &elem)];
-        let h = as_u32(&call(store, ops.open, &[stream]).await?);
-        handles.push(WitVal::U32(
-            store.data_mut().insert(Kind::Reader { ops, h }),
-        ));
+        let ops = wit.streams[&stream_key(abi, &elem)];
+        let h = as_u32(&wit.call(ops.open, &[stream]).await?);
+        handles.push(WitVal::U32(state.insert(Kind::Reader { ops, h })));
     }
     replace_streams(abi, ty, val, handles)
 }
@@ -358,10 +404,7 @@ async fn store_all(
         let args = (0, 0, align as i32, size as i32);
         blocks.push_back(realloc.call_async(&mut *store, args).await? as u32);
     }
-    let mut heap = Filled {
-        memory: memory.data_mut(&mut *store),
-        blocks,
-    };
+    let mut heap = Filled { memory: memory.data_mut(&mut *store), blocks };
     abi.store_many(&mut heap, ty, items, at)
 }
 
@@ -387,6 +430,7 @@ fn from_bits(bits: u64, ty: &ValType) -> Val {
 /// Reads a function's parameters from flat values or, if `indirect`, from memory.
 async fn lift_params(
     store: &mut StoreContextMut<'_, State>,
+    wit: &mut Wit,
     abi: &Abi,
     func: &Function,
     indirect: bool,
@@ -408,7 +452,7 @@ async fn lift_params(
         }
     }
     for (ty, val) in types.iter().zip(&mut vals) {
-        export_streams(store, abi, ty, val).await?;
+        export_streams(store.data_mut(), wit, abi, ty, val).await?;
     }
     Ok(vals)
 }
@@ -455,13 +499,15 @@ enum Import {
     TaskReturn(Function),
     Sync {
         func: Function,
-        target: component::Func,
+        interface: InterfaceId,
+        index: usize,
     },
     Async {
         func: Arc<Function>,
-        target: component::Func,
+        interface: InterfaceId,
+        index: usize,
     },
-    StreamNew(StreamOps),
+    StreamNew(String),
     StreamRead(Type),
     StreamWrite(Type),
     StreamDrop,
@@ -504,22 +550,28 @@ impl Import {
                     let flat: Vec<_> = args.iter().map(bits).collect();
                     let memory = store.data().memory();
                     val = bridge.abi.lift(memory.data(&*store), ty, &mut &flat[..])?;
-                    export_streams(store, &bridge.abi, ty, &mut val).await?;
+                    let wit = store.data().wit();
+                    let mut wit = wit.lock().await;
+                    export_streams(store.data_mut(), &mut wit, &bridge.abi, ty, &mut val).await?;
                 }
                 let state = store.data_mut();
                 let returned = &mut state.tasks[state.current].returned;
                 wasmtime::ensure!(returned.is_none(), "task returned twice");
                 *returned = Some(val);
             }
-            Import::Sync { func, target } => {
+            Import::Sync { func, interface, index } => {
                 let bridge = store.data().bridge();
                 let abi = &bridge.abi;
+                let wit = store.data().wit();
+                let mut wit = wit.lock().await;
+                let target = wit.function(*interface, *index)?;
                 let sig = abi.resolve.wasm_signature(AbiVariant::GuestImport, func);
                 let flat: Vec<_> = args.iter().map(bits).collect();
-                let params = lift_params(store, abi, func, sig.indirect_params, &flat).await?;
-                let mut val = call(store, *target, &params).await?;
+                let params =
+                    lift_params(store, &mut wit, abi, func, sig.indirect_params, &flat).await?;
+                let mut val = wit.call(target, &params).await?;
                 if let Some(ty) = &func.result {
-                    import_streams(store, abi, ty, &mut val).await?;
+                    import_streams(store.data_mut(), &mut wit, abi, ty, &mut val).await?;
                     if sig.retptr {
                         let at = *flat.last().unwrap() as u32;
                         store_all(store, abi, ty, &[val], at).await?;
@@ -528,42 +580,38 @@ impl Import {
                     }
                 }
             }
-            Import::Async { func, target } => {
+            Import::Async { func, interface, index: position } => {
                 let bridge = store.data().bridge();
                 let abi = &bridge.abi;
-                let sig = abi
-                    .resolve
-                    .wasm_signature(AbiVariant::GuestImportAsync, func);
+                let wit = store.data().wit();
+                let mut wit = wit.lock().await;
+                let target = wit.function(*interface, *position)?;
+                let sig = abi.resolve.wasm_signature(AbiVariant::GuestImportAsync, func);
                 let flat: Vec<_> = args.iter().map(bits).collect();
-                let mut params = lift_params(store, abi, func, sig.indirect_params, &flat).await?;
+                let mut params =
+                    lift_params(store, &mut wit, abi, func, sig.indirect_params, &flat).await?;
                 if sig.indirect_params {
                     params = vec![WitVal::List(vec![WitVal::Tuple(params)])];
                 }
                 let index = store.data_mut().insert(Kind::Subtask);
-                let (func, target) = (func.clone(), *target);
-                store
-                    .as_context_mut()
-                    .spawn(async move |accessor: &Accessor<State>| {
-                        let result = call_in_background(accessor, target, &params).await?;
-                        let at = flat.last().copied().unwrap_or(0) as u32;
-                        let done = Completion::Call { func, result, at };
-                        accessor.with(|mut store| store.data_mut().complete(index, done))
-                    })?;
+                let func = func.clone();
+                wit.store.spawn(async move |accessor: &Accessor<WitState>| {
+                    let result = call_in_background(accessor, target, &params).await?;
+                    let at = flat.last().copied().unwrap_or(0) as u32;
+                    let done = Completion::Call { func, result, at };
+                    accessor.with(|mut store| store.data_mut().finish(index, done));
+                    Ok(())
+                })?;
                 results[0] = Val::I32((STARTED | index << 4) as i32);
             }
-            Import::StreamNew(ops) => {
-                let WitVal::U64(pair) = call(store, ops.create, &[]).await? else {
-                    unreachable!()
-                };
+            Import::StreamNew(key) => {
+                let wit = store.data().wit();
+                let mut wit = wit.lock().await;
+                let ops = wit.streams[key];
+                let WitVal::U64(pair) = wit.call(ops.create, &[]).await? else { unreachable!() };
                 let state = store.data_mut();
-                let r = state.insert(Kind::Reader {
-                    ops: *ops,
-                    h: pair as u32,
-                });
-                let w = state.insert(Kind::Writer {
-                    ops: *ops,
-                    h: (pair >> 32) as u32,
-                });
+                let r = state.insert(Kind::Reader { ops, h: pair as u32 });
+                let w = state.insert(Kind::Writer { ops, h: (pair >> 32) as u32 });
                 results[0] = Val::I64((u64::from(w) << 32 | u64::from(r)) as i64);
             }
             Import::StreamRead(elem) => {
@@ -571,26 +619,18 @@ impl Import {
                 let Kind::Reader { ops, h } = store.data_mut().handle(index)?.kind else {
                     bail!("not a readable stream")
                 };
-                store
-                    .as_context_mut()
-                    .spawn(async move |accessor: &Accessor<State>| {
-                        let args = [WitVal::U32(h), WitVal::U32(max)];
-                        let read = call_in_background(accessor, ops.read, &args).await?;
-                        let WitVal::Tuple(mut read) = read else {
-                            unreachable!()
-                        };
-                        let status = as_u32(&read.pop().unwrap());
-                        let Some(WitVal::List(items)) = read.pop() else {
-                            unreachable!()
-                        };
-                        let done = Completion::Read {
-                            elem,
-                            items,
-                            status,
-                            at,
-                        };
-                        accessor.with(|mut store| store.data_mut().complete(index, done))
-                    })?;
+                let wit = store.data().wit();
+                let mut wit = wit.lock().await;
+                wit.store.spawn(async move |accessor: &Accessor<WitState>| {
+                    let args = [WitVal::U32(h), WitVal::U32(max)];
+                    let read = call_in_background(accessor, ops.read, &args).await?;
+                    let WitVal::Tuple(mut read) = read else { unreachable!() };
+                    let status = as_u32(&read.pop().unwrap());
+                    let Some(WitVal::List(items)) = read.pop() else { unreachable!() };
+                    let done = Completion::Read { elem, items, status, at };
+                    accessor.with(|mut store| store.data_mut().finish(index, done));
+                    Ok(())
+                })?;
                 results[0] = Val::I32(BLOCKED as i32);
             }
             Import::StreamWrite(elem) => {
@@ -601,14 +641,15 @@ impl Import {
                 let bridge = store.data().bridge();
                 let mem = store.data().memory().data(store.as_context());
                 let items = bridge.abi.load_many(mem, elem, at, len)?;
-                store
-                    .as_context_mut()
-                    .spawn(async move |accessor: &Accessor<State>| {
-                        let args = [WitVal::U32(h), items];
-                        let code = as_u32(&call_in_background(accessor, ops.write, &args).await?);
-                        let done = Completion::Write { code };
-                        accessor.with(|mut store| store.data_mut().complete(index, done))
-                    })?;
+                let wit = store.data().wit();
+                let mut wit = wit.lock().await;
+                wit.store.spawn(async move |accessor: &Accessor<WitState>| {
+                    let args = [WitVal::U32(h), items];
+                    let code = as_u32(&call_in_background(accessor, ops.write, &args).await?);
+                    let done = Completion::Write { code };
+                    accessor.with(|mut store| store.data_mut().finish(index, done));
+                    Ok(())
+                })?;
                 results[0] = Val::I32(BLOCKED as i32);
             }
             Import::StreamDrop => {
@@ -617,7 +658,9 @@ impl Import {
                     Kind::Writer { ops, h } => (ops.close_writer, h),
                     _ => bail!("not a stream"),
                 };
-                call(store, close, &[WitVal::U32(h)]).await?;
+                let wit = store.data().wit();
+                let mut wit = wit.lock().await;
+                wit.call(close, &[WitVal::U32(h)]).await?;
             }
         }
         Ok(())
@@ -627,7 +670,7 @@ impl Import {
 pub struct Session {
     pub store: Store<State>,
     pub table: Table,
-    linker: Linker<State>,
+    linker: Linker<WitState>,
 }
 
 impl Session {
@@ -647,11 +690,7 @@ impl Session {
         let realloc = shared.get_typed_func(&mut store, "cabi_realloc")?;
         let table = shared.get_table(&mut store, "table").unwrap();
         store.data_mut().shared = Some((memory, realloc));
-        Ok(Self {
-            store,
-            table,
-            linker: Linker::new(engine),
-        })
+        Ok(Self { store, table, linker: Linker::new(engine) })
     }
 
     /// A session whose modules can import what `world` imports. `linker` supplies
@@ -660,7 +699,7 @@ impl Session {
         engine: &Engine,
         abi: Abi,
         world: WorldId,
-        linker: Linker<State>,
+        linker: Linker<WitState>,
     ) -> Result<Self> {
         let mut session = Self::new(engine).await?;
         session.linker = linker;
@@ -668,22 +707,33 @@ impl Session {
         for item in abi.resolve.worlds[world].imports.values() {
             if let WorldItem::Interface { id, .. } = item {
                 let wasm = forward::interface_component(&abi, *id)?;
-                interfaces.insert(*id, session.instantiate(&wasm).await?);
+                interfaces.insert(*id, Component::new(engine, wasm)?);
             }
         }
-        session.store.data_mut().bridge = Some(Arc::new(Bridge {
-            abi,
-            world,
-            interfaces,
-        }));
+        let bridge = Bridge { abi, world, interfaces, streams: HashMap::new() };
+        session.store.data_mut().bridge = Some(Arc::new(bridge));
+        session.reset_wit().await?;
         Ok(session)
     }
 
-    async fn instantiate(&mut self, wasm: &[u8]) -> Result<component::Instance> {
-        let component = Component::new(self.store.engine(), wasm)?;
-        self.linker
-            .instantiate_async(&mut self.store, &component)
-            .await
+    /// The component side, for tests that inspect it.
+    pub fn wit(&self) -> Arc<Mutex<Wit>> {
+        self.store.data().wit()
+    }
+
+    /// Replaces the component store, as needed after a component traps. Session
+    /// memory survives. Open streams and calls do not: their handles are removed,
+    /// and tasks waiting on them end.
+    pub async fn reset_wit(&mut self) -> Result<()> {
+        let bridge = self.store.data().bridge();
+        let wit = Wit::new(self.store.engine(), self.linker.clone(), &bridge).await?;
+        let state = self.store.data_mut();
+        state.wit = Some(Arc::new(Mutex::new(wit)));
+        state.handles.clear();
+        for task in &mut state.tasks {
+            task.code = 0;
+        }
+        Ok(())
     }
 
     /// Compiles and instantiates one module, resolving its imports.
@@ -719,31 +769,23 @@ impl Session {
         Instance::new_async(&mut self.store, &module, &imports).await
     }
 
-    /// Prepares the operations for streams of `elem`.
-    async fn stream_ops(&mut self, elem: Option<Type>) -> Result<StreamOps> {
+    /// Prepares the operations for streams of `elem`, returning their key.
+    async fn stream_ops(&mut self, elem: Option<Type>) -> Result<String> {
         let bridge = self.store.data().bridge();
         let key = stream_key(&bridge.abi, &elem);
-        if let Some(ops) = self.store.data().streams.get(&key) {
-            return Ok(*ops);
+        if bridge.streams.contains_key(&key) {
+            return Ok(key);
         }
         let wasm = forward::stream_component(&bridge.abi, &elem.unwrap())?;
-        let instance = self.instantiate(&wasm).await?;
-        let mut get = |name: &str| {
-            instance
-                .get_func(&mut self.store, name)
-                .with_context(|| format!("missing {name}"))
-        };
-        let ops = StreamOps {
-            open: get("open")?,
-            take: get("take")?,
-            create: get("create")?,
-            read: get("read")?,
-            write: get("write")?,
-            close: get("close")?,
-            close_writer: get("close-writer")?,
-        };
-        self.store.data_mut().streams.insert(key, ops);
-        Ok(ops)
+        let component = Component::new(self.store.engine(), wasm)?;
+        let wit = self.store.data().wit();
+        let mut wit = wit.lock().await;
+        let ops = wit.instantiate_streams(&component).await?;
+        wit.streams.insert(key.clone(), ops);
+        drop(bridge);
+        let bridge = self.store.data_mut().bridge.as_mut().and_then(Arc::get_mut);
+        bridge.context("bridge is in use")?.streams.insert(key.clone(), component);
+        Ok(key)
     }
 
     async fn resolve(&mut self, module: &str, name: &str) -> Result<Import> {
@@ -762,6 +804,7 @@ impl Session {
             None => (false, name),
         };
         let bridge = self.store.data().bridge();
+        let resolve = &bridge.abi.resolve;
 
         // `[intrinsic-N]function` or `[task-return]function`.
         if let Some((intrinsic, target)) = rest.strip_prefix('[').and_then(|r| r.split_once(']')) {
@@ -770,13 +813,14 @@ impl Session {
                 return Ok(Import::TaskReturn(func));
             }
             let (op, n) = intrinsic.rsplit_once('-').context("unknown intrinsic")?;
-            let id = func.find_futures_and_streams(&bridge.abi.resolve)[n.parse::<usize>()?];
-            let TypeDefKind::Stream(Some(elem)) = bridge.abi.resolve.types[id].kind else {
+            let id = func.find_futures_and_streams(resolve)[n.parse::<usize>()?];
+            let TypeDefKind::Stream(Some(elem)) = resolve.types[id].kind else {
                 bail!("not covered by the prototype")
             };
-            let ops = self.stream_ops(Some(elem)).await?;
+            drop(bridge);
+            let key = self.stream_ops(Some(elem)).await?;
             return Ok(match (op, lowered_async) {
-                ("stream-new", false) => Import::StreamNew(ops),
+                ("stream-new", false) => Import::StreamNew(key),
                 ("stream-read", true) => Import::StreamRead(elem),
                 ("stream-write", true) => Import::StreamWrite(elem),
                 ("stream-drop-readable" | "stream-drop-writable", false) => Import::StreamDrop,
@@ -784,21 +828,19 @@ impl Session {
             });
         }
 
-        let (func, i) = bridge.function(module, rest)?;
-        for id in func.find_futures_and_streams(&bridge.abi.resolve) {
-            if let TypeDefKind::Stream(elem) = bridge.abi.resolve.types[id].kind {
+        let (func, index) = bridge.function(module, rest)?;
+        let interface = bridge.interface(module)?;
+        let kinds = func.find_futures_and_streams(resolve).into_iter();
+        let kinds: Vec<_> = kinds.map(|id| resolve.types[id].kind.clone()).collect();
+        drop(bridge);
+        for kind in kinds {
+            if let TypeDefKind::Stream(elem) = kind {
                 self.stream_ops(elem).await?;
             }
         }
-        let target = bridge.interfaces[&bridge.interface(module)?]
-            .get_func(&mut self.store, &format!("f{i}"))
-            .context("forwarder is missing a function")?;
         match (is_async(&func), lowered_async) {
-            (true, true) => Ok(Import::Async {
-                func: Arc::new(func),
-                target,
-            }),
-            (false, false) => Ok(Import::Sync { func, target }),
+            (true, true) => Ok(Import::Async { func: Arc::new(func), interface, index }),
+            (false, false) => Ok(Import::Sync { func, interface, index }),
             _ => bail!("only the natural lowering is covered by the prototype"),
         }
     }
@@ -806,19 +848,12 @@ impl Session {
     /// Starts an async export of a session module.
     pub async fn start(&mut self, instance: Instance, name: &str, args: &[Val]) -> Result<TaskId> {
         let mut get = |name: String| {
-            instance
-                .get_func(&mut self.store, &name)
-                .with_context(|| format!("no export {name}"))
+            instance.get_func(&mut self.store, &name).with_context(|| format!("no export {name}"))
         };
         let start = get(format!("[async-lift]{name}"))?;
         let callback = get(format!("[callback][async-lift]{name}"))?;
         let tasks = &mut self.store.data_mut().tasks;
-        tasks.push(Task {
-            context: 0,
-            callback,
-            code: 0,
-            returned: None,
-        });
+        tasks.push(Task { context: 0, callback, code: 0, returned: None });
         let task = tasks.len() - 1;
         self.enter(task, start, args).await?;
         Ok(task)
@@ -856,31 +891,35 @@ impl Session {
 
     /// Waits until some task can continue, then runs it once.
     async fn turn(&mut self) -> Result<()> {
-        let task = self
-            .store
-            .run_concurrent(async |accessor| {
+        let task = loop {
+            if let Some(task) = self.store.data().runnable() {
+                break task;
+            }
+            let wit = self.store.data().wit();
+            let mut wit = wit.lock().await;
+            let events = wit.store.run_concurrent(async |accessor| {
                 poll_fn(|cx| {
                     accessor.with(|mut store| {
                         let state = store.data_mut();
-                        match state.runnable() {
-                            Some(task) => Poll::Ready(task),
-                            None => {
-                                state.waker = Some(cx.waker().clone());
-                                Poll::Pending
-                            }
+                        if state.finished.is_empty() {
+                            state.waker = Some(cx.waker().clone());
+                            return Poll::Pending;
                         }
+                        Poll::Ready(std::mem::take(&mut state.finished))
                     })
                 })
                 .await
-            })
-            .await?;
+            });
+            for (index, completion) in events.await? {
+                self.store.data_mut().handle(index)?.completion = Some(completion);
+            }
+        };
         let Task { code, callback, .. } = self.store.data().tasks[task];
         let event = match code & 15 {
             1 => [0; 3],
             _ => self.deliver(code >> 4).await?,
         };
-        self.enter(task, callback, &event.map(|v| Val::I32(v as i32)))
-            .await
+        self.enter(task, callback, &event.map(|v| Val::I32(v as i32))).await
     }
 
     /// Takes an event from a waitable set, writing its result to session memory.
@@ -889,24 +928,21 @@ impl Session {
         let store = &mut store;
         let bridge = store.data().bridge();
         let abi = &bridge.abi;
+        let wit = store.data().wit();
+        let mut wit = wit.lock().await;
         let index = store.data().ready_in(set).unwrap();
         let completion = store.data_mut().handle(index)?.completion.take().unwrap();
         Ok(match completion {
             Completion::Call { func, result, at } => {
                 if let (Some(ty), WitVal::List(mut items)) = (&func.result, result) {
-                    import_streams(store, abi, ty, &mut items[0]).await?;
+                    import_streams(store.data_mut(), &mut wit, abi, ty, &mut items[0]).await?;
                     store_all(store, abi, ty, &items, at).await?;
                 }
                 [EVENT_SUBTASK, index, RETURNED]
             }
-            Completion::Read {
-                elem,
-                mut items,
-                status,
-                at,
-            } => {
+            Completion::Read { elem, mut items, status, at } => {
                 for item in &mut items {
-                    import_streams(store, abi, &elem, item).await?;
+                    import_streams(store.data_mut(), &mut wit, abi, &elem, item).await?;
                 }
                 store_all(store, abi, &elem, &items, at).await?;
                 [EVENT_STREAM_READ, index, (items.len() as u32) << 4 | status]

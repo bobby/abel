@@ -6,11 +6,7 @@ fn main() {
     let mut resolve = Resolve::default();
     let (pkg, _) = resolve.push_path(&path).unwrap();
     let world = resolve.select_world(&[pkg], None).unwrap();
-    let wasm = dummy_module(
-        &resolve,
-        world,
-        ManglingAndAbi::Legacy(LiftLowerAbi::AsyncCallback),
-    );
+    let wasm = dummy_module(&resolve, world, ManglingAndAbi::Legacy(LiftLowerAbi::AsyncCallback));
     let module = wasmtime::Module::new(&wasmtime::Engine::default(), wasm).unwrap();
     for i in module.imports() {
         println!("import {:?} {:?} {:?}", i.module(), i.name(), i.ty());

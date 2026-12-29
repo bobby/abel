@@ -68,20 +68,12 @@ impl Abi {
     fn cases<'a>(&self, kind: &'a TypeDefKind) -> Option<(Int, Vec<Case<'a>>)> {
         let case = |name, ty| Case { name, ty };
         Some(match kind {
-            TypeDefKind::Variant(v) => (
-                v.tag(),
-                v.cases
-                    .iter()
-                    .map(|c| case(c.name.as_str(), c.ty))
-                    .collect(),
-            ),
-            TypeDefKind::Enum(e) => (
-                e.tag(),
-                e.cases
-                    .iter()
-                    .map(|c| case(c.name.as_str(), None))
-                    .collect(),
-            ),
+            TypeDefKind::Variant(v) => {
+                (v.tag(), v.cases.iter().map(|c| case(c.name.as_str(), c.ty)).collect())
+            }
+            TypeDefKind::Enum(e) => {
+                (e.tag(), e.cases.iter().map(|c| case(c.name.as_str(), None)).collect())
+            }
             TypeDefKind::Option(ty) => (Int::U8, vec![case("none", None), case("some", Some(*ty))]),
             TypeDefKind::Result(r) => (Int::U8, vec![case("ok", r.ok), case("err", r.err)]),
             _ => return None,
@@ -89,9 +81,7 @@ impl Abi {
     }
 
     fn payload_offset(&self, tag: Int, cases: &[Case<'_>]) -> usize {
-        self.sizes
-            .payload_offset(tag, cases.iter().map(|c| c.ty.as_ref()))
-            .size_wasm32()
+        self.sizes.payload_offset(tag, cases.iter().map(|c| c.ty.as_ref())).size_wasm32()
     }
 
     pub fn flat_count(&self, ty: &Type) -> usize {
@@ -111,11 +101,7 @@ impl Abi {
     }
 
     fn max_payload(&self, cases: &[Case<'_>]) -> usize {
-        cases
-            .iter()
-            .filter_map(|c| c.ty.as_ref().map(|t| self.flat_count(t)))
-            .max()
-            .unwrap_or(0)
+        cases.iter().filter_map(|c| c.ty.as_ref().map(|t| self.flat_count(t))).max().unwrap_or(0)
     }
 
     /// Reads a value from memory. Stream and future handles come back as `U32`
@@ -123,11 +109,9 @@ impl Abi {
     pub fn load(&self, mem: &[u8], ty: &Type, at: usize) -> Result<Val> {
         let raw = |size: usize| read_uint(mem, at, size);
         Ok(match self.unalias(ty) {
-            Type::String => Val::String(load_string(
-                mem,
-                raw(4)? as usize,
-                read_uint(mem, at + 4, 4)?,
-            )?),
+            Type::String => {
+                Val::String(load_string(mem, raw(4)? as usize, read_uint(mem, at + 4, 4)?)?)
+            }
             Type::Id(_) => match self.kind(ty).unwrap() {
                 TypeDefKind::List(elem) => {
                     self.load_list(mem, elem, raw(4)? as usize, read_uint(mem, at + 4, 4)?)?
@@ -334,19 +318,17 @@ impl Abi {
         };
         match (kind, val) {
             (TypeDefKind::Stream(elem), val) => visit(*elem, val),
-            (TypeDefKind::List(elem), Val::List(items)) => items
-                .iter_mut()
-                .try_for_each(|v| self.each_stream(elem, v, visit)),
+            (TypeDefKind::List(elem), Val::List(items)) => {
+                items.iter_mut().try_for_each(|v| self.each_stream(elem, v, visit))
+            }
             (TypeDefKind::Record(r), Val::Record(fields)) => r
                 .fields
                 .iter()
                 .zip(fields)
                 .try_for_each(|(f, (_, v))| self.each_stream(&f.ty, v, visit)),
-            (TypeDefKind::Tuple(t), Val::Tuple(items)) => t
-                .types
-                .iter()
-                .zip(items)
-                .try_for_each(|(ty, v)| self.each_stream(ty, v, visit)),
+            (TypeDefKind::Tuple(t), Val::Tuple(items)) => {
+                t.types.iter().zip(items).try_for_each(|(ty, v)| self.each_stream(ty, v, visit))
+            }
             (TypeDefKind::Option(ty), Val::Option(Some(v))) => self.each_stream(ty, v, visit),
             (TypeDefKind::Result(r), Val::Result(v)) => match (v, &r.ok, &r.err) {
                 (Ok(Some(v)), Some(ty), _) | (Err(Some(v)), _, Some(ty)) => {

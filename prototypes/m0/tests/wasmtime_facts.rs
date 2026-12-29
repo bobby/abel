@@ -12,10 +12,7 @@ fn reexported_host_function_is_not_callable() {
         (import "f" (func $f (param "x" u32) (result u32)))
         (export "g" (func $f)))"#;
     let mut linker: Linker<()> = Linker::new(&engine);
-    linker
-        .root()
-        .func_wrap("f", |_, (x,): (u32,)| Ok((x + 1,)))
-        .unwrap();
+    linker.root().func_wrap("f", |_, (x,): (u32,)| Ok((x + 1,))).unwrap();
     let mut store = Store::new(&engine, ());
     let callable = Component::new(&engine, source)
         .and_then(|c| linker.instantiate(&mut store, &c))
@@ -46,16 +43,12 @@ fn nested_sync_component_call_works_inside_event_loop() {
         .unwrap();
     let mut linker = wasmtime::Linker::new(&engine);
     linker
-        .func_wrap(
-            "api",
-            "inc",
-            move |mut caller: wasmtime::Caller<'_, ()>, x: i32| {
-                let mut out = [Val::Bool(false)];
-                inc.call(&mut caller, &[Val::U32(x as u32)], &mut out)?;
-                let Val::U32(n) = out[0] else { unreachable!() };
-                Ok(n as i32)
-            },
-        )
+        .func_wrap("api", "inc", move |mut caller: wasmtime::Caller<'_, ()>, x: i32| {
+            let mut out = [Val::Bool(false)];
+            inc.call(&mut caller, &[Val::U32(x as u32)], &mut out)?;
+            let Val::U32(n) = out[0] else { unreachable!() };
+            Ok(n as i32)
+        })
         .unwrap();
     let module = Module::new(
         &engine,
@@ -69,12 +62,8 @@ fn nested_sync_component_call_works_inside_event_loop() {
         .unwrap()
         .get_typed_func::<(), i32>(&mut store, "run")
         .unwrap();
-    let result =
-        tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap()
-            .block_on(store.run_concurrent(async |accessor| {
-                accessor.with(|mut store| run.call(&mut store, ()))
-            }));
+    let result = tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(
+        store.run_concurrent(async |accessor| accessor.with(|mut store| run.call(&mut store, ()))),
+    );
     assert_eq!(result.unwrap().unwrap(), 42);
 }
