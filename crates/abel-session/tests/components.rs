@@ -479,7 +479,7 @@ package demo:lib@2.0.0 {
     let error = program("demo:lib/items@2.0.0", "(do (i/open 1) \"\")").unwrap_err();
     assert!(error.contains("`i/open` can't be used: "), "{error}");
     let error = program("demo:lib/items@2.0.0", "(do (i/later) \"\")").unwrap_err();
-    assert!(error.contains("async functions aren't supported yet"), "{error}");
+    assert!(error.contains("`later` may suspend, which isn't supported here yet"), "{error}");
     // A case that shares its name is written with its type.
     let text = "(match (i/pick (i/left.b)) (i/right.b) \"b\" (i/c) \"c\" (i/right.get) \"get\")";
     program("demo:lib/items@2.0.0", text).unwrap();

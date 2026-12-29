@@ -32,6 +32,8 @@ pub enum WitType {
 pub struct WitSignature {
     pub params: Vec<WitType>,
     pub ret: WitType,
+    /// Whether it is an `async func`.
+    pub suspends: bool,
 }
 
 /// What a WIT world says about an exported function.
@@ -82,6 +84,8 @@ pub enum ItemKind {
 pub struct Import {
     pub module: String,
     pub name: String,
+    /// Whether the caller may have to wait for the result.
+    pub suspends: bool,
 }
 
 /// The WIT packages that a program can use.

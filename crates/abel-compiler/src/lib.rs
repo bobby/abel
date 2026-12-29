@@ -17,6 +17,7 @@ mod own;
 mod resolve;
 pub mod runtime;
 mod state;
+pub mod suspend;
 mod types;
 pub mod wit;
 

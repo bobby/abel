@@ -97,11 +97,11 @@ fn map_definition(resolve: &Resolve, id: TypeId) -> Result<ItemKind, String> {
 }
 
 pub fn map_function(resolve: &Resolve, function: &Function) -> Result<WitSignature, String> {
-    match function.kind {
-        FunctionKind::Freestanding => {}
-        FunctionKind::AsyncFreestanding => return Err(unsupported("async functions")),
+    let suspends = match function.kind {
+        FunctionKind::Freestanding => false,
+        FunctionKind::AsyncFreestanding => true,
         _ => return Err(unsupported("resources")),
-    }
+    };
     let params = function.params.iter().map(|p| map_type(resolve, &p.ty));
     Ok(WitSignature {
         params: params.collect::<Result<_, _>>()?,
@@ -109,6 +109,7 @@ pub fn map_function(resolve: &Resolve, function: &Function) -> Result<WitSignatu
             Some(ty) => map_type(resolve, ty)?,
             None => WitType::Prim(Prim::Unit),
         },
+        suspends,
     })
 }
 
@@ -251,7 +252,8 @@ impl Writer<'_> {
     fn function(&mut self, module: &str, function: &Function) {
         let docs = self.docs(&function.docs);
         let at = self.push(&function.name);
-        self.push(": func(");
+        let suspends = function.kind.is_async();
+        self.push(if suspends { ": async func(" } else { ": func(" });
         let mut params = Vec::new();
         for (i, param) in function.params.iter().enumerate() {
             self.push(if i > 0 { ", " } else { "" });
@@ -262,13 +264,18 @@ impl Writer<'_> {
             self.push(&format!(" -> {}", show(self.resolve, ty)));
         }
         self.push(";\n\n");
-        let import = Import { module: module.to_owned(), name: function.name.clone() };
+        let import = import(module, function);
         let kind = match map_function(self.resolve, function) {
             Ok(signature) => ItemKind::Function { import, signature, params },
             Err(reason) => ItemKind::Unsupported(reason),
         };
         self.items.push(Item { name: function.name.clone(), at, docs, kind });
     }
+}
+
+fn import(module: &str, function: &Function) -> Import {
+    let suspends = function.kind.is_async();
+    Import { module: module.to_owned(), name: function.name.clone(), suspends }
 }
 
 fn world_name(resolve: &Resolve, id: WorldId) -> Option<String> {
@@ -353,12 +360,12 @@ pub fn world_imports(resolve: &Resolve, id: WorldId) -> Vec<Import> {
     for (key, item) in &resolve.worlds[id].imports {
         match item {
             WorldItem::Function(function) => {
-                all.push(Import { module: ROOT.into(), name: function.name.clone() });
+                all.push(import(ROOT, function));
             }
             WorldItem::Interface { id, .. } => {
                 let module = resolve.name_world_key(key);
-                let functions = resolve.interfaces[*id].functions.keys();
-                all.extend(functions.map(|n| Import { module: module.clone(), name: n.clone() }));
+                let functions = resolve.interfaces[*id].functions.values();
+                all.extend(functions.map(|function| import(&module, function)));
             }
             WorldItem::Type { .. } => {}
         }

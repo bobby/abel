@@ -108,7 +108,7 @@ impl Host {
         if let Some(found) = running.found.get(import) {
             return Ok(found.clone());
         }
-        let Import { module, name } = import;
+        let Import { module, name, .. } = import;
         let instances = running.instances.clone();
         let mut func =
             (instances.iter()).find_map(|(_, instance)| running.function(instance, import));
@@ -191,7 +191,8 @@ impl Running {
 
     /// Finds a function in the interfaces that the components export.
     pub fn export(&mut self, interface: &str, name: &str) -> Option<Func> {
-        let import = Import { module: interface.to_owned(), name: name.to_owned() };
+        let import =
+            Import { module: interface.to_owned(), name: name.to_owned(), suspends: false };
         let instances = self.instances.clone();
         instances.iter().find_map(|(_, instance)| self.function(instance, &import))
     }

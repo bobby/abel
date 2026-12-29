@@ -14,7 +14,7 @@ use crate::resolve::{
 use crate::state::{State, TypeKind};
 use crate::types::{Con, Mask, Prim, Signature, Type};
 use crate::{DefId, LocalId};
-use crate::{matching, own};
+use crate::{matching, own, suspend};
 use abel_syntax::{Diagnostic, Span};
 use std::collections::HashMap;
 
@@ -1212,6 +1212,11 @@ impl<'a> Engine<'a> {
             });
         }
         let mut code = ir::Code { functions, locals: std::mem::take(&mut self.locals) };
+        if self.diagnostics.is_empty()
+            && let Err(diagnostic) = suspend::linearize(self.state, input.id, &mut code)
+        {
+            self.diagnostics.push(diagnostic);
+        }
         if self.diagnostics.is_empty() {
             own::own(Layouts::new(self.state), &mut code);
         }

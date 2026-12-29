@@ -13,6 +13,10 @@ abel-wit.workspace = true
 wasmtime = { workspace = true, features = ["wave"] }
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+wasmprinter = "=0.258.0"
+wat.workspace = true
+wit-parser.workspace = true
 wit-component.workspace = true
 
 [lints]

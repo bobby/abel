@@ -361,7 +361,7 @@ impl Session {
         for import in module.imports() {
             if import.module() != SESSION {
                 let name = import.name().to_owned();
-                let name = Import { module: import.module().to_owned(), name };
+                let name = Import { module: import.module().to_owned(), name, suspends: false };
                 let ty = import.ty().unwrap_func().clone();
                 imports.push(self.import(name, ty)?.into());
                 continue;

@@ -34,8 +34,12 @@ dependencies = [
  "abel-compiler",
  "abel-syntax",
  "abel-wit",
+ "tokio",
+ "wasmprinter 0.258.0",
  "wasmtime",
+ "wat",
  "wit-component 0.258.0",
+ "wit-parser 0.258.0",
 ]
 
 [[package]]

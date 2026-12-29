@@ -458,6 +458,19 @@ threading and core stack switching are off, and the first two are documented as 
 incomplete. Direct style hides this choice, so Abel could move to one of them later
 without source changes.
 
+A frame needs no analysis of its own. Once ownership is decided, the locals that the
+rest of a function mentions are exactly those that still have a value, so they are what
+a frame holds. The rest of the function becomes a function that takes the frame, and
+cancelling drops what is in it. M3.0 showed this for calls in a straight line. It also
+showed that:
+
+- A call's arguments and the space for its result belong in the frame, because both must
+  stay in place while the call is pending.
+- What comes before a suspending call in the same expression gets a local first, as it
+  does before an early return.
+- A frame's result is undefined until the call is done, so whatever follows references
+  through memory, such as the session's repair after a trap, must know that.
+
 The prototypes add these rules for generated code:
 
 - To cancel, first take the handle out of its waitable set, then cancel it.
