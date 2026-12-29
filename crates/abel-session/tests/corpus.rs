@@ -162,7 +162,7 @@ fn module_results(cases: &[Case], compiler: &Compiler, results: &mut [String]) {
             continue;
         }
         let memory = instance.get_memory(&mut store, emit::MEMORY);
-        let value = Value::read(state, ret, &flat, memory.map_or(&[], |m| m.data(&store)));
+        let value = Value::read(state, "user", ret, &flat, memory.map_or(&[], |m| m.data(&store)));
         results[i] = format!("{value} : {}", value.shown_type());
         if let Some(release) = instance.get_func(&mut store, &format!("release-{name}")) {
             release.call(&mut store, &flat, &mut []).unwrap();
@@ -207,7 +207,7 @@ fn scalar(value: Option<component::Val>) -> String {
         Some(V::Float64(v)) => (Prim::F64, Val::F64(v.to_bits())),
         Some(other) => panic!("{other:?} isn't a scalar"),
     };
-    let value = Value::read(&Default::default(), &prim.into(), &[val], &[]);
+    let value = Value::read(&Default::default(), "", &prim.into(), &[val], &[]);
     format!("{value} : {}", value.shown_type())
 }
 

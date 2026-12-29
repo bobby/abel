@@ -283,7 +283,8 @@ impl Session {
         let mut results = vec![Val::I32(0); eval.ty(&self.store).results().len()];
         eval.call(&mut self.store, &[], &mut results)?;
         let memory = self.memory.data(&self.store);
-        let value = Value::read(self.compiler.state(), ty, &results, memory);
+        let value =
+            Value::read(self.compiler.state(), self.compiler.namespace(), ty, &results, memory);
         if let Some(release) = instance.get_func(&mut self.store, RELEASE) {
             release.call(&mut self.store, &results, &mut [])?;
         }

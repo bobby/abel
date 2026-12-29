@@ -175,6 +175,23 @@ impl State {
         }
     }
 
+    /// How `ns` can write the constructor of a type's case, with a prefix if needed.
+    pub fn constructor(&self, ns: &str, con: &Con, case: usize) -> String {
+        let plain = self.case_name(con, case);
+        let (Con::Named(named), Some(current)) = (con, self.namespaces.get(ns)) else {
+            return plain;
+        };
+        let def = self.type_def(named.id).def;
+        let home = &self.def(def).namespace;
+        let is_visible = home == ns
+            || current.refers.values().any(|id| *id == def) && !current.cases.contains_key(&plain);
+        if is_visible {
+            return plain;
+        }
+        let alias = current.aliases.iter().find(|(_, target)| *target == home);
+        format!("{}/{plain}", alias.map_or(home, |(alias, _)| alias))
+    }
+
     /// Finds a case of a type by name.
     pub(crate) fn case_index(&self, con: &Con, name: &str) -> Option<usize> {
         (0..self.case_count(con)).find(|i| self.case_name(con, *i) == name)

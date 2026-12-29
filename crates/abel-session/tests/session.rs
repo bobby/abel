@@ -160,6 +160,15 @@ const SHOP: &[(&str, &str)] = &[
     ("wrong", "(ns other)"),
     ("nameless", "(defn f [] 1)"),
     ("late", "(ns late)\n(defn early [] (later))\n(defn later [] 5)\n(def v (early))"),
+    (
+        "ordered",
+        "(ns ordered)
+         (def all (conj names (greet \"b\")))
+         (def names (array (greet \"a\")))
+         (defn greet [n] (str prefix n))
+         (def prefix (str \"hello\" \" \"))",
+    ),
+    ("cyclic", "(ns cyclic)\n(def a (f))\n(defn f [] (str b \"\"))\n(def b (str a \"\"))"),
 ];
 
 #[test]
@@ -177,6 +186,10 @@ fn namespaces() {
     assert!(fail(s, "x").contains("unknown name `x`"));
     // Files can use definitions that come later.
     assert_eq!(eval(s, "(ns user (:require [late])) late/v"), "5 : s64");
+    let all = eval(s, "(ns user (:require [ordered])) ordered/all");
+    assert_eq!(all, "(array \"hello a\" \"hello b\") : (Array string)");
+    let error = fail(s, "(ns user (:require [cyclic]))");
+    assert!(error.contains("the value of `a` depends on itself"), "{error}");
 }
 
 #[test]
@@ -305,4 +318,63 @@ fn values_with_data_can_be_replaced() {
     eval(s, "(def f (let [t (str \"a\" \"b\")] (fn [^s64 n] (subs t 0 n))))");
     assert_eq!(eval(s, "(f 1)"), "\"a\" : string");
     assert_eq!(eval(s, "(def f 1) f"), "1 : s64");
+}
+
+/// What is printed evaluates to the same value, wherever syntax for it exists.
+#[test]
+fn printed_values_can_be_read() {
+    let s = &mut session(TYPES);
+    eval(s, "(ns user (:require [files :as f]))");
+    eval(s, "(defrecord Item [^string name ^(Option f64) weight])");
+    eval(s, "(defvariant Shape (dot) (circle Item f32) (group (Array Shape)))");
+    for text in [
+        "\"tab\\t quote\\\" slash\\\\ λ\" : string",
+        "\\newline : char",
+        "##-Inf : f64",
+        "(tuple \\space -5 1e300 true) : (Tuple char s64 f64 bool)",
+        "(->Item \"a\" (some -0.5)) : Item",
+        "(group (array (dot) (circle (->Item \"\" (none)) 1.5) (group (array)))) : Shape",
+        "(f/->Folder \"x\" (array (f/file \"y\"))) : Folder",
+        "(some (ok (array 1 2))) : (Option (Result (Array s64) string))",
+    ] {
+        let (value, ty) = text.rsplit_once(" : ").unwrap();
+        // Results that don't show their whole type need an annotation.
+        let form = match ty.contains("Result") {
+            true => format!("(let [^{ty} x {value}] x)"),
+            false => value.to_owned(),
+        };
+        assert_eq!(eval(s, &form), text);
+    }
+    // Elsewhere, the same value has another name.
+    assert_eq!(
+        eval(s, "(def folder (f/->Folder \"x\" (array))) folder"),
+        "(f/->Folder \"x\" (array)) : Folder"
+    );
+    assert_eq!(eval(s, "(ns files) (->Folder \"x\" (array))"), "(->Folder \"x\" (array)) : Folder");
+    assert_eq!(eval(s, "inc"), "#<function> : (Fn [s64] s64)");
+}
+
+#[test]
+fn large_values_are_cut_short() {
+    let s = &mut session(&[]);
+    eval(
+        s,
+        "(defn numbers [^s64 n] (loop [i 0 all (array)] (if (= i n) all (recur (inc i) (conj all i)))))",
+    );
+    let numbers = eval(s, "(numbers 1000)");
+    assert!(numbers.starts_with("(array 0 1 2 "), "{numbers}");
+    assert!(numbers.ends_with(" 98 99 ... 900 more) : (Array s64)"), "{numbers}");
+    let whole = eval(s, "(numbers 100)");
+    assert!(whole.ends_with(" 98 99) : (Array s64)"), "{whole}");
+    // Many short arrays are too much as well.
+    let rows = "(loop [i 0 all (array)] (if (= i 90) all (recur (inc i) (conj all (numbers 90)))))";
+    let rows = eval(s, rows);
+    assert!(rows.len() < 10_000 && rows.contains(" more) ... "), "{}", rows.len());
+    eval(s, "(defvariant List (empty) (cons s64 List))");
+    eval(s, "(defn list ^List [^s64 n ^List l] (if (= n 0) l (list (dec n) (cons n l))))");
+    let list = eval(s, "(list 100000 (empty))");
+    assert!(list.starts_with("(cons 1 (cons 2 ") && list.contains(" (cons 50 ...))"), "{list}");
+    let text = "(loop [i 0 s \"λ\"] (if (= i 15) s (recur (inc i) (str s s))))";
+    let text = eval(s, text);
+    assert!(text.ends_with("λ\"... 55536 more bytes : string"), "{}", &text[text.len() - 60..]);
 }

@@ -40,6 +40,8 @@ const MAX_TEXT: usize = 10_000;
 
 struct Reader<'a> {
     state: &'a State,
+    /// The namespace that names are written for.
+    namespace: &'a str,
     memory: &'a [u8],
     /// How many more parts can be read.
     left: usize,
@@ -64,10 +66,11 @@ pub fn number(memory: &[u8], at: u32, size: u32) -> u64 {
 }
 
 impl Value {
-    /// Reads a value from its flat form. The memory can be empty for scalars.
-    pub fn read(state: &State, ty: &Type, flat: &[Val], memory: &[u8]) -> Self {
+    /// Reads a value from its flat form. The memory can be empty for scalars. Names are
+    /// written as `namespace` can read them.
+    pub fn read(state: &State, namespace: &str, ty: &Type, flat: &[Val], memory: &[u8]) -> Self {
         let bits: Vec<_> = flat.iter().map(bits).collect();
-        let mut reader = Reader { state, memory, left: MAX_PARTS };
+        let mut reader = Reader { state, namespace, memory, left: MAX_PARTS };
         let data = reader.flat(ty, &bits, 0);
         Self { ty: ty.clone(), shown_type: state.show_type(ty), data }
     }
@@ -157,7 +160,11 @@ impl Reader<'_> {
 
     fn call(&self, ty: &Type, case: usize, args: Vec<Data>) -> Data {
         let Type::Con(con, _) = ty else { unreachable!() };
-        Data::Call(self.state.case_name(con, case), args, 0)
+        // A constructor around nothing that is shown says little.
+        if !args.is_empty() && args.iter().all(|arg| matches!(arg, Data::Hidden)) {
+            return Data::Hidden;
+        }
+        Data::Call(self.state.constructor(self.namespace, con, case), args, 0)
     }
 
     /// A string, array or function, given its two words.
