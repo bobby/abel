@@ -2,9 +2,6 @@
 
 Status: revised 2026-12-29 after the milestone 0 prototypes, whose results are in
 [FINDINGS.md](prototypes/m0/FINDINGS.md). The language itself is not implemented yet.
-Choices marked **[proposed]** are still under discussion; they are collected in
-[section 14](#14-choices-under-discussion).
-
 ## 1. Purpose
 
 Abel is a small, statically typed, functional Lisp that compiles to WASI 0.3
@@ -60,16 +57,16 @@ the `.abel` extension.
 (ns shop.pricing)
 
 (defrecord Item
-  [name     :- string
-   cents    :- s64
-   quantity :- s64])
+  [^string name
+   ^s64    cents
+   ^s64    quantity])
 
 (defvariant Discount
   (none)
   (percent s64)
   (fixed s64))
 
-(defn subtotal [items :- (Vec Item)] :- s64
+(defn subtotal ^s64 [^(Vec Item) items]
   (reduce + 0 (map (fn [i] (* (:cents i) (:quantity i))) items)))
 
 (defn apply-discount [total d]
@@ -79,8 +76,26 @@ the `.abel` extension.
     (fixed c)   (max 0 (- total c))))
 ```
 
-The `:-` annotation syntax is **[proposed]**. Annotations are optional except where
-inference needs help and on exports, which are checked against WIT.
+Type annotations use Clojure's metadata syntax, on parameters and fields, and on the
+parameter vector for the result:
+
+```clojure
+(defn total ^s64 [^(Vec Item) items] ...)          ; can't suspend
+(defn fetch-user ^(~> User) [^string id] ...)      ; may suspend
+(defn retry [^s64 times ^(Fn (~> a)) action] ...)  ; takes a suspending function
+(def ^string greeting "hello")
+```
+
+- `^` before a symbol or a list gives a type. Before a keyword or a map it is ordinary
+  metadata.
+- `(~> r)` marks a result that may suspend. An annotated result without it promises
+  that the function never suspends, and the compiler checks this.
+- `(Fn a b r)` is a function type, with the result last.
+
+Annotations are optional except where inference needs help. With no result annotation,
+both the type and whether the function suspends are inferred, so there is no separate
+`defn-async`. Clojure's own reader rejects a list after `^`, so some Clojure tools may
+complain about these annotations.
 
 ### 3.2 Types
 
@@ -89,8 +104,8 @@ inference needs help and on exports, which are checked against WIT.
   is not constant time.
 - **Records and variants** are nominal. `(:cents item)` reads a field, checked at
   compile time.
-- **Functions** have type `(-> a b r)`, where the last type is the result. A function that may suspend has type
-  `(~> a b r)` (section 5).
+- **Functions** have type `(Fn a b r)`, or `(Fn a b (~> r))` if they may suspend
+  (section 5).
 - **Generics** are inferred for top-level functions, in the Hindley–Milner style.
   Local bindings are not generalized.
 
@@ -126,7 +141,7 @@ specialized for each concrete layout it is used with.
 
 ```clojure
 (defprotocol Show
-  (show [self] :- string))
+  (show ^string [self]))
 
 (extend Show Item
   (show [self] (str (:name self) " x" (show (:quantity self)))))
@@ -164,7 +179,7 @@ because delayed work could suspend, or use a resource, far from where it was wri
 An atom is the only mutable reference in the core language.
 
 ```clojure
-(def hits :- (Atom s64) (atom 0))
+(def ^(Atom s64) hits (atom 0))
 
 (defn record-hit [] (swap! hits inc))
 ```
@@ -368,20 +383,27 @@ WIT's kebab-case names are already idiomatic in Lisp and are kept as they are.
 
 ### 6.2 Imports and exports
 
-The syntax in this section is **[proposed]**.
-
 ```clojure
 (ns hello.core
-  (:wit ["wasi:http/types@0.3.1" :as http]))
+  (:require [shop.pricing :as p]
+            ["wasi:http/types" :as http]))
 
-(export "wasi:http/handler@0.3.1"
-  (defn handle [request]
-    ...))
+(defn ^:export handle [request] ...)
+
+(defn ^{:export "wasi:http/handler#handle"} serve [request] ...)
 ```
 
-The project names its WIT world. Exports are checked against it, and their types
-come from it, so they need no annotations. An import becomes part of the component
-only if reachable code uses it.
+Imports share one list: a symbol names an Abel namespace and a string names a WIT
+interface. An import becomes part of the component only if reachable code uses it.
+Versions come from the project's WIT packages. Source gives one, as in
+`"wasi:http/types@0.3.1"`, only when the project has more than one.
+
+The project names its WIT world, and exports are checked against it:
+
+- `^:export` finds the function with the same name in the world. If several exported
+  interfaces have one, the build fails and lists them.
+- `^{:export "interface#function"}` chooses one, and allows a different Abel name.
+- Exported functions get their types from WIT, so they need no annotations.
 
 A resource exported by Abel is a type that implements the resource's methods. The
 component's handle owns its value.
@@ -587,11 +609,6 @@ M0 comes first because a failure there would change sections 5 or 8.
 | Cycles leak in long-lived services | Compiler warning, `Weak`, live-allocation reports |
 | WASI 0.3 and Wasmtime change | Pin versions; upgrade deliberately |
 
-## 14. Choices under discussion
-
-1. `:-` for type annotations, and `(~> ...)` for suspending function types.
-2. The `ns` and `export` syntax for WIT.
-
-### Deferred
+## 14. Deferred
 
 - Anonymous records, for data that doesn't deserve a named type. Reconsider after M3.
