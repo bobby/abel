@@ -19,3 +19,9 @@
 
 (defn mixed [^s64 a ^f64 b]
   (+ a b))
+
+(defn narrowing [^s64 total]
+  (let [^u8 small total] small))
+
+(defn never-equal [^s64 a ^f64 b]
+  (= a b))

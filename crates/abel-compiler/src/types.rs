@@ -109,6 +109,7 @@ impl Mask {
     pub const NUMBER: Mask = Mask(Self::INT.0 | Self::FLOAT.0);
     /// Numbers that can be negated.
     pub const SIGNED: Mask = Mask(Self::SIGNED_INT.0 | Self::FLOAT.0);
+    pub const S64_OR_F64: Mask = Mask(Mask::of(Prim::S64).0 | Mask::of(Prim::F64).0);
     pub const ORDERED: Mask = Mask(Self::NUMBER.0 | Mask::of(Prim::Char).0);
 
     pub const fn of(prim: Prim) -> Mask {
@@ -142,7 +143,7 @@ impl fmt::Display for Mask {
             Mask::SIGNED_INT => "a signed integer",
             Mask::INT => "an integer",
             Mask::FLOAT => "a decimal number",
-            Mask::NUMBER => "a number",
+            Mask::NUMBER | Mask::S64_OR_F64 => "a number",
             Mask::SIGNED => "a signed number",
             Mask::ORDERED => "a number or character",
             _ => {

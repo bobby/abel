@@ -129,8 +129,7 @@ passed as functions.
 
 The numbers are WIT's ten types, with WIT's sizes and nothing added at run time: a `u8`
 is a `u8` in memory, in an array and in an interface. When types are mixed, the compiler
-inserts the conversion, usually one instruction or none. Until M3.13 the
-compiler rejects mixed types instead.
+inserts the conversion, usually one instruction or none.
 
 Operations on two types first convert both to one type, which is also the result's:
 
@@ -155,7 +154,7 @@ These conversions are exact, except that `s64` and `u64` are rounded when they b
   nothing to decide, they are `s64` and `f64`.
 - **A `let` or `loop` name** that starts as an integer literal is `s64`, or `f64` if it
   meets decimals. The total in a loop that starts at 0 and adds bytes is therefore not a
-  `u8`.
+  `u8`. An annotation, as in `(loop [^u32 i 2] …)`, chooses another type.
 - **Division:** `/` always gives a decimal: `f32` for two `f32`s, otherwise `f64`. `quot`,
   `rem` and `mod` are for integers.
 - **Comparison:** `<` and the like, and `==`, accept any two numbers. Integers are

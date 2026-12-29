@@ -5,6 +5,8 @@
 //! types that must be equal are merged. Mutually recursive definitions are inferred
 //! together.
 
+mod convert;
+
 use crate::ir;
 use crate::layout::Layouts;
 use crate::op::{Maker, Op, Scheme};
@@ -91,6 +93,8 @@ struct Types {
     locals: Vec<Ty>,
     returns: Vec<Ty>,
     loops: HashMap<ir::LoopId, Ty>,
+    /// What the values of some expressions are converted to.
+    targets: HashMap<usize, Ty>,
 }
 
 /// A requirement that can't be checked until more is known about a type.
@@ -98,6 +102,8 @@ struct Types {
 enum Pending<'a> {
     /// The type is a record with this field, whose type is `result`.
     Field { record: Ty, record_span: Span, name: &'a str, span: Span, result: Ty },
+    /// Numbers may have to be converted.
+    Join(convert::Join<'a>),
     /// The case names a pattern uses belong to the type of what is matched.
     Case { value: Ty, pattern: &'a Pattern },
     /// Values of the type can be compared.
@@ -157,20 +163,28 @@ pub fn infer(state: &State, inputs: &[Input]) -> Result<Vec<Output>, Vec<Diagnos
         }
         let exprs = vec![UNKNOWN; input.body.exprs];
         let spans = vec![None; input.body.exprs];
-        engine.types.push(Types { exprs, spans, locals, returns, loops: HashMap::new() });
+        engine.types.push(Types {
+            exprs,
+            spans,
+            locals,
+            returns,
+            loops: HashMap::new(),
+            targets: HashMap::new(),
+        });
     }
     for (index, input) in inputs.iter().enumerate() {
         engine.current = index;
         for (i, function) in input.body.functions.iter().enumerate() {
             engine.function = i;
             let ret = engine.types[index].returns[i];
-            let ty = engine.expr(&function.body);
-            engine.unify(ty, ret, result_span(&function.body));
+            let known = function.ret.is_some() || (i == 0 && input.expected.is_some());
+            engine.produce(&function.body, ret, known);
             engine.solve();
         }
     }
     engine.solve();
     if engine.diagnostics.is_empty() {
+        engine.decide();
         engine.settle();
     }
     let mut outputs = Vec::new();
@@ -390,9 +404,10 @@ impl<'a> Engine<'a> {
             && expected.is_within(Mask::NUMBER)
         {
             diagnostic = match expected.single() {
-                Some(to) if found.single().is_some() || found == Mask::FLOAT => diagnostic
-                    .note(format!("numbers are never converted implicitly; use `({to} ...)`")),
-                _ => diagnostic.note("numbers are never converted implicitly"),
+                Some(to) if found.single().is_some() || found == Mask::FLOAT => diagnostic.note(
+                    format!("only a wider type is converted to automatically; use `({to} ...)`"),
+                ),
+                _ => diagnostic,
             };
         }
         self.diagnostics.push(diagnostic);
@@ -407,9 +422,18 @@ impl<'a> Engine<'a> {
 
     fn call(&mut self, args: &'a [Expr], params: &[Ty]) {
         for (arg, param) in args.iter().zip(params) {
-            let ty = self.expr(arg);
-            self.unify(ty, *param, result_span(arg));
+            self.expect(arg, *param);
         }
+    }
+
+    /// Infers what a function returns or a name is bound to. It is converted only to a type
+    /// that is `declared`, since others may depend on what was visited first.
+    fn produce(&mut self, expr: &'a Expr, ty: Ty, declared: bool) {
+        if declared {
+            return self.expect(expr, ty);
+        }
+        let found = self.expr(expr);
+        self.unify(found, ty, result_span(expr));
     }
 
     fn expr_type(&mut self, expr: &'a Expr) -> Ty {
@@ -527,8 +551,7 @@ impl<'a> Engine<'a> {
                     let field =
                         Pending::Field { record: ty, record_span, name, span: *span, result };
                     self.require(field);
-                    let value_ty = self.expr(value);
-                    self.unify(value_ty, result, result_span(value));
+                    self.expect(value, result);
                 }
                 ty
             }
@@ -600,9 +623,8 @@ impl<'a> Engine<'a> {
                 self.types[current].loops[id]
             }
             ExprKind::Ascribe(annotation, inner) => {
-                let ty = self.expr(inner);
                 let expected = self.annotated(&Some(annotation.clone()));
-                self.unify(ty, expected, result_span(inner));
+                self.produce(inner, expected, true);
                 expected
             }
             ExprKind::Op(op, name, head, args) => self.op(expr, *op, name, *head, args),
@@ -612,9 +634,13 @@ impl<'a> Engine<'a> {
 
     fn bindings(&mut self, bindings: &'a [(LocalId, Expr)]) {
         for (local, value) in bindings {
-            let ty = self.expr(value);
-            let local = self.types[self.current].locals[local.0 as usize];
-            self.unify(ty, local, result_span(value));
+            let ty = self.types[self.current].locals[local.0 as usize];
+            let local = &self.inputs[self.current].body.locals[local.0 as usize];
+            self.produce(value, ty, local.annotation.is_some());
+            // Locals without a name come from the compiler.
+            if local.annotation.is_none() && !local.name.is_empty() {
+                self.name_literal(value, ty);
+            }
         }
     }
 
@@ -791,6 +817,7 @@ impl<'a> Engine<'a> {
     /// Checks a requirement, returning whether enough was known to do so.
     fn try_solve(&mut self, pending: &Pending<'a>) -> bool {
         match *pending {
+            Pending::Join(ref join) => self.try_join(join),
             Pending::Field { record, record_span, name, span, result } => {
                 let shape = self.shape(record).clone();
                 if shape == Shape::Any {
@@ -978,10 +1005,14 @@ impl<'a> Engine<'a> {
     fn heap_op(&mut self, op: Op, name: &str, head: Span, args: &'a [Expr]) -> Ty {
         let (params, result) = op.scheme().unwrap();
         let mut var = None;
-        for (i, arg) in args.iter().enumerate() {
-            let ty = self.expr(arg);
-            let param = self.instantiate(&params[i.min(params.len() - 1)], &mut var, name, head);
-            self.unify(ty, param, result_span(arg));
+        if let Scheme::Integer = params[0] {
+            var = Some(self.operands(args, Mask::INT, name, head));
+        } else {
+            for (i, arg) in args.iter().enumerate() {
+                let param = &params[i.min(params.len() - 1)];
+                let param = self.instantiate(param, &mut var, name, head);
+                self.expect(arg, param);
+            }
         }
         self.instantiate(&result, &mut var, name, head)
     }
@@ -1018,54 +1049,36 @@ impl<'a> Engine<'a> {
             return self.heap_op(op, name, head, args);
         }
         if op.is_comparison() {
-            let first = self.expr(&args[0]);
-            let second = self.expr(&args[1]);
-            let span = result_span(&args[0]);
-            if let (root, shape, None) = self.root(first)
-                && *shape != Shape::Any
-            {
-                let text = format!("this is {}", self.describe(shape));
-                self.nodes[root.0] = Node::Root(shape.clone(), Some(Reason { span, text }));
-            }
-            self.unify(second, first, result_span(&args[1]));
-            self.require(Pending::Compare { ty: first, op, name, head, span });
+            self.compared(args, op, name, head);
             return self.scalar(Prim::Bool, expr.span, "this is `bool`");
         }
         let accepts = op.accepts();
         let needs =
             |accepts: Mask| Reason { span: head, text: format!("`{name}` needs {accepts}") };
-        let mut operand = None;
-        for (i, arg) in args.iter().enumerate() {
-            let ty = self.expr(arg);
-            let span = result_span(arg);
-            // A literal takes the type it is converted to, if it can.
-            if let (Op::Convert(to), ExprKind::Int(_) | ExprKind::Float(_)) = (op, &arg.kind)
-                && self.shape(ty).mask().is_some_and(|m| m.contains(to))
-            {
-                self.narrow(ty, Mask::of(to), needs(Mask::of(to)), span);
-            }
-            if !self.narrow(ty, accepts, needs(accepts), span) {
-                continue;
-            }
-            let is_shift = matches!(op, Op::Shl | Op::Shr) && i == 1;
-            match operand {
-                None => operand = Some(ty),
-                Some(_) if is_shift => {}
-                Some(first) => {
-                    // Point at the first operand if nothing better explains its type.
-                    let (root, shape, reason) = self.root(first);
-                    if reason.as_ref().is_none_or(|r| r.span == head) {
-                        let text = format!("this is {}", self.describe(shape));
-                        let reason = Some(Reason { span: result_span(&args[0]), text });
-                        self.nodes[root.0] = Node::Root(shape.clone(), reason);
-                    }
-                    self.unify(ty, first, span);
+        let operand = match op {
+            Op::Convert(to) => {
+                let ty = self.expr(&args[0]);
+                let span = result_span(&args[0]);
+                // A literal takes the type it is converted to, if it can.
+                if let ExprKind::Int(_) | ExprKind::Float(_) = args[0].kind
+                    && self.shape(ty).mask().is_some_and(|m| m.contains(to))
+                {
+                    self.narrow(ty, Mask::of(to), needs(Mask::of(to)), span);
                 }
+                self.narrow(ty, accepts, needs(accepts), span);
+                ty
             }
-        }
+            Op::Shl | Op::Shr => {
+                // The amount can have any type.
+                let amount = self.expr(&args[1]);
+                self.narrow(amount, accepts, needs(accepts), result_span(&args[1]));
+                self.operands(&args[..1], accepts, name, head)
+            }
+            _ => self.operands(args, accepts, name, head),
+        };
         match op.result() {
             Some(prim) => self.scalar(prim, expr.span, format!("this is `{prim}`")),
-            None => operand.unwrap_or_else(|| self.any()),
+            None => operand,
         }
     }
 
@@ -1145,6 +1158,7 @@ impl<'a> Engine<'a> {
             .note("add an annotation, such as `^(Option s64)`"),
             // A type that is still unknown is reported as such.
             Pending::Compare { .. } => return,
+            Pending::Join(_) => unreachable!("`decide` leaves none"),
         };
         self.diagnostics.push(diagnostic);
     }
@@ -1258,7 +1272,8 @@ impl<'a> Engine<'a> {
         captures.iter().map(|local| self.read(*local, span)).collect()
     }
 
-    fn lower(&mut self, expr: &'a Expr) -> ir::Expr {
+    /// Lowers an expression without converting its value.
+    fn lower_value(&mut self, expr: &'a Expr) -> ir::Expr {
         let ty = self.complete(self.types[self.current].exprs[expr.id]);
         let span = expr.span;
         let kind = match &expr.kind {
@@ -1273,6 +1288,9 @@ impl<'a> Engine<'a> {
             ExprKind::Function(id) => ir::ExprKind::Closure(ir::Callee::Def(*id), Vec::new()),
             ExprKind::LocalFunction(index) => {
                 ir::ExprKind::Closure(ir::Callee::Local(*index), self.captures(*index, span))
+            }
+            ExprKind::Op(op, _, _, args) if op.is_comparison() => {
+                self.lower_comparison(*op, args, span)
             }
             ExprKind::Op(op, _, _, args) => ir::ExprKind::Op(*op, self.lower_all(args)),
             ExprKind::CallDef(id, args) => {

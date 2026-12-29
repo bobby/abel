@@ -21,6 +21,10 @@ abel check fact.abel                     # only reports errors
 abel repl                                # evaluates forms as you type them
 ```
 
+Numbers have WIT's types, such as `u8`, `s64` and `f64`. Operations can mix them, and
+convert to a type that holds both: `(+ (u8 1) 2.5)` is `3.5`. Making a number narrower
+must be written, as in `(u8 n)`.
+
 Records and variants are checked, and pass to other components as they are:
 
 ```clojure
