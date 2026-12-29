@@ -20,5 +20,11 @@ world guest {
   import api;
   export run: async func(n: u32) -> u32;
   export run-sync: func(n: u32) -> u32;
+  /// Read a stream from the host.
+  export run-bytes: async func(n: u32) -> u32;
+  export run-points: async func(n: u32) -> u32;
+  /// Write a stream to the host.
+  export feed: async func(n: u32) -> u32;
+  /// Return a stream, then keep writing to it.
   export produce: async func(n: u32) -> stream<u8>;
 }
