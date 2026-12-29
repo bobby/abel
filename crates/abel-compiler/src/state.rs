@@ -1,8 +1,10 @@
 use crate::DefId;
+use crate::infer::Input;
 use crate::ir::Code;
-use crate::types::{Con, Named, Signature, Type, TypeId};
+use crate::types::{Con, Generic, Named, Signature, Type, TypeId};
 use abel_syntax::{Diagnostic, Form, Span, Symbol};
-use std::collections::{BTreeMap, BTreeSet};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 /// Every namespace and definition. Cloning is cheap enough to undo a failed change.
@@ -13,6 +15,9 @@ pub struct State {
     pub(crate) types: Vec<Arc<TypeDef>>,
     /// Imports that a session has code for already.
     pub(crate) installed: BTreeSet<DefId>,
+    /// Generic functions compiled for concrete types. Each is a definition of its own,
+    /// which no namespace contains.
+    pub(crate) instances: HashMap<(DefId, Arc<[Type]>), DefId>,
 }
 
 /// A record or variant type. It never changes: redefining a name makes a new type.
@@ -20,6 +25,8 @@ pub struct State {
 pub struct TypeDef {
     pub name: String,
     pub def: DefId,
+    /// How many type parameters it has. They are variables in the types of its fields.
+    pub params: usize,
     pub kind: TypeKind,
 }
 
@@ -91,6 +98,16 @@ pub struct Def {
     pub(crate) kind: Option<DefKind>,
     pub class: Class,
     pub broken: Option<Broken>,
+    pub(crate) instance: Option<Instance>,
+}
+
+/// What a specialized function was made from.
+#[derive(Clone)]
+pub(crate) struct Instance {
+    pub generic: DefId,
+    pub args: Arc<[Type]>,
+    /// The instance that needed it first, if one did.
+    pub parent: Option<DefId>,
 }
 
 impl Def {
@@ -115,6 +132,13 @@ pub enum DefKind {
         /// changes.
         slot: u32,
         code: Arc<Code>,
+    },
+    /// A function that is compiled for each combination of types it is used with.
+    Generic {
+        generic: Generic,
+        /// The definitions it was inferred with, and its position among them.
+        group: Arc<Vec<Input>>,
+        index: usize,
     },
     Value {
         ty: Type,
@@ -144,13 +168,14 @@ impl State {
         &self.types[id.0 as usize]
     }
 
-    /// The type that a definition currently stands for.
+    /// The type that a definition currently stands for, applied to its own parameters.
     pub fn type_of_def(&self, id: DefId) -> Type {
         let Some(DefKind::Type(ty)) = self.def(id).kind else {
             panic!("`{}` isn't a type", self.def(id).name)
         };
         let name = self.def(id).name.clone();
-        Type::new(Con::Named(Arc::new(Named { id: ty, name })), [])
+        let params = (0..self.type_def(ty).params as u32).map(Type::Var);
+        Type::new(Con::Named(Arc::new(Named { id: ty, name })), params)
     }
 
     /// Whether a type hasn't been replaced by redefining its name.
@@ -234,11 +259,34 @@ impl State {
     }
 
     /// The fields of a record type.
-    pub fn record(&self, ty: &Type) -> Option<&[Field]> {
-        match &self.type_def(ty.named()?.id).kind {
-            TypeKind::Record(fields) => Some(fields),
-            TypeKind::Variant(_) => None,
+    pub fn record(&self, ty: &Type) -> Option<Cow<'_, [Field]>> {
+        match self.type_kind(ty)? {
+            Cow::Borrowed(TypeKind::Record(fields)) => Some(Cow::Borrowed(fields)),
+            Cow::Owned(TypeKind::Record(fields)) => Some(Cow::Owned(fields)),
+            _ => None,
         }
+    }
+
+    /// The fields or cases of a record or variant type, with its arguments in place of
+    /// its parameters.
+    pub fn type_kind(&self, ty: &Type) -> Option<Cow<'_, TypeKind>> {
+        let Type::Con(Con::Named(named), args) = ty else { return None };
+        let kind = &self.type_def(named.id).kind;
+        if args.is_empty() {
+            return Some(Cow::Borrowed(kind));
+        }
+        let mut kind = kind.clone();
+        match &mut kind {
+            TypeKind::Record(fields) => {
+                fields.iter_mut().for_each(|field| field.ty = field.ty.substitute(args));
+            }
+            TypeKind::Variant(cases) => {
+                for ty in cases.iter_mut().flat_map(|case| &mut case.fields) {
+                    *ty = ty.substitute(args);
+                }
+            }
+        }
+        Some(Cow::Owned(kind))
     }
 
     /// The definitions that a definition uses itself.
@@ -254,7 +302,16 @@ impl State {
     pub fn signature(&self, id: DefId) -> &Signature {
         match &self.def(id).kind {
             Some(DefKind::Function { signature, .. }) => signature,
+            Some(DefKind::Generic { generic, .. }) => &generic.signature,
             _ => panic!("`{}` isn't a compiled function", self.def(id).name),
+        }
+    }
+
+    /// The type of a function that is specialized where it is used.
+    pub(crate) fn generic(&self, id: DefId) -> Option<&Generic> {
+        match &self.def(id).kind {
+            Some(DefKind::Generic { generic, .. }) => Some(generic),
+            _ => None,
         }
     }
 

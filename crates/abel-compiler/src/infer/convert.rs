@@ -14,7 +14,7 @@ use abel_syntax::{Diagnostic, Span};
 use std::collections::BTreeMap;
 
 #[derive(Clone, Copy)]
-pub(super) enum Literal {
+pub(crate) enum Literal {
     Int(i128),
     Float,
 }
@@ -45,6 +45,9 @@ enum Rule<'a> {
     Expected,
     /// The table decides it, and it must be one of these.
     Operands(Mask),
+    /// The arguments for a parameter that is only a type variable. The variable may be
+    /// decided by the types of other arguments too.
+    Shared { accepts: Option<Mask>, elsewhere: bool },
     /// The same for anything that can be compared.
     Compared { op: Op, name: &'a str, head: Span },
 }
@@ -85,7 +88,7 @@ fn join_all(all: impl IntoIterator<Item = Prim>) -> Option<Prim> {
 }
 
 impl Literal {
-    fn fits(self, ty: Prim) -> bool {
+    pub(super) fn fits(self, ty: Prim) -> bool {
         match self {
             Literal::Float => ty.is_float(),
             Literal::Int(value) => match ty {
@@ -112,7 +115,7 @@ fn number(shape: &Shape) -> Option<Mask> {
     shape.mask().filter(|mask| mask.is_within(Mask::NUMBER))
 }
 
-fn literal(expr: &Expr) -> Option<Literal> {
+pub(super) fn literal(expr: &Expr) -> Option<Literal> {
     match &expr.kind {
         ExprKind::Int(value) => Some(Literal::Int(*value)),
         ExprKind::Float(_) => Some(Literal::Float),
@@ -131,6 +134,32 @@ impl<'a> Engine<'a> {
     pub(super) fn expect(&mut self, expr: &'a Expr, to: Ty) {
         let part = self.part(expr);
         self.require(Pending::Join(Join { parts: vec![part], to, rule: Rule::Expected }));
+    }
+
+    /// Infers arguments for parameters that are written with type variables.
+    pub(super) fn arguments(&mut self, args: &'a [Expr], params: &[Type], vars: &[Ty], tys: &[Ty]) {
+        let accepts: Vec<_> = vars.iter().map(|var| number(self.shape(*var))).collect();
+        let mut shared: BTreeMap<u32, Vec<Part>> = BTreeMap::new();
+        for ((arg, param), ty) in args.iter().zip(params).zip(tys) {
+            match param {
+                Type::Var(var) => {
+                    let part = self.part(arg);
+                    shared.entry(*var).or_default().push(part);
+                }
+                _ => self.expect(arg, *ty),
+            }
+        }
+        for (var, parts) in shared {
+            let is_part = |param: &&Type| !matches!(param, Type::Var(_)) && param.mentions(var);
+            let elsewhere = params.iter().find(is_part).is_some();
+            let (to, accepts) = (vars[var as usize], accepts[var as usize]);
+            if parts.len() == 1 && !elsewhere && accepts != Some(Mask::FLOAT) {
+                self.unify(parts[0].ty, to, parts[0].span);
+                continue;
+            }
+            let rule = Rule::Shared { accepts, elsewhere };
+            self.require(Pending::Join(Join { parts, to, rule }));
+        }
     }
 
     /// Infers the operands of an operation on numbers, returning the type they are
@@ -201,6 +230,11 @@ impl<'a> Engine<'a> {
         match join.rule {
             // Report a type that doesn't fit where it is used.
             Rule::Expected => self.unify(first.ty, join.to, first.span),
+            Rule::Shared { .. } => {
+                for part in &join.parts {
+                    self.unify(part.ty, join.to, part.span);
+                }
+            }
             _ => {
                 for part in &join.parts[1..] {
                     self.unify(part.ty, first.ty, part.span);
@@ -217,6 +251,14 @@ impl<'a> Engine<'a> {
     pub(super) fn try_join(&mut self, join: &Join<'a>) -> bool {
         if let Rule::Expected = join.rule {
             return self.try_expected(join);
+        }
+        if let Rule::Shared { elsewhere: true, .. } = join.rule {
+            let is_decided = self.shape(join.to).is_decided();
+            for part in join.parts.iter().filter(|_| is_decided) {
+                let parts = vec![*part];
+                self.require(Pending::Join(Join { parts, to: join.to, rule: Rule::Expected }));
+            }
+            return is_decided;
         }
         let shapes: Vec<_> = join.parts.iter().map(|part| self.shape(part.ty).clone()).collect();
         if shapes.iter().any(|shape| shape.is_decided() && number(shape).is_none()) {
@@ -260,7 +302,10 @@ impl<'a> Engine<'a> {
                 return true;
             }
         }
-        let must_be_float = matches!(join.rule, Rule::Operands(Mask::FLOAT));
+        let must_be_float = matches!(
+            join.rule,
+            Rule::Operands(Mask::FLOAT) | Rule::Shared { accepts: Some(Mask::FLOAT), .. }
+        );
         let common = |prims: &[Prim]| {
             let mut common = join_all(prims.iter().copied()).unwrap();
             for (_, literal) in &literals {
@@ -344,7 +389,8 @@ impl<'a> Engine<'a> {
                 .filter(|join| !matches!(join.rule, Rule::Expected))
                 .map(|join| self.root(join.to).0)
                 .collect();
-            if self.propose(&joins, |ty| !results.contains(&ty))
+            if self.settle_shared(&joins)
+                || self.propose(&joins, |ty| !results.contains(&ty))
                 || self.propose(&joins, |ty| results.contains(&ty))
                 || self.settle_names(&joins)
             {
@@ -393,6 +439,11 @@ impl<'a> Engine<'a> {
                 }
                 continue;
             }
+            if let Rule::Shared { elsewhere: true, .. } = join.rule
+                && is_open(join.to)
+            {
+                add(join.to, join.parts[0].span, false, &known);
+            }
             if known.is_empty() {
                 known.extend(to);
             }
@@ -429,6 +480,31 @@ impl<'a> Engine<'a> {
             let to = (shape.clone(), reason.clone());
             let to = self.new_type(to.0, to.1);
             self.unify(ty, to, span);
+        }
+        changed
+    }
+
+    /// Literals that start something whose type follows from its uses, such as the first
+    /// argument of `reduce`, are treated like names that start as literals.
+    fn settle_shared(&mut self, joins: &[Join<'a>]) -> bool {
+        let mut changed = false;
+        for join in joins {
+            if let Rule::Shared { elsewhere: true, .. } = join.rule
+                && join.parts.iter().all(|part| part.literal.is_some())
+                && let Shape::Any | Shape::Scalar(_) = self.shape(join.to)
+                && self.shape(join.to).mask().is_none_or(|mask| !mask.is_within(NAMED))
+            {
+                let to = join.to;
+                for part in &join.parts {
+                    self.unify(part.ty, to, part.span);
+                }
+                if let (root, Shape::Scalar(mask), reason) = self.root(to)
+                    && let Some(mask) = mask.meet(NAMED)
+                {
+                    self.nodes[root.0] = Node::Root(Shape::Scalar(mask), reason.clone());
+                    changed = true;
+                }
+            }
         }
         changed
     }

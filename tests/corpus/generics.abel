@@ -1,0 +1,183 @@
+; Functions that work for any type.
+(defn id [x] x)
+(id 5)
+;=> 5 : s64
+(id "text")
+;=> "text" : string
+(id (id (u8 5)))
+;=> 5 : u8
+(defn swap [p] (match p (tuple a b) (tuple b a)))
+(swap (tuple 1 "one"))
+;=> (tuple "one" 1) : (Tuple string s64)
+(defn first-of [^(Tuple a b) p] (match p (tuple x _) x))
+(first-of (tuple \c 2.5))
+;=> \c : char
+
+; What a function does with a value limits its type.
+(defn add [a b] (+ a b))
+(add 1 2)
+;=> 3 : s64
+(add 1.5 2)
+;=> 3.5 : f64
+(add (u8 1) 2.5)
+;=> 3.5 : f64
+(add (u8 200) (s8 100))
+;=> 300 : s16
+(add (u8 200) (u8 100))
+;=> trap: integer overflow
+(add "a" "b")
+;=> error: expected a number, found `string`
+(let [^s64 x (add (u8 1) (u8 2))] x)
+;=> 3 : s64
+(defn half [x] (/ x 2))
+(half 5)
+;=> 2.5 : f64
+(half (u8 5))
+;=> 2.5 : f64
+(half (f32 5))
+;=> 2.5 : f32
+(defn same? [a b] (= a b))
+(same? "a" "a")
+;=> true : bool
+(same? (some 1) (none))
+;=> false : bool
+(same? id id)
+;=> error: `(Fn [_] _)` can't be compared, because it contains a function
+(defn smallest [a b] (if (< a b) a b))
+(smallest "pear" "apple")
+;=> "apple" : string
+(smallest (u8 3) (s64 -1))
+;=> -1 : s64
+(smallest true false)
+;=> error: expected a number, character or string, found `bool`
+(defn bigger [x] (+ x 300))
+(bigger (u16 1))
+;=> 301 : u16
+(bigger (u8 1))
+;=> error: expected `s16` or `s32` or `s64` or `u16` or `u32` or `u64` or `f32` or `f64`, found `u8`
+
+; Loops and recursion.
+(defn total [xs]
+  (loop [sum 0 i 0]
+    (if (< i (count xs)) (recur (+ sum (nth xs i)) (inc i)) sum)))
+(total (array 1 2 3))
+;=> 6 : s64
+(defn fact [n] (if (<= n 1) 1 (* n (fact (dec n)))))
+(fact 5)
+;=> 120 : s64
+(fact 5.0)
+;=> 120.0 : f64
+(fact (u8 6))
+;=> trap: integer overflow
+
+; Functions as arguments.
+(defn reduce-array [f start xs]
+  (loop [result start i 0]
+    (if (< i (count xs)) (recur (f result (nth xs i)) (inc i)) result)))
+(reduce-array + 0 (array (u8 200) (u8 100)))
+;=> 300 : s64
+(reduce-array + 0 (array 1.5 2.5))
+;=> 4.0 : f64
+(reduce-array + (u8 0) (array 1 2))
+;=> 3 : u8
+(reduce-array + (u8 0) (array (s64 1) 2))
+;=> 3 : s64
+(reduce-array add 0 (array 1 2))
+;=> 3 : s64
+(reduce-array max 0 (array (u8 200) (u8 100)))
+;=> 200 : s64
+(reduce-array (fn [n s] (+ n (byte-count s))) 0 (array "ab" "c"))
+;=> 3 : s64
+(reduce-array str "" (array "ab" "c"))
+;=> "abc" : string
+(defn map-array [f xs]
+  (loop [result (array) i 0]
+    (if (< i (count xs)) (recur (conj result (f (nth xs i))) (inc i)) result)))
+(map-array inc (array 1 2))
+;=> (array 2 3) : (Array s64)
+(map-array half (array (u8 1) (u8 2)))
+;=> error: expected `(Array decimal)`, found `(Array u8)`
+(map-array (fn [x] (tuple x x)) (array "a"))
+;=> (array (tuple "a" "a")) : (Array (Tuple string string))
+(defn compose [f g] (fn [x] (f (g x))))
+((compose inc byte-count) "four")
+;=> 5 : s64
+(map-array (compose some inc) (array 1))
+;=> (array (some 2)) : (Array (Option s64))
+
+; Records and variants with parameters.
+(defrecord (Pair a b) [^a first ^b second])
+(->Pair 1 "one")
+;=> (->Pair 1 "one") : (Pair s64 string)
+(:second (->Pair 1 "one"))
+;=> "one" : string
+(assoc (->Pair 1 "one") :first 2)
+;=> (->Pair 2 "one") : (Pair s64 string)
+(= (->Pair 1 "one") (->Pair 1 "two"))
+;=> false : bool
+(defn flip [^(Pair a b) p] (->Pair (:second p) (:first p)))
+(flip (->Pair 1 "one"))
+;=> (->Pair "one" 1) : (Pair string s64)
+(->Pair (->Pair 1 2) (->Pair "a" \b))
+;=> (->Pair (->Pair 1 2) (->Pair "a" \b)) : (Pair (Pair s64 s64) (Pair string char))
+(let [^(Pair s64 s64) p (->Pair 1 "one")] p)
+;=> error: expected `(Pair s64 s64)`, found `(Pair number string)`
+(let [^Pair p (->Pair 1 2)] p)
+;=> error: `Pair` needs 2 type arguments
+(let [^(Pair s64) p (->Pair 1 2)] p)
+;=> error: `Pair` needs 2 types, found 1
+(defrecord (Point a) [^a x ^a y])
+(->Point (u8 1) 2.5)
+;=> (->Point 1.0 2.5) : (Point f64)
+(defvariant (Tree a) (leaf) (node (Tree a) a (Tree a)))
+(defn insert [tree x]
+  (match tree
+    (leaf) (node (leaf) x (leaf))
+    (node l y r) (if (< x y) (node (insert l x) y r) (node l y (insert r x)))))
+(insert (insert (leaf) 2) 1)
+;=> (node (node (leaf) 1 (leaf)) 2 (leaf)) : (Tree s64)
+(insert (insert (leaf) "b") "c")
+;=> (node (leaf) "b" (node (leaf) "c" (leaf))) : (Tree string)
+(defn tree-size [tree]
+  (match tree
+    (leaf) 0
+    (node l _ r) (+ 1 (tree-size l) (tree-size r))))
+(tree-size (insert (leaf) \x))
+;=> 1 : s64
+(defrecord (Wrapper a) [^a inner])
+(->Wrapper (->Wrapper "deep"))
+;=> (->Wrapper (->Wrapper "deep")) : (Wrapper (Wrapper string))
+(defvariant (Nest a) (flat a) (deeper (Nest (Tuple a a))))
+;=> error: `(Nest a)` contains itself with ever larger types
+(defrecord (Bad a) [^b x])
+;=> error: unknown type variable `b`
+(defrecord (Bad Item) [^s64 x])
+;=> error: expected a type parameter
+(defrecord p [^s64 x])
+;=> error: `p` can't name a type
+
+; Annotations with variables are promises.
+(defn keep ^a [^a x] x)
+(keep \k)
+;=> \k : char
+(defn wrong ^s64 [^a x] (byte-count x))
+;=> error: `a` can't be any type, because it is `string`
+(defn wrong ^s64 [^a x] (+ x (s64 1)))
+;=> error: `a` can't be any type, because it is `s64`
+(defn wrong [^a x ^b y] (if true x y))
+;=> error: `b` is always the same type as `a`
+(def value (let [^a x 1] x))
+;=> error: a value can't have type variables
+
+; Mistakes are found without a use.
+(defn wrong [x] (match (some x) (some y) y))
+;=> error: this `match` doesn't cover `(none)`
+(defn wrong [p] (:x p))
+;=> error: can't infer which record this is
+(defn nothing [] (none))
+(let [x (nothing)] 1)
+;=> error: can't infer the type of `x`
+^(Option s64) (nothing)
+;=> (none) : (Option s64)
+(def value id)
+;=> error: can't infer the result type of `value`

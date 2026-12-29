@@ -126,7 +126,7 @@ impl Check<'_> {
                             }
                         }
                     }
-                    Type::Prim(_) => (case == 1).to_string(),
+                    _ => (case == 1).to_string(),
                 };
                 return Some([value].into_iter().chain(rest).collect());
             }

@@ -25,7 +25,9 @@ impl State {
     }
 
     pub(crate) fn is_async_export(&self, id: DefId) -> bool {
-        self.def(id).export_name.as_ref().is_some_and(|name| name.starts_with(LIFT))
+        // A function that is being specialized now isn't among the definitions yet.
+        let def = self.defs.get(id.0 as usize);
+        def.and_then(|def| def.export_name.as_ref()).is_some_and(|name| name.starts_with(LIFT))
     }
 }
 

@@ -125,6 +125,13 @@ impl Mask {
         (self.0 & other.0 != 0).then_some(Mask(self.0 & other.0))
     }
 
+    /// The types that `keep` accepts, or `None` if it accepts none.
+    pub(crate) fn filter(self, keep: impl Fn(Prim) -> bool) -> Option<Mask> {
+        let all = Prim::ALL.into_iter().filter(|prim| self.contains(*prim) && keep(*prim));
+        let mask = all.fold(0, |mask, prim| mask | Mask::of(prim).0);
+        (mask != 0).then_some(Mask(mask))
+    }
+
     pub fn is_within(self, other: Mask) -> bool {
         self.0 & !other.0 == 0
     }
@@ -164,6 +171,8 @@ pub enum Type {
     Prim(Prim),
     /// A constructor applied to types.
     Con(Con, Arc<[Type]>),
+    /// A parameter of a generic function or type, by position.
+    Var(u32),
 }
 
 /// What builds a type from others.
@@ -245,11 +254,47 @@ impl Type {
         }
     }
 
+    /// Replaces variables by types.
+    pub fn substitute(&self, args: &[Type]) -> Type {
+        match self {
+            Type::Prim(_) => self.clone(),
+            Type::Var(index) => args[*index as usize].clone(),
+            Type::Con(_, parts) if parts.is_empty() => self.clone(),
+            Type::Con(con, parts) => {
+                Type::new(con.clone(), parts.iter().map(|part| part.substitute(args)))
+            }
+        }
+    }
+
+    /// Whether a variable is part of it.
+    pub(crate) fn mentions(&self, var: u32) -> bool {
+        match self {
+            Type::Prim(_) => false,
+            Type::Var(index) => *index == var,
+            Type::Con(_, parts) => parts.iter().any(|part| part.mentions(var)),
+        }
+    }
+
+    /// Whether it is made of more than `limit` types.
+    pub(crate) fn is_larger_than(&self, limit: usize) -> bool {
+        let (mut count, mut open) = (0, vec![self]);
+        while let Some(ty) = open.pop() {
+            count += 1;
+            if count > limit {
+                return true;
+            }
+            if let Type::Con(_, parts) = ty {
+                open.extend(parts.iter());
+            }
+        }
+        false
+    }
+
     /// The scalar type, for places that allow nothing else.
     pub fn prim(&self) -> Prim {
         match self {
             Type::Prim(prim) => *prim,
-            Type::Con(..) => panic!("`{self}` isn't a scalar type"),
+            _ => panic!("`{self}` isn't a scalar type"),
         }
     }
 }
@@ -264,6 +309,7 @@ impl fmt::Display for Type {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Type::Prim(prim) => prim.fmt(f),
+            Type::Var(index) => f.write_str(&variable(*index)),
             Type::Con(con, parts) => {
                 f.write_str(&con.show(&parts.iter().map(Type::to_string).collect::<Vec<_>>()))
             }
@@ -282,5 +328,60 @@ impl fmt::Display for Signature {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let parts: Vec<_> = self.params.iter().chain([&self.ret]).map(Type::to_string).collect();
         f.write_str(&Con::Fn.show(&parts))
+    }
+}
+
+/// The name of a type variable in messages.
+fn variable(index: u32) -> String {
+    match char::from_u32('a' as u32 + index).filter(char::is_ascii_lowercase) {
+        Some(letter) => letter.to_string(),
+        None => format!("a{index}"),
+    }
+}
+
+/// The type of a function that works for several types.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Generic {
+    /// What each variable in the signature can stand for.
+    pub vars: Vec<Limits>,
+    pub signature: Signature,
+}
+
+/// What a type variable can stand for.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Limits {
+    /// Only these types.
+    pub mask: Option<Mask>,
+    /// Types whose values `=` can compare.
+    pub equality: bool,
+    /// Types whose values `<` can compare.
+    pub order: bool,
+}
+
+impl Generic {
+    /// The signature for some types.
+    pub fn specialize(&self, args: &[Type]) -> Signature {
+        Signature {
+            params: self.signature.params.iter().map(|ty| ty.substitute(args)).collect(),
+            ret: self.signature.ret.substitute(args),
+        }
+    }
+}
+
+/// Writes the function's type, followed by what limits its variables.
+impl fmt::Display for Generic {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.signature.fmt(f)?;
+        let mut limits = Vec::new();
+        for (index, var) in self.vars.iter().enumerate() {
+            let name = variable(index as u32);
+            limits.extend(var.mask.map(|mask| format!("{name} is {mask}")));
+            limits.extend(var.equality.then(|| format!("{name} works with `=`")));
+            limits.extend(var.order.then(|| format!("{name} works with `<`")));
+        }
+        match &limits[..] {
+            [] => Ok(()),
+            limits => write!(f, ", where {}", limits.join(" and ")),
+        }
     }
 }

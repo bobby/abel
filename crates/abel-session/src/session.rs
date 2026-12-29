@@ -246,15 +246,13 @@ impl Session {
                 (def.name.clone(), diagnostics)
             })
             .collect();
-        // The definition itself comes first, then its dependents.
-        let defined = unit.types.first().or(unit.values.first()).or(unit.functions.first());
-        let is_ns = form.list().and_then(|items| items.first()?.name()) == Some("ns");
-        let outcome = match (value, defined.filter(|_| !is_ns)) {
+        let outcome = match (value, unit.defined) {
             (Some(value), _) => Outcome::Value(value),
             (None, Some(id)) => {
-                let def = state.def(*id);
+                let def = state.def(id);
                 let ty = match def.kind() {
                     DefKind::Function { signature, .. } => signature.to_string(),
+                    DefKind::Generic { generic, .. } => generic.to_string(),
                     DefKind::Value { ty, .. } => state.show_type(ty),
                     DefKind::Type(_) => "type".to_owned(),
                 };

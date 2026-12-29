@@ -23,7 +23,7 @@ pub mod wit;
 
 pub use compiler::{Compiler, Loader, NoLoader, Saved, Unit};
 pub use state::{Broken, Case, Class, Def, DefKind, Export, Field, State, TypeDef, TypeKind};
-pub use types::{Con, Named, Prim, Signature, Type, TypeId};
+pub use types::{Con, Generic, Named, Prim, Signature, Type, TypeId};
 pub use wit::{NoWit, Wit};
 
 /// A top-level definition. Redefining a name keeps its identity.

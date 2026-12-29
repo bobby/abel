@@ -444,7 +444,7 @@ impl<'a> Emitter<'a> {
     fn code(&self, id: DefId) -> &'a Arc<Code> {
         match self.state.def(id).kind.as_ref().unwrap() {
             DefKind::Function { code, .. } | DefKind::Value { code, .. } => code,
-            DefKind::Type(_) => unreachable!("types have no code"),
+            DefKind::Type(_) | DefKind::Generic { .. } => unreachable!("these have no code"),
         }
     }
 

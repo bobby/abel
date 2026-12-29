@@ -121,8 +121,11 @@ impl Wit for NoWit {
 impl State {
     /// The import that a definition stands for.
     pub fn import(&self, id: DefId) -> Option<&Import> {
-        let Some(DefKind::Function { code, .. }) = &self.def(id).kind else { return None };
-        match &code.functions[0].body.kind {
+        let Some(DefKind::Function { code, .. }) = &self.defs.get(id.0 as usize)?.kind else {
+            return None;
+        };
+        // A broken function can have no code.
+        match &code.functions.first()?.body.kind {
             ExprKind::Import(import) => Some(import),
             _ => None,
         }
@@ -224,7 +227,7 @@ impl Compiler {
             let kind_of_def = DefKind::Type(type_id);
             let name = item.name.clone();
             let def = self.add_wit_def(&full, item.name, at, item.docs, kind_of_def, Vec::new());
-            self.state.types.push(Arc::new(TypeDef { name, def, kind }));
+            self.state.types.push(Arc::new(TypeDef { name, def, params: 0, kind }));
             self.add_cases(&full, def);
         }
         Ok(full)
@@ -259,6 +262,7 @@ impl Compiler {
             kind: Some(kind),
             class,
             broken: None,
+            instance: None,
         });
         id
     }

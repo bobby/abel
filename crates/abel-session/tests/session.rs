@@ -379,3 +379,99 @@ fn large_values_are_cut_short() {
     let text = eval(s, text);
     assert!(text.ends_with("λ\"... 55536 more bytes : string"), "{}", &text[text.len() - 60..]);
 }
+
+#[test]
+fn generic_functions_across_forms() {
+    let s = &mut session(&[]);
+    assert_eq!(eval(s, "(defn add [a b] (+ a b))"), "add : (Fn [a a] a), where a is a number");
+    let ty = eval(s, "(defn index-of [xs x] (loop [i 0] (if (= (nth xs i) x) i (recur (inc i)))))");
+    assert_eq!(ty, "index-of : (Fn [(Array a) a] s64), where a works with `=`");
+    assert_eq!(eval(s, "(defrecord (Pair a b) [^a x ^b y])"), "Pair : type");
+    assert_eq!(eval(s, "(defn pair [x y] (->Pair x y))"), "pair : (Fn [a b] (Pair a b))");
+    assert_eq!(eval(s, "(def p (pair (add 1 2) \"three\"))"), "p : (Pair s64 string)");
+    assert!(eval(s, "(pair p p)").ends_with(" : (Pair (Pair s64 string) (Pair s64 string))"));
+    // Both specializations of a definition with the same type are replaced.
+    eval(s, "(defn double [x] (add x x)) (def f (fn [^s64 x] (double x)))");
+    assert_eq!(
+        eval(s, "(tuple (double 4) (double 1.5) (f 4))").split(" : ").next(),
+        Some("(tuple 8 3.0 8)")
+    );
+    eval(s, "(defn add [a b] (- (* 10 a) b))");
+    assert_eq!(
+        eval(s, "(tuple (double 4) (double 1.5) (f 4))").split(" : ").next(),
+        Some("(tuple 36 13.5 36)")
+    );
+}
+
+#[test]
+fn a_generic_function_can_change_its_type() {
+    let s = &mut session(&[]);
+    eval(
+        s,
+        "(defn wrap [x] (some x)) (defn twice [x] (wrap (wrap x))) (defn top [] (twice \"a\"))",
+    );
+    assert_eq!(eval(s, "(top)"), "(some (some \"a\")) : (Option (Option string))");
+    eval(s, "(defn wrap [x] (array x x))");
+    assert_eq!(
+        eval(s, "(top)"),
+        "(array (array \"a\" \"a\") (array \"a\" \"a\")) : (Array (Array string))"
+    );
+    // One that only works for numbers breaks the use with a string, but not `twice`.
+    assert_eq!(broken(s, "(defn wrap [x] (+ x 1))"), ["top"]);
+    assert_eq!(eval(s, "(twice (u8 1))"), "3 : u8");
+    assert!(fail(s, "(top)").contains("expected a number, found `string`"));
+    assert_eq!(broken(s, "(defn wrap [x y] x)"), ["twice", "top"]);
+    assert!(fail(s, "(twice 1)").contains("`wrap` needs 2 arguments, found 1"));
+    // A type that no specialization had before can't run either.
+    let error = fail(s, "(twice 1.5)");
+    assert!(error.contains("`twice` can't run"), "{error}");
+    assert!(broken(s, "(defn wrap [x] x)").is_empty());
+    assert_eq!(eval(s, "(twice true)"), "true : bool");
+    assert_eq!(eval(s, "(top)"), "\"a\" : string");
+    // It can stop being generic, and become so again.
+    eval(s, "(defn wrap [^string x] (byte-count x))");
+    assert!(fail(s, "(top)").contains("no longer type-checks"));
+    eval(s, "(defn wrap [x] x)");
+    assert_eq!(eval(s, "(tuple (twice 1) (top))"), "(tuple 1 \"a\") : (Tuple s64 string)");
+}
+
+#[test]
+fn a_trap_restores_specializations() {
+    let s = &mut session(&[]);
+    eval(s, "(defn id [x] x) (def x (id 1))");
+    assert!(fail(s, "(def y (quot (id (u8 1)) (id (u8 0))))").contains("division by zero"));
+    assert_eq!(eval(s, "(id (u8 7))"), "7 : u8");
+    fail(s, "(id (tuple 1 (quot 1 0)))");
+    assert_eq!(eval(s, "(id (tuple 1 2))"), "(tuple 1 2) : (Tuple s64 s64)");
+}
+
+#[test]
+fn endless_specialization_is_reported() {
+    let s = &mut session(&[]);
+    eval(s, "(defn step [x] ()) (defn run [x] (step (some x)))");
+    assert_eq!(eval(s, "(run 1)"), "() : unit");
+    let error = fail(s, "(defn step [x] (run x))");
+    assert!(error.contains("is needed for endlessly many types"), "{error}");
+    let error = fail(s, "(defn step [x] (run (tuple x x)))");
+    assert!(error.contains("is needed for endlessly many types"), "{error}");
+    // The old definitions still work.
+    assert_eq!(eval(s, "(run \"a\")"), "() : unit");
+}
+
+#[test]
+fn generic_functions_that_call_each_other() {
+    let s = &mut session(&[(
+        "lists",
+        "(ns lists)
+         (defvariant (Chain a) (end) (link a (Chain a)))
+         (defn evens [xs] (match xs (end) (end) (link x more) (link x (odds more))))
+         (defn odds [xs] (match xs (end) (end) (link _ more) (evens more)))",
+    )]);
+    eval(s, "(ns user (:require [lists :refer [Chain evens odds]]))");
+    eval(s, "(def xs (link 1 (link 2 (link 3 (end)))))");
+    assert_eq!(eval(s, "(evens xs)"), "(link 1 (link 3 (end))) : (Chain s64)");
+    assert_eq!(
+        eval(s, "(odds (link \"a\" (link \"b\" (end))))"),
+        "(link \"b\" (end)) : (Chain string)"
+    );
+}

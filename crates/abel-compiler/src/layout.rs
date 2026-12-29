@@ -8,8 +8,8 @@
 //! holds a pointer to a counted block with the value.
 
 use crate::state::{State, TypeKind};
-use crate::types::{Con, Prim, Type, TypeId};
-use std::collections::BTreeSet;
+use crate::types::{Con, Prim, Type};
+use std::collections::HashSet;
 use wasm_encoder::ValType;
 
 /// The type of a flat part.
@@ -66,12 +66,12 @@ impl<'a> Layouts<'a> {
             Some(Cases { tag, cases })
         };
         match con {
-            Con::Named(named) => {
-                let slot = |ty: &Type| Slot {
-                    ty: ty.clone(),
-                    boxed: self.contains(ty, named.id, &mut BTreeSet::new()),
+            Con::Named(_) => {
+                let slot = |inner: &Type| Slot {
+                    ty: inner.clone(),
+                    boxed: self.contains(inner, ty, &mut HashSet::new()),
                 };
-                match &self.state.type_def(named.id).kind {
+                match &*self.state.type_kind(ty)? {
                     TypeKind::Record(fields) => {
                         let slots = fields.iter().map(|f| slot(&f.ty)).collect();
                         Some(Cases { tag: 0, cases: vec![slots] })
@@ -88,24 +88,25 @@ impl<'a> Layouts<'a> {
         }
     }
 
-    /// Whether a value of type `ty` would hold one of type `id` directly.
-    fn contains(&self, ty: &Type, id: TypeId, seen: &mut BTreeSet<TypeId>) -> bool {
+    /// Whether a value of type `ty` would hold one of the record or variant type `other`
+    /// directly.
+    fn contains(&self, ty: &Type, other: &Type, seen: &mut HashSet<Type>) -> bool {
         let Type::Con(con, parts) = ty else { return false };
         match con {
-            Con::Named(named) if named.id == id => true,
-            Con::Named(named) => {
-                seen.insert(named.id)
-                    && match &self.state.type_def(named.id).kind {
+            _ if ty == other => true,
+            Con::Named(_) => {
+                seen.insert(ty.clone())
+                    && match &*self.state.type_kind(ty).unwrap() {
                         TypeKind::Record(fields) => {
-                            fields.iter().any(|f| self.contains(&f.ty, id, seen))
+                            fields.iter().any(|f| self.contains(&f.ty, other, seen))
                         }
                         TypeKind::Variant(cases) => cases
                             .iter()
-                            .any(|c| c.fields.iter().any(|ty| self.contains(ty, id, seen))),
+                            .any(|c| c.fields.iter().any(|ty| self.contains(ty, other, seen))),
                     }
             }
             Con::Tuple | Con::Option | Con::Result => {
-                parts.iter().any(|part| self.contains(part, id, seen))
+                parts.iter().any(|part| self.contains(part, other, seen))
             }
             Con::Fn | Con::Array | Con::String => false,
         }
@@ -121,17 +122,40 @@ impl<'a> Layouts<'a> {
 
     /// Whether values contain functions, which can't be compared.
     pub fn has_function(&self, ty: &Type) -> bool {
-        let (mut seen, mut open) = (BTreeSet::new(), vec![ty.clone()]);
+        let (mut seen, mut open) = (HashSet::new(), vec![ty.clone()]);
         while let Some(ty) = open.pop() {
             let Type::Con(con, parts) = &ty else { continue };
             match con {
                 Con::Fn => return true,
-                Con::Named(named) if !seen.insert(named.id) => {}
+                Con::Named(_) if !seen.insert(ty.clone()) => {}
                 Con::Named(_) => {
                     let cases = self.cases(&ty).unwrap().cases;
                     open.extend(cases.into_iter().flatten().map(|slot| slot.ty));
                 }
                 _ => open.extend(parts.iter().cloned()),
+            }
+        }
+        false
+    }
+
+    /// Whether the types that a type leads to grow without end.
+    pub fn is_endless(&self, ty: &Type) -> bool {
+        let (mut seen, mut open) = (HashSet::new(), vec![ty.clone()]);
+        while let Some(ty) = open.pop() {
+            if seen.len() > 1000 || ty.is_larger_than(1000) {
+                return true;
+            }
+            let Type::Con(_, parts) = &ty else { continue };
+            open.extend(parts.iter().cloned());
+            if let Some(kind) = self.state.type_kind(&ty)
+                && seen.insert(ty.clone())
+            {
+                match &*kind {
+                    TypeKind::Record(fields) => open.extend(fields.iter().map(|f| f.ty.clone())),
+                    TypeKind::Variant(cases) => {
+                        open.extend(cases.iter().flat_map(|c| c.fields.iter().cloned()));
+                    }
+                }
             }
         }
         false
@@ -146,6 +170,7 @@ impl<'a> Layouts<'a> {
                 Type::Prim(Prim::F32) => vec![ValType::F32],
                 Type::Prim(Prim::F64) => vec![ValType::F64],
                 Type::Prim(_) => vec![ValType::I32],
+                Type::Var(_) => unreachable!("code is specialized"),
                 // A pointer and length, or a function's table index and environment.
                 Type::Con(..) => vec![ValType::I32; 2],
             };
@@ -178,6 +203,7 @@ impl<'a> Layouts<'a> {
                 Type::Prim(Prim::Char) => (4, 4),
                 Type::Prim(prim) => (prim.bits() / 8, prim.bits() / 8),
                 Type::Con(..) => (8, 4),
+                Type::Var(_) => unreachable!("code is specialized"),
             };
         };
         let (mut size, mut align) = (cases.tag, cases.tag.max(1));

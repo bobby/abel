@@ -1,9 +1,9 @@
 # Abel
 
 A small, statically typed Lisp that compiles to WebAssembly components. So far it has
-records, variants, strings, arrays, functions as values, and synchronous calls to other
-components through WIT. [DESIGN.md](DESIGN.md) describes where it is going, including
-generics, persistent collections and WASI 0.3.
+records, variants, strings, arrays, generic functions and types, and synchronous calls to
+other components through WIT. [DESIGN.md](DESIGN.md) describes where it is going,
+including protocols, persistent collections and WASI 0.3.
 
 ## Use
 
@@ -40,6 +40,16 @@ Records and variants are checked, and pass to other components as they are:
 
 ```sh
 abel run shop.abel --invoke 'price({name: "tea", cents: 450}, percent(10))'   # 405
+```
+
+A function works for every type that its body allows, and each use is compiled for the
+types it has:
+
+```clojure
+(defn add [a b] (+ a b))                      ; (Fn [a a] a), where a is a number
+(add (u8 1) 2.5)                              ; 3.5 : f64
+(defrecord (Pair a b) [^a first ^b second])
+(defn flip [^(Pair a b) p] (->Pair (:second p) (:first p)))
 ```
 
 [examples/math](examples/math) is a project that implements a WIT world. In its

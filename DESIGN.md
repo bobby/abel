@@ -92,6 +92,9 @@ parameter vector for the result:
 - `(~> r)` marks a result that may suspend. An annotated result without it promises
   that the function never suspends, and the compiler checks this.
 - `(Fn [a b] r)` is a function type: parameter types, then the result.
+- A single lowercase letter is a type variable, as in `^(Array a)`. Nothing else is, so
+  a misspelled type is still an error. A variable promises that the function works for
+  any type within the inferred limits, and that different letters can be different types.
 
 Annotations are optional except where inference needs help. With no result annotation,
 both the type and whether the function suspends are inferred, so there is no separate
@@ -108,7 +111,16 @@ complain about these annotations.
 - **Functions** have type `(Fn [a b] r)`, or `(Fn [a b] (~> r))` if they may suspend
   (section 5).
 - **Generics** are inferred for top-level functions, in the Hindley–Milner style.
-  Local bindings are not generalized.
+  Local bindings are not generalized. Records and variants declare parameters in the
+  way that the type is then written:
+
+```clojure
+(defrecord (Pair a b) [^a first ^b second])
+(defvariant (Tree a) (leaf) (node (Tree a) a (Tree a)))
+(defn flip [^(Pair a b) p] (->Pair (:second p) (:first p)))
+```
+
+  A generic type may not contain itself with ever larger arguments.
 
 ```clojure
 (->Item "tea" 450 2)                          ; fields in order
@@ -187,6 +199,12 @@ constraint, which is inferred too:
   arguments of each call, before the call. The function is then compiled for that one
   type, so its body contains no conversions for them.
 - If one operand's type is known, the unknown one takes it.
+- If a type variable is also part of another parameter's type, as `b` is in
+  `(Fn [b a] b)`, that decides it first, and the argument is converted to it. If nothing
+  does, an integer literal counts as a name that starts as one: `(reduce + 0 bytes)`
+  adds up an `s64`.
+- A literal in the function's body limits the types to those that it fits in.
+- A function that is exported without WIT isn't generic.
 - Where one type is needed, as for a result at the prompt or an export without WIT, an
   undecided number is `s64`, or `f64` for a decimal.
 
@@ -548,11 +566,13 @@ source → reader → macro expansion → name resolution → type and suspensio
   → typed IR → specialization → ownership → suspension lowering → Wasm → component
 ```
 
-- **Typed IR** is the last stage that generic code reaches unspecialized. It is what
-  gets cached for each module.
-- **Specialization** creates a copy per concrete layout, sharing copies whose layouts
-  and operations match. Only reachable code is specialized, which also removes dead
-  code.
+- **Typed IR** has a concrete type for every expression. A generic function is kept as
+  resolved source with its inferred type. Specializing it infers it again and fills in
+  the type variables, so later stages never see one.
+- **Specialization** creates a copy for each combination of types. Only reachable code is
+  specialized, which also removes dead code. A copy that needs ever larger types is an
+  error. Copies whose layouts and operations match could be shared; M3.11 measures
+  whether that is worthwhile.
 - **Ownership** runs before suspension lowering, so saved frames have known owners.
 - **Tail calls** use Wasm tail calls. `loop`/`recur` becomes a Wasm loop.
 

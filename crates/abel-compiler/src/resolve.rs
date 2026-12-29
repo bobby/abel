@@ -3,7 +3,7 @@
 
 use crate::ir::LoopId;
 use crate::op::{Builtin, Maker, Op, builtin};
-use crate::state::{Class, State, TypeKind};
+use crate::state::{Class, Field, State, TypeKind};
 use crate::types::{Con, Prim, Type};
 use crate::{DefId, LocalId};
 use abel_syntax::{Diagnostic, Form, Kind, Span, Symbol};
@@ -96,6 +96,8 @@ pub struct Body {
     pub locals: Vec<Local>,
     pub exprs: usize,
     pub deps: BTreeSet<DefId>,
+    /// The type variables that annotations use, with where each was first.
+    pub vars: Vec<(String, Span)>,
 }
 
 #[derive(Debug)]
@@ -206,6 +208,7 @@ pub struct Resolver<'a> {
     loops: u32,
     used_loops: BTreeSet<LoopId>,
     deps: BTreeSet<DefId>,
+    vars: Vec<(String, Span)>,
     /// Whether the outermost code is a value, which has no function to return from.
     is_value: bool,
 }
@@ -226,18 +229,55 @@ pub fn annotation_form(form: &Form) -> Result<Option<&Form>, Diagnostic> {
     Ok(found)
 }
 
+/// The type variables that a type may use.
+pub enum Vars<'v> {
+    /// Those that a type definition declares.
+    Declared(&'v [(String, Span)]),
+    /// Any, which are collected.
+    Any(&'v mut Vec<(String, Span)>),
+}
+
+/// Whether a name in a type is a variable. A single letter can't be a misspelled type.
+pub fn is_type_variable(name: &str) -> bool {
+    matches!(name.as_bytes(), [b'a'..=b'z'])
+}
+
 /// Reads a type, adding the definitions it uses to `deps`.
 pub fn parse_type(
     state: &State,
     ns: &str,
     form: &Form,
     deps: &mut BTreeSet<DefId>,
+    mut vars: Vars,
 ) -> Result<Type, Diagnostic> {
+    if let Some(name) = form.name().filter(|name| is_type_variable(name)) {
+        let find = |all: &[(String, Span)]| all.iter().position(|(known, _)| known == name);
+        let index = match vars {
+            Vars::Declared(all) => find(all).ok_or_else(|| {
+                Diagnostic::at(form.span, format!("unknown type variable `{name}`"), "")
+                    .note("declare it after the type's name, as in `(defrecord (Pair a b) ...)`")
+            })?,
+            Vars::Any(all) => find(all).unwrap_or_else(|| {
+                all.push((name.to_owned(), form.span));
+                all.len() - 1
+            }),
+        };
+        return Ok(Type::Var(index as u32));
+    }
     if let Some(symbol) = form.symbol() {
         if let Some(id) = state.lookup(ns, symbol, form.span)? {
             if state.def(id).class == Class::Type {
                 deps.insert(id);
-                return Ok(state.type_of_def(id));
+                let ty = state.type_of_def(id);
+                let Type::Con(_, params) = &ty else { unreachable!() };
+                if !params.is_empty() {
+                    let message =
+                        format!("`{symbol}` needs {}", count(params.len(), "type argument"));
+                    return Err(Diagnostic::at(form.span, message, "")
+                        .label(state.def(id).span, "defined here")
+                        .note(format!("write it as in `{ty}`")));
+                }
+                return Ok(ty);
             }
             let message = format!("`{symbol}` isn't a type");
             return Err(
@@ -261,8 +301,23 @@ pub fn parse_type(
         }
     }
     if let Some([head, args @ ..]) = form.list() {
-        let parse = |form: &Form| parse_type(state, ns, form, deps);
+        let mut defined = None;
+        if let Some(symbol) = head.symbol()
+            && let Some(id) = state.lookup(ns, symbol, head.span)?
+            && state.def(id).class == Class::Type
+        {
+            deps.insert(id);
+            defined = Some(state.type_of_def(id));
+        }
+        let parse = |form: &Form| {
+            let vars = match &mut vars {
+                Vars::Declared(all) => Vars::Declared(all),
+                Vars::Any(all) => Vars::Any(all),
+            };
+            parse_type(state, ns, form, deps, vars)
+        };
         let (con, arity) = match head.name() {
+            _ if let Some(Type::Con(con, params)) = &defined => (con.clone(), params.len()),
             Some("Fn") => {
                 let [Form { kind: Kind::Vector(params), .. }, ret] = args else {
                     let example = "such as `(Fn [s64 s64] bool)`";
@@ -282,8 +337,7 @@ pub fn parse_type(
             _ => return Err(unknown_type(form, head)),
         };
         if args.len() != arity {
-            let name = head.name().unwrap();
-            let message = format!("`{name}` needs {}, found {}", count(arity, "type"), args.len());
+            let message = format!("`{head}` needs {}, found {}", count(arity, "type"), args.len());
             return Err(Diagnostic::at(form.span, message, ""));
         }
         return Ok(Type::new(con, args.iter().map(parse).collect::<Result<Vec<_>, _>>()?));
@@ -348,6 +402,7 @@ impl<'a> Resolver<'a> {
             loops: 0,
             used_loops: BTreeSet::new(),
             deps: BTreeSet::new(),
+            vars: Vec::new(),
             is_value: false,
         }
     }
@@ -409,7 +464,13 @@ impl<'a> Resolver<'a> {
             }
         }
         debug_assert!(functions[0].captures.is_empty());
-        Ok(Body { functions, locals: self.locals, exprs: self.exprs, deps: self.deps })
+        Ok(Body {
+            functions,
+            locals: self.locals,
+            exprs: self.exprs,
+            deps: self.deps,
+            vars: self.vars,
+        })
     }
 
     fn new_expr(&mut self, span: Span, kind: ExprKind) -> Expr {
@@ -458,7 +519,8 @@ impl<'a> Resolver<'a> {
     }
 
     fn parse_type(&mut self, form: &Form) -> Option<Annotation> {
-        match parse_type(self.state, self.ns, form, &mut self.deps) {
+        let vars = Vars::Any(&mut self.vars);
+        match parse_type(self.state, self.ns, form, &mut self.deps, vars) {
             Ok(ty) => Some(Annotation { ty, span: form.span }),
             Err(diagnostic) => {
                 self.diagnostics.push(diagnostic);
@@ -859,7 +921,8 @@ impl<'a> Resolver<'a> {
             );
         };
         let ty = self.state.type_of_def(id);
-        let fields = self.state.record(&ty).unwrap();
+        let state = self.state;
+        let fields = state.record(&ty).unwrap();
         // Evaluate in the order written.
         let (mut bindings, mut found) = (Vec::new(), vec![None; fields.len()]);
         for entry in entries.chunks(2) {
@@ -870,7 +933,12 @@ impl<'a> Resolver<'a> {
                 continue;
             };
             let Some(index) = fields.iter().position(|f| f.name == name) else {
-                self.diagnostics.push(unknown_field(self.state, &ty, &name, entry[0].span));
+                self.diagnostics.push(unknown_field(
+                    &self.state.def(id).name,
+                    &fields,
+                    &name,
+                    entry[0].span,
+                ));
                 continue;
             };
             let local = self.new_local("", entry[1].span, None);
@@ -1407,8 +1475,7 @@ fn field_name(form: &Form) -> Option<String> {
     }
 }
 
-pub fn unknown_field(state: &State, ty: &Type, name: &str, span: Span) -> Diagnostic {
-    let fields = state.record(ty).unwrap_or_default();
+pub fn unknown_field(ty: &str, fields: &[Field], name: &str, span: Span) -> Diagnostic {
     let similar = fields.iter().map(|f| (distance(name, &f.name), &f.name)).min();
     let diagnostic = Diagnostic::at(span, format!("`{ty}` has no field `:{name}`"), "");
     match similar {
