@@ -149,7 +149,7 @@ impl State {
             Some(prefix) => {
                 let full = current.aliases.get(prefix).map_or(prefix, |s| s.as_str());
                 let names = self.namespaces.get(full).map(|n| n.defs.keys());
-                names.into_iter().flatten().map(|n| format!("{prefix}/{n}")).collect()
+                names.into_iter().flatten().cloned().collect()
             }
         }
     }

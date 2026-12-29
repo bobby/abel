@@ -1,0 +1,11 @@
+(ns names)
+
+(defn total [amount] (+ amount 1))
+
+(defn typo [x] (totl x))
+(defn nil-user [] nil)
+(defn planned [x] (match x))
+(defn wrong-count [] (total 1 2))
+(defn total [x] x)
+(defn typed [^int x] x)
+(println 1)

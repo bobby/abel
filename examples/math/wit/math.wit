@@ -1,0 +1,12 @@
+package demo:math;
+
+interface arithmetic {
+  add: func(a: s64, b: s64) -> s64;
+  /// The greatest common divisor.
+  gcd: func(a: u64, b: u64) -> u64;
+}
+
+world math {
+  export arithmetic;
+  export is-prime: func(n: u32) -> bool;
+}

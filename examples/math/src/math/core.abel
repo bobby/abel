@@ -1,0 +1,15 @@
+(ns math.core
+  (:require [math.prime :as prime]))
+
+; The types come from wit/math.wit.
+
+(defn ^:export add [a b]
+  (+ a b))
+
+(defn ^:export gcd [a b]
+  (if (zero? b)
+    a
+    (recur b (rem a b))))
+
+(defn ^:export is-prime [n]
+  (prime/prime? n))

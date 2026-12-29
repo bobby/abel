@@ -70,6 +70,12 @@ pub struct Unit {
     pub broken: Vec<DefId>,
 }
 
+/// The definitions and current namespace at some time.
+pub struct Saved {
+    state: State,
+    namespace: String,
+}
+
 pub struct Compiler {
     pub sources: Sources,
     state: State,
@@ -100,6 +106,10 @@ enum Content<'f> {
 
 fn one(diagnostic: Diagnostic) -> Vec<Diagnostic> {
     vec![diagnostic]
+}
+
+fn sort(diagnostics: &mut [Diagnostic]) {
+    diagnostics.sort_by_key(|d| d.labels.first().map(|l| l.span));
 }
 
 fn head(form: &Form) -> Option<&str> {
@@ -218,9 +228,19 @@ impl Compiler {
         &self.state
     }
 
-    /// Undoes definitions, for when evaluating them failed.
-    pub fn restore(&mut self, state: State) {
-        self.state = state;
+    /// What `restore` needs to undo later changes.
+    pub fn save(&self) -> Saved {
+        Saved { state: self.state.clone(), namespace: self.namespace.clone() }
+    }
+
+    /// Undoes the change that made `unit`, for when running it failed. Returns the
+    /// functions whose old code must be put back.
+    pub fn restore(&mut self, saved: Saved, unit: &Unit) -> Unit {
+        (self.state, self.namespace) = (saved.state, saved.namespace);
+        let existed =
+            |id: &DefId| self.state.defs.get(id.0 as usize).is_some_and(|d| d.is_function);
+        let functions = unit.functions.iter().copied().filter(existed).collect();
+        Unit { functions, ..Unit::default() }
     }
 
     pub fn namespace(&self) -> &str {
@@ -234,13 +254,13 @@ impl Compiler {
 
     /// Runs a change, undoing it if it fails.
     fn change(&mut self, change: impl FnOnce(&mut Self) -> Result<()>) -> Result<Unit> {
-        let saved = (self.state.clone(), self.namespace.clone());
+        let saved = self.save();
         self.unit = Unit::default();
         self.loading.clear();
         match change(self) {
             Ok(()) => Ok(std::mem::take(&mut self.unit)),
             Err(diagnostics) => {
-                (self.state, self.namespace) = saved;
+                self.restore(saved, &Unit::default());
                 Err(diagnostics)
             }
         }
@@ -332,11 +352,15 @@ impl Compiler {
         };
         let mut diagnostics = Vec::new();
         let mut ids = Vec::new();
+        let mut undeclared = Vec::new();
         for form in forms {
             match head(form) {
                 Some("def" | "defn") => match self.declare(&ns, form, false) {
                     Ok(id) => ids.push(id),
-                    Err(errors) => diagnostics.extend(errors),
+                    Err(errors) => {
+                        diagnostics.extend(errors);
+                        undeclared.extend(form.list().unwrap().get(1).and_then(Form::name));
+                    }
                 },
                 Some("ns") => diagnostics.push(Diagnostic::at(
                     form.span,
@@ -350,11 +374,18 @@ impl Compiler {
                 )),
             }
         }
-        if !diagnostics.is_empty() {
-            return Err(diagnostics);
+        // Check the other definitions too, but don't report uses of a name whose
+        // definition has an error already.
+        if let Err(errors) = self.compile(&ids, false) {
+            let unknown: Vec<_> =
+                undeclared.iter().map(|n| format!("unknown name `{n}`")).collect();
+            diagnostics.extend(errors.into_iter().filter(|e| !unknown.contains(&e.message)));
         }
-        self.compile(&ids, false)?;
-        Ok(ns)
+        if diagnostics.is_empty() {
+            return Ok(ns);
+        }
+        sort(&mut diagnostics);
+        Err(diagnostics)
     }
 
     /// Applies an `ns` form, returning the namespace's name.
@@ -585,7 +616,7 @@ impl Compiler {
         if diagnostics.is_empty() {
             return Ok(changed);
         }
-        diagnostics.sort_by_key(|d| d.labels.first().map(|l| l.span));
+        sort(&mut diagnostics);
         Err(diagnostics)
     }
 

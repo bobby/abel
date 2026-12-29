@@ -1,0 +1,44 @@
+error: expected `s64`, found `f64`
+ --> types.abel:7:14
+3 | (defn price ^s64 [^s64 cents ^s64 quantity]
+  |                                   -------- `price` takes `s64` here
+  ...
+6 | (defn wrong-argument [^f64 rate]
+  |                        --- declared `f64` here
+7 |   (price 100 rate))
+  |              ^^^^ this is `f64`
+  = numbers are never converted implicitly; use `(s64 ...)`
+
+error: expected `bool`, found `s64`
+  --> types.abel:10:3
+ 9 | (defn wrong-result ^bool []
+   |                     ---- declared `bool` here
+10 |   (price 1 2))
+   |   ^^^^^^^^^^^ this is `s64`; `price` returns `s64`
+   = Abel has no truthiness: compare the value explicitly
+
+error: expected `s64`, found a decimal number
+  --> types.abel:15:5
+14 |     (price 1 2)
+   |     ----------- `price` returns `s64`
+15 |     1.5))
+   |     ^^^ this is a decimal number
+   = numbers are never converted implicitly; use `(s64 ...)`
+
+error: expected `bool`, found `s64`
+  --> types.abel:18:7
+17 | (defn no-truthiness [^s64 n]
+   |                       --- declared `s64` here
+18 |   (if n 1 2))
+   |    -- this needs a condition
+   |       ^ this is `s64`
+   = Abel has no truthiness: compare the value explicitly
+
+error: expected `s64`, found `f64`
+  --> types.abel:21:8
+20 | (defn mixed [^s64 a ^f64 b]
+   |               --- declared `s64` here
+   |                      --- declared `f64` here
+21 |   (+ a b))
+   |        ^ this is `f64`
+   = numbers are never converted implicitly; use `(s64 ...)`

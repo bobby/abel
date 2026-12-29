@@ -103,6 +103,8 @@ impl Built {
 #[test]
 fn integer_operations() {
     type Expected = fn(i128, i128) -> Option<i128>;
+    type Exact = fn(i128, i128) -> i128;
+    type Compare = fn(&i128, &i128) -> bool;
     let overflow = "integer overflow";
     let checked: [(&str, &str, Expected); 11] = [
         ("add", "+", |a, b| Some(a + b)),
@@ -117,9 +119,9 @@ fn integer_operations() {
         ("or", "bit-or", |a, b| Some(a | b)),
         ("xor", "bit-xor", |a, b| Some(a ^ b)),
     ];
-    let wrapping: [(&str, fn(i128, i128) -> i128); 3] =
+    let wrapping: [(&str, Exact); 3] =
         [("add", |a, b| a + b), ("sub", |a, b| a - b), ("mul", |a, b| a.wrapping_mul(b))];
-    let comparing: [(&str, &str, fn(&i128, &i128) -> bool); 6] = [
+    let comparing: [(&str, &str, Compare); 6] = [
         ("eq", "=", i128::eq),
         ("ne", "not=", i128::ne),
         ("lt", "<", i128::lt),

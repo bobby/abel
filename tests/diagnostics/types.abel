@@ -1,0 +1,21 @@
+(ns types)
+
+(defn price ^s64 [^s64 cents ^s64 quantity]
+  (* cents quantity))
+
+(defn wrong-argument [^f64 rate]
+  (price 100 rate))
+
+(defn wrong-result ^bool []
+  (price 1 2))
+
+(defn wrong-branches [flag]
+  (if flag
+    (price 1 2)
+    1.5))
+
+(defn no-truthiness [^s64 n]
+  (if n 1 2))
+
+(defn mixed [^s64 a ^f64 b]
+  (+ a b))

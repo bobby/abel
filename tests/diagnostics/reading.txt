@@ -1,0 +1,5 @@
+error: expected `)`, found `]`
+ --> reading.abel:4:9
+4 |   (+ x 1])
+  |   - this list is still open
+  |         ^

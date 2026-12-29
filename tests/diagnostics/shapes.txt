@@ -1,0 +1,31 @@
+error: expected a parameter vector
+ --> shapes.abel:3:17
+3 | (defn no-params (+ 1 2))
+  |                 ^^^^^^^ this is a list
+
+error: a function has one parameter vector
+ --> shapes.abel:4:15
+4 | (defn arities ([x] x) ([x y] y))
+  |               ^^^^^^^
+  = Abel has no functions with several arities
+
+error: variable argument lists aren't supported
+ --> shapes.abel:5:15
+5 | (defn rest [x & more] x)
+  |               ^
+
+error: this binding has no value
+ --> shapes.abel:6:24
+6 | (defn odd-let [] (let [x] x))
+  |                        ^
+
+error: `recur` isn't in tail position
+ --> shapes.abel:9:6
+9 |      (recur n)))
+  |      ^^^^^^^^^ more work follows this
+  = `recur` must be the last thing a `loop` or function does
+
+error: `if` needs a condition and two branches
+  --> shapes.abel:10:22
+10 | (defn one-branch [x] (if x 1))
+   |                      ^^^^^^^^ found 2 forms

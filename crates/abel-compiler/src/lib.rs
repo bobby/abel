@@ -15,7 +15,7 @@ mod resolve;
 mod state;
 mod types;
 
-pub use compiler::{Compiler, ExportType, Exports, Loader, NoExports, NoLoader, Unit};
+pub use compiler::{Compiler, ExportType, Exports, Loader, NoExports, NoLoader, Saved, Unit};
 pub use state::{Broken, Def, DefKind, Export, State};
 pub use types::{Prim, Signature};
 

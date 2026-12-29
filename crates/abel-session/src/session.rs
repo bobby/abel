@@ -186,7 +186,8 @@ impl Session {
             .collect();
         // The definition itself comes first, then its dependents.
         let defined = unit.values.first().or(unit.functions.first());
-        let outcome = match (value, defined) {
+        let is_ns = form.list().and_then(|items| items.first()?.name()) == Some("ns");
+        let outcome = match (value, defined.filter(|_| !is_ns)) {
             (Some(value), _) => Outcome::Value(value),
             (None, Some(id)) => Outcome::Defined(state.def(*id).name.clone(), self.type_of(*id)),
             (None, None) => Outcome::Namespace(self.compiler.namespace().to_owned()),
@@ -206,7 +207,7 @@ impl Session {
         &mut self,
         change: impl FnOnce(&mut Compiler) -> Result<Unit, Vec<Diagnostic>>,
     ) -> Result<(Unit, Option<Value>), Error> {
-        let saved = self.compiler.state().clone();
+        let saved = self.compiler.save();
         let unit = change(&mut self.compiler).map_err(Error::Compile)?;
         match self.execute(&unit) {
             Ok(value) => Ok((unit, value)),
@@ -214,7 +215,8 @@ impl Session {
                 let find =
                     |name: Option<&str>| Some(&self.sites.get(name?.parse::<usize>().ok()?)?[..]);
                 let diagnostic = explain(&error, self.compiler.state(), find);
-                self.compiler.restore(saved);
+                let undo = self.compiler.restore(saved, &unit);
+                self.execute(&undo).expect("replacing functions runs no code");
                 Err(Error::Trap(diagnostic))
             }
         }

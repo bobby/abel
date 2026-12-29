@@ -1,0 +1,44 @@
+error: unknown name `totl`
+ --> names.abel:5:17
+5 | (defn typo [x] (totl x))
+  |                 ^^^^
+  = did you mean `total`?
+
+error: Abel has no `nil`
+ --> names.abel:6:19
+6 | (defn nil-user [] nil)
+  |                   ^^^
+  = a function with nothing to return ends with `()`
+
+error: `match` isn't supported yet
+ --> names.abel:7:20
+7 | (defn planned [x] (match x))
+  |                    ^^^^^
+
+error: `total` needs 1 argument, found 2
+ --> names.abel:8:22
+3 | (defn total [amount] (+ amount 1))
+  |       ----- defined here
+  ...
+8 | (defn wrong-count [] (total 1 2))
+  |                      ^^^^^^^^^^^
+
+error: `total` is already defined
+ --> names.abel:9:7
+3 | (defn total [amount] (+ amount 1))
+  |       ----- defined here
+  ...
+9 | (defn total [x] x)
+  |       ^^^^^
+
+error: unknown type `int`
+  --> names.abel:10:15
+10 | (defn typed [^int x] x)
+   |               ^^^
+   = Abel's integers are named as in WIT, such as `s64`
+   = so far, types are numbers such as `s64`, `char`, `bool` and `unit`
+
+error: a file can only contain definitions
+  --> names.abel:11:1
+11 | (println 1)
+   | ^^^^^^^^^^^ this would be evaluated and discarded

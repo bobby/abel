@@ -136,6 +136,9 @@ pub struct FnSyntax<'f> {
     pub body: &'f [Form],
 }
 
+/// A name and the form bound to it.
+type Pair<'f> = (&'f Form, &'f Form);
+
 pub struct Resolver<'a> {
     state: &'a State,
     ns: &'a str,
@@ -505,12 +508,12 @@ impl<'a> Resolver<'a> {
             names.extend(crate::op::BUILTINS.iter().map(|(n, _)| n.to_string()));
         }
         let limit = name.chars().count().div_ceil(3).min(name.chars().count() - 1);
-        names
-            .into_iter()
-            .map(|n| (distance(name, &n), n))
-            .filter(|(d, _)| *d <= limit)
-            .min()
-            .map(|(_, n)| n)
+        names.into_iter().map(|n| (distance(name, &n), n)).filter(|(d, _)| *d <= limit).min().map(
+            |(_, n)| match namespace {
+                Some(alias) => format!("{alias}/{n}"),
+                None => n,
+            },
+        )
     }
 
     fn args(&mut self, forms: &[Form]) -> Vec<Expr> {
@@ -606,7 +609,7 @@ impl<'a> Resolver<'a> {
         form: &Form,
         args: &'f [Form],
         what: &str,
-    ) -> Option<(Vec<(&'f Form, &'f Form)>, &'f [Form])> {
+    ) -> Option<(Vec<Pair<'f>>, &'f [Form])> {
         let diagnostic = match args.split_first() {
             Some((Form { kind: Kind::Vector(items), .. }, body)) if items.len() % 2 == 0 => {
                 return Some((items.chunks(2).map(|pair| (&pair[0], &pair[1])).collect(), body));

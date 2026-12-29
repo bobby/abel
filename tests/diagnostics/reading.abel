@@ -1,0 +1,4 @@
+(ns reading)
+
+(defn f [x]
+  (+ x 1])

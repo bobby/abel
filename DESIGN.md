@@ -1,7 +1,8 @@
 # Abel design
 
 Status: revised 2026-12-29 after the milestone 0 prototypes, whose results are in
-[FINDINGS.md](prototypes/m0/FINDINGS.md). The language itself is not implemented yet.
+[FINDINGS.md](prototypes/m0/FINDINGS.md). Milestone 1 (scalars) is implemented; the
+rest is not yet.
 ## 1. Purpose
 
 Abel is a small, statically typed, functional Lisp that compiles to WASI 0.3
@@ -111,7 +112,12 @@ complain about these annotations.
 
 Integer literals default to `s64` and decimal literals to `f64` when context doesn't
 decide. There are no implicit numeric conversions. Integer overflow and division by
-zero trap; wrapping and checked variants are separate functions.
+zero trap; wrapping and checked variants are separate functions. `(wrapping-add a b)`
+keeps the low bits, and `(add-overflows? a b)` tells whether `(+ a b)` would trap.
+`checked-add` and the like, which return an `Option`, come with `Option` itself.
+
+A numeric type's name converts to it, as in `(u8 n)`, and traps if the value doesn't
+fit; `(wrapping-u8 n)` never does. Decimals are cut off toward zero.
 
 Conditions must be `bool`. There is no truthiness, because there is no `nil`.
 
@@ -535,13 +541,24 @@ can disagree with the real one, so every test runs through both (section 11).
 | Command | Purpose |
 |---|---|
 | `abel repl` | Start a session, loading the project if there is one |
-| `abel run <file or component>` | Build if needed, then run |
+| `abel run <file or component>` | Build if needed, then run. `--invoke 'add(1, 2)'` calls one function |
 | `abel build` | Produce a component |
 | `abel check` | Type-check only |
 | `abel test` | Run tests in a session |
 
 A project is a directory with an `abel.edn` file naming its source paths, WIT
-world and dependencies. The first version supports local Abel source
+world and dependencies:
+
+```clojure
+{:paths ["src"]             ; where namespaces are found, "src" by default
+ :wit ["wit"]               ; WIT packages, as files or directories
+ :world "demo:math/math"}   ; can be left out if there is only one
+```
+
+The namespace `shop.pricing` is in `shop/pricing.abel`. A file can also be built or run
+on its own; then its `^:export` functions become a world with inferred types.
+
+The first version supports local Abel source
 and WIT packages. A package registry is out of scope.
 
 ## 10. Performance targets

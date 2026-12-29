@@ -1,0 +1,10 @@
+(ns shapes)
+
+(defn no-params (+ 1 2))
+(defn arities ([x] x) ([x y] y))
+(defn rest [x & more] x)
+(defn odd-let [] (let [x] x))
+(defn recur-early [n]
+  (+ 1
+     (recur n)))
+(defn one-branch [x] (if x 1))

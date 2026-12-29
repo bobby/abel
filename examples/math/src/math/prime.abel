@@ -1,0 +1,9 @@
+(ns math.prime)
+
+(defn prime? [^u32 n]
+  (and (> n 1)
+       (loop [d 2]
+         (cond
+           (> d (quot n d)) true
+           (zero? (rem n d)) false
+           :else (recur (inc d))))))
