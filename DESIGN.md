@@ -1,6 +1,7 @@
 # Abel design
 
-Status: initial design, 2026-12-29. Nothing here is implemented yet.
+Status: revised 2026-12-29 after the milestone 0 prototypes, whose results are in
+[FINDINGS.md](prototypes/m0/FINDINGS.md). The language itself is not implemented yet.
 Choices marked **[proposed]** were made while writing this document and have not
 been discussed; they are collected in [section 14](#14-proposed-choices-to-review).
 
@@ -330,6 +331,14 @@ threading and core stack switching are off, and the first two are documented as 
 incomplete. Direct style hides this choice, so Abel could move to one of them later
 without source changes.
 
+The prototypes add these rules for generated code:
+
+- To cancel, first take the handle out of its waitable set, then cancel it.
+- A cancelled call may already have returned, so its result must be dropped.
+- Component streams can't be read and written by the same instance unless their
+  elements are numbers. A stream whose two ends stay in one component is therefore
+  implemented in Abel. It becomes a component stream only when an end leaves.
+
 ## 6. WIT and components
 
 ### 6.1 Type mapping
@@ -415,13 +424,19 @@ is written in Abel.
 
 ### 8.1 Session
 
-`abel repl` is a native program embedding Wasmtime. A session owns one store, one
-linear memory and one function table. Each form goes through the normal compiler and
-becomes a small core module that imports them. Nothing is replayed, so state persists
-and effects happen once.
+`abel repl` is a native program embedding Wasmtime. A session owns one linear memory
+and one function table. Each form goes through the normal compiler and becomes a small
+core module that imports them. Nothing is replayed, so state persists and effects
+happen once.
 
-The precompiled standard library ships with the binary as native code, so startup
-involves no compilation.
+A session has **two Wasmtime stores**: one for session code, and one for components
+(WASI, dependencies and the bridge's generated code). Wasmtime disables a store
+containing components after any trap or interrupt, so with one store, an overflow at
+the prompt would end the session.
+
+The standard library and the bridge's components for WASI ship with the binary as
+native code for a baseline processor, so startup involves no compilation. If Wasmtime rejects that code, the
+session compiles the embedded Wasm instead.
 
 ### 8.2 Redefinition
 
@@ -443,31 +458,42 @@ reset.
 ### 8.3 Calling WIT imports
 
 Wasmtime applies the canonical ABI only at component boundaries, but session forms
-are core modules. The session therefore includes a **bridge** in Rust. It calls imports
-through Wasmtime's dynamic component API and translates between those values and
-session memory, implementing the same core signatures the compiler targets in
-components.
+are core modules. The session therefore includes a **bridge** in Rust, which
+translates between Wasmtime's dynamic component values and session memory. It
+implements the same core signatures the compiler targets in components, so one
+compiled form works in both.
 
-This lets the REPL load any WIT dependency, including another component. It is also
-the riskiest part of the design:
+The bridge calls imports through small **generated components**:
 
-- It is a second implementation of the canonical ABI and can disagree with the real
-  one.
-- Wasmtime's dynamic values include streams and futures, but its public API for
-  reading and writing them needs an element type known when the host is compiled.
-  Common element types such as `u8` are straightforward; arbitrary ones may not be.
+- **A forwarder for each imported interface.** Wasmtime can't call a host function
+  directly through its component API, and a forwarder can also cancel a call, which
+  the host can't.
+- **A stream component for each element type.** Wasmtime's host API needs a stream's
+  element type when the host is compiled. The generated component reads and writes
+  chunks as `list<T>` instead, which works for any type.
 
-Milestone 0 tests this. The fallback is to generate a small adapter component for
-each imported interface, exposing streams through operations on plain values.
+Both depend only on layouts, so they are simple to generate. Compiling them is slow
+(hundreds of milliseconds for all of WASI), so those for WASI are precompiled and
+those for other interfaces are generated on first use and cached.
+
+The session alternates between two phases: running session code, and running the
+component store's event loop until a suspended task can continue. Results are written
+to session memory only when their event is delivered.
+
+This lets the REPL load any WIT dependency, including another component. The main
+remaining risk is that the bridge is a second implementation of the canonical ABI and
+can disagree with the real one, so every test runs through both (section 11).
 
 ### 8.4 Behavior
 
 - Results print with their type and, for functions, whether they suspend.
 - Suspending calls work at the prompt. The session runs the event loop until the form
   completes; spawned tasks continue in a session-wide root scope.
-- Ctrl-C interrupts the running form.
+- Ctrl-C interrupts the running form. If the form is waiting for a call, the bridge
+  cancels the call through its forwarder.
 - A trap or interrupt returns to the prompt and keeps the session. It may leak what
-  the form had allocated. An atom interrupted during `swap!` is marked invalid until
+  the form had allocated. A trap inside a component also closes open streams, calls
+  and resources, because the component store is rebuilt. An atom interrupted during `swap!` is marked invalid until
   `reset!`.
 - WASI capabilities are granted with flags such as `--dir`, as in Wasmtime.
 - `abel repl --listen` for editor connections is planned, with the protocol undecided.
@@ -488,7 +514,9 @@ and WIT packages. A package registry is out of scope.
 
 ## 10. Performance targets
 
-These are goals, not measurements.
+These are goals. The prototypes suggest that the first two are realistic: starting
+from a 4 MB precompiled library and running one form took 9–18 ms for the whole
+process, without a type checker. The first run of a new binary took about 0.5 s.
 
 | Measure | Target |
 |---|---|
@@ -538,7 +566,8 @@ M0 comes first because a failure there would change sections 5 or 8.
 
 | Risk | Response |
 |---|---|
-| The REPL bridge can't support arbitrary streams | Test in M0; fall back to generated adapters |
+| The bridge depends on details of Wasmtime's component support | Pin the version; keep the M0 tests that record those details |
+| Byte streams are slow in the REPL | Measure in M4; add a direct path for `stream<u8>` |
 | Bridge and component behavior drift apart | Run the whole corpus through both |
 | Specialization makes components large | Share identical layouts; track size in CI |
 | Hidden suspension causes surprising races | `atomic`, types that show suspension, tooling |

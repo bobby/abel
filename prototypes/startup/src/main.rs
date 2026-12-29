@@ -125,4 +125,28 @@ mod tests {
         }
         Ok(())
     }
+
+    /// Code that needs a processor feature this machine lacks is rejected too. The
+    /// machine is simulated: the engine is told that no feature is present.
+    #[test]
+    fn code_for_a_newer_processor_is_rejected() -> Result<()> {
+        let (wasm, native) = library!("small");
+        let feature = if cfg!(target_arch = "aarch64") { "has_lse" } else { "has_avx2" };
+        let mut newer = config();
+        newer.target(env!("TARGET"))?;
+        // SAFETY: this code is only offered to an engine that should reject it.
+        unsafe { newer.cranelift_flag_enable(feature) };
+        let newer = Engine::new(&newer)?.precompile_module(wasm)?;
+
+        let mut older = config();
+        older.target(env!("TARGET"))?;
+        // SAFETY: claiming too few features is always safe.
+        unsafe { older.detect_host_feature(|_| Some(false)) };
+        let older = Engine::new(&older)?;
+        let error = unsafe { Module::deserialize(&older, &newer) }.unwrap_err();
+        println!("rejected: {error:#}");
+        // The embedded code needs no optional features, so it still loads.
+        assert!(unsafe { Module::deserialize(&older, native) }.is_ok());
+        Ok(())
+    }
 }

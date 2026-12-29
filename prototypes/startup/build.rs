@@ -53,7 +53,9 @@ fn main() {
     // Naming the target avoids using features of the build machine's processor that
     // the user's might lack.
     let mut config = config();
-    config.target(&env::var("TARGET").unwrap()).unwrap();
+    let target = env::var("TARGET").unwrap();
+    println!("cargo::rustc-env=TARGET={target}");
+    config.target(&target).unwrap();
     let engine = wasmtime::Engine::new(&config).unwrap();
     for (name, count) in [("small", 500), ("large", 4000)] {
         let wasm = wat::parse_str(library(count)).unwrap();
