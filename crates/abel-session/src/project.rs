@@ -1,0 +1,155 @@
+use crate::Session;
+use abel_compiler::{Compiler, Exports, Loader, NoExports};
+use abel_syntax::{Diagnostic, Form, Kind, Sources, read_all};
+use abel_wit::World;
+use std::path::{Path, PathBuf};
+
+pub const FILE: &str = "abel.edn";
+
+/// A directory with an `abel.edn` file:
+///
+/// ```clojure
+/// {:paths ["src"]              ; where namespaces are found
+///  :wit ["wit"]                ; WIT packages, as files or directories
+///  :world "demo:math/math"}    ; the world to build
+/// ```
+#[derive(Clone)]
+pub struct Project {
+    pub root: PathBuf,
+    paths: Vec<PathBuf>,
+    pub world: Option<World>,
+}
+
+impl Project {
+    /// Finds the project that contains `directory`.
+    pub fn find(directory: &Path) -> Option<PathBuf> {
+        directory.ancestors().find(|d| d.join(FILE).is_file()).map(Path::to_owned)
+    }
+
+    /// Reads a project file. Errors are ready to print.
+    pub fn open(root: &Path, color: bool) -> Result<Self, String> {
+        let path = root.join(FILE);
+        let text =
+            std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let mut sources = Sources::default();
+        let file = sources.add(path.display().to_string(), &*text);
+        read_all(file, &text)
+            .map_err(|e| e.diagnostic)
+            .and_then(|forms| Self::parse(root, &forms))
+            .map_err(|d| d.render(&sources, color))
+    }
+
+    fn parse(root: &Path, forms: &[Form]) -> Result<Self, Diagnostic> {
+        let [Form { kind: Kind::Map(entries), .. }] = forms else {
+            return Err(Diagnostic::new(format!("{FILE} must contain one map")));
+        };
+        let paths = |form: &Form| -> Result<Vec<PathBuf>, Diagnostic> {
+            let Kind::Vector(items) = &form.kind else {
+                return Err(Diagnostic::at(form.span, "expected a vector of strings", ""));
+            };
+            items
+                .iter()
+                .map(|item| match &item.kind {
+                    Kind::String(path) if root.join(&**path).exists() => Ok(root.join(&**path)),
+                    Kind::String(path) => {
+                        Err(Diagnostic::at(item.span, format!("`{path}` doesn't exist"), ""))
+                    }
+                    _ => Err(Diagnostic::at(item.span, "expected a string", "")),
+                })
+                .collect()
+        };
+        let (mut source, mut wit, mut world) = (None, Vec::new(), None);
+        for entry in entries.chunks(2) {
+            let (key, value) = (&entry[0], &entry[1]);
+            match key.to_string().as_str() {
+                ":paths" => source = Some(paths(value)?),
+                ":wit" => wit = paths(value)?,
+                ":world" => match &value.kind {
+                    Kind::String(name) => world = Some((name.to_string(), value.span)),
+                    _ => return Err(Diagnostic::at(value.span, "expected a string", "")),
+                },
+                _ => {
+                    return Err(Diagnostic::at(key.span, format!("unknown setting `{key}`"), "")
+                        .note("the settings are `:paths`, `:wit` and `:world`"));
+                }
+            }
+        }
+        let world = match (&wit[..], world) {
+            ([], None) => None,
+            ([], Some((_, span))) => {
+                return Err(Diagnostic::at(
+                    span,
+                    "`:world` needs `:wit`, which names WIT packages",
+                    "",
+                ));
+            }
+            (wit, world) => {
+                let name = world.as_ref().map(|(name, _)| &**name);
+                Some(World::load(wit, name).map_err(|e| match world {
+                    Some((_, span)) => Diagnostic::at(span, e, ""),
+                    None => Diagnostic::new(e),
+                })?)
+            }
+        };
+        let paths = match source {
+            Some(paths) => paths,
+            None => vec![root.join("src")],
+        };
+        Ok(Self { root: root.to_owned(), paths, world })
+    }
+
+    fn exports(&self) -> Box<dyn Exports> {
+        match &self.world {
+            Some(world) => Box::new(world.clone()),
+            None => Box::new(NoExports),
+        }
+    }
+
+    pub fn compiler(&self) -> Compiler {
+        Compiler::new(Box::new(self.clone()), self.exports())
+    }
+
+    pub fn session(&self) -> wasmtime::Result<Session> {
+        Session::new(Box::new(self.clone()), self.exports())
+    }
+
+    /// Every namespace that the source paths contain, in a fixed order.
+    pub fn namespaces(&self) -> Result<Vec<String>, String> {
+        fn visit(directory: &Path, prefix: &str, found: &mut Vec<String>) -> std::io::Result<()> {
+            for entry in directory.read_dir()? {
+                let path = entry?.path();
+                let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else { continue };
+                if path.is_dir() {
+                    visit(&path, &format!("{prefix}{stem}."), found)?;
+                } else if path.extension().is_some_and(|e| e == "abel") {
+                    found.push(format!("{prefix}{stem}"));
+                }
+            }
+            Ok(())
+        }
+        let mut found = Vec::new();
+        for path in &self.paths {
+            visit(path, "", &mut found).map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+        found.sort();
+        found.dedup();
+        Ok(found)
+    }
+}
+
+impl Loader for Project {
+    fn load(&self, namespace: &str) -> Result<Option<(String, String)>, String> {
+        let relative = format!("{}.abel", namespace.replace('.', "/"));
+        for directory in &self.paths {
+            let path = directory.join(&relative);
+            if path.is_file() {
+                let name = path.strip_prefix(&self.root).unwrap_or(&path).display().to_string();
+                return match std::fs::read_to_string(&path) {
+                    Ok(text) => Ok(Some((name, text))),
+                    Err(e) => Err(format!("{name}: {e}")),
+                };
+            }
+        }
+        Ok(None)
+    }
+}

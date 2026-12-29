@@ -1,0 +1,113 @@
+(defn add [a b] (+ a b))
+(add 1 2)
+;=> 3 : s64
+
+(defn add-u8 ^u8 [^u8 a b] (+ a b))
+(add-u8 200 55)
+;=> 255 : u8
+(add-u8 200 56)
+;=> trap: integer overflow
+(add-u8 1 1.5)
+;=> error: expected `u8`, found a decimal number
+(add 1)
+;=> error: `add` needs 2 arguments, found 1
+
+; Recursion, with inferred types.
+(defn fact [n] (if (<= n 1) 1 (* n (fact (dec n)))))
+(fact 20)
+;=> 2432902008176640000 : s64
+(fact 21)
+;=> trap: integer overflow
+
+; Tail calls and loops use no stack.
+(defn count-down [n] (if (zero? n) \z (count-down (dec n))))
+(count-down 1000000)
+;=> \z : char
+(defn self [n total] (if (zero? n) total (recur (dec n) (+ total 2))))
+(self 1000000 0)
+;=> 2000000 : s64
+(loop [i 0 total 0] (if (= i 1000000) total (recur (inc i) (+ total i))))
+;=> 499999500000 : s64
+(loop [a 1 b 2 n 3] (if (zero? n) a (recur b a (dec n))))
+;=> 2 : s64
+(loop [i 0] (if (< i 10) (let [j (* i 2)] (recur (inc j))) i))
+;=> 15 : s64
+(+ 1 (loop [i 0] (if (< i 3) (recur (inc i)) i)))
+;=> 4 : s64
+(loop [i 0] (+ 1 (recur i)))
+;=> error: `recur` isn't in tail position
+(loop [i 0] (recur))
+;=> error: `recur` needs 1 value, found 0
+
+(let [x 1 y (+ x 1) x (* y 10)] (+ x y))
+;=> 22 : s64
+(do 1 true \c)
+;=> \c : char
+(let [] )
+;=> () : unit
+
+(and true (< 1 2))
+;=> true : bool
+(and false (zero? (quot 1 0)))
+;=> false : bool
+(or true (zero? (quot 1 0)))
+;=> true : bool
+(and)
+;=> true : bool
+(or false)
+;=> false : bool
+(not false)
+;=> true : bool
+(cond (< 2 1) 1 (< 1 2) 2 :else 3)
+;=> 2 : s64
+(cond (< 2 1) 1)
+;=> error: `cond` must end with an `:else` branch
+
+; Local functions capture locals, including each other's.
+(let [k 10 double-past (fn go [n] (if (> n k) n (go (* n 2))))] (double-past 3))
+;=> 12 : s64
+(let [a 1 b 2.5
+      f (fn [x] (+ x a))
+      g (fn [x] (+ (f x) (f x)))
+      h (fn [] (if (> b 2.0) (g 10) 0))]
+  (h))
+;=> 22 : s64
+(defn outer [k] (let [f (fn [n] (let [g (fn [m] (+ m k n))] (g 1)))] (f 100)))
+(outer 1000)
+;=> 1101 : s64
+((fn [x] (* x x)) 7)
+;=> 49 : s64
+(def square (fn [x] (* x x)))
+(square 9)
+;=> 81 : s64
+(let [f (fn [x] x)] (f 1 2))
+;=> error: `f` needs 1 argument, found 2
+(let [f (fn [x] x)] f)
+;=> error: functions can't be used as values yet
+
+(defn unknown [x] x)
+;=> error: can't infer the type of `x`
+(defn forever [] (forever))
+;=> error: can't infer the result type of `forever`
+(defn unit-of ^unit [^s64 x] ())
+(unit-of 1)
+;=> () : unit
+(let [x (unit-of 1)] (do x 5))
+;=> 5 : s64
+(defn typed ^s64 [^bool x] (if x 1 2))
+(typed 1)
+;=> error: expected `bool`, found a number
+(defn ^s64 misplaced [] 1)
+;=> error: the result type goes on the parameter vector
+(defn twice [x x] x)
+;=> error: duplicate parameter `x`
+(defn if [x] x)
+;=> error: `if` is reserved
+(1 2)
+;=> error: expected a function to call
+nope
+;=> error: unknown name `nope`
+"text"
+;=> error: strings aren't supported yet
+[1 2]
+;=> error: collections aren't supported yet

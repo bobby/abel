@@ -1,4 +1,223 @@
-fn main() -> std::process::ExitCode {
-    eprintln!("abel is not implemented yet; see DESIGN.md");
-    std::process::ExitCode::FAILURE
+//! The `abel` command.
+
+mod repl;
+
+use abel_compiler::{Compiler, Loader, NoExports};
+use abel_session::{Error, Program, Project};
+use abel_syntax::{Kind, Sources, read_one};
+use abel_wit::{Component, World};
+use clap::{Parser, Subcommand};
+use std::io::IsTerminal;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+/// Abel: a small, statically typed Lisp for WebAssembly components.
+#[derive(Parser)]
+#[command(version)]
+struct Args {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Start an interactive session, loading the current project if there is one
+    Repl,
+    /// Run a source file, a component, or the current project
+    Run {
+        /// An `.abel` file or a component
+        file: Option<PathBuf>,
+        /// The function to call, with its arguments, such as 'add(1, 2)'
+        #[arg(long, value_name = "CALL", default_value = "main()")]
+        invoke: String,
+    },
+    /// Compile a source file or the current project to a component
+    Build {
+        /// An `.abel` file
+        file: Option<PathBuf>,
+        /// Where to write the component
+        #[arg(short, long, value_name = "FILE")]
+        output: Option<PathBuf>,
+    },
+    /// Report errors without writing anything
+    Check {
+        /// An `.abel` file
+        file: Option<PathBuf>,
+    },
+}
+
+/// An error that is ready to print.
+type Result<T> = std::result::Result<T, String>;
+
+fn main() -> ExitCode {
+    let args = Args::parse();
+    // Long expressions nest deeply, so leave plenty of stack for the compiler.
+    let thread = std::thread::Builder::new().stack_size(256 << 20).spawn(move || run(args.command));
+    match thread.unwrap().join() {
+        Ok(Ok(code)) => code,
+        Ok(Err(message)) => {
+            eprintln!("{}", message.trim_end());
+            ExitCode::FAILURE
+        }
+        // The panic has been reported already.
+        Err(_) => ExitCode::from(101),
+    }
+}
+
+fn run(command: Command) -> Result<ExitCode> {
+    match command {
+        Command::Repl => return repl::run(),
+        Command::Run { file: Some(file), invoke } if !is_source(&file) => {
+            let bytes = read(&file)?;
+            let program =
+                Program::new(&bytes).map_err(|e| plain(format!("{}: {e:#}", file.display())))?;
+            print_result(program.call(&invoke, None), &Sources::default())?;
+        }
+        Command::Run { file, invoke } => {
+            let built = Built::new(file.as_deref())?;
+            let program =
+                Program::new(&built.component.bytes).map_err(|e| plain(format!("{e:#}")))?;
+            let source = Some((built.compiler.state(), &built.component.sites[..]));
+            print_result(program.call(&invoke, source), &built.compiler.sources)?;
+        }
+        Command::Build { file, output } => {
+            let built = Built::new(file.as_deref())?;
+            let output = output.unwrap_or(built.output);
+            if let Some(directory) = output.parent() {
+                std::fs::create_dir_all(directory)
+                    .map_err(|e| plain(format!("{}: {e}", directory.display())))?;
+            }
+            std::fs::write(&output, &built.component.bytes)
+                .map_err(|e| plain(format!("{}: {e}", output.display())))?;
+            println!(
+                "wrote {} ({} bytes, of which {} are code)",
+                output.display(),
+                built.component.bytes.len(),
+                built.component.core_size
+            );
+        }
+        Command::Check { file } => {
+            Built::new(file.as_deref())?;
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Whether to color output written to a stream.
+fn use_color(stream: impl IsTerminal) -> bool {
+    stream.is_terminal() && std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty())
+}
+
+fn plain(message: impl std::fmt::Display) -> String {
+    match use_color(std::io::stderr()) {
+        true => format!("\x1b[1;31merror\x1b[0m: {message}"),
+        false => format!("error: {message}"),
+    }
+}
+
+fn is_source(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e == "abel")
+}
+
+fn read(path: &Path) -> Result<Vec<u8>> {
+    std::fs::read(path).map_err(|e| plain(format!("{}: {e}", path.display())))
+}
+
+fn print_result(
+    result: std::result::Result<Option<String>, Error>,
+    sources: &Sources,
+) -> Result<()> {
+    match result {
+        Ok(Some(value)) => println!("{value}"),
+        Ok(None) => {}
+        Err(error) => return Err(error.render(sources, use_color(std::io::stderr()))),
+    }
+    Ok(())
+}
+
+/// A compiled program.
+struct Built {
+    compiler: Compiler,
+    component: Component,
+    /// Where `abel build` writes it by default.
+    output: PathBuf,
+}
+
+/// Finds namespaces next to a source file that isn't in a project.
+struct Directory(PathBuf);
+
+impl Loader for Directory {
+    fn load(&self, namespace: &str) -> std::result::Result<Option<(String, String)>, String> {
+        let path = self.0.join(namespace.replace('.', "/")).with_extension("abel");
+        match std::fs::read_to_string(&path) {
+            Ok(text) => Ok(Some((path.display().to_string(), text))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format!("{}: {e}", path.display())),
+        }
+    }
+}
+
+impl Built {
+    /// Compiles a file, or the project around the current directory.
+    fn new(file: Option<&Path>) -> Result<Self> {
+        match file {
+            Some(file) => Self::file(file),
+            None => Self::project(),
+        }
+    }
+
+    fn finish(compiler: Compiler, world: Option<World>, output: PathBuf) -> Result<Self> {
+        let component = match world {
+            Some(world) => world.build(&compiler),
+            None => World::for_exports(compiler.state()).and_then(|world| world.build(&compiler)),
+        };
+        match component {
+            Ok(component) => Ok(Self { compiler, component, output }),
+            Err(errors) => Err(render(&compiler, errors)),
+        }
+    }
+
+    fn file(file: &Path) -> Result<Self> {
+        let text = String::from_utf8(read(file)?)
+            .map_err(|_| plain(format!("{} isn't UTF-8", file.display())))?;
+        let directory = source_root(file, &text);
+        let mut compiler = Compiler::new(Box::new(Directory(directory)), Box::new(NoExports));
+        compiler
+            .load_file(&file.display().to_string(), &text)
+            .map_err(|errors| render(&compiler, errors))?;
+        Self::finish(compiler, None, file.with_extension("wasm"))
+    }
+
+    fn project() -> Result<Self> {
+        let current = std::env::current_dir().map_err(plain)?;
+        let root = Project::find(&current)
+            .ok_or_else(|| plain("name a file, or run this in a directory with `abel.edn`"))?;
+        let project = Project::open(&root, use_color(std::io::stderr()))?;
+        let mut compiler = project.compiler();
+        for namespace in project.namespaces().map_err(plain)? {
+            compiler.require(&namespace).map_err(|errors| render(&compiler, errors))?;
+        }
+        let name = root.file_name().unwrap_or("program".as_ref());
+        let output = root.join("target").join(name).with_added_extension("wasm");
+        Self::finish(compiler, project.world.clone(), output)
+    }
+}
+
+fn render(compiler: &Compiler, errors: Vec<abel_syntax::Diagnostic>) -> String {
+    Error::Compile(errors).render(&compiler.sources, use_color(std::io::stderr()))
+}
+
+/// The directory that a file's namespace is relative to: `src` for `src/a/b.abel` if it
+/// defines `a.b`.
+fn source_root(file: &Path, text: &str) -> PathBuf {
+    let id = Sources::default().add("", text);
+    let first = read_one(id, text, 0).ok().flatten().map(|(form, _)| form);
+    let namespace = first.and_then(|form| match &form.kind {
+        Kind::List(items) if items.first()?.name() == Some("ns") => {
+            Some(items.get(1)?.name()?.to_owned())
+        }
+        _ => None,
+    });
+    let depth = namespace.map_or(1, |ns| ns.split('.').count());
+    file.ancestors().nth(depth).unwrap_or(Path::new("")).to_owned()
 }

@@ -1,0 +1,76 @@
+use std::sync::Arc;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct FileId(u32);
+
+/// A range of bytes in one source file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Span {
+    pub file: FileId,
+    pub start: u32,
+    pub end: u32,
+}
+
+impl Span {
+    /// The smallest span that covers both.
+    pub fn to(self, other: Span) -> Span {
+        debug_assert_eq!(self.file, other.file);
+        Span { file: self.file, start: self.start.min(other.start), end: self.end.max(other.end) }
+    }
+}
+
+struct File {
+    name: String,
+    text: Arc<str>,
+    line_starts: Vec<u32>,
+}
+
+/// Every piece of source text that spans can refer to.
+#[derive(Default)]
+pub struct Sources {
+    files: Vec<File>,
+}
+
+impl Sources {
+    pub fn add(&mut self, name: impl Into<String>, text: impl Into<Arc<str>>) -> FileId {
+        let text = text.into();
+        let line_starts =
+            std::iter::once(0).chain(text.match_indices('\n').map(|(i, _)| i as u32 + 1)).collect();
+        self.files.push(File { name: name.into(), text, line_starts });
+        FileId(self.files.len() as u32 - 1)
+    }
+
+    pub fn name(&self, file: FileId) -> &str {
+        &self.files[file.0 as usize].name
+    }
+
+    pub fn text(&self, file: FileId) -> Arc<str> {
+        self.files[file.0 as usize].text.clone()
+    }
+
+    pub fn snippet(&self, span: Span) -> &str {
+        &self.files[span.file.0 as usize].text[span.start as usize..span.end as usize]
+    }
+
+    /// The zero-based line that contains a byte offset.
+    pub(crate) fn line_of(&self, file: FileId, offset: u32) -> usize {
+        self.files[file.0 as usize].line_starts.partition_point(|start| *start <= offset) - 1
+    }
+
+    /// Where a line starts, and its text without the line ending.
+    pub(crate) fn line(&self, file: FileId, line: usize) -> (u32, &str) {
+        let file = &self.files[file.0 as usize];
+        let start = file.line_starts[line];
+        let rest = &file.text[start as usize..];
+        (start, rest.lines().next().unwrap_or(""))
+    }
+
+    /// `file:line:column`, counting from one.
+    pub fn location(&self, span: Span) -> String {
+        let line = self.line_of(span.file, span.start);
+        let (start, text) = self.line(span.file, line);
+        let before = (span.start - start) as usize;
+        let column = text.get(..before).unwrap_or(text).chars().count() + 1;
+        format!("{}:{}:{column}", self.name(span.file), line + 1)
+    }
+}

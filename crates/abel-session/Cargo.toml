@@ -8,8 +8,9 @@ publish.workspace = true
 
 [dependencies]
 abel-compiler.workspace = true
+abel-syntax.workspace = true
 abel-wit.workspace = true
-wasmtime.workspace = true
+wasmtime = { workspace = true, features = ["wave"] }
 
 [lints]
 workspace = true

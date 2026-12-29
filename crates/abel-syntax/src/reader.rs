@@ -1,0 +1,494 @@
+use crate::form::CHAR_NAMES;
+use crate::{Diagnostic, FileId, Form, Kind, Span, Symbol};
+
+/// Deeper nesting is rejected, so that later stages can recurse safely.
+const MAX_DEPTH: usize = 200;
+
+#[derive(Clone, Debug)]
+pub struct ReadError {
+    pub diagnostic: Diagnostic,
+    /// The text ended inside a form, so more input could complete it.
+    pub incomplete: bool,
+}
+
+type Result<T> = std::result::Result<T, ReadError>;
+
+/// Reads every form in `text`.
+pub fn read_all(file: FileId, text: &str) -> Result<Vec<Form>> {
+    let mut reader = Reader { file, text, at: 0, depth: 0 };
+    let mut forms = Vec::new();
+    while let Some(form) = reader.next()? {
+        forms.push(form);
+    }
+    Ok(forms)
+}
+
+/// Reads the first form at or after `offset`, returning it with the offset after it.
+pub fn read_one(file: FileId, text: &str, offset: usize) -> Result<Option<(Form, usize)>> {
+    let mut reader = Reader { file, text, at: offset, depth: 0 };
+    Ok(reader.next()?.map(|form| (form, reader.at)))
+}
+
+struct Reader<'a> {
+    file: FileId,
+    text: &'a str,
+    at: usize,
+    depth: usize,
+}
+
+fn is_space(c: char) -> bool {
+    c.is_whitespace() || c == ','
+}
+
+/// Whether a character ends the symbol, number or name before it.
+fn ends_token(c: char) -> bool {
+    is_space(c)
+        || matches!(c, '(' | ')' | '[' | ']' | '{' | '}' | '"' | ';' | '@' | '^' | '`' | '~' | '\\')
+}
+
+impl<'a> Reader<'a> {
+    fn peek(&self) -> Option<char> {
+        self.text[self.at..].chars().next()
+    }
+
+    fn bump(&mut self) -> Option<char> {
+        let c = self.peek()?;
+        self.at += c.len_utf8();
+        Some(c)
+    }
+
+    fn eat(&mut self, prefix: &str) -> bool {
+        let found = self.text[self.at..].starts_with(prefix);
+        if found {
+            self.at += prefix.len();
+        }
+        found
+    }
+
+    fn span(&self, start: usize) -> Span {
+        Span { file: self.file, start: start as u32, end: self.at as u32 }
+    }
+
+    fn error<T>(&self, start: usize, message: impl Into<String>, label: &str) -> Result<T> {
+        let diagnostic = Diagnostic::at(self.span(start), message, label);
+        Err(ReadError { diagnostic, incomplete: false })
+    }
+
+    fn incomplete<T>(&self, start: usize, what: &str) -> Result<T> {
+        let span = Span { file: self.file, start: start as u32, end: start as u32 + 1 };
+        let diagnostic =
+            Diagnostic::at(span, format!("this {what} is never finished"), "it starts here");
+        Err(ReadError { diagnostic, incomplete: true })
+    }
+
+    /// Skips space, comments and `#_` forms.
+    fn skip(&mut self) -> Result<()> {
+        loop {
+            let start = self.at;
+            match self.peek() {
+                Some(c) if is_space(c) => {
+                    self.bump();
+                }
+                Some(';') => {
+                    let rest = &self.text[self.at..];
+                    self.at += rest.find('\n').unwrap_or(rest.len());
+                }
+                Some('#') if self.eat("#_") => {
+                    self.required(start, "`#_`")?;
+                }
+                _ => return Ok(()),
+            }
+        }
+    }
+
+    fn next(&mut self) -> Result<Option<Form>> {
+        self.skip()?;
+        match self.peek() {
+            Some(_) => self.form().map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// Reads the form that a prefix such as `'` applies to.
+    fn required(&mut self, start: usize, what: &str) -> Result<Form> {
+        self.nested(start, |reader| match reader.next()? {
+            Some(form) => Ok(form),
+            None => reader.incomplete(start, what),
+        })
+    }
+
+    fn nested<T>(&mut self, start: usize, read: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        if self.depth == MAX_DEPTH {
+            return self.error(start, "forms are nested too deeply", "");
+        }
+        self.depth += 1;
+        let result = read(self);
+        self.depth -= 1;
+        result
+    }
+
+    /// Reads one form. The next character is the start of it.
+    fn form(&mut self) -> Result<Form> {
+        let start = self.at;
+        let c = self.bump().unwrap();
+        let kind = match c {
+            '(' => Kind::List(self.items(start, ')', "list")?),
+            '[' => Kind::Vector(self.items(start, ']', "vector")?),
+            '{' => {
+                let items = self.items(start, '}', "map")?;
+                if items.len() % 2 == 1 {
+                    return self.error(start, "a map needs a value for every key", "");
+                }
+                self.unique(items.iter().step_by(2), "map key")?;
+                Kind::Map(items)
+            }
+            ')' | ']' | '}' => {
+                return self.error(start, format!("unexpected `{c}`"), "nothing is open here");
+            }
+            '"' => Kind::String(self.string(start)?),
+            '\\' => Kind::Char(self.char(start)?),
+            ':' => {
+                let text = self.token();
+                Kind::Keyword(self.symbol(start, text)?)
+            }
+            '\'' => return self.prefixed(start, "quote"),
+            '`' => return self.prefixed(start, "syntax-quote"),
+            '~' if self.eat("@") => return self.prefixed(start, "unquote-splicing"),
+            // `~>` is an ordinary symbol, used in types.
+            '~' if self.peek() != Some('>') => return self.prefixed(start, "unquote"),
+            '@' => return self.prefixed(start, "deref"),
+            '^' => return self.metadata(start),
+            '#' if self.eat("{") => {
+                let items = self.items(start, '}', "set")?;
+                self.unique(items.iter(), "set element")?;
+                Kind::Set(items)
+            }
+            '#' if self.eat("#") => match self.token() {
+                "Inf" => Kind::Float("##Inf".into()),
+                "-Inf" => Kind::Float("##-Inf".into()),
+                "NaN" => Kind::Float("##NaN".into()),
+                _ => {
+                    return self.error(
+                        start,
+                        "unknown symbolic value",
+                        "expected `##Inf`, `##-Inf` or `##NaN`",
+                    );
+                }
+            },
+            '#' => {
+                self.token();
+                return self.error(start, "unsupported `#` syntax", "");
+            }
+            _ => {
+                self.token();
+                let text = &self.text[start..self.at];
+                let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
+                match text {
+                    _ if digits.starts_with(|c: char| c.is_ascii_digit()) => {
+                        self.number(start, text, digits)?
+                    }
+                    "true" => Kind::Bool(true),
+                    "false" => Kind::Bool(false),
+                    _ => Kind::Symbol(self.symbol(start, text)?),
+                }
+            }
+        };
+        Ok(Form::new(kind, self.span(start)))
+    }
+
+    /// The rest of a symbol, number or name.
+    fn token(&mut self) -> &'a str {
+        let (text, start) = (self.text, self.at);
+        while self.peek().is_some_and(|c| !ends_token(c)) {
+            self.bump();
+        }
+        &text[start..self.at]
+    }
+
+    fn items(&mut self, start: usize, close: char, what: &str) -> Result<Vec<Form>> {
+        self.nested(start, |reader| {
+            let mut items = Vec::new();
+            loop {
+                reader.skip()?;
+                let at = reader.at;
+                match reader.peek() {
+                    None => return reader.incomplete(start, what),
+                    Some(c) if c == close => {
+                        reader.bump();
+                        return Ok(items);
+                    }
+                    Some(c @ (')' | ']' | '}')) => {
+                        reader.bump();
+                        let open =
+                            Span { file: reader.file, start: start as u32, end: start as u32 + 1 };
+                        let diagnostic = Diagnostic::at(
+                            reader.span(at),
+                            format!("expected `{close}`, found `{c}`"),
+                            "",
+                        )
+                        .label(open, format!("this {what} is still open"));
+                        return Err(ReadError { diagnostic, incomplete: false });
+                    }
+                    Some(_) => items.push(reader.form()?),
+                }
+            }
+        })
+    }
+
+    fn unique<'f>(&self, forms: impl Iterator<Item = &'f Form>, what: &str) -> Result<()> {
+        let mut seen: std::collections::HashMap<String, Span> = Default::default();
+        for form in forms {
+            if let Some(first) = seen.insert(form.to_string(), form.span) {
+                let diagnostic = Diagnostic::at(form.span, format!("duplicate {what}"), "")
+                    .label(first, "first used here");
+                return Err(ReadError { diagnostic, incomplete: false });
+            }
+        }
+        Ok(())
+    }
+
+    fn prefixed(&mut self, start: usize, name: &str) -> Result<Form> {
+        let prefix = Form::new(Kind::Symbol(Symbol::plain(name)), self.span(start));
+        let form = self.required(start, "prefix")?;
+        Ok(Form::new(Kind::List(vec![prefix, form]), self.span(start)))
+    }
+
+    fn metadata(&mut self, start: usize) -> Result<Form> {
+        let meta = self.required(start, "metadata")?;
+        if !matches!(meta.kind, Kind::Symbol(_) | Kind::List(_) | Kind::Keyword(_) | Kind::Map(_)) {
+            let message = format!("{} can't be metadata", meta.describe());
+            let diagnostic =
+                Diagnostic::at(meta.span, message, "expected a type, a keyword or a map");
+            return Err(ReadError { diagnostic, incomplete: false });
+        }
+        let mut form = self.required(start, "metadata")?;
+        let atom = matches!(
+            form.kind,
+            Kind::Bool(_)
+                | Kind::Int(_)
+                | Kind::Float(_)
+                | Kind::Char(_)
+                | Kind::String(_)
+                | Kind::Keyword(_)
+        );
+        if atom {
+            let message = format!("{} can't have metadata", form.describe());
+            let diagnostic = Diagnostic::at(form.span, message, "").label(meta.span, "metadata");
+            return Err(ReadError { diagnostic, incomplete: false });
+        }
+        form.meta.insert(0, meta);
+        Ok(form)
+    }
+
+    fn symbol(&self, start: usize, text: &str) -> Result<Symbol> {
+        let (namespace, name) = match text.split_once('/') {
+            Some((ns, name)) if text != "/" => (Some(ns), name),
+            _ => (None, text),
+        };
+        let valid = |part: &str| {
+            !part.is_empty() && !part.starts_with(|c: char| c.is_ascii_digit() || c == ':')
+        };
+        if !valid(name) || !namespace.is_none_or(valid) {
+            return self.error(start, format!("invalid name `{}`", &self.text[start..self.at]), "");
+        }
+        Ok(Symbol { namespace: namespace.map(Into::into), name: name.into() })
+    }
+
+    fn number(&self, start: usize, text: &str, digits: &str) -> Result<Kind> {
+        let negative = text.starts_with('-');
+        let radix = if let Some(hex) = digits.strip_prefix("0x").or(digits.strip_prefix("0X")) {
+            Some((16, hex))
+        } else {
+            digits.split_once(['r', 'R']).and_then(|(radix, rest)| {
+                let radix = radix.parse().ok().filter(|r| (2..=36).contains(r))?;
+                Some((radix, rest))
+            })
+        };
+        let (radix, plain) = radix.unwrap_or((10, digits));
+        if !plain.is_empty() && plain.chars().all(|c| c.is_digit(radix)) {
+            // No Abel integer type needs more than this.
+            return match i128::from_str_radix(plain, radix) {
+                Ok(value) => Ok(Kind::Int(if negative { -value } else { value })),
+                Err(_) => self.error(start, "this integer is too large for any type", ""),
+            };
+        }
+        let float = radix == 10
+            && digits.ends_with(|c: char| c.is_ascii_digit())
+            && digits
+                .chars()
+                .all(|c| c.is_ascii_digit() || matches!(c, '.' | 'e' | 'E' | '+' | '-'))
+            && text.parse::<f64>().is_ok();
+        match float {
+            true if text.parse::<f64>().unwrap().is_infinite() => {
+                self.error(start, "this number is too large for `f64`", "")
+            }
+            true => Ok(Kind::Float(text.into())),
+            false => self.error(start, format!("invalid number `{text}`"), ""),
+        }
+    }
+
+    /// Four hexadecimal digits after `\u`.
+    fn unicode(&mut self, start: usize) -> Result<char> {
+        let digits = self.text.get(self.at..self.at + 4);
+        match digits.and_then(|d| u32::from_str_radix(d, 16).ok()).and_then(char::from_u32) {
+            Some(c) => {
+                self.at += 4;
+                Ok(c)
+            }
+            None => self.error(start, "invalid Unicode escape", "expected four hexadecimal digits"),
+        }
+    }
+
+    fn string(&mut self, start: usize) -> Result<Box<str>> {
+        let mut value = String::new();
+        loop {
+            let at = self.at;
+            match self.bump() {
+                None => return self.incomplete(start, "string"),
+                Some('"') => return Ok(value.into()),
+                Some('\\') => value.push(match self.bump() {
+                    None => return self.incomplete(start, "string"),
+                    Some('n') => '\n',
+                    Some('t') => '\t',
+                    Some('r') => '\r',
+                    Some('\\') => '\\',
+                    Some('"') => '"',
+                    Some('u') => self.unicode(at)?,
+                    Some(c) => return self.error(at, format!("unknown escape `\\{c}`"), ""),
+                }),
+                Some(c) => value.push(c),
+            }
+        }
+    }
+
+    fn char(&mut self, start: usize) -> Result<char> {
+        let Some(first) = self.bump() else { return self.incomplete(start, "character") };
+        // Punctuation stands for itself, whatever follows.
+        if ends_token(first) {
+            return match first.is_whitespace() {
+                true => self.error(start, "expected a character after `\\`", "use `\\space`"),
+                false => Ok(first),
+            };
+        }
+        self.token();
+        let text = &self.text[start + 1..self.at];
+        if text.chars().count() == 1 {
+            return Ok(first);
+        }
+        if let Some((_, c)) = CHAR_NAMES.iter().find(|(name, _)| *name == text) {
+            return Ok(*c);
+        }
+        let hex = text.strip_prefix('u').filter(|hex| (4..=6).contains(&hex.len()));
+        match hex.and_then(|hex| u32::from_str_radix(hex, 16).ok()).and_then(char::from_u32) {
+            Some(c) => Ok(c),
+            None => self.error(start, format!("unknown character `\\{text}`"), ""),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Sources;
+
+    fn read(text: &str) -> Result<Vec<Form>> {
+        read_all(Sources::default().add("test", text), text)
+    }
+
+    fn printed(text: &str) -> String {
+        let forms = read(text).unwrap_or_else(|e| panic!("{text}: {}", e.diagnostic.message));
+        forms.iter().map(|f| f.to_string()).collect::<Vec<_>>().join(" ")
+    }
+
+    #[test]
+    fn literals() {
+        assert_eq!(printed("1 -2 +3 0xff -0x10 2r101 36rZ"), "1 -2 3 255 -16 5 35");
+        assert_eq!(printed("1.5 -0.25 1e3 1.5e-3"), "1.5 -0.25 1e3 1.5e-3");
+        assert_eq!(printed("##Inf ##-Inf ##NaN true false"), "##Inf ##-Inf ##NaN true false");
+        assert_eq!(printed(r"\a \newline \( \u0041 \λ \space"), r"\a \newline \( \A \λ \space");
+        assert_eq!(printed(r#""a\n\"\\\u0041é""#), r#""a\n\"\\Aé""#);
+        assert_eq!(
+            printed("a a/b / + - -> ~> name# x' :k :a/b"),
+            "a a/b / + - -> ~> name# x' :k :a/b"
+        );
+        assert_eq!(read("18446744073709551615").unwrap()[0].kind, Kind::Int(u64::MAX.into()));
+    }
+
+    #[test]
+    fn collections_and_prefixes() {
+        assert_eq!(printed("(a [b, c] {:d 1} #{2 3} ())"), "(a [b c] {:d 1} #{2 3} ())");
+        assert_eq!(
+            printed("'a `(b ~c ~@d) @e"),
+            "(quote a) (syntax-quote (b (unquote c) (unquote-splicing d))) (deref e)"
+        );
+        assert_eq!(printed("a ; comment\n #_(ignored #_twice) b #_ c"), "a b");
+    }
+
+    #[test]
+    fn metadata() {
+        let form = &read("^s64 ^:export ^{:a 1} ^(~> User) x").unwrap()[0];
+        assert_eq!(form.to_string(), "^s64 ^:export ^{:a 1} ^(~> User) x");
+        assert_eq!(form.meta.len(), 4);
+        assert_ne!(form, &read("x").unwrap()[0]);
+    }
+
+    /// Printing and rereading gives an equal form.
+    #[test]
+    fn round_trips() {
+        let text =
+            r#"(defn f "doc\t\u0001" ^s64 [^u8 x] (if (< x 0x10) -1.50 \u00a0)) 'q @a #{\\ \"}"#;
+        let forms = read(text).unwrap();
+        let again: String = forms.iter().map(|f| format!("{f}\n")).collect();
+        assert_eq!(read(&again).unwrap(), forms);
+    }
+
+    #[test]
+    fn incomplete_is_not_invalid() {
+        for text in
+            ["(a", "[1 (2)", "{:a", "#{", "\"abc", "\"a\\", "'", "^s64", "^", "#_", "(a ; b)", "\\"]
+        {
+            assert!(read(text).unwrap_err().incomplete, "{text}");
+        }
+        for text in [
+            ")",
+            "(]",
+            "{:a}",
+            "{:a 1 :a 2}",
+            "#{1 1}",
+            "1x",
+            "1.",
+            "1/2",
+            "0x",
+            "3r9",
+            "\\foo",
+            "\"\\q\"",
+            "\\uD800",
+            ":",
+            "a/",
+            "/a",
+            "#foo",
+            "^1 x",
+            "^a 1",
+            "1e999",
+            "##foo",
+            "999999999999999999999999999999999999999999",
+        ] {
+            assert!(!read(text).unwrap_err().incomplete, "{text}");
+        }
+        let deep = "(".repeat(100_000);
+        assert!(!read(&deep).unwrap_err().incomplete);
+    }
+
+    #[test]
+    fn spans_are_exact() {
+        let mut sources = Sources::default();
+        let text = "(a\n  ^t [é b])";
+        let file = sources.add("test", text);
+        let form = &read_all(file, text).unwrap()[0];
+        let Kind::List(items) = &form.kind else { unreachable!() };
+        assert_eq!(sources.snippet(items[1].span), "[é b]");
+        assert_eq!(sources.location(items[1].span), "test:2:6");
+        let Kind::Vector(items) = &items[1].kind else { unreachable!() };
+        assert_eq!(sources.location(items[1].span), "test:2:9");
+    }
+}

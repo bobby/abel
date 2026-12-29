@@ -1,0 +1,57 @@
+; Literals and their default types.
+1
+;=> 1 : s64
+-5
+;=> -5 : s64
+1.5
+;=> 1.5 : f64
+true
+;=> true : bool
+\a
+;=> \a : char
+()
+;=> () : unit
+0xff
+;=> 255 : s64
+##NaN
+;=> ##NaN : f64
+##-Inf
+;=> ##-Inf : f64
+
+; Literals take the type that their context needs.
+(+ 1 1.5)
+;=> 2.5 : f64
+(+ (u8 1) 2)
+;=> 3 : u8
+^u16 (+ 3 4)
+;=> 7 : u16
+(let [^f32 x 0.1] x)
+;=> 0.1 : f32
+(let [^f32 x 3] x)
+;=> 3.0 : f32
+(u64 18446744073709551615)
+;=> 18446744073709551615 : u64
+18446744073709551615
+;=> error: 18446744073709551615 doesn't fit in `s64`
+(u8 256)
+;=> error: 256 doesn't fit in `u8`
+(let [^f32 x 16777217] x)
+;=> error: `f32` can't represent 16777217 exactly
+
+; There are no implicit conversions, and no truthiness.
+(+ (s32 1) (s64 1))
+;=> error: expected `s32`, found `s64`
+(+ (s64 1) 1.5)
+;=> error: expected `s64`, found a decimal number
+(if 1 2 3)
+;=> error: expected `bool`, found a number
+(if true 1 false)
+;=> error: expected a number, found `bool`
+(+ true 1)
+;=> error: expected a number, found `bool`
+(quot 1.5 2.0)
+;=> error: expected an integer, found a decimal number
+(/ 4 2)
+;=> 2.0 : f64
+(- (u8 1))
+;=> error: expected a signed number, found `u8`

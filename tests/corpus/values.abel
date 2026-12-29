@@ -1,0 +1,33 @@
+(def a 40)
+(def b (+ a 2))
+b
+;=> 42 : s64
+(def ^u8 small 7)
+(+ small 1)
+;=> 8 : u8
+(def ^u8 large 700)
+;=> error: 700 doesn't fit in `u8`
+(defn plus-b [x] (+ x b))
+(def c (plus-b 8))
+c
+;=> 50 : s64
+(def ^f32 third (/ 1.0 3.0))
+third
+;=> 0.33333334 : f32
+(def yes (< a b))
+(if yes \y \n)
+;=> \y : char
+(def nothing ())
+nothing
+;=> () : unit
+(def loop-value (loop [i 1] (if (> i 100) i (recur (* i 2)))))
+loop-value
+;=> 128 : s64
+(def self-made (+ self-made 1))
+;=> error: the value of `self-made` depends on itself
+(def missing)
+;=> error: `missing` has no value
+; Names defined here win over built-in ones.
+(defn max [^s64 a ^s64 b] (- a b))
+(max 5 3)
+;=> 2 : s64
