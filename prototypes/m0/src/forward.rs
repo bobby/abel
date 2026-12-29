@@ -141,13 +141,45 @@ const ROOT_IMPORTS: &str = r#"
   (import "$root" "[context-set-0]" (func $context-set (param i32)))
 "#;
 
-/// A component exporting `f0`, `f1`, … for the functions of `interface`, in order.
+/// A borrowed resource among a function's parameters. The forwarder receives its own
+/// handle for each, and must drop it before returning.
+struct Borrow {
+    /// The interface that defines the resource, and its name there.
+    resource: (InterfaceId, String),
+    /// Position among the flat parameters.
+    flat: usize,
+    /// Offset among the parameters when they are passed in memory.
+    offset: usize,
+}
+
+/// Only borrows passed directly are found, not those inside lists or records.
+fn borrows(abi: &Abi, func: &Function) -> Vec<Borrow> {
+    let (mut found, mut flat, mut offset) = (Vec::new(), 0, 0_usize);
+    for param in &func.params {
+        offset = offset.next_multiple_of(abi.align(&param.ty));
+        if let Some(TypeDefKind::Handle(Handle::Borrow(id))) = abi.kind(&param.ty) {
+            let mut def = &abi.resolve.types[*id];
+            while let TypeDefKind::Type(Type::Id(id)) = def.kind {
+                def = &abi.resolve.types[id];
+            }
+            if let (Some(name), wit_parser::TypeOwner::Interface(owner)) = (&def.name, def.owner) {
+                found.push(Borrow { resource: (owner, name.clone()), flat, offset });
+            }
+        }
+        flat += abi.flat_count(&param.ty);
+        offset += abi.size(&param.ty);
+    }
+    found
+}
+
+/// A component exporting `fn0`, `fn1`, … for the functions of `interface`, in order.
 pub fn interface_component(abi: &Abi, interface: InterfaceId) -> Result<Vec<u8>> {
     let resolve = &abi.resolve;
     let module = resolve.id_of(interface).context("interface has no name")?;
     let mut uses = Uses::new();
     uses.entry(interface).or_default();
     let (mut exports, mut imports, mut code) = (String::new(), String::new(), String::new());
+    let mut drops: Vec<(InterfaceId, String)> = Vec::new();
 
     for (i, func) in resolve.interfaces[interface].functions.values().enumerate() {
         let name = &func.name;
@@ -164,10 +196,23 @@ pub fn interface_component(abi: &Abi, interface: InterfaceId) -> Result<Vec<u8>>
             "(call $alloc (i32.const 0) (i32.const 0) (i32.const {align}) (i32.const {size}))"
         );
 
+        let borrows = borrows(abi, func);
+        let mut dropper = |borrow: &Borrow| match drops.iter().position(|r| *r == borrow.resource) {
+            Some(n) => n,
+            None => {
+                drops.push(borrow.resource.clone());
+                drops.len() - 1
+            }
+        };
+
         if !is_async(func) {
+            let release: String = borrows
+                .iter()
+                .map(|b| format!(" (call $drop{} (local.get {}))", dropper(b), b.flat))
+                .collect();
             let sig = resolve.wasm_signature(AbiVariant::GuestImport, func);
             let arrow = result.as_ref().map(|r| format!(" -> {r}")).unwrap_or_default();
-            writeln!(exports, "  export f{i}: func({}){arrow};", params.join(", "))?;
+            writeln!(exports, "  export fn{i}: func({}){arrow};", params.join(", "))?;
             writeln!(
                 imports,
                 "  (import \"{module}\" \"{name}\" (func $i{i} (param {}) (result {})))",
@@ -180,16 +225,16 @@ pub fn interface_component(abi: &Abi, interface: InterfaceId) -> Result<Vec<u8>>
             if sig.retptr {
                 writeln!(
                     code,
-                    "  (func (export \"f{i}\") (param {types}) (result i32) (local $r i32)
-    (local.set $r {alloc}) (call $i{i} {args} (local.get $r)) (local.get $r))
-  (func (export \"cabi_post_f{i}\") (param i32) (call $reset))"
+                    "  (func (export \"fn{i}\") (param {types}) (result i32) (local $r i32)
+    (local.set $r {alloc}) (call $i{i} {args} (local.get $r)){release} (local.get $r))
+  (func (export \"cabi_post_fn{i}\") (param i32) (call $reset))"
                 )?;
             } else {
                 let results = wasm(&sig.results);
                 writeln!(
                     code,
-                    "  (func (export \"f{i}\") (param {types}) (result {results}) (call $i{i} {args}))
-  (func (export \"cabi_post_f{i}\") (param {results}) (call $reset))"
+                    "  (func (export \"fn{i}\") (param {types}) (result {results}) (call $i{i} {args}){release})
+  (func (export \"cabi_post_fn{i}\") (param {results}) (call $reset))"
                 )?;
             }
             continue;
@@ -208,11 +253,11 @@ pub fn interface_component(abi: &Abi, interface: InterfaceId) -> Result<Vec<u8>>
             (params.join(", "), wasm(own), args)
         };
         let arrow = result.as_ref().map(|r| format!(" -> list<{r}>")).unwrap_or_default();
-        writeln!(exports, "  export f{i}: async func({params}){arrow};")?;
+        writeln!(exports, "  export fn{i}: async func({params}){arrow};")?;
         writeln!(
             imports,
             "  (import \"{module}\" \"[async-lower]{name}\" (func $i{i} (param {}) (result i32)))
-  (import \"[export]$root\" \"[task-return]f{i}\" (func $r{i} (param {})))",
+  (import \"[export]$root\" \"[task-return]fn{i}\" (func $r{i} (param {})))",
             wasm(&sig.params),
             if result.is_some() { "i32 i32" } else { "" },
         )?;
@@ -220,22 +265,35 @@ pub fn interface_component(abi: &Abi, interface: InterfaceId) -> Result<Vec<u8>>
             Some(_) => ("(i32.load (local.get $s))", "(i32.load (local.get $s)) (i32.const 1)"),
             None => ("", ""),
         };
-        // State: result pointer, subtask, unused, waitable set.
+        // State: result pointer, subtask, unused, waitable set, borrowed handles.
+        let (mut save, mut release) = (String::new(), String::new());
+        for (n, b) in borrows.iter().enumerate() {
+            let at = 16 + 4 * n;
+            let handle = match sig.indirect_params {
+                true => format!("(i32.load offset={} (local.get 0))", b.offset),
+                false => format!("(local.get {})", b.flat),
+            };
+            write!(save, "(i32.store offset={at} (local.get $s) {handle})")?;
+            write!(release, "(call $drop{} (i32.load offset={at} (local.get $s)))", dropper(b))?;
+        }
+        let state_size = 16 + 4 * borrows.len();
         writeln!(
             code,
             "  (func $d{i} (param $s i32) (result i32)
+    {release}
     (call $r{i} {ret}) (call $end) (i32.const 0))
-  (func (export \"[async-lift]f{i}\") (param {core_params}) (result i32)
+  (func (export \"[async-lift]fn{i}\") (param {core_params}) (result i32)
     (local $s i32) (local $status i32)
     (call $begin)
-    (local.set $s (call $alloc (i32.const 0) (i32.const 0) (i32.const 4) (i32.const 16)))
+    (local.set $s (call $alloc (i32.const 0) (i32.const 0) (i32.const 4) (i32.const {state_size})))
+    {save}
     (i32.store (local.get $s) {alloc})
     (local.set $status (call $i{i} {args} {ret_arg}))
     (if (i32.eq (i32.and (local.get $status) (i32.const 15)) (i32.const 2))
       (then (return (call $d{i} (local.get $s)))))
     (i32.store offset=4 (local.get $s) (i32.shr_u (local.get $status) (i32.const 4)))
     (call $wait (i32.load offset=4 (local.get $s)) (local.get $s)))
-  (func (export \"[callback][async-lift]f{i}\") (param $event i32) (param $index i32) (param $state i32) (result i32)
+  (func (export \"[callback][async-lift]fn{i}\") (param $event i32) (param $index i32) (param $state i32) (result i32)
     (local $s i32)
     (local.set $s (call $context-get))
     ;; Still starting or running: keep waiting.
@@ -245,6 +303,13 @@ pub fn interface_component(abi: &Abi, interface: InterfaceId) -> Result<Vec<u8>>
     (call $unwait (local.get $index) (local.get $s))
     (call $subtask-drop (local.get $index))
     (call $d{i} (local.get $s)))"
+        )?;
+    }
+    for (n, (owner, name)) in drops.iter().enumerate() {
+        let module = resolve.id_of(*owner).context("interface has no name")?;
+        writeln!(
+            imports,
+            "  (import \"{module}\" \"[resource-drop]{name}\" (func $drop{n} (param i32)))"
         )?;
     }
     build(abi, &uses, &exports, &imports, &code)

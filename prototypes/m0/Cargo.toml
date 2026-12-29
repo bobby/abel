@@ -15,8 +15,10 @@ wit-component = { workspace = true, features = ["dummy-module"] }
 wit-parser.workspace = true
 
 [dev-dependencies]
+tempfile = "3"
 tokio = { workspace = true, features = ["test-util"] }
 wasmprinter = "=0.258.0"
+wasmtime-wasi = { version = "=52.0.1", default-features = false, features = ["p3"] }
 
 [lints]
 workspace = true

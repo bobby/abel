@@ -121,10 +121,12 @@ struct Task {
     returned: Option<WitVal>,
 }
 
+type Realloc = TypedFunc<(i32, i32, i32, i32), i32>;
+
 /// Data of the store that holds session code.
 #[derive(Default)]
 pub struct State {
-    shared: Option<(Memory, TypedFunc<(i32, i32, i32, i32), i32>)>,
+    shared: Option<(Memory, Realloc)>,
     wit: Option<Arc<Mutex<Wit>>>,
     bridge: Option<Arc<Bridge>>,
     handles: Vec<Option<Handle>>,
@@ -194,7 +196,7 @@ impl Wit {
 
     fn function(&mut self, interface: InterfaceId, index: usize) -> Result<component::Func> {
         self.interfaces[&interface]
-            .get_func(&mut self.store, &format!("f{index}"))
+            .get_func(&mut self.store, format!("fn{index}"))
             .context("forwarder is missing a function")
     }
 

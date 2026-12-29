@@ -91,3 +91,38 @@ fn main() -> Result<()> {
     );
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Code from another configuration, another platform or a damaged file is
+    /// rejected with an error, and the fallback gives a working module.
+    #[test]
+    fn unusable_native_code_falls_back_to_compiling() -> Result<()> {
+        let (wasm, native) = library!("small");
+        let engine = Engine::new(&config())?;
+        assert!(unsafe { Module::deserialize(&engine, native) }.is_ok());
+
+        let mut settings = config();
+        settings.epoch_interruption(false);
+        let other_settings = Engine::new(&settings)?.precompile_module(wasm)?;
+
+        let os = if cfg!(target_os = "linux") { "apple-darwin" } else { "unknown-linux-gnu" };
+        let mut platform = config();
+        platform.target(&format!("{}-{os}", std::env::consts::ARCH))?;
+        let other_platform = Engine::new(&platform)?.precompile_module(wasm)?;
+
+        let truncated = native[..100].to_vec();
+        for unusable in [other_settings, other_platform, truncated] {
+            let error = unsafe { Module::deserialize(&engine, &unusable) }.unwrap_err();
+            println!("rejected: {error:#}");
+            let module = load(&engine, wasm, &unusable)?;
+            let mut store = Store::new(&engine, ());
+            assert!(
+                Instance::new(&mut store, &module, &[])?.get_table(&mut store, "table").is_some()
+            );
+        }
+        Ok(())
+    }
+}
