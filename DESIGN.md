@@ -154,9 +154,10 @@ Maps are homogeneous: every value has the same type. Data with a fixed set of
 differently typed fields is a record, not a keyword map. This is the largest change
 in habit for Clojure programmers.
 
-`map`, `filter` and similar functions are eager on collections **[proposed]**.
-Pipelines that should avoid intermediate collections use transducers or iterators,
-to be chosen when the standard library is designed.
+`map`, `filter` and similar functions are eager. Pipelines that should avoid
+intermediate collections use transducers, which specialization can compile to a single
+loop. Laziness is not the default because it would cost an allocation per element, and
+because delayed work could suspend, or use a resource, far from where it was written.
 
 ### 3.6 State
 
@@ -184,7 +185,13 @@ one owner and can be frozen into an `Array` without copying.
 ### 3.7 Top-level values
 
 `def` initializers run once, in dependency order, when the component is
-instantiated. They can't suspend or call WIT imports **[proposed]**.
+instantiated. They can't suspend or call WIT imports.
+
+`(deflazy config (load-config))` runs its initializer once, on first use, and may do
+both. Tasks that need the value while it is being computed wait for it.
+
+A `def` entered at the REPL prompt has no such limits, so `(def user (fetch-user 1))`
+works there. In a file, the rule applies even when the REPL loads it.
 
 ### 3.8 Macros
 
@@ -583,9 +590,7 @@ M0 comes first because a failure there would change sections 5 or 8.
 ## 14. Choices under discussion
 
 1. `:-` for type annotations, and `(~> ...)` for suspending function types.
-2. Collection functions are eager.
-3. Top-level initializers can't call WIT imports.
-4. The `ns` and `export` syntax for WIT.
+2. The `ns` and `export` syntax for WIT.
 
 ### Deferred
 
