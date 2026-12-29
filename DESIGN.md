@@ -212,6 +212,7 @@ works there. In a file, the rule applies even when the REPL loads it.
 
 A macro is an Abel function from syntax to `(Result Syntax MacroError)`. Syntax
 values carry source locations, so type errors in expanded code point to the source.
+They also carry metadata, so macros can read, keep and add types and `^:export`.
 
 - Macros are expanded before type checking.
 - They are compiled like any other code and run in a separate Wasmtime store with no
