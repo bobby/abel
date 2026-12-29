@@ -79,3 +79,10 @@
 ;=> error: expected a number, found `(Option _)`
 (some)
 ;=> error: `some` needs 1 argument, found 0
+
+; Operands before an early return are still evaluated first.
+(defn ordered ^(Option s64) [^(Option s64) x ^s64 d] (some (+ (quot 10 d) (? x))))
+(ordered (some 1) 5)
+;=> (some 3) : (Option s64)
+(ordered (none) 0)
+;=> trap: division by zero

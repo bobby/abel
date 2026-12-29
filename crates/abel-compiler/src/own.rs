@@ -91,7 +91,8 @@ impl Pass<'_> {
         let Some(last) = returns.iter().rposition(|r| *r) else { return false };
         let mut bindings = Vec::new();
         for (index, operand) in operands[..=last].iter_mut().enumerate() {
-            if index == last || self.layouts.is_counted(&operand.ty) {
+            // Those before it must still be evaluated first.
+            if index == last || !operand.is_settled() {
                 self.code_locals.push(operand.ty.clone());
                 let local = LocalId(self.code_locals.len() as u32 - 1);
                 let read = ExprKind::Local(local, Use::Copy);
@@ -212,8 +213,9 @@ impl Pass<'_> {
 }
 
 /// Finds the locals that an expression reads and those it binds.
-fn locals_in(expr: &Expr, used: &mut Live, bound: &mut Live) {
+pub(crate) fn locals_in(expr: &Expr, used: &mut Live, bound: &mut Live) {
     match &expr.kind {
+        ExprKind::Drop(locals, _) => used.extend(locals),
         ExprKind::Local(local, _) => {
             used.insert(*local);
         }
