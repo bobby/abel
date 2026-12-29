@@ -1,7 +1,9 @@
 //! WIT resolution, type mapping and component output.
 
 use abel_compiler::emit::{self, Site};
-use abel_compiler::{Compiler, DefId, Export, ExportType, Exports, Prim, Signature, State};
+use abel_compiler::{
+    Compiler, DefId, Export, ExportType, Exports, Prim, Signature, State, Type as AbelType,
+};
 use abel_syntax::Diagnostic;
 use std::fmt::Write;
 use std::path::Path;
@@ -93,11 +95,11 @@ fn map_function(resolve: &Resolve, function: &Function) -> Result<Signature, Str
     }
     Ok(Signature {
         params: (function.params.iter())
-            .map(|p| map_type(resolve, &p.ty))
+            .map(|p| map_type(resolve, &p.ty).map(AbelType::from))
             .collect::<Result<_, _>>()?,
         ret: match &function.result {
-            Some(ty) => map_type(resolve, ty)?,
-            None => Prim::Unit,
+            Some(ty) => map_type(resolve, ty)?.into(),
+            None => AbelType::UNIT,
         },
     })
 }
@@ -178,13 +180,13 @@ impl World {
             let params: Vec<_> = (signature.params.iter().enumerate())
                 .map(|(i, ty)| format!("p{i}: {ty}"))
                 .collect();
-            if signature.params.contains(&Prim::Unit) {
+            if signature.params.contains(&AbelType::UNIT) {
                 let message = "WIT has no `unit` parameters";
                 diagnostics.push(Diagnostic::at(export.span, message, ""));
                 continue;
             }
             write!(text, "  export %{name}: func({})", params.join(", ")).unwrap();
-            if signature.ret != Prim::Unit {
+            if signature.ret != AbelType::UNIT {
                 write!(text, " -> {}", signature.ret).unwrap();
             }
             text.push_str(";\n");

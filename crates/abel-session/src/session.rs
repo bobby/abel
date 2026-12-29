@@ -256,7 +256,7 @@ impl Session {
         let eval = instance.get_func(&mut self.store, EVAL).unwrap();
         let mut results = vec![Val::I32(0); eval.ty(&self.store).results().len()];
         eval.call(&mut self.store, &[], &mut results)?;
-        Ok(Some(Value::new(*ty, results.pop())))
+        Ok(Some(Value::new(ty.prim(), results.pop())))
     }
 
     fn global(&mut self, id: u32, ty: ValType) -> wasmtime::Result<Global> {

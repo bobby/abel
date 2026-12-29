@@ -9,7 +9,7 @@
 use crate::ir::{Callee, Code, Expr, ExprKind, LoopId};
 use crate::op::Op;
 use crate::state::{DefKind, State};
-use crate::types::{Prim, Signature};
+use crate::types::{Prim, Signature, Type};
 use crate::{DefId, LocalId, Unit};
 use abel_syntax::Span;
 use std::collections::{BTreeSet, HashMap};
@@ -50,7 +50,15 @@ pub struct Output {
     pub sites: Vec<Site>,
 }
 
-pub fn val_type(prim: Prim) -> Option<ValType> {
+/// How a value of a type is held in locals and on the stack. `unit` isn't.
+pub fn repr(ty: &Type) -> Option<ValType> {
+    match ty {
+        Type::Prim(prim) => val_type(*prim),
+        Type::Con(..) => Some(ValType::I32),
+    }
+}
+
+fn val_type(prim: Prim) -> Option<ValType> {
     Some(match prim {
         Prim::S64 | Prim::U64 => ValType::I64,
         Prim::F32 => ValType::F32,
@@ -187,8 +195,8 @@ impl<'a> Emitter<'a> {
     }
 
     fn signature_index(&mut self, signature: &Signature) -> u32 {
-        let params = signature.params.iter().filter_map(|p| val_type(*p)).collect();
-        self.type_index(params, val_type(signature.ret).into_iter().collect())
+        let params = signature.params.iter().filter_map(|p| repr(p)).collect();
+        self.type_index(params, repr(&signature.ret).into_iter().collect())
     }
 
     fn global(&mut self, id: DefId) -> u32 {
@@ -234,7 +242,7 @@ impl<'a> Emitter<'a> {
             }
             let id = self.globals[seen_globals];
             seen_globals += 1;
-            if val_type(self.type_of(id)).is_some() && self.constant(id).is_none() {
+            if repr(self.type_of(id)).is_some() && self.constant(id).is_none() {
                 self.function(Key::Def(id, 0));
             }
         }
@@ -244,7 +252,7 @@ impl<'a> Emitter<'a> {
                 self.globals.iter().copied().filter(|id| self.constant(*id).is_none()).collect()
             }
         };
-        init.retain(|id| val_type(self.type_of(*id)).is_some());
+        init.retain(|id| repr(self.type_of(*id)).is_some());
         init.sort_by_key(|id| match self.state.def(*id).kind {
             Some(DefKind::Value { order, .. }) => order,
             _ => unreachable!(),
@@ -270,7 +278,7 @@ impl<'a> Emitter<'a> {
         self.assemble(bodies, exports, slots)
     }
 
-    fn type_of(&self, id: DefId) -> Prim {
+    fn type_of(&self, id: DefId) -> &'a Type {
         self.state.value_type(id)
     }
 
@@ -299,18 +307,18 @@ impl<'a> Emitter<'a> {
             };
             imports.import(SESSION, TABLE, EntityType::Table(table));
             for id in &self.globals {
-                let Some(DefKind::Value { ty, global, .. }) = self.state.def(*id).kind else {
+                let Some(DefKind::Value { ty, global, .. }) = &self.state.def(*id).kind else {
                     unreachable!()
                 };
                 // A value with no representation is never read.
-                let val_type = val_type(ty).unwrap_or(ValType::I32);
+                let val_type = repr(ty).unwrap_or(ValType::I32);
                 let ty = GlobalType { val_type, mutable: true, shared: false };
-                imports.import(SESSION, &global_name(global), EntityType::Global(ty));
+                imports.import(SESSION, &global_name(*global), EntityType::Global(ty));
             }
             module.section(&imports);
         } else {
             for id in &self.globals {
-                let val_type = val_type(self.type_of(*id)).unwrap_or(ValType::I32);
+                let val_type = repr(self.type_of(*id)).unwrap_or(ValType::I32);
                 let constant = self.constant(*id);
                 let mutable = constant.is_none();
                 let zero = match val_type {
@@ -387,8 +395,7 @@ impl<'a> Emitter<'a> {
             Key::Broken(id) => {
                 let signature = self.state.signature(id).clone();
                 let mut body = Body::new(None);
-                body.params =
-                    signature.params.iter().filter(|p| val_type(**p).is_some()).count() as u32;
+                body.params = signature.params.iter().filter(|p| repr(p).is_some()).count() as u32;
                 body.trap(self.state.def(id).span, Trap::Broken(id));
                 return (self.signature_index(&signature), body);
             }
@@ -399,13 +406,13 @@ impl<'a> Emitter<'a> {
         let mut body = Body::new(owner);
         let mut params = Vec::new();
         for local in &function.params {
-            if let Some(ty) = val_type(code.locals[local.0 as usize]) {
+            if let Some(ty) = repr(&code.locals[local.0 as usize]) {
                 body.names.insert(*local, params.len() as u32);
                 params.push(ty);
             }
         }
         body.params = params.len() as u32;
-        let ty = self.type_index(params, val_type(function.ret).into_iter().collect());
+        let ty = self.type_index(params, repr(&function.ret).into_iter().collect());
         self.expr(&mut body, &function.body, true);
         (ty, body)
     }
@@ -437,8 +444,8 @@ impl<'a> Emitter<'a> {
             ExprKind::Unit => {}
             ExprKind::Bool(value) => body.push(I::I32Const(*value as i32)),
             ExprKind::Char(c) => body.push(I::I32Const(*c as i32)),
-            ExprKind::Int(value) => body.push(int_constant(*value, expr.ty)),
-            ExprKind::Float(bits) => body.push(match expr.ty {
+            ExprKind::Int(value) => body.push(int_constant(*value, expr.ty.prim())),
+            ExprKind::Float(bits) => body.push(match expr.ty.prim() {
                 Prim::F32 => I::F32Const(f32::from_bits(*bits as u32).into()),
                 _ => I::F64Const(f64::from_bits(*bits).into()),
             }),
@@ -448,7 +455,7 @@ impl<'a> Emitter<'a> {
                 }
             }
             ExprKind::Value(id) => {
-                if val_type(expr.ty).is_some() {
+                if repr(&expr.ty).is_some() {
                     let index = self.global(*id);
                     body.push(I::GlobalGet(index));
                 }
@@ -490,7 +497,7 @@ impl<'a> Emitter<'a> {
             ExprKind::Do(first, last) => {
                 for expr in first {
                     self.expr(body, expr, false);
-                    if val_type(expr.ty).is_some() {
+                    if repr(&expr.ty).is_some() {
                         body.push(I::Drop);
                     }
                 }
@@ -498,7 +505,7 @@ impl<'a> Emitter<'a> {
             }
             ExprKind::If(condition, then, other) => {
                 self.expr(body, condition, false);
-                body.push(I::If(block_type(expr.ty)));
+                body.push(I::If(block_type(&expr.ty)));
                 self.expr(body, then, tail);
                 body.push(I::Else);
                 self.expr(body, other, tail);
@@ -506,7 +513,7 @@ impl<'a> Emitter<'a> {
             }
             ExprKind::Loop(id, bindings, inner) => {
                 self.bindings(body, bindings);
-                body.push(I::Loop(block_type(expr.ty)));
+                body.push(I::Loop(block_type(&expr.ty)));
                 body.loops.insert(*id, body.depth);
                 self.expr(body, inner, tail);
                 body.push(I::End);
@@ -529,7 +536,7 @@ impl<'a> Emitter<'a> {
     fn bindings(&mut self, body: &mut Body, bindings: &[(LocalId, Expr)]) {
         for (local, value) in bindings {
             self.expr(body, value, false);
-            if let Some(ty) = val_type(value.ty) {
+            if let Some(ty) = repr(&value.ty) {
                 let index = body.new_local(ty);
                 body.names.insert(*local, index);
                 body.push(I::LocalSet(index));
@@ -544,7 +551,7 @@ impl<'a> Emitter<'a> {
     }
 
     fn op(&mut self, body: &mut Body, op: Op, args: &[Expr], expr: &Expr) {
-        let (ty, span) = (args[0].ty, expr.span);
+        let (ty, span) = (args[0].ty.prim(), expr.span);
         let wide = val_type(ty) == Some(ValType::I64);
         match op {
             Op::Add | Op::Sub | Op::Mul if ty.is_float() => {
@@ -609,7 +616,7 @@ impl<'a> Emitter<'a> {
                 let value = body.temp(val_type(ty).unwrap());
                 body.extend([I::LocalTee(value), zero(ty)]);
                 body.push(if wide { I::I64LtS } else { I::I32LtS });
-                body.push(I::If(block_type(ty)));
+                body.push(I::If(block_type(&expr.ty)));
                 body.push(I::LocalGet(value));
                 body.negate(ty, span);
                 body.extend([I::Else, I::LocalGet(value), I::End]);
@@ -701,7 +708,7 @@ impl<'a> Emitter<'a> {
             }
             Op::Shl | Op::Shr => {
                 self.args(body, args);
-                let amount_type = val_type(args[1].ty).unwrap();
+                let amount_type = repr(&args[1].ty).unwrap();
                 let amount = body.temp(amount_type);
                 body.push(I::LocalTee(amount));
                 // Compared as unsigned, a negative amount is too large as well.
@@ -812,8 +819,8 @@ impl<'a> Emitter<'a> {
     }
 }
 
-fn block_type(ty: Prim) -> BlockType {
-    val_type(ty).map_or(BlockType::Empty, BlockType::Result)
+fn block_type(ty: &Type) -> BlockType {
+    repr(ty).map_or(BlockType::Empty, BlockType::Result)
 }
 
 fn int_constant(value: i128, ty: Prim) -> I<'static> {
@@ -828,7 +835,7 @@ fn zero(ty: Prim) -> I<'static> {
 }
 
 fn constant(expr: &Expr) -> Option<ConstExpr> {
-    Some(match (&expr.kind, val_type(expr.ty)) {
+    Some(match (&expr.kind, repr(&expr.ty)) {
         (ExprKind::Int(value), Some(ValType::I64)) => ConstExpr::i64_const(*value as i64),
         (ExprKind::Int(value), _) => ConstExpr::i32_const(*value as i32),
         (ExprKind::Bool(value), _) => ConstExpr::i32_const(*value as i32),

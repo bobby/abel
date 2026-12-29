@@ -3,7 +3,7 @@ use crate::infer::{Input, Output, infer};
 use crate::ir::Code;
 use crate::resolve::{Annotation, FnSyntax, Resolver, SPECIAL, annotation, fn_syntax};
 use crate::state::{Broken, Def, DefKind, Export, Namespace, State};
-use crate::types::{Prim, Signature};
+use crate::types::{Signature, Type};
 use abel_syntax::{Diagnostic, Form, Kind, Sources, Span, read_all};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
@@ -65,7 +65,7 @@ pub struct Unit {
     /// Values to initialize.
     pub values: Vec<DefId>,
     /// An expression to evaluate, as a function with no parameters.
-    pub entry: Option<(Prim, Arc<Code>)>,
+    pub entry: Option<(Type, Arc<Code>)>,
     /// Functions that no longer type-check.
     pub broken: Vec<DefId>,
 }
@@ -185,7 +185,7 @@ fn def_syntax(form: &Form) -> std::result::Result<DefSyntax<'_>, Diagnostic> {
                 }
                 Content::Function(fn_syntax(init.span, rest)?)
             }
-            [init] => Content::Value(ty, init),
+            [init] => Content::Value(ty.clone(), init),
             [] => return Err(Diagnostic::at(form.span, format!("`{name}` has no value"), "")),
             [_, extra, ..] => {
                 return Err(Diagnostic::at(extra.span, "`def` takes one value", "unexpected"));
@@ -545,7 +545,7 @@ impl Compiler {
         let name = def.name.clone();
         let body = match &syntax.content {
             Content::Function(function) => resolver.function(&name, function)?,
-            Content::Value(ty, init) => resolver.value(&name, *ty, init)?,
+            Content::Value(ty, init) => resolver.value(&name, ty.clone(), init)?,
         };
         let export = match &def.export {
             Some(export) => self.exports.find(&name, export, def.param_spans.len()).map_err(one)?,

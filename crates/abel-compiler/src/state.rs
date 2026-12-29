@@ -1,6 +1,6 @@
 use crate::DefId;
 use crate::ir::Code;
-use crate::types::{Prim, Signature};
+use crate::types::{Signature, Type};
 use abel_syntax::{Diagnostic, Form, Span, Symbol};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -70,7 +70,7 @@ pub enum DefKind {
         code: Arc<Code>,
     },
     Value {
-        ty: Prim,
+        ty: Type,
         /// The session global that holds it. A global's type never changes.
         global: u32,
         code: Arc<Code>,
@@ -104,9 +104,9 @@ impl State {
         }
     }
 
-    pub(crate) fn value_type(&self, id: DefId) -> Prim {
+    pub(crate) fn value_type(&self, id: DefId) -> &Type {
         match &self.def(id).kind {
-            Some(DefKind::Value { ty, .. }) => *ty,
+            Some(DefKind::Value { ty, .. }) => ty,
             _ => panic!("`{}` isn't a compiled value", self.def(id).name),
         }
     }

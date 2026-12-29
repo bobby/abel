@@ -1,4 +1,5 @@
 use std::fmt;
+use std::sync::Arc;
 
 /// The scalar types, and `unit` for functions that return nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -97,7 +98,7 @@ impl fmt::Display for Prim {
     }
 }
 
-/// The set of types that something might still have.
+/// The set of scalar types that something might still have.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Mask(u16);
 
@@ -110,7 +111,6 @@ impl Mask {
     pub const SIGNED: Mask = Mask(Self::SIGNED_INT.0 | Self::FLOAT.0);
     pub const ORDERED: Mask = Mask(Self::NUMBER.0 | Mask::of(Prim::Char).0);
     pub const EQUATABLE: Mask = Mask(Self::ORDERED.0 | Mask::of(Prim::Bool).0);
-    pub const ANY: Mask = Mask((1 << 13) - 1);
 
     pub const fn of(prim: Prim) -> Mask {
         Mask(1 << prim as u16)
@@ -147,7 +147,6 @@ impl fmt::Display for Mask {
             Mask::SIGNED => "a signed number",
             Mask::ORDERED => "a number or character",
             Mask::EQUATABLE => "a number, character or boolean",
-            Mask::ANY => "a value",
             _ => {
                 let names: Vec<_> = Prim::ALL
                     .into_iter()
@@ -160,15 +159,70 @@ impl fmt::Display for Mask {
     }
 }
 
+/// A complete type.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct Signature {
-    pub params: Vec<Prim>,
-    pub ret: Prim,
+pub enum Type {
+    Prim(Prim),
+    /// A constructor applied to types.
+    Con(Con, Arc<[Type]>),
 }
 
+/// What builds a type from others.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Con {
+    /// A function. The parts are its parameters, then its result.
+    Fn,
+}
+
+impl Con {
+    /// Writes the constructor applied to parts that are written already.
+    pub(crate) fn show(self, parts: &[String]) -> String {
+        match (self, parts) {
+            (Con::Fn, [params @ .., ret]) => format!("(Fn [{}] {ret})", params.join(" ")),
+            (Con::Fn, []) => unreachable!("a function has a result"),
+        }
+    }
+}
+
+impl Type {
+    pub const UNIT: Type = Type::Prim(Prim::Unit);
+
+    /// The scalar type, for places that allow nothing else.
+    pub fn prim(&self) -> Prim {
+        match self {
+            Type::Prim(prim) => *prim,
+            Type::Con(..) => panic!("`{self}` isn't a scalar type"),
+        }
+    }
+}
+
+impl From<Prim> for Type {
+    fn from(prim: Prim) -> Self {
+        Type::Prim(prim)
+    }
+}
+
+impl fmt::Display for Type {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Type::Prim(prim) => prim.fmt(f),
+            Type::Con(con, parts) => {
+                f.write_str(&con.show(&parts.iter().map(Type::to_string).collect::<Vec<_>>()))
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Signature {
+    pub params: Vec<Type>,
+    pub ret: Type,
+}
+
+/// Writes the function's type.
 impl fmt::Display for Signature {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let params: Vec<_> = self.params.iter().map(|p| p.name()).collect();
-        write!(f, "(Fn [{}] {})", params.join(" "), self.ret)
+        let parts: Vec<_> = self.params.iter().chain([&self.ret]).map(Type::to_string).collect();
+        f.write_str(&Con::Fn.show(&parts))
     }
 }

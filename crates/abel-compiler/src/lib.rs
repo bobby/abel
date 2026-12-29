@@ -17,7 +17,7 @@ mod types;
 
 pub use compiler::{Compiler, ExportType, Exports, Loader, NoExports, NoLoader, Saved, Unit};
 pub use state::{Broken, Def, DefKind, Export, State};
-pub use types::{Prim, Signature};
+pub use types::{Con, Prim, Signature, Type};
 
 /// A top-level definition. Redefining a name keeps its identity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

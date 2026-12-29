@@ -1,7 +1,7 @@
 //! Typed code: every expression has a concrete type and every name is resolved.
 
 use crate::op::Op;
-use crate::types::Prim;
+use crate::types::Type;
 use crate::{DefId, LocalId};
 use abel_syntax::Span;
 
@@ -11,7 +11,7 @@ use abel_syntax::Span;
 pub struct Code {
     pub functions: Vec<Function>,
     /// Types of all locals, shared by the functions.
-    pub locals: Vec<Prim>,
+    pub locals: Vec<Type>,
 }
 
 #[derive(Debug)]
@@ -19,7 +19,7 @@ pub struct Function {
     pub name: String,
     /// Captured locals come first.
     pub params: Vec<LocalId>,
-    pub ret: Prim,
+    pub ret: Type,
     pub body: Expr,
 }
 
@@ -28,7 +28,7 @@ pub type LoopId = u32;
 
 #[derive(Debug)]
 pub struct Expr {
-    pub ty: Prim,
+    pub ty: Type,
     pub span: Span,
     pub kind: ExprKind,
 }

@@ -4,7 +4,7 @@
 use crate::ir::LoopId;
 use crate::op::{Builtin, Op, builtin};
 use crate::state::State;
-use crate::types::Prim;
+use crate::types::{Prim, Type};
 use crate::{DefId, LocalId};
 use abel_syntax::{Diagnostic, Form, Kind, Span};
 use std::collections::BTreeSet;
@@ -48,9 +48,9 @@ const PLANNED: &[&str] = &[
     "reduce",
 ];
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct Annotation {
-    pub ty: Prim,
+    pub ty: Type,
     pub span: Span,
 }
 
@@ -171,9 +171,9 @@ pub fn annotation(form: &Form) -> Result<Option<Annotation>, Diagnostic> {
     Ok(found)
 }
 
-fn parse_type(form: &Form) -> Result<Prim, Diagnostic> {
+fn parse_type(form: &Form) -> Result<Type, Diagnostic> {
     if let Some(prim) = form.name().and_then(Prim::from_name) {
-        return Ok(prim);
+        return Ok(prim.into());
     }
     let head = form.list().and_then(|items| items.first()).unwrap_or(form);
     let diagnostic = match head.name() {
