@@ -1,0 +1,96 @@
+;;; Buffers
+
+(defrecord ^:owned Buffer
+  "Items of type `a` that can be changed in place. It has one owner."
+  ;; Nothing else refers to this array, unless it was shared when the buffer was made or by
+  ;; `aclone`. In that case the first change copies it.
+  [^(Atom (Array a)) items])
+
+(defn ^:trusted buffer
+  "Makes a buffer: an empty one, one with the items of an array, or one with a value a number of
+  times."
+  ^(Buffer a) []
+  (->Buffer (atom (array))))
+
+(defn ^:private ^:trusted buffer*1 ^(Buffer a) [^(Array a) items]
+  (->Buffer (atom items)))
+
+(defn ^:private ^:trusted buffer*2 ^(Buffer a) [^s64 count value]
+  (let [count (- (check-argument (if (< count 0) 0 (inc count))) 1)
+        items (atom (array-room (array value) count))]
+    (fill items count value)
+    (->Buffer items)))
+
+(defn ^:private ^:trusted fill ^unit [^(Atom (Array a)) items ^s64 left value]
+  (when (> left 0)
+    (swap! items array-conj value)
+    (recur items (dec left) value)))
+
+(defn ^:trusted alength
+  "How many items a buffer has."
+  ^s64 [^(Buffer a) buffer]
+  (array-count @(:items buffer)))
+
+(defn ^:trusted aget
+  "The item at a position in a buffer. Traps if there is none."
+  ^a [^(Buffer a) buffer ^s64 index]
+  (array-nth @(:items buffer) index))
+
+(defn ^:trusted aset
+  "Replaces the item at a position in a buffer. Traps if there is none."
+  ^unit [^(Buffer a) buffer ^s64 index value]
+  ;; A trap inside `swap!` would leave nothing to go on with.
+  (let [index (check-index index (array-count @(:items buffer)))]
+    (swap! (:items buffer) array-assoc index value)
+    ()))
+
+(defn ^:trusted conj!
+  "Adds an item at the end of a buffer."
+  ^unit [^(Buffer a) buffer value]
+  (swap! (:items buffer) array-conj value)
+  ())
+
+(defn ^:trusted append!
+  "Adds the items of an array at the end of a buffer."
+  ^unit [^(Buffer a) buffer ^(Array a) items]
+  (swap! (:items buffer) array-concat items)
+  ())
+
+(defn ^:trusted truncate!
+  "Removes the items of a buffer from a position on. It keeps their room for others."
+  ^unit [^(Buffer a) buffer ^s64 count]
+  (let [all (array-count @(:items buffer))]
+    (shorten (:items buffer) (- all (check-index count (inc all))))))
+
+(defn ^:private ^:trusted shorten ^unit [^(Atom (Array a)) items ^s64 left]
+  (when (> left 0)
+    (swap! items array-pop)
+    (recur items (dec left))))
+
+(defn ^:trusted aclone
+  "The items of a buffer, or those between two positions, as an array. The buffer can be
+  changed afterwards, which doesn't change the array."
+  ^(Array a) [^(Buffer a) buffer]
+  @(:items buffer))
+
+(defn ^:private ^:trusted aclone*3 ^(Array a) [^(Buffer a) buffer ^s64 start ^s64 end]
+  (array-slice @(:items buffer) start end))
+
+(defn ^:trusted ^:takes freeze
+  "Turns a buffer into an array, without copying it. The buffer can't be used any more."
+  ^(Array a) [^(Buffer a) buffer]
+  @(:items buffer))
+
+(defn ^:trusted read-into!
+  "Waits for the next items of a stream, and adds them at the end of a buffer. With a number,
+  there are at most that many. Returns `false` once the stream has ended."
+  ^(~> bool) [^(Reader a) reader ^(Buffer a) buffer]
+  (add-chunk buffer (read! reader)))
+
+(defn ^:private ^:trusted read-into!*3 ^(~> bool) [^(Reader a) reader ^(Buffer a) buffer ^s64 max]
+  (add-chunk buffer (read! reader max)))
+
+(defn ^:private ^:trusted add-chunk ^bool [^(Buffer a) buffer ^(Option (Array a)) chunk]
+  (match chunk
+    (some items) (do (append! buffer items) true)
+    (none) false))

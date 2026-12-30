@@ -26,7 +26,8 @@ const FILES: &[(&str, &str)] = &[
             include_str!("library/core.abel"),
             include_str!("library/text.abel"),
             include_str!("library/task.abel"),
-            include_str!("library/stream.abel")
+            include_str!("library/stream.abel"),
+            include_str!("library/buffer.abel")
         ),
     ),
 ];
@@ -146,7 +147,7 @@ impl State {
         self.is_library_type(ty, "Task")
     }
 
-    pub(crate) fn is_library_type(&self, ty: &Type, name: &str) -> bool {
+    pub fn is_library_type(&self, ty: &Type, name: &str) -> bool {
         let named = |named: &Named| self.core_def(name) == Some(self.type_def(named.id).def);
         ty.named().is_some_and(named)
     }
@@ -213,6 +214,7 @@ impl State {
             ("Writer", "#<writer>"),
             ("Future", "#<future>"),
             ("Promise", "#<promise>"),
+            ("Buffer", "#<buffer>"),
         ];
         ALL.iter().find(|(name, _)| self.is_library_type(ty, name)).map(|(_, text)| *text)
     }
@@ -222,7 +224,7 @@ impl State {
         let def = self.type_def(named.id).def;
         let hidden = [
             "Vec", "Map", "Set", "MapNode", "Keyword", "Task", "Reader", "Writer", "Future",
-            "Promise",
+            "Promise", "Buffer",
         ];
         hidden.into_iter().any(|name| self.core_def(name) == Some(def))
     }

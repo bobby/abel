@@ -443,8 +443,32 @@ An atom is the only mutable reference in the core language.
 - To change two atoms together, use an `atomic` block (section 5.2). This is why
   Abel has no refs or STM.
 
-Mutable byte and array buffers exist for low-level code. Like resources, they have
-one owner and can be frozen into an `Array` without copying.
+Buffers are mutable arrays for low-level code. Like resources, they have one owner
+(section 4.3), and they can be frozen into an `Array` without copying.
+
+```clojure
+(defn read-all ^(~> (Array u8)) [^(Reader u8) reader]
+  (let [all (buffer)]
+    (loop [] (when (read-into! reader all) (recur)))
+    (freeze all)))
+```
+
+| Form | Does |
+|---|---|
+| `(buffer)`, `(buffer array)`, `(buffer n x)` | Makes a `(Buffer a)`: empty, with an array's items, or with `n` times `x` |
+| `(alength b)`, `(aget b i)` | The number of items, and one of them |
+| `(aset b i x)` | Replaces an item |
+| `(conj! b x)`, `(append! b array)` | Adds one item, or those of an array, at the end |
+| `(truncate! b n)` | Removes all but the first `n` items, and keeps their room |
+| `(aclone b)`, `(aclone b start end)` | The items, or some of them, as an `Array` |
+| `(freeze b)` | Turns the buffer into an `Array`. It can't be used afterwards |
+| `(read-into! reader b)`, `(read-into! reader b max)` | Waits for items of a stream and adds them. `false` is the end of the stream |
+
+- The names are those of Clojure's arrays and transients. Unlike there, the functions that
+  change a buffer return nothing, because the buffer stays the same one.
+- A change is made in place. Only if the array is shared, because the buffer was made from it
+  or `aclone` returned all of it, does the first change copy it.
+- Positions are checked before anything changes.
 
 ### 3.7 Top-level values
 
@@ -569,10 +593,11 @@ kind of value isn't finished until it follows all of them.
 | Atoms | `(atom 1)` | No, it would be another one | By identity |
 | Tasks | `#<task>` | No | By identity |
 | Ends of streams and futures | `#<reader>`, `#<writer>`, `#<future>`, `#<promise>` | No | By identity |
+| Buffers | `#<buffer>` | No | By identity |
 | Functions | `#<function>` | No | No |
 
 Atoms are the one exception to rule 2: their text is source, but makes another atom.
-Kinds of values that are planned, such as resources, buffers, weak
+Kinds of values that are planned, such as resources, weak
 references and `Dyn`, get a row here when they are designed.
 
 To keep these rules, the compiler's decisions about them name every type constructor and have

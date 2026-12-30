@@ -157,6 +157,7 @@ fn streams_in_inferred_worlds() {
     for (text, reason) in [
         ("(defn ^:export f [^(Writer u8) w] ())", "the end that writes can't be passed"),
         ("(defn ^:export f [^(Promise u8) p] ())", "the end that writes can't be passed"),
+        ("(defn ^:export f [^(Buffer u8) b] ())", "use `freeze` and pass the `Array`"),
     ] {
         let error = build(&format!("(ns app) {text}")).err().expect(text);
         assert!(error.contains(reason), "{error}");

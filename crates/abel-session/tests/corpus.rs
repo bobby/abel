@@ -210,6 +210,7 @@ fn component_results(cases: &[Case], program: &str, results: &mut [String]) {
                 "functions can't be",
                 "atoms can't be",
                 "tasks can't be",
+                "buffers can't be",
                 "contains itself",
                 "no `unit` values",
                 "is empty",

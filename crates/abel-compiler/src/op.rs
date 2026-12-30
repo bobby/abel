@@ -398,6 +398,7 @@ const INTERNAL: &[(&str, Builtin)] = &[
     ("array-insert", Builtin::Exact(Op::ArrayInsert, 3)),
     ("array-remove", Builtin::Exact(Op::ArrayRemove, 2)),
     ("check-items", Builtin::Exact(Op::CheckItems, 1)),
+    ("check-index", Builtin::Exact(Op::CheckIndex, 2)),
     ("check-argument", Builtin::Exact(Op::CheckArgument, 1)),
     ("same-key?", Builtin::Exact(Op::SameKey, 2)),
     ("bit-count", Builtin::Exact(Op::BitCount, 1)),
@@ -619,6 +620,7 @@ impl Op {
             }
             Op::BitsFloat(_) => (&[Prim(crate::types::Prim::U64)], Prim(crate::types::Prim::F64)),
             Op::CheckItems | Op::CheckArgument => (&[INDEX], INDEX),
+            Op::CheckIndex => (&[INDEX, INDEX], INDEX),
             Op::SetNodes => (
                 &[Library("MapNode", &Pair(&Any, &Prim(crate::types::Prim::Unit)))],
                 Library("MapNode", &Any),

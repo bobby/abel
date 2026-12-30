@@ -79,6 +79,35 @@ fn repeated_work_reuses_memory() {
     s.check_memory().unwrap();
 }
 
+/// Changing a buffer and freezing it needs no more memory than its items.
+#[test]
+fn buffers_are_changed_in_place() {
+    const BYTES: u32 = 8 << 20;
+    let s = &mut session(true, None);
+    eval(s, "(def ^(Atom (Array s64)) kept (atom (array)))").unwrap();
+    let used = s.memory_used();
+    let work = "(let [b (buffer 1048576 7)]
+      (loop [i 0] (when (< i 1000) (aset b (* i 1000) (+ i (aget b i))) (recur (inc i))))
+      (truncate! b 1000000)
+      (loop [i 0] (when (< i 48576) (conj! b i) (recur (inc i))))
+      (reset! kept (freeze b))
+      (count @kept))";
+    assert_eq!(eval(s, work).unwrap(), "1048576 : s64");
+    let used = s.memory_used() - used;
+    // Blocks have certain sizes, and the next one is half as large again. Two would be more.
+    assert!((BYTES..BYTES * 2).contains(&used), "{used} bytes");
+    // A mistake doesn't lose what is in it.
+    eval(s, "(def b (buffer (array (str 1) (str 2))))").unwrap();
+    for wrong in
+        ["(aset b 2 \"x\")", "(aget b -1)", "(truncate! b 3)", "(do (conj! b (str 3)) (quot 1 0))"]
+    {
+        assert!(eval(s, wrong).is_err(), "{wrong}");
+        s.check_memory().unwrap();
+    }
+    let all = "(array \"1\" \"2\" \"3\") : (Array string)";
+    assert_eq!(eval(s, "(aclone b)").unwrap(), all);
+}
+
 /// Code that stops in the middle leaves no garbage and no broken counts.
 #[test]
 fn traps_and_interrupts_leave_nothing_behind() {

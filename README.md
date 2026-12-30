@@ -138,6 +138,16 @@ have. `select` goes on with the first of several operations and cancels the othe
         [_ (pause 1000)] "nothing came")))
 ```
 
+A buffer is a mutable array with one owner. `freeze` turns it into an immutable one without
+copying, after which the compiler rejects any other use of it:
+
+```clojure
+(defn read-all ^(~> (Array u8)) [^(Reader u8) reader]
+  (let [all (buffer)]
+    (loop [] (when (read-into! reader all) (recur)))
+    (freeze all)))
+```
+
 At the REPL, tasks go on while you type, and `:repl/cancel` stops them. A `def` can hold a stream
 that later forms read.
 
