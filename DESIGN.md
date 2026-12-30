@@ -580,7 +580,7 @@ a scalar or a type of the library isn't among them.
 | Category | Examples | Management |
 |---|---|---|
 | Plain | Scalars, records and variants of plain values | Copied; no counts |
-| Counted | Strings, collections, closures, atoms, values containing these | Reference counted |
+| Counted | Strings, collections, closures, atoms, tasks, values containing these | Reference counted |
 | Owned | WIT `own<T>`, stream and future ends, mutable buffers | One owner; moved, then dropped |
 
 Counts are not atomic because an instance never runs Abel code in parallel.
@@ -695,13 +695,28 @@ therefore made easy to see and to forbid:
 
 Calls run in order unless the program asks otherwise.
 
-- **`par`** runs its bindings concurrently and waits for all of them. If `?`
-  returns early from one, the others are cancelled.
-- **`spawn`** starts a task in the nearest enclosing scope and returns a handle to
-  `join` or `cancel`.
-- **`with-scope`** creates a scope. Leaving it cancels any tasks not yet joined.
+- **`(spawn body...)`** starts a task and returns a handle to it, a `(Task a)`. The body
+  captures what it mentions, as `fn` does, and owned values move into it.
+- **The task belongs to the innermost scope that is running**, even if a caller opened
+  that. `(with-scope (helper))` therefore makes sure that nothing `helper` starts goes on.
+- **It runs at once until it first waits.** Since it can change state there, `spawn` counts
+  as a call that may suspend. It is an error in `atomic`, in `swap!` and in exports that
+  aren't async.
+- **`(join task)`** waits for the result. A handle is an ordinary shared value: it can be in
+  a collection and be joined more than once. Only a task whose result is an owned value has
+  an owned handle.
+- **`(cancel task)`** cancels it. `join` then traps, and `try-join` returns `none`.
+- **`?` in a body ends only that task**, whose result is then the failure. Ignoring the
+  handle of a task that returns a `Result` is an error, so that no failure goes unnoticed.
+- **`(with-scope body...)`** creates a scope. Leaving it cancels any tasks not yet joined.
 - **Each async export has a root scope.** It is the exception: it stays open after
   the export returns its value, until its spawned tasks finish or the caller cancels.
+- **`(par [a x b y] body...)`** runs its bindings concurrently and waits for all of them.
+  They can't use each other's names. If `?` fails in one, the enclosing function returns
+  that failure and the others are cancelled. If several have failed by then, the first in
+  the source counts.
+- **`(pmap f coll)`** does this for a collection and keeps its order. All calls run at the
+  same time, without a limit.
 
 The root scope is what lets an HTTP handler return a response while a spawned task
 is still writing the body.
@@ -710,8 +725,9 @@ is still writing the body.
 
 Cancellation arrives only at suspension points. The task's live values are dropped,
 which releases memory and handles; pending reads, writes and calls are cancelled
-first. `(defer expr)` registers other cleanup. It can't suspend, which
-rules out cleanup such as flushing a stream.
+first. `with-redefs` puts back what it replaced.
+
+A task can't run code of its own when it is cancelled (section 14).
 
 ### 5.5 Streams and futures
 
@@ -969,6 +985,9 @@ can disagree with the real one, so every test runs through both (section 11).
   function that was defined with it.
 - Suspending calls work at the prompt. The session runs the event loop until the form
   completes; spawned tasks continue in a session-wide root scope.
+- Spawned tasks also go on while the prompt is idle. If one fails, that is shown before the
+  next prompt. Ctrl-C at an idle prompt leaves them alone, and `:repl/cancel` cancels them
+  all. `abel test` cancels those that a test leaves behind.
 - Ctrl-C interrupts the running form. If the form is waiting for a call, the bridge
   cancels the call through its caller, and the form cleans up as a cancelled task does. A
   second Ctrl-C stops waiting for that and rebuilds the component store.
@@ -1125,4 +1144,10 @@ suspension only in hand-written modules.
 
 ## 14. Deferred
 
+- `defer`, or another way to run code when a task is cancelled. Memory, handles and pending
+  calls are released without it, and cleanup that waits, such as flushing a stream, couldn't
+  use it. What is missing is undoing a change to an atom. Cleanup that belongs to a value may
+  turn out better.
+- Named scopes, for starting a task in an outer scope.
+- A limit for `pmap`.
 - Anonymous records, for data that doesn't deserve a named type. Reconsider after M3.
