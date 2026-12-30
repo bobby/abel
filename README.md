@@ -95,7 +95,8 @@ At the REPL, `*1` is the last value.
 
 Whether a function may suspend is inferred too, starting from async functions in WIT. The
 result type `^(~> s64)` says that it may, and `^s64` promises that it doesn't. A
-function that suspends can be used like any other, in a component. The REPL can't wait yet.
+function that suspends can be used like any other, also at the REPL, where Ctrl-C cancels
+what a form waits for.
 
 State changes only between a program's steps or while it waits. `atomic` makes sure that
 its body doesn't wait:

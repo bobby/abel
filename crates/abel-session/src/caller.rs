@@ -1,0 +1,316 @@
+//! Components through which the host makes async calls that it can cancel.
+//!
+//! Once the host has called a function of a component, it can't cancel the call. A
+//! component can cancel the calls that it makes, though. So for each interface with async
+//! functions there is a small component with similar functions. Each of them calls the
+//! real one, and at the same time `stop`, which the host provides. `stop` returns only if
+//! the call must be cancelled. The one that is still running after the other is cancelled.
+//!
+//! Such a component never looks at the values that it passes on. Results are returned as
+//! a list with one item, or none if the call was cancelled, because a list is only the
+//! address of what the call left in memory. Arguments that have to be in memory are passed
+//! as a list too.
+
+use abel_wit::Packages;
+use std::collections::BTreeMap;
+use std::fmt::Write;
+use wasmtime::{Result, format_err};
+use wit_component::{ComponentEncoder, StringEncoding, embed_component_metadata};
+use wit_parser::abi::{AbiVariant, WasmType};
+use wit_parser::{
+    Function, FunctionKind, Resolve, SizeAlign, Type, TypeDefKind, TypeOwner, WorldItem,
+};
+
+/// The interface of `stop`.
+pub const SIGNAL: &str = "abel:caller/signal";
+/// The module of functions that belong to a world.
+const ROOT: &str = "$root";
+
+pub struct Caller {
+    pub bytes: Vec<u8>,
+    /// The interface that it exports.
+    pub interface: String,
+    pub functions: BTreeMap<String, Shape>,
+}
+
+/// How to call one of its functions. The first argument is the number of the call.
+#[derive(Clone, Copy, Debug)]
+pub struct Shape {
+    /// Whether the others are in a list with one tuple.
+    pub in_memory: bool,
+    /// Whether the item in the resulting list means something.
+    pub has_result: bool,
+}
+
+/// The names of types that belong to interfaces, by those and their names there.
+#[derive(Default)]
+struct Names(BTreeMap<(String, String), String>);
+
+impl Names {
+    /// Writes a type in WIT, or returns `None` for one that Abel can't pass.
+    fn show(&mut self, resolve: &Resolve, ty: &Type) -> Option<String> {
+        let Type::Id(id) = ty else {
+            return match ty {
+                Type::ErrorContext => None,
+                _ => Some(format!("{ty:?}").to_lowercase()),
+            };
+        };
+        let def = &resolve.types[*id];
+        let mut all = |types: &[Type]| -> Option<String> {
+            let all: Option<Vec<_>> = types.iter().map(|ty| self.show(resolve, ty)).collect();
+            Some(all?.join(", "))
+        };
+        Some(match &def.kind {
+            TypeDefKind::Type(ty) => self.show(resolve, ty)?,
+            TypeDefKind::List(item) => format!("list<{}>", all(&[*item])?),
+            TypeDefKind::Option(some) => format!("option<{}>", all(&[*some])?),
+            TypeDefKind::Tuple(tuple) => format!("tuple<{}>", all(&tuple.types)?),
+            TypeDefKind::Result(result) => match (result.ok, result.err) {
+                (None, None) => "result".into(),
+                (Some(ok), None) => format!("result<{}>", all(&[ok])?),
+                (None, Some(err)) => format!("result<_, {}>", all(&[err])?),
+                (Some(ok), Some(err)) => format!("result<{}>", all(&[ok, err])?),
+            },
+            TypeDefKind::Record(_) | TypeDefKind::Variant(_) | TypeDefKind::Enum(_) => {
+                let TypeOwner::Interface(interface) = def.owner else { return None };
+                let key = (resolve.id_of(interface)?, def.name.clone()?);
+                let next = format!("t{}", self.0.len());
+                self.0.entry(key).or_insert(next).clone()
+            }
+            _ => return None,
+        })
+    }
+}
+
+fn core_type(ty: &WasmType) -> &'static str {
+    match ty {
+        WasmType::I64 | WasmType::PointerOrI64 => "i64",
+        WasmType::F32 => "f32",
+        WasmType::F64 => "f64",
+        WasmType::I32 | WasmType::Pointer | WasmType::Length => "i32",
+    }
+}
+
+/// The async functions that can be imported from an interface or, without one, a world.
+fn functions<'r>(resolve: &'r Resolve, module: &str) -> Vec<&'r Function> {
+    let mut found: Vec<&Function> = Vec::new();
+    if module == ROOT {
+        let items = resolve.worlds.iter().flat_map(|(_, world)| world.imports.values());
+        for item in items {
+            if let WorldItem::Function(function) = item
+                && found.iter().all(|known| known.name != function.name)
+            {
+                found.push(function);
+            }
+        }
+    } else {
+        let is_same = |id| resolve.id_of(id).as_deref() == Some(module);
+        let interface = resolve.interfaces.iter().find(|(id, _)| is_same(*id));
+        found.extend(interface.iter().flat_map(|(_, interface)| interface.functions.values()));
+    }
+    found.retain(|function| matches!(function.kind, FunctionKind::AsyncFreestanding));
+    found
+}
+
+/// Makes the component for some functions of an interface, unless it has none of them.
+/// `number` tells it from others.
+pub fn caller(
+    packages: &Packages,
+    module: &str,
+    number: usize,
+    is_wanted: impl Fn(&str) -> bool,
+) -> Result<Option<Caller>> {
+    let resolve = packages.resolve();
+    let own = format!("calls{number}");
+    let interface = format!("abel:caller/{own}");
+    let mut sizes = SizeAlign::default();
+    sizes.fill(resolve);
+    let (mut names, mut shapes) = (Names::default(), BTreeMap::new());
+    let (mut signatures, mut imported, mut code) = (String::new(), String::new(), String::new());
+    let mut imports = String::new();
+    for function in functions(resolve, module).into_iter().filter(|f| is_wanted(&f.name)) {
+        let name = &function.name;
+        let params = function.params.iter().map(|param| names.show(resolve, &param.ty));
+        let params: Option<Vec<_>> = params.collect();
+        let result = function.result.as_ref().map(|ty| names.show(resolve, ty));
+        let (Some(params), false) = (params, result == Some(None)) else { continue };
+        let result = result.flatten();
+        let abi = resolve.wasm_signature(AbiVariant::GuestImportAsync, function);
+        let shape = Shape { in_memory: abi.indirect_params, has_result: result.is_some() };
+        let own_params = match shape.in_memory {
+            true => format!("all: list<tuple<{}>>", params.join(", ")),
+            false => {
+                let params = params.iter().enumerate();
+                params.map(|(i, ty)| format!("p{i}: {ty}")).collect::<Vec<_>>().join(", ")
+            }
+        };
+        let item = result.as_deref().unwrap_or("u8");
+        writeln!(signatures, "  %{name}: async func(ticket: u32, {own_params}) -> list<{item}>;")?;
+        if module == ROOT {
+            let params = params.iter().enumerate().map(|(i, ty)| format!("p{i}: {ty}"));
+            let result = result.iter().map(|ty| format!(" -> {ty}")).collect::<String>();
+            let params = params.collect::<Vec<_>>().join(", ");
+            writeln!(imports, "  import %{name}: async func({params}){result};")?;
+        }
+        let index = shapes.len();
+        let mut core: Vec<_> = abi.params.iter().map(core_type).collect();
+        writeln!(
+            imported,
+            r#"(import "{module}" "[async-lower]{name}"
+              (func $call{index} (param {}) (result i32)))
+            (import "[export]{interface}" "[task-return]{name}"
+              (func $return{index} (param i32 i32)))"#,
+            core.join(" "),
+        )?;
+        if abi.retptr {
+            core.pop();
+        }
+        let mut passed = String::new();
+        for i in 0..core.len() {
+            write!(passed, "(local.get $p{i}) ")?;
+        }
+        if abi.retptr {
+            passed += "(i32.add (local.get $call) (i32.const 16))";
+        }
+        let mut params = String::new();
+        for (i, ty) in core.iter().enumerate() {
+            write!(params, "(param $p{i} {ty}) ")?;
+        }
+        if shape.in_memory {
+            params += "(param $length i32)";
+        }
+        let size = function.result.as_ref().map_or(0, |ty| sizes.size(ty).size_wasm32());
+        writeln!(
+            code,
+            r#"(func (export "[async-lift]{interface}#{name}")
+              (param $ticket i32) {params} (result i32)
+              (local $call i32) (local $status i32)
+              (local.set $call (call $begin (i32.const {size})))
+              (local.set $status (call $call{index} {passed}))
+              (if (i32.eq (i32.and (local.get $status) (i32.const 15)) (i32.const 2))
+                (then
+                  (call $return{index}
+                    (i32.add (local.get $call) (i32.const 16)) (i32.const 1))
+                  (return (call $end))))
+              (call $wait (local.get $call)
+                (i32.shr_u (local.get $status) (i32.const 4)) (local.get $ticket)))
+            (func (export "[callback][async-lift]{interface}#{name}")
+              (param $event i32) (param $index i32) (param $state i32) (result i32)
+              (local $call i32) (local $count i32)
+              (local.set $call (call $context-get))
+              (if (i32.ne (local.get $state) (i32.const 2))
+                (then (return (call $keep-waiting (local.get $call)))))
+              (local.set $count (call $finish (local.get $call) (local.get $index)))
+              (call $return{index}
+                (i32.add (local.get $call) (i32.const 16)) (local.get $count))
+              (call $end))"#,
+        )?;
+        shapes.insert(name.clone(), shape);
+    }
+    if shapes.is_empty() {
+        return Ok(None);
+    }
+    if module != ROOT {
+        writeln!(imports, "  import {module};")?;
+    }
+    let mut uses = String::new();
+    for ((interface, name), own) in &names.0 {
+        writeln!(uses, "  use {interface}.{{%{name} as {own}}};")?;
+    }
+    let world_uses = if module == ROOT { &uses[..] } else { "" };
+    let wit = format!(
+        "package abel:caller;
+interface signal {{ stop: async func(ticket: u32); }}
+interface {own} {{\n{uses}{signatures}}}
+world caller {{\n  import signal;\n{world_uses}{imports}  export {own};\n}}"
+    );
+    let wat = format!("(module\n{imported}\n{SHARED}\n{code})");
+    let fail = |what: &str, error: String| {
+        format_err!("can't make a caller for `{module}`: {what}: {error}")
+    };
+    let mut resolve = resolve.clone();
+    let package =
+        resolve.push_source("caller.wit", &wit).map_err(|e| fail("its WIT", format!("{e:?}")))?;
+    let world = resolve
+        .select_world(&[package], Some("caller"))
+        .map_err(|e| fail("its world", format!("{e:#}")))?;
+    let mut wasm = wat::parse_str(&wat).map_err(|e| fail("its code", e.to_string()))?;
+    let bytes = embed_component_metadata(&mut wasm, &resolve, world, StringEncoding::UTF8)
+        .and_then(|()| ComponentEncoder::default().validate(true).module(&wasm)?.encode())
+        .map_err(|e| fail("encoding", format!("{e:#}")))?;
+    Ok(Some(Caller { bytes, interface, functions: shapes }))
+}
+
+/// What the functions have in common. Memory is free again when no call is active, which
+/// suits a prompt.
+///
+/// For each call there are the set of what it waits for, the call and `stop`, and from
+/// byte 16 the result.
+const SHARED: &str = r#"
+  (import "abel:caller/signal" "[async-lower]stop" (func $stop (param i32) (result i32)))
+  (import "$root" "[waitable-set-new]" (func $set-new (result i32)))
+  (import "$root" "[waitable-set-drop]" (func $set-drop (param i32)))
+  (import "$root" "[waitable-join]" (func $join (param i32 i32)))
+  (import "$root" "[subtask-cancel]" (func $cancel (param i32) (result i32)))
+  (import "$root" "[subtask-drop]" (func $drop (param i32)))
+  (import "$root" "[context-get-0]" (func $context-get (result i32)))
+  (import "$root" "[context-set-0]" (func $context-set (param i32)))
+  (memory (export "memory") 1)
+  (global $top (mut i32) (i32.const 1024))
+  (global $active (mut i32) (i32.const 0))
+  (func $allocate (export "cabi_realloc")
+    (param $old i32) (param $old-size i32) (param $align i32) (param $size i32) (result i32)
+    (local $at i32) (local $end i64)
+    (local.set $at (i32.and
+      (i32.add (global.get $top) (i32.sub (local.get $align) (i32.const 1)))
+      (i32.sub (i32.const 0) (local.get $align))))
+    (local.set $end
+      (i64.add (i64.extend_i32_u (local.get $at)) (i64.extend_i32_u (local.get $size))))
+    (if (i64.gt_u (local.get $end) (i64.shl (i64.extend_i32_u (memory.size)) (i64.const 16)))
+      (then
+        (if (i32.eq (i32.const -1)
+              (memory.grow (i32.wrap_i64 (i64.shr_u
+                (i64.sub (i64.add (local.get $end) (i64.const 65535))
+                  (i64.shl (i64.extend_i32_u (memory.size)) (i64.const 16)))
+                (i64.const 16)))))
+          (then (unreachable)))))
+    (global.set $top (i32.wrap_i64 (local.get $end)))
+    (memory.copy (local.get $at) (local.get $old) (local.get $old-size))
+    (local.get $at))
+  (func $begin (param $size i32) (result i32)
+    (global.set $active (i32.add (global.get $active) (i32.const 1)))
+    (call $allocate (i32.const 0) (i32.const 0) (i32.const 8)
+      (i32.add (local.get $size) (i32.const 16))))
+  (func $end (result i32)
+    (global.set $active (i32.sub (global.get $active) (i32.const 1)))
+    (if (i32.eqz (global.get $active)) (then (global.set $top (i32.const 1024))))
+    (i32.const 0))
+  (func $keep-waiting (param $call i32) (result i32)
+    (i32.or (i32.const 2) (i32.shl (i32.load (local.get $call)) (i32.const 4))))
+  (func $wait (param $call i32) (param $task i32) (param $ticket i32) (result i32)
+    (call $context-set (local.get $call))
+    (i32.store (local.get $call) (call $set-new))
+    (i32.store offset=4 (local.get $call) (local.get $task))
+    ;; The host never returns from `stop` at once.
+    (i32.store offset=8 (local.get $call)
+      (i32.shr_u (call $stop (local.get $ticket)) (i32.const 4)))
+    (call $join (i32.load offset=4 (local.get $call)) (i32.load (local.get $call)))
+    (call $join (i32.load offset=8 (local.get $call)) (i32.load (local.get $call)))
+    (call $keep-waiting (local.get $call)))
+  ;; Ends both, given which one has returned. Returns whether there is a result.
+  (func $finish (param $call i32) (param $done i32) (result i32)
+    (local $other i32) (local $is-stopped i32) (local $state i32)
+    (local.set $is-stopped
+      (i32.eq (local.get $done) (i32.load offset=8 (local.get $call))))
+    (local.set $other
+      (select (i32.load offset=4 (local.get $call)) (i32.load offset=8 (local.get $call))
+        (local.get $is-stopped)))
+    (call $join (local.get $other) (i32.const 0))
+    (local.set $state (call $cancel (local.get $other)))
+    (call $join (local.get $done) (i32.const 0))
+    (call $drop (local.get $done))
+    (call $drop (local.get $other))
+    (call $set-drop (i32.load (local.get $call)))
+    ;; The call can have returned before it was cancelled.
+    (i32.or (i32.eqz (local.get $is-stopped)) (i32.eq (local.get $state) (i32.const 2))))
+"#;

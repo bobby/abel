@@ -5,7 +5,7 @@
 //! from one part to another, and so do cancellations.
 
 use std::collections::HashMap;
-use wac_graph::types::{ItemKind, Package, Types};
+use wac_graph::types::{ItemKind, Package};
 use wac_graph::{CompositionGraph, EncodeOptions};
 use wasmtime::{Result, format_err};
 
@@ -79,13 +79,6 @@ pub fn join(components: &[(String, Vec<u8>)], main: Option<&[u8]>) -> Result<Vec
     graph
         .encode(EncodeOptions::default())
         .map_err(|e| format_err!("can't join the components: {}", reasons(&e)))
-}
-
-/// Finds mistakes in a component before it is needed.
-pub fn check(name: &str, bytes: &[u8]) -> Result<()> {
-    Package::from_bytes("part:c", None, bytes, &mut Types::default())
-        .map(|_| ())
-        .map_err(|e| format_err!("reading {name}: {e:#}"))
 }
 
 /// An error with everything that led to it.

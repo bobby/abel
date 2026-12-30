@@ -454,4 +454,29 @@ world app { import names; import greetings; export both: async func(id: u32) -> 
     let settings = format!("{{:wit [\"c.wit\"] :world \"app\" :components {components}}}");
     app.write("abel.edn", &settings);
     assert_eq!(stdout(app.abel(&["run", "--invoke", "both(1)"])), "\"hello n1, n2\"\n");
+
+    // So do sessions.
+    let input = "(ns user (:require [app] [\"demo:chain/names\" :as names]))
+(app/both 1)
+(def name (names/find 7))
+(str name (names/find 8))
+*1";
+    let expected = "in user\n\"hello n1, n2\" : string\nname : string\n\"n7n8\" : string\n\
+                    \"n7n8\" : string\n";
+    assert_eq!(stdout(app.abel_with(&["repl"], input)), expected);
+    app.write(
+        "test/app_test.abel",
+        "(ns app_test (:require [abel.test :refer [deftest is]] [app]
+                               [\"demo:chain/names\" :as names]))
+         (deftest waits (is (= \"hello n1, n2\" (app/both 1))))
+         (deftest replaced
+           (with-redefs [names/find (fn [id] (str \"m\" id))]
+             (is (= \"hello n1, n2\" (app/both 1)))))",
+    );
+    let output = app.abel(&["test"]);
+    assert_eq!(output.status.code(), Some(1));
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("ok     app_test/waits"), "{text}");
+    assert!(text.contains("hello n1, m2"), "{text}");
+    assert!(text.contains("1 passed, 1 failed"), "{text}");
 }

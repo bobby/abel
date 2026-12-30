@@ -17,7 +17,7 @@ use crate::op::{Maker, Op, Scheme};
 use crate::resolve::{
     Annotation, Body, Expr, ExprKind, Pattern, PatternKind, arity_error, count, unknown_field,
 };
-use crate::state::{Class, DefKind, Field, State, TypeKind};
+use crate::state::{DefKind, Field, State, TypeKind};
 use crate::types::{
     Collection, Collections, Con, Generic, Limits, Mask, Named, Need, Prim, ProtocolName,
     Signature, Type,
@@ -2005,22 +2005,6 @@ impl<'a> Engine<'a> {
             });
         }
         let mut code = ir::Code { functions, locals: std::mem::take(&mut self.locals) };
-        let is_value = |id: DefId| {
-            // A function that is being specialized now isn't among the definitions yet.
-            self.state.defs.get(id.0 as usize).is_some_and(|def| def.class == Class::Value)
-        };
-        if self.diagnostics.is_empty()
-            && code.functions[0].suspends
-            && input.id.is_some_and(is_value)
-        {
-            let message =
-                format!("computing `{}` may suspend, which isn't supported yet", input.name);
-            let mut diagnostic = Diagnostic::at(code.functions[0].body.span, message, "");
-            for (span, text) in self.why(self.current, 0, &mut Vec::new()) {
-                diagnostic = diagnostic.label(span, text);
-            }
-            self.diagnostics.push(diagnostic.note("a function can wait when it is called"));
-        }
         if self.diagnostics.is_empty() {
             own::own(Layouts::new(self.state), &mut code);
             crate::suspend::plan(&mut code);

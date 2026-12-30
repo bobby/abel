@@ -3,14 +3,16 @@
 //! The first tests stand in for the component model, so that they can choose every
 //! order of events and read the memory at any time. The others run real components.
 
+#[path = "suspend/cases.rs"]
+mod cases;
 mod random;
 
+use self::cases::CASES;
 use self::random::{Generator, TYPES};
 use abel_compiler::emit::{self, Fault, Options};
 use abel_compiler::runtime::{self, Block};
 use abel_compiler::{Compiler, NoLoader};
-use abel_session::{Error, Program, Session};
-use abel_syntax::read_all;
+use abel_session::{Error, Program};
 use abel_wit::Packages;
 use futures::future::try_join_all;
 use std::sync::LazyLock;
@@ -481,31 +483,6 @@ fn several_waits() -> Result<()> {
     Ok(())
 }
 
-/// Exports called with `["a", "b", "c"]` and a number, and what they return.
-const CASES: [(&str, i64, &str); 21] = [
-    ("branches", 0, "Aa+0"),
-    ("branches", 1, "a+a-"),
-    ("branches", 2, "Baca+2"),
-    ("matches", 1, "few1"),
-    ("matches", 2, "B2b"),
-    ("matches", 4, "a has no 4E"),
-    ("loops", 1, "b1Aa1a1Ca1"),
-    ("starts", 0, "AA1A1"),
-    ("starts", 2, "A1AA1"),
-    ("calls", 0, "a<A>ak<K>kc"),
-    ("calls", 1, "a<A>a2<A2>ak<K>kc"),
-    ("recursive", 0, "A0B1C2.c2b1a0"),
-    ("tails", 5, "A"),
-    ("closures", 0, "0!Aa'0!Bb'0!"),
-    ("closures", 1, "1!Aa'b1!1!"),
-    ("higher", 1, "a?b?c?z??"),
-    ("methods", 0, "Aab"),
-    ("methods", 1, "bAa"),
-    ("returns", 0, "ok 112233"),
-    ("returns", 1, "err 12233 has no 4"),
-    ("numbers", 3, "X2000.512000000000a10.5true"),
-];
-
 /// Waiting in all parts of the language.
 #[test]
 fn waiting_anywhere() -> Result<()> {
@@ -644,36 +621,17 @@ fn leaks_are_found() -> Result<()> {
     Ok(())
 }
 
+/// A session can wait for a value, but a component starts without that.
 #[test]
-fn a_value_cant_wait_yet() {
+fn a_value_in_a_file_cant_wait() {
     let text = "(ns app (:require [\"demo:wait/source\" :as source]))\n(def x (source/fetch \"\"))";
     let error = compile(text).err().unwrap();
-    assert!(error.contains("computing `x` may suspend, which isn't supported yet"), "{error}");
-    assert!(error.contains("--> app.abel:2:"), "{error}");
-}
-
-/// Functions that wait can be defined in a session, and those that don't get to a call that
-/// waits work.
-#[test]
-fn a_session_cant_wait_yet() {
-    let packages = Packages::parse(WIT, Some("app")).unwrap();
-    let mut session = Session::with_options(Box::new(NoLoader), packages, CHECKED).unwrap();
-    let mut eval = |text: &str| {
-        let file = session.compiler.sources.add("test", text);
-        let form = &read_all(file, text).unwrap()[0];
-        let result = session.eval(form).map(|value| value.to_string());
-        session.check_memory().unwrap();
-        result.map_err(|e| e.render(&session.compiler.sources, false))
-    };
-    eval("(ns user (:require [\"demo:wait/source\" :as source]))").unwrap();
-    eval("(defn cached [k] (if (= k \"\") \"none\" (str k (source/fetch (str k \"1\")))))")
-        .unwrap();
-    assert_eq!(eval("(cached \"\")").unwrap(), "\"none\" : string");
-    let error = eval("(cached \"a\")").unwrap_err();
-    assert!(
-        error.contains("`fetch` may suspend, which isn't supported in a session yet"),
-        "{error}"
-    );
+    assert!(error.contains("the value of `x` can't use an import"), "{error}");
+    let text = "(ns app)\n(defn later ^(~> s64) [] 1)\n(def x (later))";
+    let error = compile(text).err().unwrap();
+    assert!(error.contains("computing the value of `x` may suspend"), "{error}");
+    assert!(error.contains("--> app.abel:3:"), "{error}");
+    assert!(error.contains("`later` may suspend"), "{error}");
 }
 
 #[test]

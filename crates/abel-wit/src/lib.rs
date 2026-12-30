@@ -265,11 +265,7 @@ impl Packages {
         let state = compiler.state();
         let mut exports = Vec::new();
         for function in &packages.inner.exports {
-            let reason = match &function.signature {
-                Err(reason) => Some(&reason[..]),
-                Ok(signature) => signature.suspends.then_some("it may suspend"),
-            };
-            if let Some(reason) = reason {
+            if let Err(reason) = &function.signature {
                 let message = format!("can't call `{}`: {reason}", function.path());
                 return Err(vec![Diagnostic::new(message)]);
             }

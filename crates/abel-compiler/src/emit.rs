@@ -57,7 +57,7 @@ pub enum Trap {
     UseAfterFree,
     /// The function no longer type-checks.
     Broken(DefId),
-    /// The function may suspend, which a session can't do yet.
+    /// The function has to wait where nothing can, as in a macro.
     Suspends(DefId),
 }
 
@@ -89,6 +89,9 @@ pub struct Output {
     pub slots: u32,
     /// The imported functions, in order.
     pub imports: Vec<Import>,
+    /// The session globals whose values `init` must be given to drop, if values are
+    /// initialized in turn.
+    pub old: Vec<String>,
 }
 
 /// Choices for testing.
@@ -128,6 +131,14 @@ pub const REALLOC: &str = "cabi_realloc";
 pub const EVAL: &str = "eval";
 /// The export of a session module that drops the result of `eval`, if that is needed.
 pub const RELEASE: &str = "release";
+/// The export of a session module that hands over the result of `eval` if that can wait.
+pub const FINISH: &str = "finish";
+/// The export of a session module that continues what waits, given an event.
+pub const DELIVER: &str = "deliver";
+/// How the exports start that initialize each value in turn, if one of them can wait. Such
+/// a value also has an export to keep it once it is there.
+pub const INIT_ONE: &str = "init-";
+pub const KEEP_ONE: &str = "keep-";
 /// How the names of exported globals start that must be zero when no code is running.
 /// A trap can leave them in another state.
 pub const RESET: &str = "reset-";
@@ -205,7 +216,13 @@ pub fn session(state: &State, unit: &Unit, name: &str, free_slot: u32, options: 
     let mut exports = Vec::new();
     if let Some((ty, code)) = &unit.entry {
         emitter.entry = Some(code.clone());
-        exports.push((EVAL.to_owned(), emitter.function(Key::Entry(0))));
+        if code.functions[0].suspends {
+            exports.push((EVAL.to_owned(), emitter.function(Key::StartOne(None))));
+            exports.push((FINISH.to_owned(), emitter.function(Key::FinishOne(None))));
+            exports.push((DELIVER.to_owned(), emitter.function(Key::Deliver)));
+        } else {
+            exports.push((EVAL.to_owned(), emitter.function(Key::Entry(0))));
+        }
         if emitter.layouts().is_counted(ty) {
             let release = emitter.function(Key::Release(ty.clone()));
             exports.push((RELEASE.to_owned(), release));
@@ -223,6 +240,14 @@ enum Key {
     /// The expression being evaluated.
     Entry(usize),
     Init,
+    /// Initializes one value.
+    InitOne(DefId),
+    /// Starts computing a value, or the expression being evaluated, which can wait.
+    StartOne(Option<DefId>),
+    /// Takes the result of that: keeps the value, or returns it.
+    FinishOne(Option<DefId>),
+    /// Drops values of these types.
+    DropAll(Vec<Type>),
     /// Whether `a * b`, whose low bits are `r`, overflowed.
     MulOverflows {
         signed: bool,
@@ -275,9 +300,9 @@ enum Key {
     /// Calls a function that may suspend from code that can't.
     Run(DefId),
     /// Enters a function again that waited, given its frame.
-    Resume(DefId, usize),
+    Resume(Option<DefId>, usize),
     /// Drops what such a frame holds, and the frame.
-    Cancel(DefId, usize),
+    Cancel(Option<DefId>, usize),
     /// Drops the arguments of a call of an import, given its frame.
     DropArgs(Type),
     /// Drops the result of such a call, which nobody will read.
@@ -304,7 +329,8 @@ fn own_count(key: &Key) -> u32 {
 struct Emitter<'a> {
     state: &'a State,
     session: bool,
-    /// Whether functions are called as if nothing suspended, and async imports trap.
+    /// Whether functions are called as if nothing suspended, and async imports trap. Macros
+    /// are compiled this way, since nothing can wait while code is being compiled.
     direct: bool,
     name: String,
     entry: Option<Arc<Code>>,
@@ -340,6 +366,7 @@ struct Emitter<'a> {
     replacements: BTreeSet<DefId>,
     /// The names of the async exports.
     lifted: HashMap<DefId, String>,
+    old: Vec<String>,
 }
 
 /// A function body under construction.
@@ -367,7 +394,7 @@ impl<'a> Emitter<'a> {
         Self {
             state,
             session,
-            direct: session,
+            direct: false,
             name: String::new(),
             entry: None,
             types: Vec::new(),
@@ -391,6 +418,7 @@ impl<'a> Emitter<'a> {
             replaced: Vec::new(),
             replacements: BTreeSet::new(),
             lifted: HashMap::new(),
+            old: Vec::new(),
         }
     }
 
@@ -567,7 +595,28 @@ impl<'a> Emitter<'a> {
         let replaced = std::mem::take(&mut self.replaced);
         let counted = |(_, ty): &&(u32, Type)| self.layouts().is_counted(ty);
         let replaced: Vec<_> = replaced.iter().filter(counted).cloned().collect();
-        if !init.is_empty() || !replaced.is_empty() {
+        if init.iter().any(|id| self.suspends(*id)) {
+            // The host runs the steps, since it has to wait between some of them.
+            for (step, id) in init.iter().enumerate() {
+                let first = match self.suspends(*id) {
+                    true => {
+                        let keep = self.function(Key::FinishOne(Some(*id)));
+                        exports.push((format!("{KEEP_ONE}{step}"), keep));
+                        Key::StartOne(Some(*id))
+                    }
+                    false => Key::InitOne(*id),
+                };
+                exports.push((format!("{INIT_ONE}{step}"), self.function(first)));
+            }
+            exports.push((DELIVER.to_owned(), self.function(Key::Deliver)));
+            for (global, ty) in &replaced {
+                let parts = 0..self.flat(ty).len();
+                self.old.extend(parts.map(|part| global_name(*global, part)));
+            }
+            let types = replaced.into_iter().map(|(_, ty)| ty).collect();
+            exports.push((INIT.to_owned(), self.function(Key::DropAll(types))));
+            self.compile(&mut bodies);
+        } else if !init.is_empty() || !replaced.is_empty() {
             let index = self.function(Key::Init);
             let (ty, mut body) = self.new_function(Vec::new(), Vec::new());
             // Old values are dropped only once nothing can go wrong, so that they can
@@ -582,12 +631,7 @@ impl<'a> Emitter<'a> {
                 old.push(body.pop(&flat));
             }
             for id in init {
-                let function = self.function(Key::Def(id, 0));
-                body.push(I::Call(function));
-                for (get, _) in self.global(id).into_iter().rev() {
-                    let I::GlobalGet(global) = get else { unreachable!() };
-                    body.push(I::GlobalSet(global));
-                }
+                self.initialize(&mut body, id);
             }
             for (slots, (_, ty)) in old.iter().zip(&replaced) {
                 self.drop(&mut body, slots, ty);
@@ -602,6 +646,21 @@ impl<'a> Emitter<'a> {
             self.compile(&mut bodies);
         }
         self.assemble(bodies, exports, slots)
+    }
+
+    /// Computes a value and keeps it.
+    fn initialize(&mut self, body: &mut Body, id: DefId) {
+        let function = self.function(Key::Def(id, 0));
+        body.push(I::Call(function));
+        self.set_global(body, id);
+    }
+
+    /// Moves the value on the stack to where a definition has it.
+    fn set_global(&mut self, body: &mut Body, id: DefId) {
+        for (get, _) in self.global(id).into_iter().rev() {
+            let I::GlobalGet(global) = get else { unreachable!() };
+            body.push(I::GlobalSet(global));
+        }
     }
 
     /// Compiles the functions that were added and what those add.
@@ -818,6 +877,7 @@ impl<'a> Emitter<'a> {
                 .map(|(import, _)| import)
                 .filter(|import| !import.name.starts_with('['))
                 .collect(),
+            old: self.old,
         }
     }
 
@@ -830,7 +890,12 @@ impl<'a> Emitter<'a> {
             }
             Key::Broken(id) => self.state.def(*id).name.clone(),
             Key::Entry(i) => code(self.entry.as_ref().unwrap(), *i),
-            Key::Init => "init".into(),
+            Key::Init | Key::DropAll(_) => "init".into(),
+            Key::InitOne(id) => self.state.def(*id).name.clone(),
+            Key::StartOne(owner) | Key::FinishOne(owner) => match owner {
+                Some(id) => self.state.def(*id).name.clone(),
+                None => code(self.entry.as_ref().unwrap(), 0),
+            },
             Key::MulOverflows { .. } => "mul-overflows".into(),
             Key::Runtime(function) => function.name().into(),
             Key::Load(ty) => helper("load", ty),
@@ -853,8 +918,8 @@ impl<'a> Emitter<'a> {
             },
             Key::Export(id) => format!("export {}", self.state.def(*id).name),
             Key::Start(id) | Key::Callback(id) | Key::Run(id) => self.state.def(*id).name.clone(),
-            Key::Resume(id, i) => format!("resume {}", code(self.code(*id), *i)),
-            Key::Cancel(id, i) => format!("cancel {}", code(self.code(*id), *i)),
+            Key::Resume(id, i) => format!("resume {}", code(&self.owner_code(*id), *i)),
+            Key::Cancel(id, i) => format!("cancel {}", code(&self.owner_code(*id), *i)),
             Key::Deliver => "deliver".into(),
             Key::DropArgs(ty) => helper("drop-args", ty),
             Key::DropResult(ty) => helper("drop-result", ty),
@@ -881,6 +946,14 @@ impl<'a> Emitter<'a> {
             Key::DropArgs(ty) => return self.drop_args(&ty),
             Key::DropResult(ty) => return self.drop_result(&ty),
             Key::PostReturn(ty) => return self.post_return(&ty),
+            Key::InitOne(id) => {
+                let (ty, mut body) = self.new_function(Vec::new(), Vec::new());
+                self.initialize(&mut body, id);
+                return (ty, body);
+            }
+            Key::StartOne(owner) => return self.start_one(owner),
+            Key::FinishOne(owner) => return self.finish_one(owner),
+            Key::DropAll(types) => return self.drop_all(&types),
             Key::Init => unreachable!("built by `finish`"),
             helper => return self.helper(&helper),
         };
@@ -927,7 +1000,11 @@ impl<'a> Emitter<'a> {
     /// A function that only traps.
     fn stub(&mut self, id: DefId, trap: Trap) -> (u32, Body) {
         let signature = self.state.signature(id);
-        let (params, results) = (self.flat_params(signature), self.flat(&signature.ret));
+        let (mut params, mut results) = (self.flat_params(signature), self.flat(&signature.ret));
+        if self.suspends(id) {
+            params.extend([ValType::I32; 2]);
+            results = vec![ValType::I32];
+        }
         let (ty, mut body) = self.new_function(params, results);
         body.trap(self.state.def(id).span, trap);
         (ty, body)
@@ -1138,16 +1215,21 @@ impl<'a> Emitter<'a> {
         }
     }
 
+    /// Pushes where a session's table has a definition.
+    fn slot(&self, id: DefId) -> I<'static> {
+        let Some(DefKind::Function { slot, .. }) = &self.state.def(id).kind else {
+            unreachable!("only functions are called")
+        };
+        I::I32Const(*slot as i32)
+    }
+
     /// Calls a function whose arguments are on the stack.
     fn call_function(&mut self, body: &mut Body, callee: Callee, tail: bool) {
         let key = match (callee, body.owner) {
             (Callee::Def(id), _) if self.session => {
-                let Some(DefKind::Function { signature, slot, .. }) = &self.state.def(id).kind
-                else {
-                    unreachable!()
-                };
-                let type_index = self.signature_index(signature);
-                body.push(I::I32Const(*slot as i32));
+                let type_index = self.signature_index(self.state.signature(id));
+                let slot = self.slot(id);
+                body.push(slot);
                 return body.push(match tail {
                     true => I::ReturnCallIndirect { type_index, table_index: 0 },
                     false => I::CallIndirect { type_index, table_index: 0 },

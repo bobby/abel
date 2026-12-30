@@ -45,6 +45,15 @@ world relay {
   export twice: async func(name: string) -> string;
 }
 
+interface relayed {
+  twice: async func(name: string) -> string;
+}
+
+world relay2 {
+  import jobs;
+  export relayed;
+}
+
 world room {
   import source;
   /// Who is here when the visit ends.

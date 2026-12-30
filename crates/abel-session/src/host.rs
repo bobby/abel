@@ -1,14 +1,18 @@
 //! Runs the components that a session or a program imports.
 
 use crate::bridge::{Signature, structure};
-use crate::join::{check, join};
+use crate::caller::{self, Caller};
+use crate::calls::{self, Call, Stops};
+use crate::join::join;
 use abel_compiler::wit::Import;
 use abel_wit::Packages;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use tokio::runtime::{Builder, Runtime};
 use wasmtime::component::{Component, Func, Instance, Linker, Val};
-use wasmtime::{Engine, Result, Store};
+use wasmtime::{Engine, Result, Store, format_err};
+use wit_component::DecodedWasm;
+use wit_parser::Resolve;
 
 /// Components, and functions of the host, that others can import.
 pub struct Host {
@@ -18,10 +22,21 @@ pub struct Host {
     /// Runs what the host provides while components wait for it.
     pub runtime: Runtime,
     components: Vec<(String, Vec<u8>)>,
-    /// All of them as one.
-    joined: Option<Component>,
+    /// What each of them has.
+    contents: Vec<Contents>,
+    /// All of them as one, with their callers.
+    joined: Option<(Component, Vec<(String, Caller)>)>,
     /// Components that make the host's functions callable, by interface.
     forwarders: HashMap<String, Component>,
+    /// Callers of the host's async functions.
+    callers: HashMap<Import, (Component, Caller)>,
+    pub(crate) stops: Stops,
+}
+
+/// The WIT of a component, with the names of what it exports.
+struct Contents {
+    resolve: Resolve,
+    exports: Vec<String>,
 }
 
 /// An instance of all components. A trap in one makes Wasmtime disable them all, and then
@@ -30,6 +45,9 @@ pub struct Running {
     pub store: Store<()>,
     instance: Option<Instance>,
     found: HashMap<Import, (Func, Arc<Signature>)>,
+    /// Async calls that haven't ended, by number.
+    pub calls: BTreeMap<u32, Call>,
+    pub last_call: u32,
 }
 
 /// A failure of an imported function.
@@ -47,27 +65,63 @@ impl std::fmt::Display for ImportFailed {
 
 impl std::error::Error for ImportFailed {}
 
+fn missing(import: &Import) -> wasmtime::Error {
+    let Import { module, name, .. } = import;
+    let what = if module == ROOT { name } else { &format!("{module}#{name}") };
+    let notes = vec!["list a component that exports it in `:components` in `abel.edn`".into()];
+    ImportFailed { message: format!("nothing implements `{what}`"), notes }.into()
+}
+
+fn mismatch(import: &Import, expected: &str, actual: &str) -> wasmtime::Error {
+    let Import { module, name, .. } = import;
+    let message = format!("`{module}#{name}` has another type than the project's WIT says");
+    let notes = vec![format!("the WIT says {expected}"), format!("the component has {actual}")];
+    ImportFailed { message, notes }.into()
+}
+
 /// The module name of what a world imports outside of interfaces.
 const ROOT: &str = "$root";
 
 impl Host {
     pub fn new(engine: &Engine) -> Self {
+        let mut linker = Linker::new(engine);
+        let stops = Stops::default();
+        let known = stops.clone();
+        linker
+            .instance(caller::SIGNAL)
+            .and_then(|mut signal| {
+                signal.func_wrap_concurrent("stop", move |_, (ticket,): (u32,)| {
+                    Box::pin(calls::stop(&known, ticket))
+                })
+            })
+            .expect("nothing else has this name");
         Self {
             engine: engine.clone(),
-            linker: Linker::new(engine),
+            linker,
             runtime: Builder::new_current_thread()
                 .enable_time()
                 .build()
                 .expect("time is available"),
             components: Vec::new(),
+            contents: Vec::new(),
             joined: None,
             forwarders: HashMap::new(),
+            callers: HashMap::new(),
+            stops,
         }
     }
 
     /// Adds a component whose exports can be imported. The name is for messages.
     pub fn add(&mut self, name: &str, bytes: &[u8]) -> Result<()> {
-        check(name, bytes)?;
+        let failed = |e| format_err!("reading {name}: {e:#}");
+        let DecodedWasm::Component(resolve, world) =
+            wit_component::decode(bytes).map_err(failed)?
+        else {
+            return Err(format_err!("{name} isn't a component"));
+        };
+        let exports = resolve.worlds[world].exports.keys();
+        let exports = exports.map(|key| resolve.name_world_key(key)).collect();
+        self.contents.push(Contents { resolve, exports });
         self.components.push((name.to_owned(), bytes.to_owned()));
         self.joined = None;
         Ok(())
@@ -91,17 +145,52 @@ impl Host {
         store
     }
 
+    /// The component that has an export.
+    fn provider(&self, export: &str) -> Option<&Contents> {
+        self.contents.iter().find(|contents| contents.exports.iter().any(|e| e == export))
+    }
+
+    /// The type of an import in the component that has it.
+    fn actual(&self, import: &Import) -> Option<String> {
+        let export = if import.module == ROOT { &import.name } else { &import.module };
+        abel_wit::structure(&self.provider(export)?.resolve, import)
+    }
+
+    /// Joins all components with callers for their async functions. Those of the wrong type
+    /// are left out, which matters only once they are called.
+    fn join_all(&self, packages: &Packages) -> Result<(Component, Vec<(String, Caller)>)> {
+        let exports = self.contents.iter().flat_map(|contents| &contents.exports);
+        let modules: BTreeSet<_> =
+            exports.map(|e| if e.contains('/') { &e[..] } else { ROOT }).collect();
+        let (mut all, mut callers) = (self.components.clone(), Vec::new());
+        for (number, module) in modules.into_iter().enumerate() {
+            let is_right = |name: &str| {
+                let import = Import { module: module.into(), name: name.into(), suspends: true };
+                let actual = self.actual(&import);
+                actual.is_some() && actual == abel_wit::structure(packages.resolve(), &import)
+            };
+            if let Some(caller) = caller::caller(packages, module, number, is_right)? {
+                all.push((format!("the caller of {module}"), caller.bytes.clone()));
+                callers.push((module.to_owned(), caller));
+            }
+        }
+        Ok((Component::new(&self.engine, join(&all, None)?)?, callers))
+    }
+
     /// Starts all components.
-    pub fn start(&mut self) -> Result<Running> {
+    pub fn start(&mut self, packages: &Packages) -> Result<Running> {
+        // Calls of an earlier instance are gone.
+        self.stops.lock().unwrap().clear();
         let mut store = self.store();
         if self.joined.is_none() && !self.components.is_empty() {
-            self.joined = Some(Component::new(&self.engine, join(&self.components, None)?)?);
+            self.joined = Some(self.join_all(packages)?);
         }
         let instance = match &self.joined {
-            Some(component) => Some(self.instantiate(&mut store, component)?),
+            Some((component, _)) => Some(self.instantiate(&mut store, component)?),
             None => None,
         };
-        Ok(Running { store, instance, found: HashMap::new() })
+        let (found, calls) = (HashMap::new(), BTreeMap::new());
+        Ok(Running { store, instance, found, calls, last_call: 0 })
     }
 
     pub fn instantiate(&self, store: &mut Store<()>, component: &Component) -> Result<Instance> {
@@ -129,7 +218,12 @@ impl Host {
         if let Some(found) = running.found.get(import) {
             return Ok(found.clone());
         }
-        let Import { module, name, .. } = import;
+        if import.suspends {
+            let found = self.find_async(running, import, packages)?;
+            running.found.insert(import.clone(), found.clone());
+            return Ok(found);
+        }
+        let Import { module, .. } = import;
         let instance = running.instance;
         let mut func = instance.and_then(|instance| running.function(&instance, import));
         if func.is_none() && module != ROOT {
@@ -140,32 +234,56 @@ impl Host {
                 func = running.function(&instance, import);
             }
         }
-        let Some(func) = func else {
-            let what = if module == ROOT { name } else { &format!("{module}#{name}") };
-            return Err(ImportFailed {
-                message: format!("nothing implements `{what}`"),
-                notes: vec![
-                    "list a component that exports it in `:components` in `abel.edn`".into(),
-                ],
-            }
-            .into());
-        };
+        let func = func.ok_or_else(|| missing(import))?;
         let ty = func.ty(&running.store);
         let actual = structure(&ty);
         let expected = abel_wit::structure(packages.resolve(), import);
-        if expected.as_ref().is_some_and(|expected| *expected != actual) {
-            return Err(ImportFailed {
-                message: format!("`{module}#{name}` has another type than the project's WIT says"),
-                notes: vec![
-                    format!("the WIT says {}", expected.unwrap()),
-                    format!("the component has {actual}"),
-                ],
-            }
-            .into());
+        if let Some(expected) = expected
+            && expected != actual
+        {
+            return Err(mismatch(import, &expected, &actual));
         }
         let found = (func, Arc::new(Signature::new(&ty)?));
         running.found.insert(import.clone(), found.clone());
         Ok(found)
+    }
+
+    /// Finds the function that calls an async import.
+    fn find_async(
+        &mut self,
+        running: &mut Running,
+        import: &Import,
+        packages: &Packages,
+    ) -> Result<(Func, Arc<Signature>)> {
+        let mut of_components = self.joined.iter().flat_map(|(_, callers)| callers);
+        let found = of_components.find_map(|(module, caller)| {
+            let shape = *caller.functions.get(&import.name).filter(|_| *module == import.module)?;
+            Some((running.instance?, caller.interface.clone(), shape))
+        });
+        let (instance, interface, shape) = if let Some(found) = found {
+            found
+        } else if let Some(actual) = self.actual(import) {
+            let expected = abel_wit::structure(packages.resolve(), import);
+            return Err(mismatch(import, &expected.unwrap_or_default(), &actual));
+        } else {
+            // The host may have it.
+            if !self.callers.contains_key(import) {
+                let is_same = |name: &str| name == import.name;
+                let number = self.callers.len();
+                let caller = caller::caller(packages, &import.module, number, is_same)?;
+                let caller = caller.ok_or_else(|| missing(import))?;
+                let component = Component::new(&self.engine, &caller.bytes)?;
+                self.callers.insert(import.clone(), (component, caller));
+            }
+            let (component, caller) = &self.callers[import];
+            let instance =
+                self.instantiate(&mut running.store, component).map_err(|_| missing(import))?;
+            (instance, caller.interface.clone(), caller.functions[&import.name])
+        };
+        let own = Import { module: interface, name: import.name.clone(), suspends: false };
+        let func = running.function(&instance, &own).expect("callers export it");
+        let signature = Signature::of_caller(&func.ty(&running.store), shape)?;
+        Ok((func, Arc::new(signature)))
     }
 
     fn forwarder(&mut self, interface: &str, packages: &Packages) -> Option<Component> {

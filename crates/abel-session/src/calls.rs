@@ -1,0 +1,297 @@
+//! Async calls that a session has started and that go on while its code doesn't run.
+//!
+//! The components' store does something only while its event loop runs. The session runs
+//! it when all of its own code waits, and stops it once a call is done.
+
+use crate::bridge::Signature;
+use crate::host::{Host, Running};
+use abel_compiler::wit::Import;
+use std::collections::HashMap;
+use std::future::{Future, poll_fn};
+use std::pin::{Pin, pin};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::Poll;
+use tokio::sync::{Notify, oneshot};
+use wasmtime::component::{Accessor, Func, Val};
+use wasmtime::{Result, Trap, format_err};
+
+/// Tells whoever waits that the user wants to stop.
+#[derive(Default)]
+pub struct Signal {
+    count: AtomicU64,
+    changed: Notify,
+}
+
+impl Signal {
+    pub fn send(&self) {
+        self.count.fetch_add(1, Ordering::SeqCst);
+        self.changed.notify_waiters();
+    }
+
+    /// How often it was sent.
+    pub fn count(&self) -> u64 {
+        self.count.load(Ordering::SeqCst)
+    }
+
+    /// Waits until it has been sent more often than this.
+    async fn after(&self, count: u64) {
+        loop {
+            // This must exist before the check, or it could miss a change.
+            let changed = self.changed.notified();
+            if self.count() > count {
+                return;
+            }
+            changed.await;
+        }
+    }
+}
+
+/// What `stop` waits for, by the number of the call.
+pub type Stops = Arc<Mutex<HashMap<u32, oneshot::Receiver<()>>>>;
+
+/// A call that has started. The session knows it by its number.
+pub struct Call {
+    pub import: Import,
+    pub signature: Arc<Signature>,
+    /// Where the session wants the result.
+    pub to: u32,
+    /// The set of the session that it is in, or zero.
+    pub set: u32,
+    result: oneshot::Receiver<Result<Vec<Val>>>,
+    stop: Option<oneshot::Sender<()>>,
+}
+
+/// A call that has ended, with its result unless it was cancelled.
+pub type Ended = (u32, Result<Option<Val>>);
+
+/// The function that callers import to learn that a call must be cancelled.
+pub fn stop(stops: &Stops, ticket: u32) -> impl Future<Output = Result<()>> + Send + use<> {
+    let stopped = stops.lock().unwrap().remove(&ticket);
+    async move {
+        // Callers rely on having to wait.
+        tokio::task::yield_now().await;
+        if let Some(stopped) = stopped
+            && stopped.await.is_ok()
+        {
+            return Ok(());
+        }
+        std::future::pending().await
+    }
+}
+
+impl Host {
+    /// Starts a call, returning its number.
+    pub fn begin(
+        &self,
+        running: &mut Running,
+        import: &Import,
+        (func, signature): (Func, Arc<Signature>),
+        args: Vec<Val>,
+        to: u32,
+    ) -> Result<u32> {
+        running.last_call += 1;
+        let ticket = running.last_call;
+        let (done, result) = oneshot::channel();
+        let (stop, stopped) = oneshot::channel();
+        self.stops.lock().unwrap().insert(ticket, stopped);
+        let args = signature.caller_args(ticket, args);
+        running.store.spawn(async move |accessor: &Accessor<()>| {
+            let mut results = [Val::Bool(false)];
+            let ended = func.call_concurrent(accessor, &args, &mut results).await;
+            // If nobody waits for it, the session has given up.
+            let _ = done.send(ended.map(|()| results.to_vec()));
+            Ok(())
+        })?;
+        let import = import.clone();
+        let call = Call { import, signature, to, set: 0, result, stop: Some(stop) };
+        running.calls.insert(ticket, call);
+        Ok(ticket)
+    }
+
+    /// Runs the components until one of the calls that `is_wanted` accepts has ended.
+    /// Returns `None` if `signal` is sent before that.
+    pub fn next_ended(
+        &self,
+        running: &mut Running,
+        is_wanted: impl Fn(u32, &Call) -> bool,
+        (signal, count): (&Signal, u64),
+    ) -> Result<Option<Ended>> {
+        let Running { store, calls, .. } = running;
+        store.set_epoch_deadline(1);
+        let next = store.run_concurrent(async |_| {
+            let mut stopped = pin!(signal.after(count));
+            poll_fn(|cx| {
+                for (ticket, call) in calls.iter_mut().filter(|(id, call)| is_wanted(**id, call)) {
+                    if let Poll::Ready(result) = Pin::new(&mut call.result).poll(cx) {
+                        let result = result.unwrap_or_else(|_| Err(format_err!("it was lost")));
+                        return Poll::Ready(Some((*ticket, result)));
+                    }
+                }
+                stopped.as_mut().poll(cx).map(|()| None)
+            })
+            .await
+        });
+        let Some((ticket, result)) = self.runtime.block_on(next)? else { return Ok(None) };
+        // A call that returned at once never asked for this.
+        self.stops.lock().unwrap().remove(&ticket);
+        let has_result = calls[&ticket].signature.has_result();
+        let result = result.map(|mut values| match values.pop() {
+            // A function without a result returns an item that means nothing.
+            Some(Val::List(mut items)) => match (items.pop(), has_result) {
+                (Some(item), true) => Some(item),
+                (Some(_), false) => Some(Val::Tuple(Vec::new())),
+                (None, _) => None,
+            },
+            _ => unreachable!("callers return lists"),
+        });
+        Ok(Some((ticket, result)))
+    }
+
+    /// Cancels a call and waits until it has ended. It may have returned before that.
+    pub fn cancel(
+        &self,
+        running: &mut Running,
+        ticket: u32,
+        (signal, count): (&Signal, u64),
+    ) -> Result<Option<Val>> {
+        if let Some(stop) = running.calls.get_mut(&ticket).and_then(|call| call.stop.take()) {
+            let _ = stop.send(());
+        }
+        match self.next_ended(running, |id, _| id == ticket, (signal, count))? {
+            Some((_, result)) => result,
+            None => Err(Trap::Interrupt.into()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use abel_compiler::{Compiler, NoLoader};
+    use abel_wit::Packages;
+    use std::sync::atomic::AtomicU32;
+    use std::time::Duration;
+    use tokio::time::sleep;
+
+    const WIT: &str = include_str!("../tests/suspend/wait.wit");
+
+    /// Counts the calls of the host that are active.
+    struct Active(Arc<AtomicU32>);
+
+    impl Active {
+        fn new(count: &Arc<AtomicU32>) -> Self {
+            count.fetch_add(1, Ordering::SeqCst);
+            Self(count.clone())
+        }
+    }
+
+    impl Drop for Active {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    fn host(engine: &wasmtime::Engine) -> (Host, Arc<AtomicU32>) {
+        let mut host = Host::new(engine);
+        let active = Arc::new(AtomicU32::new(0));
+        let mut source = host.linker.instance("demo:wait/source").unwrap();
+        let count = active.clone();
+        source
+            .func_wrap_concurrent("fetch", move |_, (key,): (String,)| {
+                let active = Active::new(&count);
+                Box::pin(async move {
+                    // `slow` never comes back by itself.
+                    sleep(Duration::from_millis(if key.contains("slow") { 1 << 40 } else { 1 }))
+                        .await;
+                    drop(active);
+                    Ok((key.to_uppercase(),))
+                })
+            })
+            .unwrap();
+        source
+            .func_wrap_concurrent("pick", |_, (a, all, n): (String, Vec<String>, i64)| {
+                Box::pin(async move {
+                    Ok((match all.get(..n as usize) {
+                        Some(found) => Ok(found.to_vec()),
+                        None => Err(format!("{a} has no {n}")),
+                    },))
+                })
+            })
+            .unwrap();
+        source
+            .func_wrap_concurrent("pause", |_, (ms,): (u32,)| {
+                Box::pin(async move {
+                    sleep(Duration::from_millis(ms.into())).await;
+                    Ok(())
+                })
+            })
+            .unwrap();
+        (host, active)
+    }
+
+    fn text(text: &str) -> Val {
+        Val::String(text.into())
+    }
+
+    /// The host's calls, and those of a component that calls the host, are cancelled
+    /// through their callers. Others go on.
+    #[test]
+    fn calls_can_be_cancelled() {
+        let app = Packages::parse(WIT, Some("plain")).unwrap();
+        let mut compiler = Compiler::new(Box::new(NoLoader), Box::new(app.clone()));
+        compiler.load_file("app.abel", include_str!("../tests/suspend/app.abel")).unwrap();
+        let app = app.build(&compiler).unwrap().bytes;
+        let engine = wasmtime::Engine::default();
+        let (mut host, active) = host(&engine);
+        host.add("app", &app).unwrap();
+        let packages = Packages::parse(WIT, None).unwrap();
+        let running = &mut host.start(&packages).unwrap();
+        let import = |module: &str, name: &str| Import {
+            module: format!("demo:wait/{module}"),
+            name: name.into(),
+            suspends: true,
+        };
+        let signal = (&Signal::default(), 0);
+        let begin = |host: &mut Host, running: &mut Running, import: Import, args| {
+            let found = host.find(running, &import, &packages).unwrap();
+            host.begin(running, &import, found, args, 0).unwrap()
+        };
+        let next = |host: &Host, running: &mut Running| {
+            let (id, result) = host.next_ended(running, |_, _| true, signal).unwrap().unwrap();
+            running.calls.remove(&id);
+            (id, result.unwrap())
+        };
+        let count = || active.load(Ordering::SeqCst);
+
+        let host = &mut host;
+        begin(host, running, import("source", "fetch"), vec![text("a")]);
+        assert_eq!(next(host, running), (1, Some(text("A"))));
+        begin(host, running, import("jobs", "greet"), vec![text("al")]);
+        assert_eq!(next(host, running), (2, Some(text("hello al, KEY-AL and al"))));
+        begin(host, running, import("source", "pause"), vec![Val::U32(1)]);
+        assert_eq!(next(host, running), (3, Some(Val::Tuple(Vec::new()))));
+        let names = Val::List(vec![text("a"), text("b")]);
+        let args = vec![text("x"), names.clone(), Val::S64(2)];
+        begin(host, running, import("source", "pick"), args);
+        let found = Val::Result(Ok(Some(Box::new(names))));
+        assert_eq!(next(host, running), (4, Some(found)));
+
+        for (module, name) in [("source", "fetch"), ("jobs", "greet"), ("jobs", "nested")] {
+            let slow = begin(host, running, import(module, name), vec![text("slow")]);
+            let other = begin(host, running, import("source", "fetch"), vec![text("b")]);
+            assert_eq!(next(host, running), (other, Some(text("B"))));
+            assert_eq!(count(), 1, "{name}");
+            assert_eq!(host.cancel(running, slow, signal).unwrap(), None);
+            running.calls.remove(&slow);
+            assert_eq!(count(), 0, "{name}");
+        }
+        // Cancelling comes too late for this one.
+        let quick = begin(host, running, import("source", "fetch"), vec![text("c")]);
+        let other = begin(host, running, import("source", "pause"), vec![Val::U32(20)]);
+        let (_, result) = host.next_ended(running, |id, _| id == other, signal).unwrap().unwrap();
+        result.unwrap();
+        assert_eq!(host.cancel(running, quick, signal).unwrap(), Some(text("C")));
+        assert_eq!(host.stops.lock().unwrap().len(), 0);
+    }
+}

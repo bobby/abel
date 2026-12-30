@@ -12,15 +12,15 @@ abel-syntax.workspace = true
 abel-wit.workspace = true
 tokio.workspace = true
 wac-graph.workspace = true
+wat.workspace = true
 wasmtime = { workspace = true, features = ["wave"] }
+wit-component.workspace = true
+wit-parser.workspace = true
 
 [dev-dependencies]
 futures.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 wasmprinter = "=0.258.0"
-wat.workspace = true
-wit-parser.workspace = true
-wit-component.workspace = true
 
 [lints]
 workspace = true

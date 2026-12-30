@@ -473,9 +473,16 @@ impl Compiler {
     pub fn call(&mut self, id: DefId) -> Unit {
         let def = self.state.def(id);
         let ret = self.state.signature(id).ret.clone();
-        let call = ir::ExprKind::Call(ir::Callee::Def(id), Vec::new());
+        let mut call = ir::ExprKind::Call(ir::Callee::Def(id), Vec::new());
+        let suspends = self.state.signature(id).suspends();
+        if suspends {
+            let call_expr = ir::Expr::new(ret.clone(), def.span, call);
+            // Nothing comes after it, so nothing has to be kept.
+            let wait = ir::Await { call: call_expr, point: None, kept: Vec::new() };
+            call = ir::ExprKind::Await(Box::new(wait));
+        }
         let function = ir::Function {
-            suspends: false,
+            suspends,
             name: def.name.clone(),
             captures: 0,
             params: Vec::new(),

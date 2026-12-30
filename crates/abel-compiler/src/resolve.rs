@@ -206,7 +206,6 @@ struct Target {
 const SWAP_IS_STEADY: &str = "`swap!` needs a function that can't suspend";
 /// This one is about each call in it, not about one function.
 pub(crate) const ATOMIC_IS_STEADY: &str = "`atomic` needs a body that can't suspend";
-const REDEFS_ARE_STEADY: &str = "`with-redefs` needs a body that can't suspend";
 
 /// The parts of a function form after its name.
 pub struct FnSyntax<'f> {
@@ -1588,7 +1587,7 @@ impl<'a> Resolver<'a> {
             return ExprKind::Steady(Box::new(body), head.span, ATOMIC_IS_STEADY);
         }
         if let Builtin::WithRedefs = builtin {
-            return self.with_redefs(form, head, args);
+            return self.with_redefs(form, args);
         }
         if let Builtin::Assert = builtin {
             // The message is only for whoever reads the source or the explanation of a trap.
@@ -1799,7 +1798,7 @@ impl<'a> Resolver<'a> {
     /// Resolves `(with-redefs [import function ...] body...)`. The functions are evaluated
     /// first. The body is a function of its own, so nothing can leave it without putting
     /// back what was there before.
-    fn with_redefs(&mut self, form: &Form, head: &Form, args: &[Form]) -> ExprKind {
+    fn with_redefs(&mut self, form: &Form, args: &[Form]) -> ExprKind {
         let Some((pairs, body)) = self.pairs(form, args, "with-redefs") else {
             return ExprKind::Error;
         };
@@ -1821,11 +1820,7 @@ impl<'a> Resolver<'a> {
                 self.diagnostics.push(Diagnostic::at(name.span, message, label));
                 continue;
             };
-            let Some(held) = self.state.replacements.get(&import).copied() else {
-                let message = format!("`{name}` is async, which can't be replaced yet");
-                self.diagnostics.push(Diagnostic::at(name.span, message, ""));
-                continue;
-            };
+            let held = self.state.replacements[&import];
             self.deps.extend([import, held]);
             let value_span = value.span;
             let value = self.expr(value, None);
@@ -1846,8 +1841,6 @@ impl<'a> Resolver<'a> {
         let params = Form::new(Kind::Vector(Vec::new()), form.span);
         let body = self.lambda("with-redefs", None, &FnSyntax { params: &params, body });
         let call = self.new_expr(form.span, ExprKind::CallLocal(body, Vec::new()));
-        let call = ExprKind::Steady(Box::new(call), head.span, REDEFS_ARE_STEADY);
-        let call = self.new_expr(form.span, call);
         let result = self.new_local("", form.span, None);
         bindings.push((result, call));
         let mut restored = Vec::new();
