@@ -84,7 +84,7 @@ impl<'a> Layouts<'a> {
             Con::Tuple => Some(Cases { tag: 0, cases: vec![parts.iter().map(plain).collect()] }),
             Con::Option => with_tag(vec![vec![], vec![plain(&parts[0])]]),
             Con::Result => with_tag(vec![vec![plain(&parts[0])], vec![plain(&parts[1])]]),
-            Con::Fn | Con::Array | Con::String => None,
+            Con::Fn | Con::Array | Con::String | Con::Suspension(_) => None,
         }
     }
 
@@ -108,7 +108,7 @@ impl<'a> Layouts<'a> {
             Con::Tuple | Con::Option | Con::Result => {
                 parts.iter().any(|part| self.contains(part, other, seen))
             }
-            Con::Fn | Con::Array | Con::String => false,
+            Con::Fn | Con::Array | Con::String | Con::Suspension(_) => false,
         }
     }
 

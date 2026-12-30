@@ -6,8 +6,10 @@
 //! together.
 
 mod convert;
+mod suspend;
 
 use self::convert::{Literal, literal};
+use self::suspend::{Bound, Chain, Target};
 use crate::ir;
 use crate::layout::Layouts;
 use crate::op::{Maker, Op, Scheme};
@@ -17,7 +19,7 @@ use crate::resolve::{
 use crate::state::{State, TypeKind};
 use crate::types::{Con, Generic, Limits, Mask, Named, Prim, Signature, Type};
 use crate::{DefId, LocalId};
-use crate::{matching, own, suspend};
+use crate::{matching, own};
 use abel_syntax::{Diagnostic, Span};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -40,6 +42,8 @@ enum Shape {
     Any,
     Scalar(Mask),
     Con(Con, Vec<Ty>),
+    /// Whether a function may suspend, if that isn't known.
+    Suspension,
 }
 
 impl Shape {
@@ -53,7 +57,7 @@ impl Shape {
 
     fn is_decided(&self) -> bool {
         match self {
-            Shape::Any => false,
+            Shape::Any | Shape::Suspension => false,
             Shape::Scalar(mask) => mask.single().is_some(),
             Shape::Con(..) => true,
         }
@@ -96,7 +100,7 @@ pub struct Input {
 pub enum Inferred {
     Code(Output),
     /// Its code depends on the types it is used with.
-    Generic(Generic),
+    Generic(Generic, Chain),
 }
 
 /// A specialized function that code refers to and that doesn't exist yet. The first gets
@@ -109,6 +113,7 @@ pub struct Request {
 pub struct Output {
     pub signature: Signature,
     pub code: ir::Code,
+    pub suspension: Chain,
 }
 
 /// Types of one definition's parts.
@@ -118,6 +123,8 @@ struct Types {
     spans: Vec<Option<Span>>,
     locals: Vec<Ty>,
     returns: Vec<Ty>,
+    /// Whether each function may suspend.
+    suspensions: Vec<Ty>,
     loops: HashMap<ir::LoopId, Ty>,
     /// What the values of some expressions are converted to.
     targets: HashMap<usize, Ty>,
@@ -160,6 +167,7 @@ struct Engine<'a> {
     /// Locals of the code being lowered.
     locals: Vec<Type>,
     requests: Vec<Request>,
+    bounds: Vec<Bound>,
 }
 
 /// Infers a group of definitions that may refer to each other.
@@ -175,6 +183,7 @@ pub fn infer(
             engine.try_type(var);
         }
     }
+    engine.solve_suspension();
     let mut all = Vec::new();
     for (index, generic) in generics.into_iter().enumerate() {
         engine.current = index;
@@ -183,7 +192,7 @@ pub fn infer(
         all.push(match generic {
             Some(generic) => {
                 engine.requests.truncate(requests);
-                Inferred::Generic(generic)
+                Inferred::Generic(generic, output.suspension)
             }
             None => Inferred::Code(output),
         });
@@ -208,6 +217,7 @@ pub fn specialize(
         let arg = engine.fixed(arg, span, format!("this is used as `{arg}`"));
         engine.unify(arg, var, span);
     }
+    engine.solve_suspension();
     engine.current = index;
     if engine.diagnostics.is_empty() {
         let output = engine.output();
@@ -235,6 +245,7 @@ fn solve<'a>(
         function: 0,
         locals: Vec::new(),
         requests: Vec::new(),
+        bounds: Vec::new(),
     };
     for input in inputs {
         let vars: Vec<_> = input.body.vars.iter().map(|_| engine.any()).collect();
@@ -257,6 +268,7 @@ fn solve<'a>(
             }
             fix(returns[0], &signature.ret, main.span);
         }
+        let suspensions = engine.declared_suspensions(input);
         let exprs = vec![UNKNOWN; input.body.exprs];
         let spans = vec![None; input.body.exprs];
         engine.types.push(Types {
@@ -264,6 +276,7 @@ fn solve<'a>(
             spans,
             locals,
             returns,
+            suspensions,
             loops: HashMap::new(),
             targets: HashMap::new(),
             uses: HashMap::new(),
@@ -287,6 +300,8 @@ fn solve<'a>(
     if engine.diagnostics.is_empty() {
         engine.decide();
         engine.settle();
+        engine.solve_suspension();
+        engine.check_suspension();
         if engine.diagnostics.is_empty() {
             generics = engine.generalize();
         }
@@ -341,6 +356,30 @@ impl<'a> Engine<'a> {
         self.fixed(&prim.into(), span, text)
     }
 
+    /// Whether each function may suspend, as far as annotations and exports say.
+    fn declared_suspensions(&mut self, input: &Input) -> Vec<Ty> {
+        let mut all = Vec::new();
+        for (i, function) in input.body.functions.iter().enumerate() {
+            all.push(match (&function.ret, &input.expected) {
+                (Some(ret), _) => {
+                    let text = match ret.suspends {
+                        true => "declared to suspend here".into(),
+                        false => format!("declared `{}` here, without `~>`", ret.ty),
+                    };
+                    self.known_suspension(ret.suspends, ret.span, text)
+                }
+                (None, Some((signature, source)))
+                    if i == 0 && signature.suspension == Type::suspension(false) =>
+                {
+                    let text = format!("{source} isn't async");
+                    self.known_suspension(false, function.span, text)
+                }
+                _ => self.unknown_suspension(),
+            });
+        }
+        all
+    }
+
     fn annotated(&mut self, annotation: &Option<Annotation>, vars: &[Ty]) -> Ty {
         match annotation {
             Some(a) => self.applied(&a.ty, vars, a.span, format!("declared `{}` here", a.ty)),
@@ -369,7 +408,7 @@ impl<'a> Engine<'a> {
     /// Describes a type in a message.
     fn describe(&self, shape: &Shape) -> String {
         match shape {
-            Shape::Any => "a value".into(),
+            Shape::Any | Shape::Suspension => "a value".into(),
             Shape::Scalar(mask) => mask.to_string(),
             Shape::Con(..) => format!("`{}`", self.show(shape)),
         }
@@ -378,7 +417,7 @@ impl<'a> Engine<'a> {
     /// Writes a type as in source, with `_` or a kind of number for what isn't known.
     fn show(&self, shape: &Shape) -> String {
         match shape {
-            Shape::Any => "_".into(),
+            Shape::Any | Shape::Suspension => "_".into(),
             Shape::Scalar(mask) => match (*mask, mask.single()) {
                 (_, Some(prim)) => prim.to_string(),
                 (Mask::FLOAT, _) => "decimal".into(),
@@ -436,6 +475,11 @@ impl<'a> Engine<'a> {
                 }
                 other.clone()
             }
+            (
+                Shape::Suspension,
+                other @ (Shape::Suspension | Shape::Con(Con::Suspension(_), _)),
+            )
+            | (other @ Shape::Con(Con::Suspension(_), _), Shape::Suspension) => other.clone(),
             (Shape::Scalar(a), Shape::Scalar(b)) => {
                 Shape::Scalar(a.meet(*b).ok_or(Clash::Different)?)
             }
@@ -475,7 +519,7 @@ impl<'a> Engine<'a> {
         let met = match shape {
             Shape::Any => Some(allowed),
             Shape::Scalar(mask) => mask.meet(allowed),
-            Shape::Con(..) => None,
+            Shape::Con(..) | Shape::Suspension => None,
         };
         match met {
             Some(met) if shape.mask() == Some(met) => {}
@@ -567,7 +611,9 @@ impl<'a> Engine<'a> {
                 let function = &inputs[current].body.functions[*index];
                 let types = &self.types[current];
                 let params = function.params.iter().map(|p| types.locals[p.0 as usize]);
-                let parts = params.chain([types.returns[*index]]).collect();
+                let mut parts: Vec<_> = params.chain([types.returns[*index]]).collect();
+                let (target, used) = (Target::Function(current, *index), types.suspensions[*index]);
+                parts.push(self.mentioned(target, &function.name, used, expr.span));
                 self.new_type(Shape::Con(Con::Fn, parts), None)
             }
             ExprKind::Function(id) => {
@@ -575,21 +621,29 @@ impl<'a> Engine<'a> {
                     let types = &self.types[index];
                     let params = &inputs[index].body.functions[0].params;
                     let params = params.iter().map(|p| types.locals[p.0 as usize]);
-                    let parts = params.chain([types.returns[0]]).collect();
+                    let mut parts: Vec<_> = params.chain([types.returns[0]]).collect();
+                    let (target, used) = (Target::Function(index, 0), types.suspensions[0]);
+                    parts.push(self.mentioned(target, &inputs[index].name, used, expr.span));
                     return self.new_type(Shape::Con(Con::Fn, parts), None);
                 }
                 let def = self.state.def(*id);
-                if let Some(generic) = self.state.generic(*id) {
-                    let vars = self.instantiate_vars(expr, *id, generic);
-                    let text = format!("`{}` is `{generic}`", def.name);
-                    let parts = generic.signature.params.iter().chain([&generic.signature.ret]);
-                    let ty = Type::new(Con::Fn, parts.cloned());
-                    return self.applied(&ty, &vars, def.span, text);
-                }
+                let (vars, text) = match self.state.generic(*id) {
+                    Some(generic) => {
+                        let vars = self.instantiate_vars(expr, *id, generic);
+                        (vars, format!("`{}` is `{}`", def.name, generic.signature))
+                    }
+                    None => {
+                        (Vec::new(), format!("`{}` is `{}`", def.name, self.state.signature(*id)))
+                    }
+                };
                 let signature = self.state.signature(*id);
-                let parts = signature.params.iter().chain([&signature.ret]).cloned();
-                let ty = Type::new(Con::Fn, parts);
-                self.fixed(&ty, def.span, format!("`{}` is `{ty}`", def.name))
+                let mut parts: Vec<_> = (signature.params.iter().chain([&signature.ret]))
+                    .map(|ty| self.applied(ty, &vars, def.span, &*text))
+                    .collect();
+                let used = self.applied(&signature.suspension, &vars, def.span, &*text);
+                parts.push(self.mentioned(Target::Def(*id), &def.name, used, expr.span));
+                let reason = Some(Reason { span: def.span, text });
+                self.new_type(Shape::Con(Con::Fn, parts), reason)
             }
             ExprKind::Value(id) => {
                 if let Some(index) = inputs.iter().position(|i| i.id == Some(*id)) {
@@ -605,7 +659,9 @@ impl<'a> Engine<'a> {
                     let params: Vec<_> = (inputs[index].body.functions[0].params.iter())
                         .map(|p| types.locals[p.0 as usize])
                         .collect();
-                    let ret = types.returns[0];
+                    let (ret, used) = (types.returns[0], types.suspensions[0]);
+                    let target = Target::Function(index, 0);
+                    self.called(target, &inputs[index].name, used, expr.span);
                     self.call(args, &params);
                     return ret;
                 }
@@ -621,6 +677,9 @@ impl<'a> Engine<'a> {
                         self.applied(ty, &vars, *span, text)
                     })
                     .collect();
+                let text = format!("`{}` may suspend", def.name);
+                let used = self.applied(&signature.suspension, &vars, expr.span, text);
+                self.called(Target::Def(*id), &def.name, used, expr.span);
                 self.arguments(args, &signature.params, &vars, &params);
                 let ret = &signature.ret;
                 let text = format!("`{}` returns `{ret}`", def.name);
@@ -631,7 +690,9 @@ impl<'a> Engine<'a> {
                 let types = &self.types[current];
                 let params: Vec<_> =
                     function.params.iter().map(|p| types.locals[p.0 as usize]).collect();
-                let ret = types.returns[*index];
+                let (ret, used) = (types.returns[*index], types.suspensions[*index]);
+                let target = Target::Function(current, *index);
+                self.called(target, &function.name, used, expr.span);
                 if params.len() != args.len() {
                     let message = format!(
                         "`{}` needs {} arguments, found {}",
@@ -785,30 +846,31 @@ impl<'a> Engine<'a> {
 
     fn call_value(&mut self, span: Span, callee: &'a Expr, args: &'a [Expr]) -> Ty {
         let ty = self.expr(callee);
+        let name = match &callee.kind {
+            ExprKind::Local(local) => {
+                self.inputs[self.current].body.locals[local.0 as usize].name.clone()
+            }
+            _ => suspend::THIS.into(),
+        };
         match self.shape(ty).clone() {
             Shape::Con(Con::Fn, parts) => {
-                let (ret, params) = parts.split_last().unwrap();
+                let (params, rest) = parts.split_at(parts.len() - 2);
                 if params.len() != args.len() {
-                    let name = match &callee.kind {
-                        ExprKind::Local(local) => {
-                            let locals = &self.inputs[self.current].body.locals;
-                            locals[local.0 as usize].name.clone()
-                        }
-                        _ => "this function".into(),
-                    };
                     self.diagnostics.push(arity_error(span, &name, params.len(), args.len()));
                 }
+                self.called(Target::Value, &name, rest[1], span);
                 self.call(args, params);
-                *ret
+                rest[0]
             }
             Shape::Any => {
-                let ret = self.any();
+                let (ret, suspension) = (self.any(), self.unknown_suspension());
                 let mut parts: Vec<_> = args.iter().map(|arg| self.expr(arg)).collect();
-                parts.push(ret);
+                parts.extend([ret, suspension]);
                 let text = "it is called here".to_owned();
                 let reason = Some(Reason { span: callee.span, text });
                 let function = self.new_type(Shape::Con(Con::Fn, parts), reason);
                 self.unify(function, ty, callee.span);
+                self.called(Target::Value, &name, suspension, span);
                 ret
             }
             shape => {
@@ -1082,7 +1144,7 @@ impl<'a> Engine<'a> {
     /// Whether values of a type can be compared, or `None` if that isn't known yet.
     fn comparable(&self, ty: Ty, op: Op) -> Option<bool> {
         match self.shape(ty) {
-            Shape::Any => None,
+            Shape::Any | Shape::Suspension => None,
             Shape::Scalar(mask) => Some(op.is_equality() || mask.meet(Mask::ORDERED).is_some()),
             Shape::Con(Con::String, _) => Some(true),
             Shape::Con(con, parts) if op.is_equality() => match con {
@@ -1302,7 +1364,10 @@ impl<'a> Engine<'a> {
             let params = input.body.functions[0].params.iter();
             params.for_each(|p| self.collect(types.locals[p.0 as usize], &mut all));
             self.collect(types.returns[0], &mut all);
+            self.collect(types.suspensions[0], &mut all);
         }
+        // Those of functions come last, so that the names of the others are in order.
+        all.sort_by_key(|ty| *self.shape(*ty) == Shape::Suspension);
         all
     }
 
@@ -1318,6 +1383,7 @@ impl<'a> Engine<'a> {
 
     /// Finds out which definitions are generic, and what limits their types.
     fn generalize(&mut self) -> Vec<Option<Generic>> {
+        self.simplify_suspension();
         // Every literal must fit in each type that it can get.
         for index in 0..self.inputs.len() {
             let free = self.free(index);
@@ -1347,9 +1413,16 @@ impl<'a> Engine<'a> {
             let free = self.free(index);
             self.check_vars(index);
             let vars = (free.iter())
-                .map(|ty| Limits {
-                    mask: self.shape(*ty).mask(),
-                    ..limits.get(&ty.0).cloned().unwrap_or_default()
+                .map(|ty| {
+                    let position = |ty| free.iter().position(|other| *other == ty).unwrap() as u32;
+                    let is_suspension = *self.shape(*ty) == Shape::Suspension;
+                    Limits {
+                        mask: self.shape(*ty).mask(),
+                        suspension: is_suspension.then(|| {
+                            self.lower_bounds(*ty, &free).into_iter().map(position).collect()
+                        }),
+                        ..limits.get(&ty.0).cloned().unwrap_or_default()
+                    }
                 })
                 .collect();
             let types = &self.types[index];
@@ -1357,6 +1430,7 @@ impl<'a> Engine<'a> {
             let signature = Signature {
                 params: params.map(|p| self.general(types.locals[p.0 as usize], &free)).collect(),
                 ret: self.general(types.returns[0], &free),
+                suspension: self.general(types.suspensions[0], &free),
             };
             all.push((!free.is_empty()).then_some(Generic { vars, signature }));
             self.types[index].params = free;
@@ -1393,6 +1467,7 @@ impl<'a> Engine<'a> {
             }
             (root, shape, _) => match vars.iter().position(|var| *var == root) {
                 Some(index) => Type::Var(index as u32),
+                None if *shape == Shape::Suspension => Type::suspension(false),
                 None => shape.mask().and_then(Mask::single).unwrap().into(),
             },
         }
@@ -1402,6 +1477,7 @@ impl<'a> Engine<'a> {
     fn try_type(&mut self, ty: Ty) {
         if let (root, shape, _) = self.root(ty)
             && !shape.is_decided()
+            && *shape != Shape::Suspension
         {
             let mask = shape.mask().unwrap_or(Mask::NUMBER);
             let all = [Prim::S64, Prim::F64].into_iter().chain(Prim::ALL);
@@ -1416,6 +1492,9 @@ impl<'a> Engine<'a> {
         let span = expr.span;
         let vars: Vec<_> = (generic.vars.iter())
             .map(|limits| {
+                if limits.suspension.is_some() {
+                    return self.unknown_suspension();
+                }
                 let Some(mask) = limits.mask else { return self.any() };
                 let reason = Some(Reason { span, text: format!("`{name}` needs {mask}") });
                 self.new_type(Shape::Scalar(mask), reason)
@@ -1428,6 +1507,7 @@ impl<'a> Engine<'a> {
                 }
             }
         }
+        self.bound_vars(id, generic, &vars, span);
         self.types[self.current].uses.insert(expr.id, vars.clone());
         vars
     }
@@ -1504,7 +1584,7 @@ impl<'a> Engine<'a> {
             }
             return;
         }
-        if shape.is_decided() || kept.contains(&root) {
+        if shape.is_decided() || kept.contains(&root) || *shape == Shape::Suspension {
             return;
         }
         let mask = shape.mask().filter(|mask| mask.is_within(Mask::ORDERED));
@@ -1526,6 +1606,7 @@ impl<'a> Engine<'a> {
     fn complete(&self, ty: Ty) -> Type {
         match self.shape(ty) {
             Shape::Any => unreachable!("`settle` decides every type"),
+            Shape::Suspension => Type::suspension(false),
             Shape::Scalar(mask) => mask.single().unwrap().into(),
             Shape::Con(con, parts) => {
                 Type::Con(con.clone(), parts.iter().map(|part| self.complete(*part)).collect())
@@ -1543,6 +1624,7 @@ impl<'a> Engine<'a> {
         let signature = Signature {
             params: main.params.iter().map(|p| self.locals[p.0 as usize].clone()).collect(),
             ret: returns[0].clone(),
+            suspension: self.complete(types.suspensions[0]),
         };
         let mut functions = Vec::new();
         for (index, (function, ret)) in body.functions.iter().zip(returns).enumerate() {
@@ -1560,14 +1642,15 @@ impl<'a> Engine<'a> {
         }
         let mut code = ir::Code { functions, locals: std::mem::take(&mut self.locals) };
         if self.diagnostics.is_empty()
-            && let Err(diagnostic) = suspend::linearize(self.state, input.id, &mut code)
+            && let Err(diagnostic) = crate::suspend::linearize(self.state, input.id, &mut code)
         {
             self.diagnostics.push(diagnostic);
         }
         if self.diagnostics.is_empty() {
             own::own(Layouts::new(self.state), &mut code);
         }
-        Output { signature, code }
+        let suspension = self.why(self.current, 0, &mut Vec::new());
+        Output { signature, code, suspension }
     }
 
     fn lower_all(&mut self, exprs: &'a [Expr]) -> Vec<ir::Expr> {
@@ -1907,13 +1990,16 @@ mod tests {
             function: 0,
             locals: Vec::new(),
             requests: Vec::new(),
+            bounds: Vec::new(),
         };
         let file = Sources::default().add("test", "x");
         test(&mut engine, Span { file, start: 0, end: 1 });
     }
 
     fn function(engine: &mut Engine, parts: &[Ty]) -> Ty {
-        engine.new_type(Shape::Con(Con::Fn, parts.to_vec()), None)
+        let mut parts = parts.to_vec();
+        parts.push(engine.unknown_suspension());
+        engine.new_type(Shape::Con(Con::Fn, parts), None)
     }
 
     fn message(engine: &mut Engine) -> String {

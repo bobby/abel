@@ -409,6 +409,30 @@ fn what_is_not_supported_yet() {
     }
 }
 
+#[test]
+fn imports_start_suspension() {
+    let compile = |text: &str| {
+        compile(&format!("(ns app (:require [\"demo:wait/source\" :as source]))\n{text}"))
+    };
+    let cases = [
+        "(defn ^:export greet ^string [k] (source/fetch k))",
+        "(defn ^:export greet ^string [k] (let [f (fn [k] (source/fetch k))] (f k)))",
+        "(defn use ^string [f k] (f k)) (defn ^:export greet [k] (use source/fetch k))",
+    ];
+    for text in cases {
+        let error = compile(text).err().expect(text);
+        assert!(error.contains("can't suspend, but"), "{text}: {error}");
+        assert!(error.contains("`fetch` is an async import"), "{text}: {error}");
+    }
+    let compiler = compile("(defn ^:export greet [k] (source/fetch k))").ok().unwrap();
+    let state = compiler.state();
+    let ty = |name: &str| {
+        state.signature(state.defs().find(|(_, d)| d.name == name).unwrap().0).to_string()
+    };
+    assert_eq!(ty("fetch"), "(Fn [string] (~> string))");
+    assert_eq!(ty("greet"), "(Fn [string] (~> string))");
+}
+
 fn encode(module: &mut Vec<u8>, world: &str) -> String {
     let mut resolve = Resolve::default();
     let package = resolve.push_source("wait.wit", WIT).unwrap();

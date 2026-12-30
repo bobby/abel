@@ -178,8 +178,10 @@ pub enum Type {
 /// What builds a type from others.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Con {
-    /// A function. The parts are its parameters, then its result.
+    /// A function. The parts are its parameters, its result, and a `Suspension`.
     Fn,
+    /// Whether a function may suspend. It is only part of functions.
+    Suspension(bool),
     /// A record or variant.
     Named(Arc<Named>),
     Option,
@@ -189,6 +191,9 @@ pub enum Con {
     Array,
     String,
 }
+
+/// How a part is written that says that a function may suspend.
+const SUSPENDS: &str = "~>";
 
 /// Identifies a record or variant type. Redefining a type gives it a new identity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -219,8 +224,16 @@ impl Con {
     /// Writes the constructor applied to parts that are written already.
     pub(crate) fn show(&self, parts: &[String]) -> String {
         let name = match (self, parts) {
-            (Con::Fn, [params @ .., ret]) => return format!("(Fn [{}] {ret})", params.join(" ")),
-            (Con::Fn, []) => unreachable!("a function has a result"),
+            (Con::Fn, [params @ .., ret, suspension]) => {
+                let params = params.join(" ");
+                return match &**suspension {
+                    SUSPENDS => format!("(Fn [{params}] (~> {ret}))"),
+                    _ => format!("(Fn [{params}] {ret})"),
+                };
+            }
+            (Con::Fn, _) => unreachable!("a function has a result"),
+            (Con::Suspension(true), _) => SUSPENDS,
+            (Con::Suspension(false), _) => "",
             (Con::Named(named), _) => &named.name,
             (Con::Option, _) => "Option",
             (Con::Result, _) => "Result",
@@ -240,6 +253,10 @@ impl Type {
 
     pub fn new(con: Con, parts: impl IntoIterator<Item = Type>) -> Self {
         Type::Con(con, parts.into_iter().collect())
+    }
+
+    pub(crate) fn suspension(suspends: bool) -> Self {
+        Type::new(Con::Suspension(suspends), [])
     }
 
     pub fn string() -> Self {
@@ -321,13 +338,26 @@ impl fmt::Display for Type {
 pub struct Signature {
     pub params: Vec<Type>,
     pub ret: Type,
+    /// Whether it may suspend, as a part of its type.
+    pub(crate) suspension: Type,
+}
+
+impl Signature {
+    pub(crate) fn new(params: Vec<Type>, ret: Type, suspends: bool) -> Self {
+        Self { params, ret, suspension: Type::suspension(suspends) }
+    }
+
+    /// The type of the function as a value.
+    pub(crate) fn ty(&self) -> Type {
+        let rest = [&self.ret, &self.suspension];
+        Type::new(Con::Fn, self.params.iter().chain(rest).cloned())
+    }
 }
 
 /// Writes the function's type.
 impl fmt::Display for Signature {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let parts: Vec<_> = self.params.iter().chain([&self.ret]).map(Type::to_string).collect();
-        f.write_str(&Con::Fn.show(&parts))
+        self.ty().fmt(f)
     }
 }
 
@@ -356,6 +386,9 @@ pub struct Limits {
     pub equality: bool,
     /// Types whose values `<` can compare.
     pub order: bool,
+    /// For a variable that says whether a function may suspend: other such variables. If
+    /// one of those functions may, so may this one.
+    pub suspension: Option<Vec<u32>>,
 }
 
 impl Generic {
@@ -364,6 +397,7 @@ impl Generic {
         Signature {
             params: self.signature.params.iter().map(|ty| ty.substitute(args)).collect(),
             ret: self.signature.ret.substitute(args),
+            suspension: self.signature.suspension.substitute(args),
         }
     }
 }
@@ -379,9 +413,12 @@ impl fmt::Display for Generic {
             limits.extend(var.equality.then(|| format!("{name} works with `=`")));
             limits.extend(var.order.then(|| format!("{name} works with `<`")));
         }
-        match &limits[..] {
-            [] => Ok(()),
-            limits => write!(f, ", where {}", limits.join(" and ")),
+        if !limits.is_empty() {
+            write!(f, ", where {}", limits.join(" and "))?;
+        }
+        match self.signature.suspension {
+            Type::Var(_) => f.write_str(", which suspends if a function it is given does"),
+            _ => Ok(()),
         }
     }
 }

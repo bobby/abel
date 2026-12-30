@@ -1,0 +1,40 @@
+error: `render` can't suspend, but it calls `load-user`, which may
+  --> suspension.abel:13:3
+ 3 | (defn fetch ^(~> string) [key]
+   |              ----------- declared to suspend here
+   ...
+ 7 |   (str "user " (fetch id)))
+   |                ---------- `fetch` may suspend
+   ...
+12 | (defn render ^string [id]
+   |               ------ declared `string` here, without `~>`
+13 |   (load-user id))
+   |   ^^^^^^^^^^^^^^ `load-user` may suspend
+   = write the result as `^(~> string)` if it may suspend
+
+error: `render-all` can't suspend, but it calls `apply`, which may
+  --> suspension.abel:16:3
+ 3 | (defn fetch ^(~> string) [key]
+   |              ----------- declared to suspend here
+   ...
+ 7 |   (str "user " (fetch id)))
+   |                ---------- `fetch` may suspend
+   ...
+15 | (defn render-all ^string [id]
+   |                   ------ declared `string` here, without `~>`
+16 |   (apply (fn [x] (load-user x)) id))
+   |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `apply` may suspend
+   |          ---------------------- `fn` may suspend
+   |                  ------------- `load-user` may suspend
+   = write the result as `^(~> string)` if it may suspend
+
+error: expected a function that can't suspend, but `fetch` may
+  --> suspension.abel:22:12
+ 3 | (defn fetch ^(~> string) [key]
+   |              ----------- declared to suspend here
+   ...
+18 | (defn quickly ^string [^(Fn [string] string) f]
+   |                                              - `quickly` takes `(Fn [string] string)` here
+   ...
+22 |   (quickly fetch))
+   |            ^^^^^ `fetch` may suspend

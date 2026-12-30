@@ -419,8 +419,22 @@ Whether a function may suspend is part of its type. It is inferred from the func
 body, starting from WIT `async func` imports. Higher-order functions are
 generic over it, so there is one `map`, specialized for each case.
 
-Inference handles this from the start of generics in M3, before anything can suspend, so
-that the core library's types don't have to change in M4.
+Function types have a part for this, next to the result, and it can be a type variable.
+Each call adds a lower bound for the function that contains it, and the least solution is
+chosen:
+
+- `(~> r)` as the result of a function or of a function type says that it may suspend. A
+  function that never does fits where one may, because each mention of a function as a
+  value gets a type of its own.
+- `r` alone promises that it doesn't. A parameter `^(Fn [a] b)` therefore takes only
+  functions that can't suspend, and in a function with a plain result, so do unannotated
+  parameters that it calls.
+- Without annotations, a function may suspend if anything that it calls may, including
+  the functions that it is given. No syntax says so; the REPL shows it.
+- An error shows the calls that lead from the promise to what suspends.
+
+M3 infers and checks this, so that the core library's types don't have to change in M4.
+Until M4.2, code that calls an async import compiles only in the cases of section 5.6.
 
 ### 5.2 Controlling interleaving
 

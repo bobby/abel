@@ -56,7 +56,9 @@ impl Types<'_> {
         };
         Ok(match con {
             Con::String => "string".into(),
-            Con::Fn => return Err("functions can't be passed between components".into()),
+            Con::Fn | Con::Suspension(_) => {
+                return Err("functions can't be passed between components".into());
+            }
             Con::Array => format!("list<{}>", self.show(&parts[0])?),
             Con::Option => format!("option<{}>", self.show(&parts[0])?),
             Con::Tuple => self.tuple(parts)?,

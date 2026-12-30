@@ -649,6 +649,7 @@ impl Compiler {
                 Content::Type(_) => Class::Type,
             },
             broken: None,
+            suspension: Arc::new([]),
             instance: None,
         };
         match old {
@@ -985,7 +986,9 @@ impl Compiler {
                     for (index, (id, output)) in group.iter().zip(outputs).enumerate() {
                         let is_new = match output {
                             Inferred::Code(output) => self.install(*id, output),
-                            Inferred::Generic(generic) => {
+                            Inferred::Generic(generic, suspension) => {
+                                let def = &mut self.state.defs[id.0 as usize];
+                                def.suspension = suspension.into();
                                 self.install_generic(*id, generic, members.clone(), index)
                             }
                         };
@@ -1055,7 +1058,8 @@ impl Compiler {
             let result = match &broken {
                 Some(_) => {
                     let code = Code { functions: Vec::new(), locals: Vec::new() };
-                    Ok((Output { signature: generic.specialize(&args), code }, Vec::new()))
+                    let signature = generic.specialize(&args);
+                    Ok((Output { signature, code, suspension: Vec::new() }, Vec::new()))
                 }
                 None => specialize(&self.state, group, *index, &args),
             };
@@ -1156,6 +1160,7 @@ impl Compiler {
             self.unit.replaced.push((*global, ty.clone()));
         }
         def.broken = None;
+        def.suspension = output.suspension.into();
         let was_generic = matches!(old, Some(DefKind::Generic { .. }));
         let same;
         def.kind = Some(if def.class == Class::Function {

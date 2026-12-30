@@ -475,3 +475,68 @@ fn generic_functions_that_call_each_other() {
         "(link \"b\" (end)) : (Chain string)"
     );
 }
+
+#[test]
+fn suspension_is_part_of_a_type() {
+    let s = &mut session(&[]);
+    assert_eq!(eval(s, "(defn fetch ^(~> s64) [^s64 x] x)"), "fetch : (Fn [s64] (~> s64))");
+    assert_eq!(eval(s, "(defn twice [x] (fetch (fetch x)))"), "twice : (Fn [s64] (~> s64))");
+    assert_eq!(
+        eval(s, "(defn hold [^s64 x] (fn [] (fetch x)))"),
+        "hold : (Fn [s64] (Fn [] (~> s64)))"
+    );
+    // What is only returned isn't generic for the sake of suspension alone.
+    assert_eq!(
+        eval(s, "(defn adder [^s64 n] (fn [^s64 x] (+ x n)))"),
+        "adder : (Fn [s64] (Fn [s64] s64))"
+    );
+    assert_eq!(
+        eval(s, "(defn apply [f x] (f x))"),
+        "apply : (Fn [(Fn [a] b) a] b), which suspends if a function it is given does"
+    );
+    assert_eq!(eval(s, "(defn go [x] (apply fetch x))"), "go : (Fn [s64] (~> s64))");
+    assert_eq!(eval(s, "(defn stay ^s64 [^s64 x] (apply inc x))"), "stay : (Fn [s64] s64)");
+    eval(s, "(defn compose [f g] (fn [x] (f (g x))))");
+    eval(s, "(defn first-only [^s64 x] ((compose fetch inc) x))");
+    assert_eq!(eval(s, "first-only").split(" : ").nth(1), Some("(Fn [s64] (~> s64))"));
+    eval(s, "(defn second-only [^s64 x] ((compose inc fetch) x))");
+    assert_eq!(eval(s, "second-only").split(" : ").nth(1), Some("(Fn [s64] (~> s64))"));
+    eval(s, "(defn neither [^s64 x] ((compose inc dec) x))");
+    assert_eq!(eval(s, "neither").split(" : ").nth(1), Some("(Fn [s64] s64)"));
+    // Through a generic function that calls another.
+    eval(s, "(defn apply-both [f g x] (tuple (apply f x) (apply g x)))");
+    eval(s, "(defn mixed [^s64 x] (apply-both inc fetch x))");
+    assert_eq!(eval(s, "mixed").split(" : ").nth(1), Some("(Fn [s64] (~> (Tuple s64 s64)))"));
+}
+
+#[test]
+fn a_chain_of_calls_explains_suspension() {
+    let s = &mut session(&[]);
+    eval(s, "(defn fetch ^(~> s64) [^s64 x] x) (defn apply [f x] (f x))");
+    eval(s, "(defn user [id] (+ 1 (fetch id))) (defn page [id] (user id))");
+    let error = fail(s, "(defn show ^s64 [id] (page id))");
+    let steps = [
+        "`page` may suspend",
+        "`user` may suspend",
+        "`fetch` may suspend",
+        "declared to suspend here",
+    ];
+    steps.iter().for_each(|step| assert!(error.contains(step), "{step}: {error}"));
+    assert!(error.contains("declared `s64` here, without `~>`"), "{error}");
+    assert!(error.contains("write the result as `^(~> s64)` if it may suspend"), "{error}");
+    // Through a function that is passed on.
+    let error = fail(s, "(defn show ^s64 [id] (apply (fn [x] (page x)) id))");
+    let steps =
+        ["`apply` may suspend", "`fn` may suspend", "`page` may suspend", "`user` may suspend"];
+    steps.iter().for_each(|step| assert!(error.contains(step), "{step}: {error}"));
+}
+
+#[test]
+fn starting_to_suspend_breaks_promises() {
+    let s = &mut session(&[]);
+    eval(s, "(defn get [^s64 x] x) (defn free [x] (get x)) (defn promise ^s64 [x] (free x))");
+    assert_eq!(broken(s, "(defn get ^(~> s64) [^s64 x] x)"), ["promise"]);
+    assert!(fail(s, "(promise 1)").contains("`promise` can't suspend, but it calls `free`"));
+    assert!(broken(s, "(defn get [^s64 x] (* 2 x))").is_empty());
+    assert_eq!(eval(s, "(promise 4)"), "8 : s64");
+}

@@ -65,6 +65,8 @@ const PLANNED: &[&str] = &[
 pub struct Annotation {
     pub ty: Type,
     pub span: Span,
+    /// For a function's result, whether `~>` says that the function may suspend.
+    pub suspends: bool,
 }
 
 #[derive(Debug)]
@@ -242,6 +244,14 @@ pub fn is_type_variable(name: &str) -> bool {
     matches!(name.as_bytes(), [b'a'..=b'z'])
 }
 
+/// The type in `(~> r)`, which marks the result of a function that may suspend.
+fn suspending_result(form: &Form) -> Option<&Form> {
+    match form.list()? {
+        [arrow, result] if arrow.name() == Some("~>") => Some(result),
+        _ => None,
+    }
+}
+
 /// Reads a type, adding the definitions it uses to `deps`.
 pub fn parse_type(
     state: &State,
@@ -327,8 +337,12 @@ pub fn parse_type(
                         example,
                     ));
                 };
+                let suspends = suspending_result(ret);
+                let ret = suspends.unwrap_or(ret);
                 let parts: Result<Vec<_>, _> = params.iter().chain([ret]).map(parse).collect();
-                return Ok(Type::new(Con::Fn, parts?));
+                let mut parts = parts?;
+                parts.push(Type::suspension(suspends.is_some()));
+                return Ok(Type::new(Con::Fn, parts));
             }
             Some("Option") => (Con::Option, 1),
             Some("Result") => (Con::Result, 2),
@@ -348,7 +362,8 @@ pub fn parse_type(
 fn unknown_type(form: &Form, head: &Form) -> Diagnostic {
     let diagnostic = Diagnostic::at(form.span, format!("unknown type `{form}`"), "");
     match head.name() {
-        Some("~>") => Diagnostic::at(form.span, "suspending functions aren't supported yet", ""),
+        Some("~>") => Diagnostic::at(form.span, "`~>` marks the result of a function", "")
+            .note("such as `(defn f ^(~> s64) [x] ...)` or `(Fn [s64] (~> s64))`"),
         Some("Vec" | "Map" | "Set" | "Atom" | "Dyn") => {
             Diagnostic::at(form.span, format!("the type `{form}` isn't supported yet"), "")
         }
@@ -521,12 +536,23 @@ impl<'a> Resolver<'a> {
     fn parse_type(&mut self, form: &Form) -> Option<Annotation> {
         let vars = Vars::Any(&mut self.vars);
         match parse_type(self.state, self.ns, form, &mut self.deps, vars) {
-            Ok(ty) => Some(Annotation { ty, span: form.span }),
+            Ok(ty) => Some(Annotation { ty, span: form.span, suspends: false }),
             Err(diagnostic) => {
                 self.diagnostics.push(diagnostic);
                 None
             }
         }
+    }
+
+    /// Reads the annotation of a function's result.
+    fn result_annotation(&mut self, params: &Form) -> Option<Annotation> {
+        if let Ok(Some(form)) = annotation_form(params)
+            && let Some(result) = suspending_result(form)
+        {
+            let annotation = self.parse_type(result)?;
+            return Some(Annotation { span: form.span, suspends: true, ..annotation });
+        }
+        self.annotation(params)
     }
 
     /// Resolves a function, returning its index.
@@ -556,7 +582,7 @@ impl<'a> Resolver<'a> {
             self.scope.push((name.to_owned(), Binding::Local(local)));
             params.push(local);
         }
-        let ret = self.annotation(syntax.params);
+        let ret = self.result_annotation(syntax.params);
         self.loops += 1;
         let target = Target { id: self.loops - 1, params: params.clone() };
         let id = target.id;

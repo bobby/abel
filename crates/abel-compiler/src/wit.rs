@@ -262,6 +262,7 @@ impl Compiler {
             kind: Some(kind),
             class,
             broken: None,
+            suspension: Arc::new([]),
             instance: None,
         });
         id
@@ -285,7 +286,8 @@ impl Compiler {
     ) -> Result<Signature, Vec<Diagnostic>> {
         let params = signature.params.iter().map(|ty| self.wit_type(ty, span));
         let params = params.collect::<Result<_, _>>()?;
-        Ok(Signature { params, ret: self.wit_type(&signature.ret, span)? })
+        let ret = self.wit_type(&signature.ret, span)?;
+        Ok(Signature::new(params, ret, signature.suspends))
     }
 
     /// The Abel type for a WIT type, whose interface becomes a namespace if needed.

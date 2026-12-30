@@ -98,6 +98,8 @@ pub struct Def {
     pub(crate) kind: Option<DefKind>,
     pub class: Class,
     pub broken: Option<Broken>,
+    /// Why it may suspend: the first such call, why its callee may, and so on.
+    pub(crate) suspension: Arc<[(Span, String)]>,
     pub(crate) instance: Option<Instance>,
 }
 
@@ -254,7 +256,7 @@ impl State {
             },
             Con::Option | Con::Result => 2,
             Con::Tuple => 1,
-            Con::Fn | Con::Array | Con::String => 0,
+            Con::Fn | Con::Array | Con::String | Con::Suspension(_) => 0,
         }
     }
 

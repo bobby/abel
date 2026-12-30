@@ -105,7 +105,7 @@ impl Emitter<'_> {
         ret: &Type,
     ) {
         let signature =
-            Signature { params: params.iter().map(|p| p.1.clone()).collect(), ret: ret.clone() };
+            Signature::new(params.iter().map(|p| p.1.clone()).collect(), ret.clone(), false);
         let flat_ret = self.flat(ret);
         let mut core_params = self.flat_params(&signature);
         let slots: Slots = params.iter().flat_map(|(slots, _)| slots.clone()).collect();
