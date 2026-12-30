@@ -4,6 +4,7 @@ mod describe;
 mod program;
 
 use abel_compiler::emit::{self, Site};
+use abel_compiler::suspend::LIFT;
 use abel_compiler::wit::{ExportType, Import, Interface, Wit, WitSignature};
 use abel_compiler::{Compiler, DefId, Export, NoLoader, State};
 use abel_syntax::{Diagnostic, read_one};
@@ -116,9 +117,10 @@ impl Packages {
         let mut exports = Vec::new();
         let mut add = |interface: Option<String>, function: &Function| {
             let core_name = function.core_export_name(interface.as_deref(), Mangling::Legacy);
+            let prefix = if function.kind.is_async() { LIFT } else { "" };
             exports.push(WitFunction {
                 name: function.name.clone(),
-                core_name: core_name.into_owned(),
+                core_name: format!("{prefix}{core_name}"),
                 signature: describe::map_function(&resolve, function),
                 interface,
             });
@@ -214,7 +216,7 @@ impl Packages {
     }
 
     fn missing_import(&self, state: &State, import: &Import) -> Diagnostic {
-        let Import { module, name } = import;
+        let Import { module, name, .. } = import;
         let message = format!("the world `{}` doesn't import `{module}#{name}`", self.name());
         let diagnostic = Diagnostic::new(message);
         let is_user = |id: DefId| {
@@ -253,7 +255,11 @@ impl Packages {
         let state = compiler.state();
         let mut exports = Vec::new();
         for function in &packages.inner.exports {
-            if let Err(reason) = &function.signature {
+            let reason = match &function.signature {
+                Err(reason) => Some(&reason[..]),
+                Ok(signature) => signature.suspends.then_some("it may suspend"),
+            };
+            if let Some(reason) = reason {
                 let message = format!("can't call `{}`: {reason}", function.path());
                 return Err(vec![Diagnostic::new(message)]);
             }

@@ -32,6 +32,10 @@ pub fn explain<'a>(
             Trap::DivideByZero => "division by zero".to_owned(),
             Trap::Conversion(to) => format!("the value doesn't fit in `{to}`"),
             Trap::ShiftAmount => "the shift amount is out of range".to_owned(),
+            Trap::Suspends(id) => {
+                let name = &state.def(id).name;
+                format!("`{name}` may suspend, which isn't supported in a session yet")
+            }
             Trap::Broken(id) => {
                 let def = state.def(id);
                 let message = format!("`{}` can't run because it no longer type-checks", def.name);

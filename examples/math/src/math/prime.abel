@@ -2,7 +2,7 @@
 
 (defn prime? [^u32 n]
   (and (> n 1)
-       (loop [d 2]
+       (loop [^u32 d 2]
          (cond
            (> d (quot n d)) true
            (zero? (rem n d)) false

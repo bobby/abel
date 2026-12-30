@@ -14,12 +14,15 @@ use wasm_encoder::{Instruction as I, ValType};
 const MAX_PARAMS: usize = 16;
 
 impl Emitter<'_> {
-    fn flat_params(&self, signature: &Signature) -> Vec<ValType> {
+    pub(super) fn flat_params(&self, signature: &Signature) -> Vec<ValType> {
         signature.params.iter().flat_map(|ty| self.flat(ty)).collect()
     }
 
     /// Adds the functions that export a definition.
     pub(super) fn export(&mut self, name: &str, id: DefId) -> Vec<(String, u32)> {
+        if self.state.is_async_export(id) {
+            return self.async_export(name, id);
+        }
         let signature = self.state.signature(id);
         let has_many = self.flat_params(signature).len() > MAX_PARAMS;
         let has_result_area = self.flat(&signature.ret).len() > 1;
@@ -37,7 +40,7 @@ impl Emitter<'_> {
     }
 
     /// Allocates room for a value, returning a local with its address.
-    fn area(&mut self, body: &mut Body, ty: &Type) -> u32 {
+    pub(super) fn area(&mut self, body: &mut Body, ty: &Type) -> u32 {
         let tag = self.tag(ty);
         let size = self.layouts().size_align(ty).0;
         body.extend([I::I32Const(size as i32), I::I32Const(tag)]);
@@ -47,7 +50,7 @@ impl Emitter<'_> {
         area
     }
 
-    fn free_area(&mut self, body: &mut Body, area: u32) {
+    pub(super) fn free_area(&mut self, body: &mut Body, area: u32) {
         body.push(I::LocalGet(area));
         self.counted_call(body, "drop");
     }
@@ -102,7 +105,7 @@ impl Emitter<'_> {
         ret: &Type,
     ) {
         let signature =
-            Signature { params: params.iter().map(|p| p.1.clone()).collect(), ret: ret.clone() };
+            Signature::new(params.iter().map(|p| p.1.clone()).collect(), ret.clone(), false);
         let flat_ret = self.flat(ret);
         let mut core_params = self.flat_params(&signature);
         let slots: Slots = params.iter().flat_map(|(slots, _)| slots.clone()).collect();
@@ -142,6 +145,6 @@ impl Emitter<'_> {
 }
 
 /// The parameters as one value.
-fn tuple(signature: &Signature) -> Type {
+pub(super) fn tuple(signature: &Signature) -> Type {
     Type::new(Con::Tuple, signature.params.iter().cloned())
 }

@@ -1,0 +1,26 @@
+; Async exports that keep values while they wait.
+(ns app (:require ["demo:wait/source" :as source]))
+
+(defn ^:export greet [name]
+  (let [greeting (str "hello " name)
+        found (source/fetch (str "key-" name))]
+    (str greeting ", " found " and " name)))
+
+; Waits several times, with an early return. `pick` takes its parameters in memory.
+(defn ^:export many [names n]
+  (let [first (source/fetch (nth names 0))]
+    (source/pause 1)
+    (let [all (? (source/pick first names (+ n 1)))]
+      (if (= (count all) 1)
+        (err (str "only " (source-of first)))
+        (ok (conj all first))))))
+
+(defn source-of [s] (str "<" s ">"))
+
+; The call is an operand, and what comes before it must happen first.
+(defn ^:export nested [a]
+  (str (str a "1") (source/fetch (str a "2")) (str a "3")))
+
+(defn ^:export quick [name] name)
+
+(defn ^:export wide [all] (do (source/pause 1) all))

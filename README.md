@@ -1,9 +1,9 @@
 # Abel
 
 A small, statically typed Lisp that compiles to WebAssembly components. So far it has
-records, variants, strings, arrays, functions as values, and synchronous calls to other
-components through WIT. [DESIGN.md](DESIGN.md) describes where it is going, including
-generics, persistent collections and WASI 0.3.
+records, variants, strings, arrays, generic functions and types, protocols, and calls to
+other components through WIT. [DESIGN.md](DESIGN.md) describes where it is going,
+including macros, persistent collections and WASI 0.3.
 
 ## Use
 
@@ -21,6 +21,10 @@ abel check fact.abel                     # only reports errors
 abel repl                                # evaluates forms as you type them
 ```
 
+Numbers have WIT's types, such as `u8`, `s64` and `f64`. Operations can mix them, and
+convert to a type that holds both: `(+ (u8 1) 2.5)` is `3.5`. Making a number narrower
+must be written, as in `(u8 n)`.
+
 Records and variants are checked, and pass to other components as they are:
 
 ```clojure
@@ -36,6 +40,33 @@ Records and variants are checked, and pass to other components as they are:
 
 ```sh
 abel run shop.abel --invoke 'price({name: "tea", cents: 450}, percent(10))'   # 405
+```
+
+A function works for every type that its body allows, and each use is compiled for the
+types it has:
+
+```clojure
+(defn add [a b] (+ a b))                      ; (Fn [a a] a), where a is a number
+(add (u8 1) 2.5)                              ; 3.5 : f64
+(defrecord (Pair a b) [^a first ^b second])
+(defn flip [^(Pair a b) p] (->Pair (:second p) (:first p)))
+```
+
+Whether a function may suspend is inferred too, starting from async functions in WIT. The
+result type `^(~> s64)` says that it may, and `^s64` promises that it doesn't. So far, only
+the body of an exported async function can call one.
+
+Protocols are implemented for types, and calls are resolved when compiling:
+
+```clojure
+(defprotocol Show
+  (show ^string [self]))
+
+(extend Show string (show [self] self))
+(extend Show (Option a)
+  (show [self] (match self (some x) (show x) (none) "nothing")))
+
+(show (some "tea"))  ;=> "tea"
 ```
 
 [examples/math](examples/math) is a project that implements a WIT world. In its

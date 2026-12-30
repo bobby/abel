@@ -1,0 +1,764 @@
+//! Protocols and their implementations.
+//!
+//! A protocol's method is a generic function whose first type variable is the type that
+//! implements the protocol. Each method of an implementation is a function that no
+//! namespace holds, and a call is compiled to the one for the type it is used with.
+//!
+//! Which implementation a call needs isn't known before types are inferred, so what the
+//! implementation needs in turn isn't either. Inference therefore only collects that a
+//! type must implement a protocol, which affects no other type. `solve_needs` then finds
+//! out what that means for type variables, or that an implementation is missing.
+
+use crate::DefId;
+use crate::compiler::{Compiler, Result, def_name, export_mark, head, one};
+use crate::infer::{Input, Output};
+use crate::layout::Layouts;
+use crate::resolve::{
+    Resolver, SPECIAL, Vars, annotation_form, fn_syntax, parse_type, suspending_result,
+};
+use crate::state::{Class, Def, DefKind, State};
+use crate::types::{Con, Generic, Limits, Mask, Need, Prim, ProtocolName, Signature, Type};
+use abel_syntax::{Diagnostic, Form, Kind, Span};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
+
+/// What a hidden definition or a method is for.
+#[derive(Clone, Debug)]
+pub(crate) enum Part {
+    /// A protocol's method.
+    Method(DefId),
+    /// The protocol, and the type that implements it as it was written.
+    Implementation(DefId, Arc<Form>),
+}
+
+/// A type without its arguments. Each has at most one implementation of a protocol.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Head {
+    Prim(Prim),
+    /// A record or variant, by name, so that redefining it keeps its implementations.
+    Named(DefId),
+    Tuple(usize),
+    Other(Con),
+}
+
+#[derive(Clone)]
+pub(crate) struct Implementation {
+    pub namespace: String,
+    pub span: Span,
+    /// How many arguments the type has. They are the first type variables of each method.
+    pub params: usize,
+    pub methods: BTreeMap<String, DefId>,
+}
+
+/// What a set of requirements means for type variables.
+#[derive(Default)]
+struct Reduced {
+    needs: Vec<Need>,
+    /// Variables whose values are compared with `=`, and with `<`.
+    compared: [BTreeSet<u32>; 2],
+    seen: HashSet<(DefId, Type)>,
+}
+
+impl State {
+    fn type_head(&self, ty: &Type) -> Option<Head> {
+        Some(match ty {
+            Type::Prim(prim) => Head::Prim(*prim),
+            Type::Con(Con::Named(named), _) if self.is_current(named.id) => {
+                Head::Named(self.type_def(named.id).def)
+            }
+            Type::Con(Con::Tuple, parts) => Head::Tuple(parts.len()),
+            Type::Con(con @ (Con::Option | Con::Result | Con::Array | Con::String), _) => {
+                Head::Other(con.clone())
+            }
+            Type::Var(_) | Type::Con(..) => return None,
+        })
+    }
+
+    fn protocol_methods(&self, id: DefId) -> Option<&BTreeMap<String, DefId>> {
+        match &self.def(id).kind {
+            Some(DefKind::Protocol { methods }) => Some(methods),
+            _ => None,
+        }
+    }
+
+    /// The implementation of a protocol for a type, unless it lacks something.
+    pub(crate) fn implementation(&self, protocol: DefId, ty: &Type) -> Option<&Implementation> {
+        let found = self.implementations.get(&(protocol, self.type_head(ty)?))?;
+        let params = if let Type::Con(_, parts) = ty { parts.len() } else { 0 };
+        let methods = self.protocol_methods(protocol)?;
+        let is_complete = methods.keys().all(|name| found.methods.contains_key(name));
+        (found.params == params && is_complete).then_some(found)
+    }
+
+    /// Finds out what a requirement means for the variables in its type.
+    fn reduce(
+        &self,
+        need: &Need,
+        because: &[String],
+        all: &mut Reduced,
+    ) -> std::result::Result<(), Diagnostic> {
+        if !all.seen.insert((need.protocol.id, need.ty.clone())) {
+            return Ok(());
+        }
+        let parts = match &need.ty {
+            Type::Var(_) => {
+                all.needs.push(need.clone());
+                return Ok(());
+            }
+            Type::Prim(_) => &[][..],
+            Type::Con(_, parts) => parts,
+        };
+        let protocol = &need.protocol.name;
+        let Some(found) = self.implementation(need.protocol.id, &need.ty) else {
+            return Err(self.missing(need, because));
+        };
+        let shown = self.show_type(&need.ty);
+        for generic in found.methods.values().filter_map(|method| self.generic(*method)) {
+            for (limits, part) in generic.vars.iter().zip(parts) {
+                for (order, needed) in [limits.equality, limits.order].into_iter().enumerate() {
+                    if !needed || self.compare(part, order == 1, &mut all.compared[order]) {
+                        continue;
+                    }
+                    let part = self.show_type(part);
+                    let message = format!("values of `{part}` can't be compared");
+                    let note = format!("`{shown}` implements `{protocol}` only if they can");
+                    return Err(explain(message, need, because).note(note));
+                }
+            }
+            for inner in &generic.needs {
+                let Type::Var(index) = inner.ty else { continue };
+                let Some(part) = parts.get(index as usize) else { continue };
+                let mut because = because.to_vec();
+                because.push(format!(
+                    "`{shown}` implements `{protocol}` only if `{}` implements `{}`",
+                    self.show_type(part),
+                    inner.protocol.name
+                ));
+                let (protocol, ty) = (inner.protocol.clone(), part.clone());
+                self.reduce(&Need { protocol, ty, why: need.why.clone() }, &because, all)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether values of a type can be compared, given that those of the variables that
+    /// are collected can be.
+    fn compare(&self, ty: &Type, order: bool, vars: &mut BTreeSet<u32>) -> bool {
+        match ty {
+            Type::Var(index) => {
+                vars.insert(*index);
+                true
+            }
+            Type::Prim(prim) => !order || Mask::ORDERED.contains(*prim),
+            Type::Con(Con::String, _) => true,
+            Type::Con(Con::Fn, _) => false,
+            Type::Con(..) if order => false,
+            Type::Con(_, parts) => {
+                !Layouts::new(self).has_function(ty)
+                    && parts.iter().all(|part| self.compare(part, order, vars))
+            }
+        }
+    }
+
+    /// Says that a type doesn't implement a protocol, and why it must.
+    pub(crate) fn missing(&self, need: &Need, because: &[String]) -> Diagnostic {
+        let (shown, protocol) = (self.show_type(&need.ty), &need.protocol.name);
+        let message = format!("`{shown}` doesn't implement `{protocol}`");
+        let diagnostic = explain(message, need, because);
+        let Some(head) = self.type_head(&need.ty) else {
+            return match &need.ty {
+                Type::Con(Con::Fn, _) => diagnostic.note("functions can't implement protocols"),
+                _ => diagnostic.note("the type was redefined after this value was made"),
+            };
+        };
+        let Some(found) = self.implementations.get(&(need.protocol.id, head)) else {
+            return diagnostic;
+        };
+        let methods = self.protocol_methods(need.protocol.id).into_iter().flatten();
+        let lacking: Vec<_> = (methods.map(|(name, _)| name))
+            .filter(|name| !found.methods.contains_key(*name))
+            .map(|name| format!("`{name}`"))
+            .collect();
+        let label = match lacking.is_empty() {
+            true => "this implementation is for the type's previous definition".to_owned(),
+            false => format!("this implementation lacks {}", lacking.join(", ")),
+        };
+        diagnostic.label(found.span, label)
+    }
+}
+
+/// A message about a requirement, with the calls that lead to it.
+fn explain(message: String, need: &Need, because: &[String]) -> Diagnostic {
+    let mut steps = need.why.iter();
+    let mut diagnostic = match steps.next() {
+        Some((span, text)) => Diagnostic::at(*span, message, text.clone()),
+        None => Diagnostic::new(message),
+    };
+    for (span, text) in steps {
+        if diagnostic.labels.iter().all(|label| label.span != *span) {
+            diagnostic = diagnostic.label(*span, text.clone());
+        }
+    }
+    because.iter().fold(diagnostic, |diagnostic, text| diagnostic.note(text))
+}
+
+/// A parsed `(show ^string [self])`.
+struct MethodSyntax<'f> {
+    name: &'f str,
+    span: Span,
+    params: &'f Form,
+}
+
+fn method_syntax(form: &Form) -> std::result::Result<MethodSyntax<'_>, Diagnostic> {
+    let example = "such as `(show ^string [self])`";
+    let error = |span| Diagnostic::at(span, "expected a method", example);
+    let (name, params) = match form.list() {
+        Some([name, params]) => (name, params),
+        Some([name, params, Form { kind: Kind::String(_), .. }]) => (name, params),
+        Some([_, _, extra, ..]) => {
+            return Err(Diagnostic::at(
+                extra.span,
+                "a protocol's method has no body",
+                "unexpected",
+            )
+            .note("`extend` implements it for a type"));
+        }
+        _ => return Err(error(form.span)),
+    };
+    if !matches!(params.kind, Kind::Vector(_)) {
+        return Err(error(form.span));
+    }
+    let span = name.span;
+    if let Some(export) = export_mark(name)? {
+        return Err(Diagnostic::at(export.span, "a protocol's method can't be exported", ""));
+    }
+    if let Some(ty) = annotation_form(name)? {
+        return Err(Diagnostic::at(
+            ty.span,
+            "the result type goes on the parameter vector",
+            "move this",
+        )
+        .note(example));
+    }
+    Ok(MethodSyntax { name: def_name(name)?, span, params })
+}
+
+/// Reads the methods of a protocol, given the forms after its name.
+pub(crate) fn check_methods(name: &Form, forms: &[Form]) -> std::result::Result<(), Diagnostic> {
+    let mut known: Vec<MethodSyntax> = Vec::new();
+    for form in forms {
+        let method = method_syntax(form)?;
+        if let Some(first) = known.iter().find(|other| other.name == method.name) {
+            let message = format!("duplicate method `{}`", method.name);
+            return Err(
+                Diagnostic::at(method.span, message, "").label(first.span, "first declared here")
+            );
+        }
+        known.push(method);
+    }
+    match known.is_empty() {
+        true => Err(Diagnostic::at(name.span, format!("`{name}` has no methods"), "")
+            .note("such as `(show ^string [self])`")),
+        false => Ok(()),
+    }
+}
+
+/// The names that a definition would add besides its own.
+pub(crate) fn method_names(form: &Form) -> impl Iterator<Item = &str> {
+    let items = form.list().unwrap_or(&[]);
+    let is_protocol = head(form) == Some("defprotocol");
+    items.iter().skip(2).filter(move |_| is_protocol).filter_map(head)
+}
+
+/// What evaluating `extend` did.
+pub(crate) struct Extended {
+    pub methods: Vec<DefId>,
+    /// Whether the type didn't implement the protocol before.
+    pub is_new: bool,
+    pub protocol: DefId,
+}
+
+impl Compiler {
+    /// Records the methods of a protocol, so that others can refer to them.
+    pub(crate) fn declare_methods(
+        &mut self,
+        protocol: DefId,
+        forms: &[Form],
+    ) -> std::result::Result<(), Diagnostic> {
+        let ns = self.state.def(protocol).namespace.clone();
+        let old = self.state.protocol_methods(protocol).cloned().unwrap_or_default();
+        let mut methods = BTreeMap::new();
+        for form in forms {
+            let MethodSyntax { name, span, params } = method_syntax(form)?;
+            let namespace = &self.state.namespaces[&ns];
+            if namespace.refers.contains_key(name) {
+                let message = format!("`{name}` is already referred from another namespace");
+                return Err(Diagnostic::at(span, message, ""));
+            }
+            if let Some((owner, case)) = namespace.cases.get(name) {
+                return Err(self.case_conflict(name, span, *owner, *case));
+            }
+            let reused = old.get(name).copied();
+            if let Some(other) = namespace.defs.get(name).filter(|id| Some(**id) != reused) {
+                return Err(self.already_defined(name, span, *other));
+            }
+            let id = reused.unwrap_or(DefId(self.state.defs.len() as u32));
+            let Kind::Vector(params) = &params.kind else { unreachable!() };
+            let def = Def {
+                param_spans: params.iter().map(|param| param.span).collect(),
+                deps: [protocol].into(),
+                kind: reused.and_then(|id| self.state.def(id).kind.clone()),
+                part: Some(Part::Method(protocol)),
+                ..Def::new(&ns, name, span, form.clone(), Class::Function)
+            };
+            match reused {
+                Some(id) => self.state.defs[id.0 as usize] = def,
+                None => self.state.defs.push(def),
+            }
+            self.state.namespaces.get_mut(&ns).unwrap().defs.insert(name.to_owned(), id);
+            methods.insert(name.to_owned(), id);
+        }
+        for id in old.values().filter(|id| !methods.values().any(|new| new == *id)) {
+            for namespace in self.state.namespaces.values_mut() {
+                namespace.defs.retain(|_, known| known != id);
+                namespace.refers.retain(|_, known| known != id);
+            }
+            self.state.defs[id.0 as usize].deps.clear();
+        }
+        self.state.defs[protocol.0 as usize].kind = Some(DefKind::Protocol { methods });
+        Ok(())
+    }
+
+    /// Reads the types of the methods of declared protocols. Returns whether any changed.
+    pub(crate) fn define_protocols(&mut self, ids: &[DefId]) -> Result<bool> {
+        let (mut diagnostics, mut changed) = (Vec::new(), false);
+        for protocol in ids {
+            let methods = self.state.protocol_methods(*protocol).unwrap().clone();
+            let mut all_deps = BTreeSet::new();
+            for id in methods.values() {
+                match self.method_type(*protocol, *id, &mut all_deps) {
+                    Ok(generic) => {
+                        let kind = &mut self.state.defs[id.0 as usize].kind;
+                        changed |= !matches!(kind, Some(DefKind::Method { generic: old, .. }) if *old == generic);
+                        *kind = Some(DefKind::Method { generic, protocol: *protocol });
+                    }
+                    Err(diagnostic) => diagnostics.push(diagnostic),
+                }
+            }
+            self.state.defs[protocol.0 as usize].deps = all_deps;
+        }
+        if diagnostics.is_empty() { Ok(changed) } else { Err(diagnostics) }
+    }
+
+    fn method_type(
+        &self,
+        protocol: DefId,
+        id: DefId,
+        deps: &mut BTreeSet<DefId>,
+    ) -> std::result::Result<Generic, Diagnostic> {
+        let def = self.state.def(id);
+        let MethodSyntax { name, span, params } = method_syntax(&def.form)?;
+        let mut vars = method_vars(span);
+        let mut parse =
+            |form: &Form| parse_type(&self.state, &def.namespace, form, deps, Vars::Any(&mut vars));
+        let Kind::Vector(forms) = &params.kind else { unreachable!() };
+        let mut types = Vec::new();
+        for (index, form) in forms.iter().enumerate() {
+            let Some(name) = form.name().filter(|name| !SPECIAL.contains(name) && *name != "&")
+            else {
+                return Err(Diagnostic::at(form.span, "expected a parameter's name", ""));
+            };
+            types.push(match (index, annotation_form(form)?) {
+                (0, None) => Type::Var(0),
+                (0, Some(ty)) => {
+                    let message = "the first parameter has the type that implements the protocol";
+                    return Err(Diagnostic::at(ty.span, message, "remove this"));
+                }
+                (_, Some(ty)) => parse(ty)?,
+                (_, None) => {
+                    let message = format!("the parameter `{name}` needs a type");
+                    return Err(Diagnostic::at(form.span, message, "").note(format!(
+                        "such as `^s64 {name}`, or `^Self {name}` for the implementing type"
+                    )));
+                }
+            });
+        }
+        if types.is_empty() {
+            let message = format!("`{name}` needs a parameter for the implementing type");
+            return Err(Diagnostic::at(params.span, message, "such as `[self]`"));
+        }
+        let Some(result) = annotation_form(params)? else {
+            return Err(Diagnostic::at(params.span, format!("`{name}` needs a result type"), "")
+                .note(format!("such as `({name} ^string {params})`")));
+        };
+        let suspends = suspending_result(result);
+        let ret = parse(suspends.unwrap_or(result))?;
+        let signature = Signature::new(types, ret, suspends.is_some());
+        let name = ProtocolName { id: protocol, name: self.state.def(protocol).name.clone() };
+        let need = Need { protocol: Arc::new(name), ty: Type::Var(0), why: Vec::new() };
+        Ok(Generic { vars: vec![Limits::default(); vars.len()], signature, needs: vec![need] })
+    }
+
+    /// Records an implementation, whose methods must then be compiled.
+    pub(crate) fn extend(
+        &mut self,
+        ns: &str,
+        form: &Form,
+        redefine: bool,
+    ) -> std::result::Result<Extended, Diagnostic> {
+        let [_, protocol_form, type_form, method_forms @ ..] = form.list().unwrap() else {
+            let example = "such as `(extend Show Item (show [self] ...))`";
+            let message = "`extend` needs a protocol, a type and methods";
+            return Err(Diagnostic::at(form.span, message, example));
+        };
+        let Some(symbol) = protocol_form.symbol() else {
+            let label = format!("this is {}", protocol_form.describe());
+            return Err(Diagnostic::at(protocol_form.span, "expected a protocol", label));
+        };
+        let Some(protocol) = self.state.lookup(ns, symbol, protocol_form.span)? else {
+            let message = format!("unknown protocol `{symbol}`");
+            return Err(Diagnostic::at(protocol_form.span, message, ""));
+        };
+        let def = self.state.def(protocol);
+        let Some(declared) = self.state.protocol_methods(protocol).cloned() else {
+            return Err(Diagnostic::at(
+                protocol_form.span,
+                format!("`{symbol}` isn't a protocol"),
+                "",
+            )
+            .label(def.span, "defined here"));
+        };
+        let protocol_name = def.name.clone();
+        let mut vars = Vec::new();
+        let ty =
+            parse_type(&self.state, ns, type_form, &mut BTreeSet::new(), Vars::Any(&mut vars))?;
+        let head = self.implementing(&ty, type_form)?;
+        let home = &def.namespace;
+        let type_home = match &head {
+            Head::Named(id) => Some(&self.state.def(*id).namespace),
+            _ => None,
+        };
+        if home != ns && type_home.is_none_or(|home| home != ns) {
+            let message = format!("`{protocol_name}` can't be implemented for `{ty}` here");
+            let mut places = format!("`{home}`, where `{protocol_name}` is");
+            // Nothing can be added to the namespace of a WIT interface.
+            if let Some(home) = type_home.filter(|home| !home.contains(':')) {
+                places += &format!(", or in `{home}`, where the type is");
+            }
+            return Err(Diagnostic::at(type_form.span, message, "")
+                .note(format!("write this in {places}"))
+                .note("this way, there is at most one implementation"));
+        }
+        let old = self.state.implementations.get(&(protocol, head.clone()));
+        if let Some(old) = old.filter(|old| !redefine || old.namespace != ns) {
+            let message = format!("`{ty}` already implements `{protocol_name}`");
+            return Err(
+                Diagnostic::at(type_form.span, message, "").label(old.span, "implemented here")
+            );
+        }
+        let is_new = self.state.implementation(protocol, &ty).is_none();
+        let old = old.map(|old| old.methods.clone()).unwrap_or_default();
+        let shown = ty.to_string();
+        let mut methods = BTreeMap::new();
+        for form in method_forms {
+            let items = form.list().unwrap_or(&[]);
+            let Some((name_form, rest)) = items.split_first() else {
+                let example = "such as `(show [self] ...)`";
+                return Err(Diagnostic::at(form.span, "expected a method", example));
+            };
+            let name = match name_form.name() {
+                Some(name) if declared.contains_key(name) => name,
+                _ => {
+                    let message = format!("`{protocol_name}` has no method `{name_form}`");
+                    let names: Vec<_> = declared.keys().map(|name| format!("`{name}`")).collect();
+                    return Err(Diagnostic::at(name_form.span, message, "")
+                        .label(self.state.def(protocol).span, "defined here")
+                        .note(format!("its methods are {}", names.join(", "))));
+                }
+            };
+            if methods.contains_key(name) {
+                let message = format!("duplicate method `{name}`");
+                return Err(Diagnostic::at(name_form.span, message, ""));
+            }
+            let syntax = fn_syntax(form.span, rest)?;
+            let Kind::Vector(params) = &syntax.params.kind else { unreachable!() };
+            let expected = self.state.arity(declared[name]);
+            if params.len() != expected {
+                let message = format!(
+                    "`{name}` has {expected} {} in `{protocol_name}`, found {}",
+                    if expected == 1 { "parameter" } else { "parameters" },
+                    params.len()
+                );
+                return Err(Diagnostic::at(syntax.params.span, message, "")
+                    .label(self.state.def(declared[name]).span, "declared here"));
+            }
+            let reused = old.get(name).copied();
+            let id = reused.unwrap_or(DefId(self.state.defs.len() as u32));
+            let title = format!("{name} for {shown}");
+            let def = Def {
+                param_spans: params.iter().map(|param| param.span).collect(),
+                kind: reused.and_then(|id| self.state.def(id).kind.clone()),
+                part: Some(Part::Implementation(protocol, Arc::new(type_form.clone()))),
+                ..Def::new(ns, &title, name_form.span, form.clone(), Class::Function)
+            };
+            match reused {
+                Some(id) => self.state.defs[id.0 as usize] = def,
+                None => self.state.defs.push(def),
+            }
+            methods.insert(name.to_owned(), id);
+        }
+        let lacking: Vec<_> = (declared.keys().filter(|name| !methods.contains_key(*name)))
+            .map(|name| format!("`{name}`"))
+            .collect();
+        if !lacking.is_empty() {
+            let message = format!("this implementation lacks {}", lacking.join(", "));
+            return Err(Diagnostic::at(form.span, message, "")
+                .label(self.state.def(protocol).span, "declared here"));
+        }
+        for id in old.values().filter(|id| !methods.values().any(|new| new == *id)) {
+            // Nothing can call it anymore.
+            self.state.defs[id.0 as usize].deps.clear();
+        }
+        let ids = methods.values().copied().collect();
+        let params = vars.len();
+        let span = type_form.span;
+        let new = Implementation { namespace: ns.to_owned(), span, params, methods };
+        self.state.implementations.insert((protocol, head), new);
+        self.unit.extended = Some(format!("{protocol_name} for {shown}"));
+        Ok(Extended { methods: ids, is_new, protocol })
+    }
+
+    /// Checks that a protocol can be implemented for a type.
+    fn implementing(&self, ty: &Type, form: &Form) -> std::result::Result<Head, Diagnostic> {
+        let error = |message: &str| Diagnostic::at(form.span, message, "");
+        let parts = match ty {
+            Type::Var(_) => {
+                return Err(error("a protocol can't be implemented for every type at once"));
+            }
+            Type::Con(Con::Fn, _) => {
+                return Err(error("a protocol can't be implemented for functions"));
+            }
+            Type::Prim(_) => &[][..],
+            Type::Con(_, parts) => parts,
+        };
+        let is_plain = (parts.iter().enumerate()).all(|(i, part)| *part == Type::Var(i as u32));
+        if !is_plain {
+            let vars = (0..parts.len() as u32).map(Type::Var);
+            let Type::Con(con, _) = ty else { unreachable!() };
+            let general = Type::new(con.clone(), vars);
+            return Err(error("an implementation is for all arguments of a type")
+                .note(format!("write `{general}`")));
+        }
+        Ok(self.state.type_head(ty).expect("a type that is named is current"))
+    }
+
+    /// The type of a method of an implementation, which the protocol decides, unless one
+    /// of them no longer fits the other.
+    fn implementation_type(&self, id: DefId) -> Option<Generic> {
+        let def = self.state.def(id);
+        let Some(Part::Implementation(protocol, type_form)) = &def.part else { return None };
+        let (mut deps, mut vars) = (BTreeSet::new(), Vec::new());
+        let any = Vars::Any(&mut vars);
+        let ty = parse_type(&self.state, &def.namespace, type_form, &mut deps, any).ok()?;
+        self.implementing(&ty, type_form).ok()?;
+        let name = def.form.list()?.first()?.name()?;
+        let method = self.state.generic(*self.state.protocol_methods(*protocol)?.get(name)?)?;
+        let total = vars.len() + method.vars.len() - 1;
+        let own = (vars.len()..total).map(|index| Type::Var(index as u32));
+        let args: Vec<_> = [ty].into_iter().chain(own).collect();
+        let vars = vec![Limits::default(); total];
+        Some(Generic { vars, signature: method.specialize(&args), needs: Vec::new() })
+    }
+
+    /// Gives a method of an implementation the type that its callers expect, though its
+    /// code doesn't fit that.
+    pub(crate) fn retype_broken(&mut self, id: DefId) {
+        let Some(generic) = self.implementation_type(id) else { return };
+        if self.state.def(id).kind.is_some() && *self.state.signature(id) == generic.signature {
+            return;
+        }
+        if generic.vars.is_empty() {
+            self.install(id, Output::broken(generic.signature));
+        } else {
+            self.install_generic(id, generic, Arc::new(Vec::new()), 0);
+        }
+    }
+
+    /// Resolves a method of an implementation, whose type the protocol decides.
+    pub(crate) fn resolve_implementation(
+        &self,
+        id: DefId,
+        protocol: DefId,
+        type_form: &Form,
+    ) -> Result<Input> {
+        let def = self.state.def(id);
+        let protocol_def = self.state.def(protocol);
+        let mut deps = BTreeSet::from([protocol]);
+        let mut vars = Vec::new();
+        let any = Vars::Any(&mut vars);
+        let ty = parse_type(&self.state, &def.namespace, type_form, &mut deps, any).map_err(one)?;
+        self.implementing(&ty, type_form).map_err(one)?;
+        let params = vars.len();
+        let [name_form, rest @ ..] = def.form.list().unwrap() else { unreachable!() };
+        let name = name_form.name().unwrap();
+        let methods = self.state.protocol_methods(protocol);
+        let Some(method) = methods.and_then(|methods| methods.get(name)) else {
+            let message = format!("`{}` has no method `{name}`", protocol_def.name);
+            return Err(one(Diagnostic::at(name_form.span, message, "")));
+        };
+        let syntax = fn_syntax(def.form.span, rest).map_err(one)?;
+        let generic = self.state.generic(*method).expect("protocols are defined first");
+        if generic.signature.params.len() != def.param_spans.len() {
+            let message = format!("`{name}` has other parameters in `{}`", protocol_def.name);
+            return Err(one(Diagnostic::at(syntax.params.span, message, "")
+                .label(self.state.def(*method).span, "declared here")));
+        }
+        // The method's own variables follow those of the type.
+        let mut args = vec![ty];
+        for (known, _) in self.method_var_names(*method) {
+            let mut known = known;
+            while vars.iter().any(|(other, _)| *other == known) {
+                // This can't be written, so it hides nothing.
+                known.push('\'');
+            }
+            args.push(Type::Var(vars.len() as u32));
+            vars.push((known, name_form.span));
+        }
+        let total = vars.len();
+        let expected = generic.specialize(&args);
+        let resolver = Resolver::new(&self.state, &def.namespace);
+        let mut body = resolver.implementation(&def.name, &syntax, vars)?;
+        body.deps.extend(deps);
+        Ok(Input {
+            id: Some(id),
+            name: def.name.clone(),
+            body,
+            expected: Some((expected, format!("the protocol `{}`", protocol_def.name))),
+            concrete: total == 0,
+            implementation: Some(params),
+        })
+    }
+
+    /// The type variables of a method besides the implementing type.
+    fn method_var_names(&self, method: DefId) -> Vec<(String, Span)> {
+        let def = self.state.def(method);
+        let MethodSyntax { span, params, .. } = method_syntax(&def.form).expect("checked before");
+        let mut vars = method_vars(span);
+        let Kind::Vector(forms) = &params.kind else { unreachable!() };
+        for form in forms.iter().chain([params]) {
+            if let Ok(Some(ty)) = annotation_form(form) {
+                let ty = suspending_result(ty).unwrap_or(ty);
+                let any = Vars::Any(&mut vars);
+                let _ = parse_type(&self.state, &def.namespace, ty, &mut BTreeSet::new(), any);
+            }
+        }
+        vars.split_off(1)
+    }
+
+    /// Finds out what the types of new generic functions must implement, and whether all
+    /// other types that must implement something do. `closed` has the requirements on
+    /// types without variables. Returns the definitions with errors.
+    pub(crate) fn solve_needs(
+        &mut self,
+        ids: &[DefId],
+        closed: &[(Vec<DefId>, Vec<Need>)],
+    ) -> Vec<(Vec<DefId>, Diagnostic)> {
+        let mut open: HashMap<DefId, Vec<Need>> = HashMap::new();
+        for id in ids {
+            if let Some(DefKind::Generic { generic, .. }) = &mut self.state.defs[id.0 as usize].kind
+            {
+                open.insert(*id, std::mem::take(&mut generic.needs));
+            }
+        }
+        let mut order: Vec<_> = open.keys().copied().collect();
+        order.sort();
+        // What implementations need can depend on each other. Start from nothing, and add
+        // what follows until that is all.
+        let mut errors: BTreeMap<DefId, Diagnostic> = BTreeMap::new();
+        loop {
+            let mut changed = false;
+            errors.clear();
+            for id in &order {
+                let mut reduced = Reduced::default();
+                for need in &open[id] {
+                    if let Err(diagnostic) = self.state.reduce(need, &[], &mut reduced) {
+                        errors.entry(*id).or_insert(diagnostic);
+                    }
+                }
+                let var = |need: &Need| match need.ty {
+                    Type::Var(index) => (index, need.protocol.id),
+                    _ => unreachable!("only variables are left"),
+                };
+                reduced.needs.sort_by_key(var);
+                let Some(DefKind::Generic { generic, .. }) =
+                    &mut self.state.defs[id.0 as usize].kind
+                else {
+                    unreachable!()
+                };
+                for (index, vars) in reduced.compared.iter().enumerate() {
+                    for var in vars {
+                        let limits = &mut generic.vars[*var as usize];
+                        let known = [&mut limits.equality, &mut limits.order];
+                        let known = known.into_iter().nth(index).unwrap();
+                        changed |= !std::mem::replace(known, true);
+                    }
+                }
+                changed |= generic.needs != reduced.needs;
+                generic.needs = reduced.needs;
+            }
+            if !changed {
+                break;
+            }
+        }
+        for id in &order {
+            if let Some(diagnostic) = self.limited_method(*id) {
+                errors.entry(*id).or_insert(diagnostic);
+            }
+        }
+        let mut all: Vec<_> = errors.into_iter().map(|(id, error)| (vec![id], error)).collect();
+        for (group, needs) in closed {
+            all.extend(self.check_needs(needs).into_iter().map(|error| (group.clone(), error)));
+        }
+        all
+    }
+
+    /// Checks requirements on types without variables.
+    pub(crate) fn check_needs(&self, needs: &[Need]) -> Vec<Diagnostic> {
+        let mut reduced = Reduced::default();
+        needs.iter().filter_map(|need| self.state.reduce(need, &[], &mut reduced).err()).collect()
+    }
+
+    /// Reports an implementation that needs more of a method's own type variables than
+    /// the protocol says.
+    fn limited_method(&self, id: DefId) -> Option<Diagnostic> {
+        let def = self.state.def(id);
+        let Some(Part::Implementation(..)) = &def.part else { return None };
+        let Some(DefKind::Generic { generic, group, index }) = &def.kind else { return None };
+        let input = group.get(*index)?;
+        let params = input.implementation?;
+        for (index, limits) in generic.vars.iter().enumerate().skip(params) {
+            let need = generic.needs.iter().find(|need| need.ty == Type::Var(index as u32));
+            let what = match need {
+                Some(need) => format!("implements `{}`", need.protocol.name),
+                None if limits.order => "works with `<`".to_owned(),
+                None if limits.equality => "works with `=`".to_owned(),
+                None => continue,
+            };
+            let (name, span) = &input.body.vars[index];
+            let name = name.trim_end_matches('\'');
+            let message = format!("this needs a type `{name}` that {what}");
+            let mut diagnostic = Diagnostic::at(*span, message, "")
+                .note("the protocol lets callers choose any type");
+            for (span, text) in need.iter().flat_map(|need| &need.why) {
+                diagnostic = diagnostic.label(*span, text.clone());
+            }
+            return Some(diagnostic);
+        }
+        None
+    }
+}
+
+/// The variables that a method's types start with.
+fn method_vars(span: Span) -> Vec<(String, Span)> {
+    vec![(crate::resolve::SELF.to_owned(), span)]
+}

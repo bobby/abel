@@ -1,0 +1,32 @@
+package demo:wait;
+
+interface source {
+  fetch: async func(key: string) -> string;
+  pick: async func(a: string, all: list<string>, n: s64) -> result<list<string>, string>;
+  pause: async func(ms: u32);
+}
+
+interface jobs {
+  greet: async func(name: string) -> string;
+  many: async func(names: list<string>, n: s64) -> result<list<string>, string>;
+  nested: async func(a: string) -> string;
+  quick: async func(name: string) -> string;
+  /// Too wide to pass without memory.
+  wide: async func(all: names) -> names;
+  type names = tuple<string, string, string, string, string, string, string, string, string>;
+}
+
+world app {
+  import source;
+  export jobs;
+  /// All of the memory, added by the test.
+  export heap: func() -> list<u8>;
+}
+
+world race {
+  import source;
+  import jobs;
+  /// Calls `greet` and cancels it after some time. Returns the state of the cancelled
+  /// call, or 1000 plus the length of the greeting if that came first.
+  export race: async func(ms: u32) -> u32;
+}

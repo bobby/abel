@@ -1,3 +1,5 @@
+use crate::DefId;
+use abel_syntax::Span;
 use std::fmt;
 use std::sync::Arc;
 
@@ -109,6 +111,7 @@ impl Mask {
     pub const NUMBER: Mask = Mask(Self::INT.0 | Self::FLOAT.0);
     /// Numbers that can be negated.
     pub const SIGNED: Mask = Mask(Self::SIGNED_INT.0 | Self::FLOAT.0);
+    pub const S64_OR_F64: Mask = Mask(Mask::of(Prim::S64).0 | Mask::of(Prim::F64).0);
     pub const ORDERED: Mask = Mask(Self::NUMBER.0 | Mask::of(Prim::Char).0);
 
     pub const fn of(prim: Prim) -> Mask {
@@ -122,6 +125,13 @@ impl Mask {
     /// The types in both sets, or `None` if there are none.
     pub fn meet(self, other: Mask) -> Option<Mask> {
         (self.0 & other.0 != 0).then_some(Mask(self.0 & other.0))
+    }
+
+    /// The types that `keep` accepts, or `None` if it accepts none.
+    pub(crate) fn filter(self, keep: impl Fn(Prim) -> bool) -> Option<Mask> {
+        let all = Prim::ALL.into_iter().filter(|prim| self.contains(*prim) && keep(*prim));
+        let mask = all.fold(0, |mask, prim| mask | Mask::of(prim).0);
+        (mask != 0).then_some(Mask(mask))
     }
 
     pub fn is_within(self, other: Mask) -> bool {
@@ -142,7 +152,7 @@ impl fmt::Display for Mask {
             Mask::SIGNED_INT => "a signed integer",
             Mask::INT => "an integer",
             Mask::FLOAT => "a decimal number",
-            Mask::NUMBER => "a number",
+            Mask::NUMBER | Mask::S64_OR_F64 => "a number",
             Mask::SIGNED => "a signed number",
             Mask::ORDERED => "a number or character",
             _ => {
@@ -163,13 +173,17 @@ pub enum Type {
     Prim(Prim),
     /// A constructor applied to types.
     Con(Con, Arc<[Type]>),
+    /// A parameter of a generic function or type, by position.
+    Var(u32),
 }
 
 /// What builds a type from others.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Con {
-    /// A function. The parts are its parameters, then its result.
+    /// A function. The parts are its parameters, its result, and a `Suspension`.
     Fn,
+    /// Whether a function may suspend. It is only part of functions.
+    Suspension(bool),
     /// A record or variant.
     Named(Arc<Named>),
     Option,
@@ -179,6 +193,9 @@ pub enum Con {
     Array,
     String,
 }
+
+/// How a part is written that says that a function may suspend.
+const SUSPENDS: &str = "~>";
 
 /// Identifies a record or variant type. Redefining a type gives it a new identity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -209,8 +226,16 @@ impl Con {
     /// Writes the constructor applied to parts that are written already.
     pub(crate) fn show(&self, parts: &[String]) -> String {
         let name = match (self, parts) {
-            (Con::Fn, [params @ .., ret]) => return format!("(Fn [{}] {ret})", params.join(" ")),
-            (Con::Fn, []) => unreachable!("a function has a result"),
+            (Con::Fn, [params @ .., ret, suspension]) => {
+                let params = params.join(" ");
+                return match &**suspension {
+                    SUSPENDS => format!("(Fn [{params}] (~> {ret}))"),
+                    _ => format!("(Fn [{params}] {ret})"),
+                };
+            }
+            (Con::Fn, _) => unreachable!("a function has a result"),
+            (Con::Suspension(true), _) => SUSPENDS,
+            (Con::Suspension(false), _) => "",
             (Con::Named(named), _) => &named.name,
             (Con::Option, _) => "Option",
             (Con::Result, _) => "Result",
@@ -232,6 +257,10 @@ impl Type {
         Type::Con(con, parts.into_iter().collect())
     }
 
+    pub(crate) fn suspension(suspends: bool) -> Self {
+        Type::new(Con::Suspension(suspends), [])
+    }
+
     pub fn string() -> Self {
         Type::new(Con::String, [])
     }
@@ -244,11 +273,47 @@ impl Type {
         }
     }
 
+    /// Replaces variables by types.
+    pub fn substitute(&self, args: &[Type]) -> Type {
+        match self {
+            Type::Prim(_) => self.clone(),
+            Type::Var(index) => args[*index as usize].clone(),
+            Type::Con(_, parts) if parts.is_empty() => self.clone(),
+            Type::Con(con, parts) => {
+                Type::new(con.clone(), parts.iter().map(|part| part.substitute(args)))
+            }
+        }
+    }
+
+    /// Whether a variable is part of it.
+    pub(crate) fn mentions(&self, var: u32) -> bool {
+        match self {
+            Type::Prim(_) => false,
+            Type::Var(index) => *index == var,
+            Type::Con(_, parts) => parts.iter().any(|part| part.mentions(var)),
+        }
+    }
+
+    /// Whether it is made of more than `limit` types.
+    pub(crate) fn is_larger_than(&self, limit: usize) -> bool {
+        let (mut count, mut open) = (0, vec![self]);
+        while let Some(ty) = open.pop() {
+            count += 1;
+            if count > limit {
+                return true;
+            }
+            if let Type::Con(_, parts) = ty {
+                open.extend(parts.iter());
+            }
+        }
+        false
+    }
+
     /// The scalar type, for places that allow nothing else.
     pub fn prim(&self) -> Prim {
         match self {
             Type::Prim(prim) => *prim,
-            Type::Con(..) => panic!("`{self}` isn't a scalar type"),
+            _ => panic!("`{self}` isn't a scalar type"),
         }
     }
 }
@@ -263,6 +328,7 @@ impl fmt::Display for Type {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Type::Prim(prim) => prim.fmt(f),
+            Type::Var(index) => f.write_str(&variable(*index)),
             Type::Con(con, parts) => {
                 f.write_str(&con.show(&parts.iter().map(Type::to_string).collect::<Vec<_>>()))
             }
@@ -274,12 +340,117 @@ impl fmt::Display for Type {
 pub struct Signature {
     pub params: Vec<Type>,
     pub ret: Type,
+    /// Whether it may suspend, as a part of its type.
+    pub(crate) suspension: Type,
+}
+
+impl Signature {
+    pub(crate) fn new(params: Vec<Type>, ret: Type, suspends: bool) -> Self {
+        Self { params, ret, suspension: Type::suspension(suspends) }
+    }
+
+    /// The type of the function as a value.
+    pub(crate) fn ty(&self) -> Type {
+        let rest = [&self.ret, &self.suspension];
+        Type::new(Con::Fn, self.params.iter().chain(rest).cloned())
+    }
 }
 
 /// Writes the function's type.
 impl fmt::Display for Signature {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let parts: Vec<_> = self.params.iter().chain([&self.ret]).map(Type::to_string).collect();
-        f.write_str(&Con::Fn.show(&parts))
+        self.ty().fmt(f)
+    }
+}
+
+/// The name of a type variable in messages.
+fn variable(index: u32) -> String {
+    match char::from_u32('a' as u32 + index).filter(char::is_ascii_lowercase) {
+        Some(letter) => letter.to_string(),
+        None => format!("a{index}"),
+    }
+}
+
+/// The type of a function that works for several types.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Generic {
+    /// What each variable in the signature can stand for.
+    pub vars: Vec<Limits>,
+    pub signature: Signature,
+    /// Protocols that types made from the variables must implement. Once the function is
+    /// compiled, these types are the variables themselves.
+    pub(crate) needs: Vec<Need>,
+}
+
+/// Identifies a protocol.
+#[derive(Debug)]
+pub(crate) struct ProtocolName {
+    pub id: DefId,
+    pub name: String,
+}
+
+/// A type that must implement a protocol.
+#[derive(Clone, Debug)]
+pub(crate) struct Need {
+    pub protocol: Arc<ProtocolName>,
+    pub ty: Type,
+    /// The calls that lead to this, outermost first.
+    pub why: Vec<(Span, String)>,
+}
+
+/// Where a requirement comes from makes no difference to a function's type.
+impl PartialEq for Need {
+    fn eq(&self, other: &Self) -> bool {
+        self.protocol.id == other.protocol.id && self.ty == other.ty
+    }
+}
+
+/// What a type variable can stand for.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Limits {
+    /// Only these types.
+    pub mask: Option<Mask>,
+    /// Types whose values `=` can compare.
+    pub equality: bool,
+    /// Types whose values `<` can compare.
+    pub order: bool,
+    /// For a variable that says whether a function may suspend: other such variables. If
+    /// one of those functions may, so may this one.
+    pub suspension: Option<Vec<u32>>,
+}
+
+impl Generic {
+    /// The signature for some types.
+    pub fn specialize(&self, args: &[Type]) -> Signature {
+        Signature {
+            params: self.signature.params.iter().map(|ty| ty.substitute(args)).collect(),
+            ret: self.signature.ret.substitute(args),
+            suspension: self.signature.suspension.substitute(args),
+        }
+    }
+}
+
+/// Writes the function's type, followed by what limits its variables.
+impl fmt::Display for Generic {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.signature.fmt(f)?;
+        let mut limits = Vec::new();
+        for (index, var) in self.vars.iter().enumerate() {
+            let name = variable(index as u32);
+            limits.extend(var.mask.map(|mask| format!("{name} is {mask}")));
+            limits.extend(var.equality.then(|| format!("{name} works with `=`")));
+            limits.extend(var.order.then(|| format!("{name} works with `<`")));
+        }
+        limits.extend(
+            (self.needs.iter())
+                .map(|need| format!("{} implements `{}`", need.ty, need.protocol.name)),
+        );
+        if !limits.is_empty() {
+            write!(f, ", where {}", limits.join(" and "))?;
+        }
+        match self.signature.suspension {
+            Type::Var(_) => f.write_str(", which suspends if a function it is given does"),
+            _ => Ok(()),
+        }
     }
 }

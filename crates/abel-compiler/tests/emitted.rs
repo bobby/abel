@@ -84,3 +84,24 @@ fn small_programs_stay_small() {
     assert!(literal.size < 400);
     assert!(strings.size < 1000);
 }
+
+/// Each type that a generic function is used with adds one function, and types that only
+/// unused code needs add none.
+#[test]
+fn only_reachable_specializations_are_emitted() {
+    let text = |main: &str| {
+        format!(
+            "(defn id [x] x)
+             (defn twice [x] (id (id x)))
+             (defn unused [] (twice \"text\"))
+             (defn unused-generic [x] (tuple (twice x) (twice (some x))))
+             (defn main ^s64 [^s64 n] {main})"
+        )
+    };
+    let functions = |main: &str| compile(&text(main)).functions;
+    assert_eq!(functions("n"), 1);
+    assert_eq!(functions("(id n)"), 2);
+    assert_eq!(functions("(twice (twice n))"), 3);
+    assert_eq!(functions("(if (twice true) (twice n) (id 1))"), 5);
+    assert!(compile(&text("(twice n)")).sections.is_empty());
+}

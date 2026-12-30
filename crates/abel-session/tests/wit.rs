@@ -29,7 +29,7 @@ world math {
 }
 
 world two { export api; export other; }
-world hard { export text: func(s: string); export later: async func(); }
+world hard { export text: func(s: string); export mode: func(m: mode); flags mode { a } }
 ";
 
 const MATH: &str = "
@@ -159,6 +159,6 @@ fn ambiguous_names_need_an_interface() {
 fn unsupported_types_say_so() {
     let text = error("hard", "(defn ^:export text [s] ())");
     assert!(!text.contains("can't export `text`"), "{text}");
-    let later = error("hard", "(defn ^:export later [] ())");
-    assert!(later.contains("async functions aren't supported yet"), "{later}");
+    let mode = error("hard", "(defn ^:export mode [m] ())");
+    assert!(mode.contains("flags types aren't supported yet"), "{mode}");
 }

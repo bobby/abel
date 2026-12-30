@@ -43,7 +43,7 @@ fn parse(text: &str) -> Vec<Case> {
 
 fn is_definition(case: &Case) -> bool {
     let head = case.source.trim_start_matches('(').split_whitespace().next();
-    matches!(head, Some("def" | "defn" | "defrecord" | "defvariant"))
+    matches!(head, Some("def" | "defn" | "defrecord" | "defvariant" | "defprotocol" | "extend"))
 }
 
 fn describe(error: &Error) -> String {
@@ -255,7 +255,8 @@ fn show(state: &State, ty: &Type, value: Option<&component::Val>) -> String {
                 V::Result(Ok(v)) => call("ok", vec![show(state, &parts[0], v.as_deref())]),
                 V::Result(Err(v)) => call("err", vec![show(state, &parts[1], v.as_deref())]),
                 V::Record(values) => {
-                    let fields = state.record(ty).unwrap().iter().zip(values);
+                    let record = state.record(ty).unwrap();
+                    let fields = record.iter().zip(values);
                     let args = fields.map(|(field, (_, v))| show(state, &field.ty, Some(v)));
                     call(&state.case_name(con, 0), args.collect())
                 }

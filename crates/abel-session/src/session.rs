@@ -246,19 +246,23 @@ impl Session {
                 (def.name.clone(), diagnostics)
             })
             .collect();
-        // The definition itself comes first, then its dependents.
-        let defined = unit.types.first().or(unit.values.first()).or(unit.functions.first());
-        let is_ns = form.list().and_then(|items| items.first()?.name()) == Some("ns");
-        let outcome = match (value, defined.filter(|_| !is_ns)) {
+        let outcome = match (value, unit.defined) {
             (Some(value), _) => Outcome::Value(value),
             (None, Some(id)) => {
-                let def = state.def(*id);
+                let def = state.def(id);
                 let ty = match def.kind() {
                     DefKind::Function { signature, .. } => signature.to_string(),
+                    DefKind::Generic { generic, .. } | DefKind::Method { generic, .. } => {
+                        generic.to_string()
+                    }
                     DefKind::Value { ty, .. } => state.show_type(ty),
                     DefKind::Type(_) => "type".to_owned(),
+                    DefKind::Protocol { .. } => "protocol".to_owned(),
                 };
                 Outcome::Defined(def.name.clone(), ty)
+            }
+            (None, None) if let Some(name) = unit.extended => {
+                Outcome::Defined(name, "implementation".to_owned())
             }
             (None, None) => Outcome::Namespace(self.compiler.namespace().to_owned()),
         };
@@ -361,7 +365,7 @@ impl Session {
         for import in module.imports() {
             if import.module() != SESSION {
                 let name = import.name().to_owned();
-                let name = Import { module: import.module().to_owned(), name };
+                let name = Import { module: import.module().to_owned(), name, suspends: false };
                 let ty = import.ty().unwrap_func().clone();
                 imports.push(self.import(name, ty)?.into());
                 continue;

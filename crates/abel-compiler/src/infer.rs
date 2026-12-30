@@ -5,18 +5,24 @@
 //! types that must be equal are merged. Mutually recursive definitions are inferred
 //! together.
 
+mod convert;
+mod suspend;
+
+use self::convert::{Literal, literal};
+use self::suspend::{Bound, Chain, Target};
 use crate::ir;
 use crate::layout::Layouts;
 use crate::op::{Maker, Op, Scheme};
 use crate::resolve::{
     Annotation, Body, Expr, ExprKind, Pattern, PatternKind, arity_error, count, unknown_field,
 };
-use crate::state::{State, TypeKind};
-use crate::types::{Con, Mask, Prim, Signature, Type};
+use crate::state::{DefKind, State, TypeKind};
+use crate::types::{Con, Generic, Limits, Mask, Named, Need, Prim, ProtocolName, Signature, Type};
 use crate::{DefId, LocalId};
 use crate::{matching, own};
 use abel_syntax::{Diagnostic, Span};
 use std::collections::HashMap;
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Ty(usize);
@@ -36,6 +42,8 @@ enum Shape {
     Any,
     Scalar(Mask),
     Con(Con, Vec<Ty>),
+    /// Whether a function may suspend, if that isn't known.
+    Suspension,
 }
 
 impl Shape {
@@ -49,7 +57,7 @@ impl Shape {
 
     fn is_decided(&self) -> bool {
         match self {
-            Shape::Any => false,
+            Shape::Any | Shape::Suspension => false,
             Shape::Scalar(mask) => mask.single().is_some(),
             Shape::Con(..) => true,
         }
@@ -60,6 +68,14 @@ impl Shape {
 enum Node {
     Same(Ty),
     Root(Shape, Option<Reason>),
+}
+
+/// The type of a field in a certain value.
+struct FieldTy {
+    ty: Ty,
+    /// The type as declared, with variables for the value's type arguments.
+    declared: Type,
+    span: Option<Span>,
 }
 
 /// Why two types can't be the same.
@@ -76,11 +92,39 @@ pub struct Input {
     pub body: Body,
     /// Types fixed from outside, such as those of a WIT export.
     pub expected: Option<(Signature, String)>,
+    /// Whether it must have one type, so that it can't be generic.
+    pub concrete: bool,
+    /// For a method of an implementation, how many of its type variables belong to the
+    /// type that implements the protocol.
+    pub implementation: Option<usize>,
+}
+
+/// What inference finds out about a group of definitions.
+pub struct Solved {
+    pub all: Vec<Inferred>,
+    pub requests: Vec<Request>,
+    /// Types without variables that must implement protocols.
+    pub needs: Vec<Need>,
+}
+
+/// What inference finds out about a definition.
+pub enum Inferred {
+    Code(Output),
+    /// Its code depends on the types it is used with.
+    Generic(Generic, Chain),
+}
+
+/// A specialized function that code refers to and that doesn't exist yet. The first gets
+/// the next free `DefId`, and the others follow.
+pub struct Request {
+    pub generic: DefId,
+    pub args: Arc<[Type]>,
 }
 
 pub struct Output {
     pub signature: Signature,
     pub code: ir::Code,
+    pub suspension: Chain,
 }
 
 /// Types of one definition's parts.
@@ -90,7 +134,18 @@ struct Types {
     spans: Vec<Option<Span>>,
     locals: Vec<Ty>,
     returns: Vec<Ty>,
+    /// Whether each function may suspend.
+    suspensions: Vec<Ty>,
     loops: HashMap<ir::LoopId, Ty>,
+    /// What the values of some expressions are converted to.
+    targets: HashMap<usize, Ty>,
+    /// The types that generic functions are used with, by expression.
+    uses: HashMap<usize, Vec<Ty>>,
+    literals: Vec<(usize, Literal)>,
+    /// The type variables in annotations.
+    vars: Vec<Ty>,
+    /// What a generic function's variables are, once that is known.
+    params: Vec<Ty>,
 }
 
 /// A requirement that can't be checked until more is known about a type.
@@ -98,6 +153,8 @@ struct Types {
 enum Pending<'a> {
     /// The type is a record with this field, whose type is `result`.
     Field { record: Ty, record_span: Span, name: &'a str, span: Span, result: Ty },
+    /// Numbers may have to be converted.
+    Join(convert::Join<'a>),
     /// The case names a pattern uses belong to the type of what is matched.
     Case { value: Ty, pattern: &'a Pattern },
     /// Values of the type can be compared.
@@ -120,10 +177,85 @@ struct Engine<'a> {
     function: usize,
     /// Locals of the code being lowered.
     locals: Vec<Type>,
+    requests: Vec<Request>,
+    bounds: Vec<Bound>,
+    /// Types that must implement protocols.
+    needs: Vec<(Ty, Arc<ProtocolName>, Chain)>,
+    /// Whether a missing implementation is reported here. Otherwise that is done once
+    /// more is known about implementations.
+    is_final: bool,
+}
+
+impl Output {
+    /// What stands for a function that can't be compiled.
+    pub fn broken(signature: Signature) -> Self {
+        let code = ir::Code { functions: Vec::new(), locals: Vec::new() };
+        Self { signature, code, suspension: Vec::new() }
+    }
 }
 
 /// Infers a group of definitions that may refer to each other.
-pub fn infer(state: &State, inputs: &[Input]) -> Result<Vec<Output>, Vec<Diagnostic>> {
+pub fn infer(state: &State, inputs: &[Input]) -> Result<Solved, Vec<Diagnostic>> {
+    let (mut engine, generics) = solve(state, inputs)?;
+    let needs = engine.closed_needs();
+    // Mistakes that only show when code is generated must be found without waiting for a
+    // use, so try one combination of types.
+    for index in 0..inputs.len() {
+        for var in engine.types[index].params.clone() {
+            engine.try_type(var);
+        }
+    }
+    engine.solve_suspension();
+    let mut all = Vec::new();
+    for (index, generic) in generics.into_iter().enumerate() {
+        engine.current = index;
+        let requests = engine.requests.len();
+        let output = engine.output();
+        all.push(match generic {
+            Some(generic) => {
+                engine.requests.truncate(requests);
+                Inferred::Generic(generic, output.suspension)
+            }
+            None => Inferred::Code(output),
+        });
+    }
+    match engine.diagnostics.is_empty() {
+        true => Ok(Solved { all, requests: engine.requests, needs }),
+        false => Err(engine.diagnostics),
+    }
+}
+
+/// Compiles a generic function for some types. Its definitions are inferred again in the
+/// same way, so that everything has the type it was generalized from.
+pub fn specialize(
+    state: &State,
+    inputs: &[Input],
+    index: usize,
+    args: &[Type],
+) -> Result<(Output, Vec<Request>), Vec<Diagnostic>> {
+    let (mut engine, _) = solve(state, inputs)?;
+    let span = inputs[index].body.functions[0].span;
+    for (var, arg) in engine.types[index].params.clone().into_iter().zip(args) {
+        let arg = engine.fixed(arg, span, format!("this is used as `{arg}`"));
+        engine.unify(arg, var, span);
+    }
+    engine.solve_suspension();
+    engine.current = index;
+    engine.is_final = true;
+    if engine.diagnostics.is_empty() {
+        let output = engine.output();
+        if engine.diagnostics.is_empty() {
+            return Ok((output, engine.requests));
+        }
+    }
+    Err(engine.diagnostics)
+}
+
+/// Infers every type, returning the types of those definitions that are generic.
+fn solve<'a>(
+    state: &'a State,
+    inputs: &'a [Input],
+) -> Result<(Engine<'a>, Vec<Option<Generic>>), Vec<Diagnostic>> {
     let mut engine = Engine {
         state,
         nodes: Vec::new(),
@@ -135,19 +267,29 @@ pub fn infer(state: &State, inputs: &[Input]) -> Result<Vec<Output>, Vec<Diagnos
         current: 0,
         function: 0,
         locals: Vec::new(),
+        requests: Vec::new(),
+        bounds: Vec::new(),
+        needs: Vec::new(),
+        is_final: false,
     };
     for input in inputs {
+        let vars: Vec<_> = input.body.vars.iter().map(|_| engine.any()).collect();
         let locals = (input.body.locals.iter())
-            .map(|local| engine.annotated(&local.annotation))
+            .map(|local| engine.annotated(&local.annotation, &vars))
             .collect::<Vec<_>>();
-        let returns =
-            input.body.functions.iter().map(|f| engine.annotated(&f.ret)).collect::<Vec<_>>();
+        let returns = (input.body.functions.iter())
+            .map(|function| engine.annotated(&function.ret, &vars))
+            .collect::<Vec<_>>();
         if let Some((signature, source)) = &input.expected {
             let main = &input.body.functions[0];
             let mut fix = |ty: Ty, expected: &Type, span: Span| {
-                let expected =
-                    engine.fixed(expected, span, format!("{source} has `{expected}` here"));
+                let text = format!("{source} has `{expected}` here");
+                let expected = engine.applied(expected, &vars, span, &*text);
+                let before = engine.diagnostics.len();
                 engine.unify(ty, expected, span);
+                if let Some(diagnostic) = engine.diagnostics.get_mut(before) {
+                    diagnostic.notes.push(text);
+                }
             };
             for (param, expected) in main.params.iter().zip(&signature.params) {
                 let index = param.0 as usize;
@@ -155,34 +297,56 @@ pub fn infer(state: &State, inputs: &[Input]) -> Result<Vec<Output>, Vec<Diagnos
             }
             fix(returns[0], &signature.ret, main.span);
         }
+        let suspensions = engine.declared_suspensions(input);
         let exprs = vec![UNKNOWN; input.body.exprs];
         let spans = vec![None; input.body.exprs];
-        engine.types.push(Types { exprs, spans, locals, returns, loops: HashMap::new() });
+        engine.types.push(Types {
+            exprs,
+            spans,
+            locals,
+            returns,
+            suspensions,
+            loops: HashMap::new(),
+            targets: HashMap::new(),
+            uses: HashMap::new(),
+            literals: Vec::new(),
+            vars,
+            params: Vec::new(),
+        });
     }
     for (index, input) in inputs.iter().enumerate() {
         engine.current = index;
         for (i, function) in input.body.functions.iter().enumerate() {
             engine.function = i;
             let ret = engine.types[index].returns[i];
-            let ty = engine.expr(&function.body);
-            engine.unify(ty, ret, result_span(&function.body));
+            let known = function.ret.is_some() || (i == 0 && input.expected.is_some());
+            engine.produce(&function.body, ret, known);
             engine.solve();
         }
     }
     engine.solve();
+    let mut generics = Vec::new();
     if engine.diagnostics.is_empty() {
+        engine.decide();
         engine.settle();
-    }
-    let mut outputs = Vec::new();
-    if engine.diagnostics.is_empty() {
-        for index in 0..inputs.len() {
-            engine.current = index;
-            outputs.push(engine.output());
+        engine.solve_suspension();
+        engine.check_suspension();
+        if engine.diagnostics.is_empty() {
+            generics = engine.generalize();
         }
     }
     match engine.diagnostics.is_empty() {
-        true => Ok(outputs),
+        true => Ok((engine, generics)),
         false => Err(engine.diagnostics),
+    }
+}
+
+/// Why a definition whose type is fixed from outside can't suspend.
+fn never_suspends(input: &Input) -> String {
+    let source = input.expected.as_ref().map_or("", |(_, source)| source);
+    match input.implementation {
+        Some(_) => format!("{source} declares this without `~>`"),
+        None => format!("{source} isn't async"),
     }
 }
 
@@ -207,12 +371,19 @@ impl<'a> Engine<'a> {
     }
 
     fn fixed(&mut self, ty: &Type, span: Span, text: impl Into<String>) -> Ty {
+        self.applied(ty, &[], span, text)
+    }
+
+    /// The same for a type with variables, which `vars` stands for.
+    fn applied(&mut self, ty: &Type, vars: &[Ty], span: Span, text: impl Into<String>) -> Ty {
         let shape = match ty {
+            Type::Var(index) => return vars[*index as usize],
             Type::Prim(prim) => Shape::Scalar(Mask::of(*prim)),
             Type::Con(con, parts) => {
                 // The reason for the whole type explains its parts too.
                 let text = text.into();
-                let parts = parts.iter().map(|part| self.fixed(part, span, &*text)).collect();
+                let parts = parts.iter().map(|part| self.applied(part, vars, span, &*text));
+                let parts = parts.collect();
                 return self.new_type(Shape::Con(con.clone(), parts), Some(Reason { span, text }));
             }
         };
@@ -223,9 +394,45 @@ impl<'a> Engine<'a> {
         self.fixed(&prim.into(), span, text)
     }
 
-    fn annotated(&mut self, annotation: &Option<Annotation>) -> Ty {
+    /// Whether each function may suspend, as far as annotations and exports say.
+    fn declared_suspensions(&mut self, input: &Input) -> Vec<Ty> {
+        let mut all = Vec::new();
+        for (i, function) in input.body.functions.iter().enumerate() {
+            all.push(match (&function.ret, &input.expected) {
+                (Some(ret), Some((signature, _)))
+                    if i == 0
+                        && ret.suspends
+                        && signature.suspension == Type::suspension(false) =>
+                {
+                    let message = format!("`{}` can't suspend", function.name);
+                    let label = "declared to suspend here";
+                    self.diagnostics.push(
+                        Diagnostic::at(ret.span, message, label)
+                            .label(function.span, never_suspends(input)),
+                    );
+                    self.unknown_suspension()
+                }
+                (Some(ret), _) => {
+                    let text = match ret.suspends {
+                        true => "declared to suspend here".into(),
+                        false => format!("declared `{}` here, without `~>`", ret.ty),
+                    };
+                    self.known_suspension(ret.suspends, ret.span, text)
+                }
+                (None, Some((signature, _)))
+                    if i == 0 && signature.suspension == Type::suspension(false) =>
+                {
+                    self.known_suspension(false, function.span, never_suspends(input))
+                }
+                _ => self.unknown_suspension(),
+            });
+        }
+        all
+    }
+
+    fn annotated(&mut self, annotation: &Option<Annotation>, vars: &[Ty]) -> Ty {
         match annotation {
-            Some(a) => self.fixed(&a.ty, a.span, format!("declared `{}` here", a.ty)),
+            Some(a) => self.applied(&a.ty, vars, a.span, format!("declared `{}` here", a.ty)),
             None => self.any(),
         }
     }
@@ -251,17 +458,23 @@ impl<'a> Engine<'a> {
     /// Describes a type in a message.
     fn describe(&self, shape: &Shape) -> String {
         match shape {
-            Shape::Any => "a value".into(),
+            Shape::Any | Shape::Suspension => "a value".into(),
             Shape::Scalar(mask) => mask.to_string(),
             Shape::Con(..) => format!("`{}`", self.show(shape)),
         }
     }
 
-    /// Writes a type as in source, with `_` for what isn't known.
+    /// Writes a type as in source, with `_` or a kind of number for what isn't known.
     fn show(&self, shape: &Shape) -> String {
         match shape {
-            Shape::Any => "_".into(),
-            Shape::Scalar(mask) => mask.single().map_or("_".into(), |p| p.to_string()),
+            Shape::Any | Shape::Suspension => "_".into(),
+            Shape::Scalar(mask) => match (*mask, mask.single()) {
+                (_, Some(prim)) => prim.to_string(),
+                (Mask::FLOAT, _) => "decimal".into(),
+                (Mask::INT | Mask::SIGNED_INT, _) => "integer".into(),
+                (mask, _) if mask.is_within(Mask::NUMBER) => "number".into(),
+                _ => "_".into(),
+            },
             Shape::Con(con, parts) => {
                 let shown =
                     con.show(&parts.iter().map(|p| self.show(self.shape(*p))).collect::<Vec<_>>());
@@ -312,6 +525,11 @@ impl<'a> Engine<'a> {
                 }
                 other.clone()
             }
+            (
+                Shape::Suspension,
+                other @ (Shape::Suspension | Shape::Con(Con::Suspension(_), _)),
+            )
+            | (other @ Shape::Con(Con::Suspension(_), _), Shape::Suspension) => other.clone(),
             (Shape::Scalar(a), Shape::Scalar(b)) => {
                 Shape::Scalar(a.meet(*b).ok_or(Clash::Different)?)
             }
@@ -351,7 +569,7 @@ impl<'a> Engine<'a> {
         let met = match shape {
             Shape::Any => Some(allowed),
             Shape::Scalar(mask) => mask.meet(allowed),
-            Shape::Con(..) => None,
+            Shape::Con(..) | Shape::Suspension => None,
         };
         match met {
             Some(met) if shape.mask() == Some(met) => {}
@@ -390,9 +608,10 @@ impl<'a> Engine<'a> {
             && expected.is_within(Mask::NUMBER)
         {
             diagnostic = match expected.single() {
-                Some(to) if found.single().is_some() || found == Mask::FLOAT => diagnostic
-                    .note(format!("numbers are never converted implicitly; use `({to} ...)`")),
-                _ => diagnostic.note("numbers are never converted implicitly"),
+                Some(to) if found.single().is_some() || found == Mask::FLOAT => diagnostic.note(
+                    format!("only a wider type is converted to automatically; use `({to} ...)`"),
+                ),
+                _ => diagnostic,
             };
         }
         self.diagnostics.push(diagnostic);
@@ -400,6 +619,9 @@ impl<'a> Engine<'a> {
 
     fn expr(&mut self, expr: &'a Expr) -> Ty {
         let ty = self.expr_type(expr);
+        if let Some(literal) = literal(expr) {
+            self.types[self.current].literals.push((expr.id, literal));
+        }
         self.types[self.current].exprs[expr.id] = ty;
         self.types[self.current].spans[expr.id] = Some(expr.span);
         ty
@@ -407,9 +629,18 @@ impl<'a> Engine<'a> {
 
     fn call(&mut self, args: &'a [Expr], params: &[Ty]) {
         for (arg, param) in args.iter().zip(params) {
-            let ty = self.expr(arg);
-            self.unify(ty, *param, result_span(arg));
+            self.expect(arg, *param);
         }
+    }
+
+    /// Infers what a function returns or a name is bound to. It is converted only to a type
+    /// that is `declared`, since others may depend on what was visited first.
+    fn produce(&mut self, expr: &'a Expr, ty: Ty, declared: bool) {
+        if declared {
+            return self.expect(expr, ty);
+        }
+        let found = self.expr(expr);
+        self.unify(found, ty, result_span(expr));
     }
 
     fn expr_type(&mut self, expr: &'a Expr) -> Ty {
@@ -430,7 +661,9 @@ impl<'a> Engine<'a> {
                 let function = &inputs[current].body.functions[*index];
                 let types = &self.types[current];
                 let params = function.params.iter().map(|p| types.locals[p.0 as usize]);
-                let parts = params.chain([types.returns[*index]]).collect();
+                let mut parts: Vec<_> = params.chain([types.returns[*index]]).collect();
+                let (target, used) = (Target::Function(current, *index), types.suspensions[*index]);
+                parts.push(self.mentioned(target, &function.name, used, expr.span));
                 self.new_type(Shape::Con(Con::Fn, parts), None)
             }
             ExprKind::Function(id) => {
@@ -438,14 +671,29 @@ impl<'a> Engine<'a> {
                     let types = &self.types[index];
                     let params = &inputs[index].body.functions[0].params;
                     let params = params.iter().map(|p| types.locals[p.0 as usize]);
-                    let parts = params.chain([types.returns[0]]).collect();
+                    let mut parts: Vec<_> = params.chain([types.returns[0]]).collect();
+                    let (target, used) = (Target::Function(index, 0), types.suspensions[0]);
+                    parts.push(self.mentioned(target, &inputs[index].name, used, expr.span));
                     return self.new_type(Shape::Con(Con::Fn, parts), None);
                 }
                 let def = self.state.def(*id);
+                let (vars, text) = match self.state.generic(*id) {
+                    Some(generic) => {
+                        let vars = self.instantiate_vars(expr, *id, generic);
+                        (vars, format!("`{}` is `{}`", def.name, generic.signature))
+                    }
+                    None => {
+                        (Vec::new(), format!("`{}` is `{}`", def.name, self.state.signature(*id)))
+                    }
+                };
                 let signature = self.state.signature(*id);
-                let parts = signature.params.iter().chain([&signature.ret]).cloned();
-                let ty = Type::new(Con::Fn, parts);
-                self.fixed(&ty, def.span, format!("`{}` is `{ty}`", def.name))
+                let mut parts: Vec<_> = (signature.params.iter().chain([&signature.ret]))
+                    .map(|ty| self.applied(ty, &vars, def.span, &*text))
+                    .collect();
+                let used = self.applied(&signature.suspension, &vars, def.span, &*text);
+                parts.push(self.mentioned(Target::Def(*id), &def.name, used, expr.span));
+                let reason = Some(Reason { span: def.span, text });
+                self.new_type(Shape::Con(Con::Fn, parts), reason)
             }
             ExprKind::Value(id) => {
                 if let Some(index) = inputs.iter().position(|i| i.id == Some(*id)) {
@@ -461,27 +709,40 @@ impl<'a> Engine<'a> {
                     let params: Vec<_> = (inputs[index].body.functions[0].params.iter())
                         .map(|p| types.locals[p.0 as usize])
                         .collect();
-                    let ret = types.returns[0];
+                    let (ret, used) = (types.returns[0], types.suspensions[0]);
+                    let target = Target::Function(index, 0);
+                    self.called(target, &inputs[index].name, used, expr.span);
                     self.call(args, &params);
                     return ret;
                 }
                 let def = self.state.def(*id);
-                let signature = self.state.signature(*id).clone();
+                let vars = match self.state.generic(*id) {
+                    Some(generic) => self.instantiate_vars(expr, *id, generic),
+                    None => Vec::new(),
+                };
+                let signature = self.state.signature(*id);
                 let params: Vec<_> = (signature.params.iter().zip(&def.param_spans))
                     .map(|(ty, span)| {
-                        self.fixed(ty, *span, format!("`{}` takes `{ty}` here", def.name))
+                        let text = format!("`{}` takes `{ty}` here", def.name);
+                        self.applied(ty, &vars, *span, text)
                     })
                     .collect();
-                self.call(args, &params);
-                let ret = signature.ret;
-                self.fixed(&ret, expr.span, format!("`{}` returns `{ret}`", def.name))
+                let text = format!("`{}` may suspend", def.name);
+                let used = self.applied(&signature.suspension, &vars, expr.span, text);
+                self.called(Target::Def(*id), &def.name, used, expr.span);
+                self.arguments(args, &signature.params, &vars, &params);
+                let ret = &signature.ret;
+                let text = format!("`{}` returns `{ret}`", def.name);
+                self.applied(ret, &vars, expr.span, text)
             }
             ExprKind::CallLocal(index, args) => {
                 let function = &inputs[current].body.functions[*index];
                 let types = &self.types[current];
                 let params: Vec<_> =
                     function.params.iter().map(|p| types.locals[p.0 as usize]).collect();
-                let ret = types.returns[*index];
+                let (ret, used) = (types.returns[*index], types.suspensions[*index]);
+                let target = Target::Function(current, *index);
+                self.called(target, &function.name, used, expr.span);
                 if params.len() != args.len() {
                     let message = format!(
                         "`{}` needs {} arguments, found {}",
@@ -497,8 +758,10 @@ impl<'a> Engine<'a> {
             ExprKind::CallValue(callee, args) => self.call_value(expr.span, callee, args),
             ExprKind::Make(maker, name, args) => {
                 let (ty, fields) = self.maker(*maker, args.len(), expr.span);
-                let fields = self.explain_fields(&fields, name);
-                self.call(args, &fields);
+                let tys = self.explain_fields(&fields, name);
+                let Shape::Con(_, vars) = self.shape(ty).clone() else { unreachable!() };
+                let declared: Vec<_> = fields.into_iter().map(|field| field.declared).collect();
+                self.arguments(args, &declared, &vars, &tys);
                 ty
             }
             ExprKind::Array(items) => {
@@ -527,8 +790,7 @@ impl<'a> Engine<'a> {
                     let field =
                         Pending::Field { record: ty, record_span, name, span: *span, result };
                     self.require(field);
-                    let value_ty = self.expr(value);
-                    self.unify(value_ty, result, result_span(value));
+                    self.expect(value, result);
                 }
                 ty
             }
@@ -600,9 +862,9 @@ impl<'a> Engine<'a> {
                 self.types[current].loops[id]
             }
             ExprKind::Ascribe(annotation, inner) => {
-                let ty = self.expr(inner);
-                let expected = self.annotated(&Some(annotation.clone()));
-                self.unify(ty, expected, result_span(inner));
+                let expected =
+                    self.annotated(&Some(annotation.clone()), &self.types[current].vars.clone());
+                self.produce(inner, expected, true);
                 expected
             }
             ExprKind::Op(op, name, head, args) => self.op(expr, *op, name, *head, args),
@@ -612,9 +874,13 @@ impl<'a> Engine<'a> {
 
     fn bindings(&mut self, bindings: &'a [(LocalId, Expr)]) {
         for (local, value) in bindings {
-            let ty = self.expr(value);
-            let local = self.types[self.current].locals[local.0 as usize];
-            self.unify(ty, local, result_span(value));
+            let ty = self.types[self.current].locals[local.0 as usize];
+            let local = &self.inputs[self.current].body.locals[local.0 as usize];
+            self.produce(value, ty, local.annotation.is_some());
+            // Locals without a name come from the compiler.
+            if local.annotation.is_none() && !local.name.is_empty() {
+                self.name_literal(value, ty);
+            }
         }
     }
 
@@ -630,30 +896,31 @@ impl<'a> Engine<'a> {
 
     fn call_value(&mut self, span: Span, callee: &'a Expr, args: &'a [Expr]) -> Ty {
         let ty = self.expr(callee);
+        let name = match &callee.kind {
+            ExprKind::Local(local) => {
+                self.inputs[self.current].body.locals[local.0 as usize].name.clone()
+            }
+            _ => suspend::THIS.into(),
+        };
         match self.shape(ty).clone() {
             Shape::Con(Con::Fn, parts) => {
-                let (ret, params) = parts.split_last().unwrap();
+                let (params, rest) = parts.split_at(parts.len() - 2);
                 if params.len() != args.len() {
-                    let name = match &callee.kind {
-                        ExprKind::Local(local) => {
-                            let locals = &self.inputs[self.current].body.locals;
-                            locals[local.0 as usize].name.clone()
-                        }
-                        _ => "this function".into(),
-                    };
                     self.diagnostics.push(arity_error(span, &name, params.len(), args.len()));
                 }
+                self.called(Target::Value, &name, rest[1], span);
                 self.call(args, params);
-                *ret
+                rest[0]
             }
             Shape::Any => {
-                let ret = self.any();
+                let (ret, suspension) = (self.any(), self.unknown_suspension());
                 let mut parts: Vec<_> = args.iter().map(|arg| self.expr(arg)).collect();
-                parts.push(ret);
+                parts.extend([ret, suspension]);
                 let text = "it is called here".to_owned();
                 let reason = Some(Reason { span: callee.span, text });
                 let function = self.new_type(Shape::Con(Con::Fn, parts), reason);
                 self.unify(function, ty, callee.span);
+                self.called(Target::Value, &name, suspension, span);
                 ret
             }
             shape => {
@@ -674,11 +941,13 @@ impl<'a> Engine<'a> {
 
     /// The type that a constructor makes, and the types of its fields with where they
     /// were declared.
-    fn maker(&mut self, maker: Maker, count: usize, span: Span) -> (Ty, Vec<(Ty, Option<Span>)>) {
+    fn maker(&mut self, maker: Maker, count: usize, span: Span) -> (Ty, Vec<FieldTy>) {
         let (con, case) = match maker {
             Maker::Case(id, case) => {
                 let ty = self.state.type_of_def(id);
-                let ty = self.fixed(&ty, span, format!("this is `{ty}`"));
+                let Type::Con(_, params) = &ty else { unreachable!() };
+                let vars: Vec<_> = params.iter().map(|_| self.any()).collect();
+                let ty = self.applied(&ty, &vars, span, format!("this is `{ty}`"));
                 return (ty, self.case_fields(ty, case));
             }
             Maker::None => (Con::Option, 0),
@@ -698,9 +967,13 @@ impl<'a> Engine<'a> {
     }
 
     /// The types of the fields of a case, for a type that is known to have cases.
-    fn case_fields(&mut self, ty: Ty, case: usize) -> Vec<(Ty, Option<Span>)> {
+    fn case_fields(&mut self, ty: Ty, case: usize) -> Vec<FieldTy> {
         let Shape::Con(con, parts) = self.shape(ty).clone() else { unreachable!() };
-        let bare = |parts: &[Ty]| parts.iter().map(|ty| (*ty, None)).collect();
+        let part = |index: usize| FieldTy {
+            ty: parts[index],
+            declared: Type::Var(index as u32),
+            span: None,
+        };
         match (con, case) {
             (Con::Named(named), _) => {
                 let fields: Vec<_> = match &self.state.type_def(named.id).kind {
@@ -709,27 +982,31 @@ impl<'a> Engine<'a> {
                         cases[case].fields.iter().map(|ty| (ty, cases[case].span)).collect()
                     }
                 };
-                let fixed =
-                    |(ty, span)| (self.fixed(ty, span, format!("this is `{ty}`")), Some(span));
-                fields.into_iter().map(fixed).collect()
+                let field = |(declared, span): (&Type, Span)| {
+                    let ty = self.applied(declared, &parts, span, format!("this is `{declared}`"));
+                    FieldTy { ty, declared: declared.clone(), span: Some(span) }
+                };
+                fields.into_iter().map(field).collect()
             }
             (Con::Option, 0) => Vec::new(),
-            (Con::Result, case) => bare(&parts[case..=case]),
-            (_, _) => bare(&parts),
+            (Con::Result, case) => vec![part(case)],
+            (_, _) => (0..parts.len()).map(part).collect(),
         }
     }
 
     /// Makes messages about a constructor's fields name the constructor.
-    fn explain_fields(&mut self, fields: &[(Ty, Option<Span>)], name: &str) -> Vec<Ty> {
-        for (ty, span) in fields {
-            if let Some(span) = span {
-                let (root, shape, _) = self.root(*ty);
+    fn explain_fields(&mut self, fields: &[FieldTy], name: &str) -> Vec<Ty> {
+        for field in fields {
+            if let Some(span) = field.span
+                && !matches!(field.declared, Type::Var(_))
+            {
+                let (root, shape, _) = self.root(field.ty);
                 let text = format!("`{name}` takes {} here", self.describe(shape));
-                let reason = Some(Reason { span: *span, text });
+                let reason = Some(Reason { span, text });
                 self.nodes[root.0] = Node::Root(shape.clone(), reason);
             }
         }
-        fields.iter().map(|(ty, _)| *ty).collect()
+        fields.iter().map(|field| field.ty).collect()
     }
 
     fn pattern(&mut self, pattern: &'a Pattern, ty: Ty) {
@@ -744,7 +1021,11 @@ impl<'a> Engine<'a> {
             }
             PatternKind::Bool(_) => self.scalar(Prim::Bool, span, "this is a boolean"),
             PatternKind::Char(_) => self.scalar(Prim::Char, span, "this is a character"),
-            PatternKind::Int(_) => self.new_type(Shape::Scalar(Mask::INT), None),
+            PatternKind::Int(value) => {
+                let literal = (pattern.id, Literal::Int(*value));
+                self.types[self.current].literals.push(literal);
+                self.new_type(Shape::Scalar(Mask::INT), None)
+            }
             PatternKind::String(_) => self.fixed(&Type::string(), span, "this is a string"),
             PatternKind::Case(..) => {
                 return self.require(Pending::Case { value: ty, pattern });
@@ -791,19 +1072,23 @@ impl<'a> Engine<'a> {
     /// Checks a requirement, returning whether enough was known to do so.
     fn try_solve(&mut self, pending: &Pending<'a>) -> bool {
         match *pending {
+            Pending::Join(ref join) => self.try_join(join),
             Pending::Field { record, record_span, name, span, result } => {
                 let shape = self.shape(record).clone();
                 if shape == Shape::Any {
                     return false;
                 }
                 let found = match &shape {
-                    Shape::Con(con @ Con::Named(_), _) => {
-                        let ty = Type::new(con.clone(), []);
-                        self.state.record(&ty).map(|fields| (ty, fields))
+                    Shape::Con(Con::Named(named), args) => {
+                        let def = self.state.type_def(named.id);
+                        match &def.kind {
+                            TypeKind::Record(fields) => Some((named.clone(), fields, args.clone())),
+                            TypeKind::Variant(_) => None,
+                        }
                     }
                     _ => None,
                 };
-                let Some((ty, fields)) = found else {
+                let Some((named, fields, args)) = found else {
                     let found = self.describe(&shape);
                     let message = format!("expected a record, found {found}");
                     let mut diagnostic =
@@ -817,10 +1102,10 @@ impl<'a> Engine<'a> {
                 match fields.iter().find(|f| f.name == name) {
                     Some(field) => {
                         let text = format!("`:{name}` is `{}`", field.ty);
-                        let field = self.fixed(&field.ty, field.span, text);
+                        let field = self.applied(&field.ty, &args, field.span, text);
                         self.unify(field, result, span);
                     }
-                    None => self.diagnostics.push(unknown_field(self.state, &ty, name, span)),
+                    None => self.diagnostics.push(unknown_field(&named.name, fields, name, span)),
                 }
                 true
             }
@@ -909,14 +1194,12 @@ impl<'a> Engine<'a> {
     /// Whether values of a type can be compared, or `None` if that isn't known yet.
     fn comparable(&self, ty: Ty, op: Op) -> Option<bool> {
         match self.shape(ty) {
-            Shape::Any => None,
+            Shape::Any | Shape::Suspension => None,
             Shape::Scalar(mask) => Some(op.is_equality() || mask.meet(Mask::ORDERED).is_some()),
             Shape::Con(Con::String, _) => Some(true),
             Shape::Con(con, parts) if op.is_equality() => match con {
                 Con::Fn => Some(false),
-                Con::Named(_) => {
-                    Some(!Layouts::new(self.state).has_function(&Type::new(con.clone(), [])))
-                }
+                Con::Named(named) if self.has_function(named) => Some(false),
                 _ => {
                     let parts: Vec<_> = parts.iter().map(|p| self.comparable(*p, op)).collect();
                     match parts.contains(&Some(false)) {
@@ -927,6 +1210,13 @@ impl<'a> Engine<'a> {
             },
             Shape::Con(..) => Some(false),
         }
+    }
+
+    /// Whether a type always contains functions, whatever its arguments are.
+    fn has_function(&self, named: &Arc<Named>) -> bool {
+        let params = (0..self.state.type_def(named.id).params as u32).map(Type::Var);
+        let ty = Type::new(Con::Named(named.clone()), params);
+        Layouts::new(self.state).has_function(&ty)
     }
 
     fn case_pattern(&mut self, value: Ty, pattern: &'a Pattern) -> bool {
@@ -968,8 +1258,8 @@ impl<'a> Engine<'a> {
                 format!("`{name}` has {}, found {}", count(fields.len(), what), args.len());
             self.diagnostics.push(Diagnostic::at(pattern.span, message, ""));
         }
-        for (arg, (ty, _)) in args.iter().zip(fields) {
-            self.pattern(arg, ty);
+        for (arg, field) in args.iter().zip(fields) {
+            self.pattern(arg, field.ty);
         }
         true
     }
@@ -978,10 +1268,14 @@ impl<'a> Engine<'a> {
     fn heap_op(&mut self, op: Op, name: &str, head: Span, args: &'a [Expr]) -> Ty {
         let (params, result) = op.scheme().unwrap();
         let mut var = None;
-        for (i, arg) in args.iter().enumerate() {
-            let ty = self.expr(arg);
-            let param = self.instantiate(&params[i.min(params.len() - 1)], &mut var, name, head);
-            self.unify(ty, param, result_span(arg));
+        if let Scheme::Integer = params[0] {
+            var = Some(self.operands(args, Mask::INT, name, head));
+        } else {
+            for (i, arg) in args.iter().enumerate() {
+                let param = &params[i.min(params.len() - 1)];
+                let param = self.instantiate(param, &mut var, name, head);
+                self.expect(arg, param);
+            }
         }
         self.instantiate(&result, &mut var, name, head)
     }
@@ -1018,54 +1312,36 @@ impl<'a> Engine<'a> {
             return self.heap_op(op, name, head, args);
         }
         if op.is_comparison() {
-            let first = self.expr(&args[0]);
-            let second = self.expr(&args[1]);
-            let span = result_span(&args[0]);
-            if let (root, shape, None) = self.root(first)
-                && *shape != Shape::Any
-            {
-                let text = format!("this is {}", self.describe(shape));
-                self.nodes[root.0] = Node::Root(shape.clone(), Some(Reason { span, text }));
-            }
-            self.unify(second, first, result_span(&args[1]));
-            self.require(Pending::Compare { ty: first, op, name, head, span });
+            self.compared(args, op, name, head);
             return self.scalar(Prim::Bool, expr.span, "this is `bool`");
         }
         let accepts = op.accepts();
         let needs =
             |accepts: Mask| Reason { span: head, text: format!("`{name}` needs {accepts}") };
-        let mut operand = None;
-        for (i, arg) in args.iter().enumerate() {
-            let ty = self.expr(arg);
-            let span = result_span(arg);
-            // A literal takes the type it is converted to, if it can.
-            if let (Op::Convert(to), ExprKind::Int(_) | ExprKind::Float(_)) = (op, &arg.kind)
-                && self.shape(ty).mask().is_some_and(|m| m.contains(to))
-            {
-                self.narrow(ty, Mask::of(to), needs(Mask::of(to)), span);
-            }
-            if !self.narrow(ty, accepts, needs(accepts), span) {
-                continue;
-            }
-            let is_shift = matches!(op, Op::Shl | Op::Shr) && i == 1;
-            match operand {
-                None => operand = Some(ty),
-                Some(_) if is_shift => {}
-                Some(first) => {
-                    // Point at the first operand if nothing better explains its type.
-                    let (root, shape, reason) = self.root(first);
-                    if reason.as_ref().is_none_or(|r| r.span == head) {
-                        let text = format!("this is {}", self.describe(shape));
-                        let reason = Some(Reason { span: result_span(&args[0]), text });
-                        self.nodes[root.0] = Node::Root(shape.clone(), reason);
-                    }
-                    self.unify(ty, first, span);
+        let operand = match op {
+            Op::Convert(to) => {
+                let ty = self.expr(&args[0]);
+                let span = result_span(&args[0]);
+                // A literal takes the type it is converted to, if it can.
+                if let ExprKind::Int(_) | ExprKind::Float(_) = args[0].kind
+                    && self.shape(ty).mask().is_some_and(|m| m.contains(to))
+                {
+                    self.narrow(ty, Mask::of(to), needs(Mask::of(to)), span);
                 }
+                self.narrow(ty, accepts, needs(accepts), span);
+                ty
             }
-        }
+            Op::Shl | Op::Shr => {
+                // The amount can have any type.
+                let amount = self.expr(&args[1]);
+                self.narrow(amount, accepts, needs(accepts), result_span(&args[1]));
+                self.operands(&args[..1], accepts, name, head)
+            }
+            _ => self.operands(args, accepts, name, head),
+        };
         match op.result() {
             Some(prim) => self.scalar(prim, expr.span, format!("this is `{prim}`")),
-            None => operand.unwrap_or_else(|| self.any()),
+            None => operand,
         }
     }
 
@@ -1082,33 +1358,314 @@ impl<'a> Engine<'a> {
         }
         for (index, input) in inputs.iter().enumerate() {
             let body = &input.body;
+            if let Some((_, span)) = body.vars.first().filter(|_| input.concrete) {
+                let what = match input.id {
+                    _ if input.implementation.is_some() => "this implementation",
+                    Some(id) if self.state.is_function(id) => "an exported function",
+                    _ => "a value",
+                };
+                let message = format!("{what} can't have type variables");
+                self.diagnostics.push(Diagnostic::at(*span, message, ""));
+                return;
+            }
+            let kept = &self.free(index)[..];
             for i in 0..body.locals.len() {
                 let local = &body.locals[i];
                 let what = format!("the type of `{}`", local.name);
-                self.default(self.types[index].locals[i], local.span, &what);
+                self.default(self.types[index].locals[i], kept, local.span, &what);
             }
             for (i, function) in body.functions.iter().enumerate() {
                 let what = match input.id {
                     None if i == 0 => "this type".to_owned(),
                     _ => format!("the result type of `{}`", function.name),
                 };
-                self.default(self.types[index].returns[i], function.span, &what);
+                self.default(self.types[index].returns[i], kept, function.span, &what);
             }
         }
         self.solve();
         if !self.diagnostics.is_empty() {
             return;
         }
-        for index in 0..inputs.len() {
+        for (index, input) in inputs.iter().enumerate() {
             // Expressions that resolution folded into others have no type.
+            let kept = &self.free(index)[..];
             let types = &self.types[index];
             let all: Vec<_> = types.exprs.iter().copied().zip(types.spans.clone()).collect();
             for (ty, span) in all {
                 if let Some(span) = span.filter(|_| ty != UNKNOWN) {
-                    self.default(ty, span, "the type of this");
+                    self.default(ty, kept, span, "the type of this");
+                }
+            }
+            for uses in self.types[index].uses.clone().into_values() {
+                for ty in uses {
+                    // What is left is part of nothing, such as the error of a function
+                    // that never fails.
+                    let span = input.body.functions[0].span;
+                    self.default(ty, kept, span, "a type that this uses");
                 }
             }
         }
+    }
+
+    /// The undecided types in a definition's signature, if it can be generic.
+    fn free(&self, index: usize) -> Vec<Ty> {
+        let (input, types) = (&self.inputs[index], &self.types[index]);
+        let mut all = Vec::new();
+        if !input.concrete {
+            let params = input.body.functions[0].params.iter();
+            params.for_each(|p| self.collect(types.locals[p.0 as usize], &mut all));
+            self.collect(types.returns[0], &mut all);
+            self.collect(types.suspensions[0], &mut all);
+        }
+        // Those of functions come last, so that the names of the others are in order.
+        all.sort_by_key(|ty| *self.shape(*ty) == Shape::Suspension);
+        if input.implementation.is_some() {
+            // Those of the implementing type come first, so that calls know which they are.
+            let is = |ty: &Ty, var: &Ty| self.root(*var).0 == *ty;
+            all.sort_by_key(|ty| types.vars.iter().position(|var| is(ty, var)));
+        }
+        all
+    }
+
+    fn collect(&self, ty: Ty, all: &mut Vec<Ty>) {
+        match self.root(ty) {
+            (_, Shape::Con(_, parts), _) => {
+                parts.iter().for_each(|part| self.collect(*part, all));
+            }
+            (root, shape, _) if !shape.is_decided() && !all.contains(&root) => all.push(root),
+            _ => {}
+        }
+    }
+
+    /// Finds out which definitions are generic, and what limits their types.
+    fn generalize(&mut self) -> Vec<Option<Generic>> {
+        self.simplify_suspension();
+        // Every literal must fit in each type that it can get.
+        for index in 0..self.inputs.len() {
+            let free = self.free(index);
+            for (expr, literal) in self.types[index].literals.clone() {
+                let (root, shape, reason) = self.root(self.types[index].exprs[expr]);
+                let Some(mask) = shape.mask().filter(|_| free.contains(&root)) else { continue };
+                if let Some(mask) = mask.filter(|prim| literal.fits(prim)) {
+                    self.nodes[root.0] = Node::Root(Shape::Scalar(mask), reason.clone());
+                }
+            }
+        }
+        let mut limits: HashMap<usize, Limits> = HashMap::new();
+        for pending in std::mem::take(&mut self.pending) {
+            let Pending::Compare { ty, op, .. } = pending else {
+                unreachable!("`settle` reports others")
+            };
+            let mut free = Vec::new();
+            self.collect(ty, &mut free);
+            for ty in free {
+                let limits = limits.entry(ty.0).or_default();
+                limits.equality |= op.is_equality();
+                limits.order |= !op.is_equality();
+            }
+        }
+        let mut all = Vec::new();
+        for (index, input) in self.inputs.iter().enumerate() {
+            let free = self.free(index);
+            self.check_vars(index);
+            let vars = (free.iter())
+                .map(|ty| {
+                    let position = |ty| free.iter().position(|other| *other == ty).unwrap() as u32;
+                    let is_suspension = *self.shape(*ty) == Shape::Suspension;
+                    Limits {
+                        mask: self.shape(*ty).mask(),
+                        suspension: is_suspension.then(|| {
+                            self.lower_bounds(*ty, &free).into_iter().map(position).collect()
+                        }),
+                        ..limits.get(&ty.0).cloned().unwrap_or_default()
+                    }
+                })
+                .collect();
+            let types = &self.types[index];
+            let params = input.body.functions[0].params.iter();
+            let signature = Signature {
+                params: params.map(|p| self.general(types.locals[p.0 as usize], &free)).collect(),
+                ret: self.general(types.returns[0], &free),
+                suspension: self.general(types.suspensions[0], &free),
+            };
+            let needs = self.needs_of(&free);
+            all.push((!free.is_empty()).then_some(Generic { vars, signature, needs }));
+            self.types[index].params = free;
+        }
+        all
+    }
+
+    /// The undecided types in a type that make a difference to protocols. Whether a
+    /// function may suspend makes none.
+    fn undecided(&self, ty: Ty) -> Vec<Ty> {
+        let mut all = Vec::new();
+        self.collect(ty, &mut all);
+        all.retain(|ty| *self.shape(*ty) != Shape::Suspension);
+        all
+    }
+
+    /// The requirements on types that some variables are part of.
+    fn needs_of(&self, vars: &[Ty]) -> Vec<Need> {
+        let mut all: Vec<Need> = Vec::new();
+        for (ty, protocol, why) in &self.needs {
+            let free = self.undecided(*ty);
+            if free.is_empty() || !free.iter().all(|ty| vars.contains(ty)) {
+                continue;
+            }
+            let (protocol, ty) = (protocol.clone(), self.general(*ty, vars));
+            let need = Need { protocol, ty, why: why.clone() };
+            if !all.contains(&need) {
+                all.push(need);
+            }
+        }
+        all
+    }
+
+    /// The requirements on types without variables.
+    fn closed_needs(&self) -> Vec<Need> {
+        let closed = self.needs.iter().filter(|(ty, ..)| self.undecided(*ty).is_empty());
+        let need = |(ty, protocol, why): &(Ty, Arc<ProtocolName>, Chain)| Need {
+            protocol: protocol.clone(),
+            ty: self.complete(*ty),
+            why: why.clone(),
+        };
+        closed.map(need).collect()
+    }
+
+    /// Checks that the variables in annotations stand for any type, as they say.
+    fn check_vars(&mut self, index: usize) {
+        let vars = &self.inputs[index].body.vars;
+        for (i, (name, span)) in vars.iter().enumerate() {
+            let (root, shape, reason) = self.root(self.types[index].vars[i]);
+            let same = (0..i).find(|j| self.root(self.types[index].vars[*j]).0 == root);
+            let message = match same {
+                _ if shape.is_decided() => {
+                    format!("`{name}` can't be any type, because it is {}", self.describe(shape))
+                }
+                // Whether a type implements a protocol can't depend on it being a number.
+                None if self.inputs[index].implementation.is_some() && shape.mask().is_some() => {
+                    format!("`{name}` can't be any type, because it is {}", self.describe(shape))
+                }
+                Some(other) => format!("`{name}` is always the same type as `{}`", vars[other].0),
+                None => continue,
+            };
+            let mut diagnostic = Diagnostic::at(*span, message, "");
+            if let Some(reason) = reason.clone().filter(|reason| reason.span != *span) {
+                diagnostic = diagnostic.label(reason.span, reason.text);
+            }
+            self.diagnostics.push(diagnostic);
+        }
+    }
+
+    /// A type in which variables stand for some undecided types.
+    fn general(&self, ty: Ty, vars: &[Ty]) -> Type {
+        match self.root(ty) {
+            (_, Shape::Con(con, parts), _) => {
+                Type::new(con.clone(), parts.iter().map(|part| self.general(*part, vars)))
+            }
+            (root, shape, _) => match vars.iter().position(|var| *var == root) {
+                Some(index) => Type::Var(index as u32),
+                None if *shape == Shape::Suspension => Type::suspension(false),
+                None => shape.mask().and_then(Mask::single).unwrap().into(),
+            },
+        }
+    }
+
+    /// Decides an undecided type in one of the ways that its limits allow.
+    fn try_type(&mut self, ty: Ty) {
+        if let (root, shape, _) = self.root(ty)
+            && !shape.is_decided()
+            && *shape != Shape::Suspension
+        {
+            let mask = shape.mask().unwrap_or(Mask::NUMBER);
+            let all = [Prim::S64, Prim::F64].into_iter().chain(Prim::ALL);
+            let prim = all.into_iter().find(|prim| mask.contains(*prim)).unwrap();
+            self.nodes[root.0] = Node::Root(Shape::Scalar(Mask::of(prim)), None);
+        }
+    }
+
+    /// Starts a use of a generic function, returning new types for its variables.
+    fn instantiate_vars(&mut self, expr: &'a Expr, id: DefId, generic: &Generic) -> Vec<Ty> {
+        let name = &self.state.def(id).name[..];
+        let span = expr.span;
+        let vars: Vec<_> = (generic.vars.iter())
+            .map(|limits| {
+                if limits.suspension.is_some() {
+                    return self.unknown_suspension();
+                }
+                let Some(mask) = limits.mask else { return self.any() };
+                let reason = Some(Reason { span, text: format!("`{name}` needs {mask}") });
+                self.new_type(Shape::Scalar(mask), reason)
+            })
+            .collect();
+        for (ty, limits) in vars.iter().zip(&generic.vars) {
+            for (needed, op) in [(limits.equality, Op::Eq), (limits.order, Op::Lt)] {
+                if needed {
+                    self.require(Pending::Compare { ty: *ty, op, name, head: span, span });
+                }
+            }
+        }
+        for need in &generic.needs {
+            let protocol = &need.protocol.name;
+            let text = match &self.state.def(id).kind {
+                Some(DefKind::Method { .. }) => format!("`{name}` is a method of `{protocol}`"),
+                _ => format!("`{name}` needs `{protocol}`"),
+            };
+            let ty = self.applied(&need.ty, &vars, span, &*text);
+            let mut why = vec![(span, text)];
+            why.extend(need.why.iter().take(suspend::MAX_STEPS).cloned());
+            self.needs.push((ty, need.protocol.clone(), why));
+        }
+        self.bound_vars(id, generic, &vars, span);
+        self.types[self.current].uses.insert(expr.id, vars.clone());
+        vars
+    }
+
+    /// The function that a use of a definition calls: itself, or a specialized version.
+    fn callee(&mut self, expr: &Expr, id: DefId) -> ir::Callee {
+        let types = &self.types[self.current];
+        let vars = match self.inputs.iter().position(|input| input.id == Some(id)) {
+            Some(index) => &self.types[index].params,
+            None => match types.uses.get(&expr.id) {
+                Some(vars) => vars,
+                None => return ir::Callee::Def(id),
+            },
+        };
+        if vars.is_empty() {
+            return ir::Callee::Def(id);
+        }
+        let mut args: Vec<Type> = vars.iter().map(|ty| self.complete(*ty)).collect();
+        let (mut id, method) = (id, self.state.def(id));
+        if let Some(DefKind::Method { generic, protocol }) = &method.kind {
+            let own = args.remove(0);
+            let Some(found) = self.state.implementation(*protocol, &own) else {
+                if self.is_final {
+                    let text = format!("`{}` is called here", method.name);
+                    let (protocol, why) =
+                        (generic.needs[0].protocol.clone(), vec![(expr.span, text)]);
+                    let need = Need { protocol, ty: own, why };
+                    self.diagnostics.push(self.state.missing(&need, &[]));
+                }
+                return ir::Callee::Def(id);
+            };
+            id = found.methods[&method.name];
+            if let Type::Con(_, parts) = own {
+                args.splice(0..0, parts.iter().cloned());
+            }
+            if args.is_empty() {
+                return ir::Callee::Def(id);
+            }
+        }
+        let args: Arc<[Type]> = args.into();
+        if let Some(id) = self.state.instances.get(&(id, args.clone())) {
+            return ir::Callee::Def(*id);
+        }
+        let same = |request: &Request| request.generic == id && request.args == args;
+        let index = self.requests.iter().position(same).unwrap_or_else(|| {
+            self.requests.push(Request { generic: id, args });
+            self.requests.len() - 1
+        });
+        ir::Callee::Def(DefId((self.state.defs.len() + index) as u32))
     }
 
     /// Reports a requirement on a type that nothing decided.
@@ -1145,19 +1702,20 @@ impl<'a> Engine<'a> {
             .note("add an annotation, such as `^(Option s64)`"),
             // A type that is still unknown is reported as such.
             Pending::Compare { .. } => return,
+            Pending::Join(_) => unreachable!("`decide` leaves none"),
         };
         self.diagnostics.push(diagnostic);
     }
 
-    fn default(&mut self, ty: Ty, span: Span, what: &str) {
+    fn default(&mut self, ty: Ty, kept: &[Ty], span: Span, what: &str) {
         let (root, shape, _) = self.root(ty);
         if let Shape::Con(_, parts) = shape {
             for part in parts.clone() {
-                self.default(part, span, what);
+                self.default(part, kept, span, what);
             }
             return;
         }
-        if shape.is_decided() {
+        if shape.is_decided() || kept.contains(&root) || *shape == Shape::Suspension {
             return;
         }
         let mask = shape.mask().filter(|mask| mask.is_within(Mask::ORDERED));
@@ -1179,6 +1737,7 @@ impl<'a> Engine<'a> {
     fn complete(&self, ty: Ty) -> Type {
         match self.shape(ty) {
             Shape::Any => unreachable!("`settle` decides every type"),
+            Shape::Suspension => Type::suspension(false),
             Shape::Scalar(mask) => mask.single().unwrap().into(),
             Shape::Con(con, parts) => {
                 Type::Con(con.clone(), parts.iter().map(|part| self.complete(*part)).collect())
@@ -1196,6 +1755,7 @@ impl<'a> Engine<'a> {
         let signature = Signature {
             params: main.params.iter().map(|p| self.locals[p.0 as usize].clone()).collect(),
             ret: returns[0].clone(),
+            suspension: self.complete(types.suspensions[0]),
         };
         let mut functions = Vec::new();
         for (index, (function, ret)) in body.functions.iter().zip(returns).enumerate() {
@@ -1212,10 +1772,16 @@ impl<'a> Engine<'a> {
             });
         }
         let mut code = ir::Code { functions, locals: std::mem::take(&mut self.locals) };
+        if self.diagnostics.is_empty()
+            && let Err(diagnostic) = crate::suspend::linearize(self.state, input.id, &mut code)
+        {
+            self.diagnostics.push(diagnostic);
+        }
         if self.diagnostics.is_empty() {
             own::own(Layouts::new(self.state), &mut code);
         }
-        Output { signature, code }
+        let suspension = self.why(self.current, 0, &mut Vec::new());
+        Output { signature, code, suspension }
     }
 
     fn lower_all(&mut self, exprs: &'a [Expr]) -> Vec<ir::Expr> {
@@ -1253,7 +1819,8 @@ impl<'a> Engine<'a> {
         captures.iter().map(|local| self.read(*local, span)).collect()
     }
 
-    fn lower(&mut self, expr: &'a Expr) -> ir::Expr {
+    /// Lowers an expression without converting its value.
+    fn lower_value(&mut self, expr: &'a Expr) -> ir::Expr {
         let ty = self.complete(self.types[self.current].exprs[expr.id]);
         let span = expr.span;
         let kind = match &expr.kind {
@@ -1265,13 +1832,17 @@ impl<'a> Engine<'a> {
             ExprKind::String(text) => ir::ExprKind::String(text.clone()),
             ExprKind::Local(local) => ir::ExprKind::Local(*local, ir::Use::Copy),
             ExprKind::Value(id) => ir::ExprKind::Value(*id),
-            ExprKind::Function(id) => ir::ExprKind::Closure(ir::Callee::Def(*id), Vec::new()),
+            ExprKind::Function(id) => ir::ExprKind::Closure(self.callee(expr, *id), Vec::new()),
             ExprKind::LocalFunction(index) => {
                 ir::ExprKind::Closure(ir::Callee::Local(*index), self.captures(*index, span))
             }
+            ExprKind::Op(op, _, _, args) if op.is_comparison() => {
+                self.lower_comparison(*op, args, span)
+            }
             ExprKind::Op(op, _, _, args) => ir::ExprKind::Op(*op, self.lower_all(args)),
             ExprKind::CallDef(id, args) => {
-                ir::ExprKind::Call(ir::Callee::Def(*id), self.lower_all(args))
+                let callee = self.callee(expr, *id);
+                ir::ExprKind::Call(callee, self.lower_all(args))
             }
             ExprKind::CallLocal(index, args) => {
                 // Captured locals are passed first.
@@ -1549,13 +2120,19 @@ mod tests {
             current: 0,
             function: 0,
             locals: Vec::new(),
+            requests: Vec::new(),
+            bounds: Vec::new(),
+            needs: Vec::new(),
+            is_final: false,
         };
         let file = Sources::default().add("test", "x");
         test(&mut engine, Span { file, start: 0, end: 1 });
     }
 
     fn function(engine: &mut Engine, parts: &[Ty]) -> Ty {
-        engine.new_type(Shape::Con(Con::Fn, parts.to_vec()), None)
+        let mut parts = parts.to_vec();
+        parts.push(engine.unknown_suspension());
+        engine.new_type(Shape::Con(Con::Fn, parts), None)
     }
 
     fn message(engine: &mut Engine) -> String {
@@ -1636,11 +2213,11 @@ mod tests {
             let number = e.new_type(Shape::Scalar(Mask::NUMBER), None);
             let float = e.new_type(Shape::Scalar(Mask::FLOAT), None);
             let ty = function(e, &[number, float]);
-            e.default(ty, span, "this");
+            e.default(ty, &[], span, "this");
             assert_eq!(e.complete(ty).to_string(), "(Fn [s64] f64)");
             let any = e.any();
             let ty = function(e, &[any]);
-            e.default(ty, span, "the type of `x`");
+            e.default(ty, &[], span, "the type of `x`");
             assert_eq!(message(e), "can't infer the type of `x`");
         });
     }

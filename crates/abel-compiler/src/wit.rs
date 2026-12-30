@@ -32,6 +32,8 @@ pub enum WitType {
 pub struct WitSignature {
     pub params: Vec<WitType>,
     pub ret: WitType,
+    /// Whether it is an `async func`.
+    pub suspends: bool,
 }
 
 /// What a WIT world says about an exported function.
@@ -82,6 +84,8 @@ pub enum ItemKind {
 pub struct Import {
     pub module: String,
     pub name: String,
+    /// Whether the caller may have to wait for the result.
+    pub suspends: bool,
 }
 
 /// The WIT packages that a program can use.
@@ -117,8 +121,11 @@ impl Wit for NoWit {
 impl State {
     /// The import that a definition stands for.
     pub fn import(&self, id: DefId) -> Option<&Import> {
-        let Some(DefKind::Function { code, .. }) = &self.def(id).kind else { return None };
-        match &code.functions[0].body.kind {
+        let Some(DefKind::Function { code, .. }) = &self.defs.get(id.0 as usize)?.kind else {
+            return None;
+        };
+        // A broken function can have no code.
+        match &code.functions.first()?.body.kind {
             ExprKind::Import(import) => Some(import),
             _ => None,
         }
@@ -220,7 +227,7 @@ impl Compiler {
             let kind_of_def = DefKind::Type(type_id);
             let name = item.name.clone();
             let def = self.add_wit_def(&full, item.name, at, item.docs, kind_of_def, Vec::new());
-            self.state.types.push(Arc::new(TypeDef { name, def, kind }));
+            self.state.types.push(Arc::new(TypeDef { name, def, params: 0, kind }));
             self.add_cases(&full, def);
         }
         Ok(full)
@@ -241,20 +248,13 @@ impl Compiler {
             _ => Class::Function,
         };
         self.state.namespaces.get_mut(namespace).unwrap().defs.insert(name.clone(), id);
+        // It can't be redefined and uses no definitions, so its form is never read.
+        let form = Form::new(Kind::Vector(Vec::new()), span);
         self.state.defs.push(Def {
-            namespace: namespace.to_owned(),
-            name,
-            span,
-            // It can't be redefined and uses no definitions, so this is never read.
-            form: Arc::new(Form::new(Kind::Vector(Vec::new()), span)),
             param_spans,
             docs: docs.map(Into::into),
-            export: None,
-            export_name: None,
-            deps: BTreeSet::new(),
             kind: Some(kind),
-            class,
-            broken: None,
+            ..Def::new(namespace, &name, span, form, class)
         });
         id
     }
@@ -277,7 +277,8 @@ impl Compiler {
     ) -> Result<Signature, Vec<Diagnostic>> {
         let params = signature.params.iter().map(|ty| self.wit_type(ty, span));
         let params = params.collect::<Result<_, _>>()?;
-        Ok(Signature { params, ret: self.wit_type(&signature.ret, span)? })
+        let ret = self.wit_type(&signature.ret, span)?;
+        Ok(Signature::new(params, ret, signature.suspends))
     }
 
     /// The Abel type for a WIT type, whose interface becomes a namespace if needed.
@@ -337,9 +338,9 @@ impl Compiler {
                         .note("call it in a function, or define this at the REPL prompt"),
                 );
             }
-            for dep in &self.state.def(id).deps {
-                if !reached.iter().any(|(known, _)| known == dep) {
-                    reached.push((*dep, next));
+            for dep in self.state.uses(id) {
+                if !reached.iter().any(|(known, _)| *known == dep) {
+                    reached.push((dep, next));
                 }
             }
             next += 1;

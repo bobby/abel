@@ -9,12 +9,14 @@
 
 mod data;
 mod scalar;
+mod suspend;
 mod wit;
 
 use crate::ir::{Callee, Code, Expr, ExprKind, LoopId, Use};
 use crate::layout::Layouts;
 use crate::runtime::{self, Runtime};
 use crate::state::{DefKind, State};
+use crate::suspend::waits;
 use crate::types::{Prim, Signature, Type};
 use crate::wit::Import;
 use crate::{DefId, LocalId, Unit};
@@ -45,6 +47,8 @@ pub enum Trap {
     UseAfterFree,
     /// The function no longer type-checks.
     Broken(DefId),
+    /// The function may suspend, which a session can't do yet.
+    Suspends(DefId),
 }
 
 /// An instruction that can trap, and the source it came from.
@@ -229,6 +233,14 @@ enum Key {
     Wrapper(Option<DefId>, Option<usize>),
     /// A definition as the canonical ABI calls it.
     Export(DefId),
+    /// Starts an async export.
+    Start(DefId),
+    /// Tells an async export about an event.
+    Callback(DefId),
+    /// What an async export does after one of the calls it waits for.
+    Resume(DefId, usize),
+    /// Gives up while waiting for one of them.
+    Cancel(DefId, usize),
     /// Drops a result of this type that was returned in memory.
     PostReturn(Type),
     /// Returns the address of a string, by index. Whether it is made only once.
@@ -287,6 +299,8 @@ struct Emitter<'a> {
 struct Body {
     /// Definition the code came from, or `None` for the entry.
     owner: Option<DefId>,
+    /// The async export whose result this code passes on instead of returning it.
+    task: Option<DefId>,
     params: u32,
     locals: Vec<ValType>,
     free: Vec<(ValType, u32)>,
@@ -430,7 +444,7 @@ impl<'a> Emitter<'a> {
     fn code(&self, id: DefId) -> &'a Arc<Code> {
         match self.state.def(id).kind.as_ref().unwrap() {
             DefKind::Function { code, .. } | DefKind::Value { code, .. } => code,
-            DefKind::Type(_) => unreachable!("types have no code"),
+            _ => unreachable!("other definitions have no code"),
         }
     }
 
@@ -585,7 +599,9 @@ impl<'a> Emitter<'a> {
         let mut globals = GlobalSection::new();
         let mut imports = ImportSection::new();
         for (import, ty) in &self.imports {
-            imports.import(&import.module, &import.name, EntityType::Function(*ty));
+            let prefix = if import.suspends { "[async-lower]" } else { "" };
+            let name = format!("{prefix}{}", import.name);
+            imports.import(&import.module, &name, EntityType::Function(*ty));
         }
         // Imported and value globals come first, in the order they were numbered.
         if self.session {
@@ -740,7 +756,10 @@ impl<'a> Emitter<'a> {
             tags: self.tags,
             captures,
             slots: self.table.len() as u32,
-            imports: self.imports.into_iter().map(|(import, _)| import).collect(),
+            imports: (self.imports.into_iter())
+                .map(|(import, _)| import)
+                .filter(|import| !import.name.starts_with('['))
+                .collect(),
         }
     }
 
@@ -772,6 +791,9 @@ impl<'a> Emitter<'a> {
                 (owner, local) => code(&self.owner_code(*owner), local.unwrap()),
             },
             Key::Export(id) => format!("export {}", self.state.def(*id).name),
+            Key::Start(id) | Key::Callback(id) | Key::Resume(id, _) | Key::Cancel(id, _) => {
+                self.state.def(*id).name.clone()
+            }
             Key::PostReturn(ty) => helper("post-return", ty),
             Key::Literal(..) => "literal".into(),
         }
@@ -782,22 +804,24 @@ impl<'a> Emitter<'a> {
         let (owner, index) = match key {
             Key::Def(id, index) => (Some(id), index),
             Key::Entry(index) => (None, index),
-            Key::Broken(id) => {
-                let signature = self.state.signature(id).clone();
-                let params: Vec<_> = signature.params.iter().flat_map(|p| self.flat(p)).collect();
-                let results = self.flat(&signature.ret);
-                let (ty, mut body) = self.new_function(params, results);
-                body.trap(self.state.def(id).span, Trap::Broken(id));
-                return (ty, body);
-            }
+            Key::Broken(id) => return self.stub(id, Trap::Broken(id)),
             Key::MulOverflows { signed } => return self.mul_overflows(signed),
             Key::Runtime(function) => return self.runtime(function),
             Key::Export(id) => return self.export_wrapper(id),
+            Key::Start(id) => return self.start(id),
+            Key::Callback(id) => return self.callback(id),
+            Key::Resume(id, point) => return self.resume(id, point),
+            Key::Cancel(id, point) => return self.cancel(id, point),
             Key::PostReturn(ty) => return self.post_return(&ty),
             Key::Init => unreachable!("built by `finish`"),
             helper => return self.helper(&helper),
         };
         let code = self.owner_code(owner);
+        if let Some(id) = owner
+            && (self.state.import(id).is_some_and(|i| i.suspends) || waits(self.state, &code))
+        {
+            return self.stub(id, Trap::Suspends(id));
+        }
         let function = &code.functions[index];
         let mut params = Vec::new();
         let mut names = Vec::new();
@@ -817,6 +841,15 @@ impl<'a> Emitter<'a> {
             body.types.insert(local, ty);
         }
         self.expr(&mut body, &function.body, true);
+        (ty, body)
+    }
+
+    /// A function that only traps.
+    fn stub(&mut self, id: DefId, trap: Trap) -> (u32, Body) {
+        let signature = self.state.signature(id);
+        let (params, results) = (self.flat_params(signature), self.flat(&signature.ret));
+        let (ty, mut body) = self.new_function(params, results);
+        body.trap(self.state.def(id).span, trap);
         (ty, body)
     }
 
@@ -891,17 +924,7 @@ impl<'a> Emitter<'a> {
                 self.expr(body, inner, tail);
             }
             ExprKind::Do(first, last) => {
-                for expr in first {
-                    self.expr(body, expr, false);
-                    let flat = self.flat(&expr.ty);
-                    if self.layouts().is_counted(&expr.ty) {
-                        let value = body.pop(&flat);
-                        self.drop(body, &value, &expr.ty);
-                        body.free_slots(value);
-                    } else {
-                        body.extend(flat.iter().map(|_| I::Drop));
-                    }
-                }
+                first.iter().for_each(|expr| self.effect(body, expr));
                 self.expr(body, last, tail);
             }
             ExprKind::If(condition, then, other) => {
@@ -947,21 +970,41 @@ impl<'a> Emitter<'a> {
                 self.call_import(body, import, &params, &expr.ty);
             }
             ExprKind::Return(value) => {
-                self.expr(body, value, true);
+                self.expr(body, value, body.task.is_none());
+                if body.task.is_some() {
+                    self.finish_task(body, &value.ty);
+                }
                 body.push(I::Return);
             }
             ExprKind::Drop(locals, inner) => {
-                let times = match self.options.fault {
-                    None => 1,
-                    Some(Fault::Leak) => 0,
-                    Some(Fault::DropTwice) => 2,
-                };
-                for local in locals.iter().flat_map(|local| std::iter::repeat_n(local, times)) {
-                    let (slots, ty) = (body.names[local].clone(), body.types[local].clone());
-                    self.drop(body, &slots, &ty);
-                }
+                self.drop_locals(body, locals);
                 self.expr(body, inner, tail);
             }
+        }
+    }
+
+    /// Evaluates an expression and drops its value.
+    fn effect(&mut self, body: &mut Body, expr: &Expr) {
+        self.expr(body, expr, false);
+        let flat = self.flat(&expr.ty);
+        if self.layouts().is_counted(&expr.ty) {
+            let value = body.pop(&flat);
+            self.drop(body, &value, &expr.ty);
+            body.free_slots(value);
+        } else {
+            body.extend(flat.iter().map(|_| I::Drop));
+        }
+    }
+
+    fn drop_locals(&mut self, body: &mut Body, locals: &[LocalId]) {
+        let times = match self.options.fault {
+            None => 1,
+            Some(Fault::Leak) => 0,
+            Some(Fault::DropTwice) => 2,
+        };
+        for local in locals.iter().flat_map(|local| std::iter::repeat_n(local, times)) {
+            let (slots, ty) = (body.names[local].clone(), body.types[local].clone());
+            self.drop(body, &slots, &ty);
         }
     }
 
@@ -1036,6 +1079,7 @@ impl Body {
     fn new(owner: Option<DefId>) -> Self {
         Self {
             owner,
+            task: None,
             params: 0,
             locals: Vec::new(),
             free: Vec::new(),
@@ -1102,7 +1146,7 @@ impl Body {
                 let start = function.byte_len() as u32;
                 // `unreachable` follows an `if`, which takes two bytes.
                 let offsets = match (trap, instruction) {
-                    (Trap::Broken(_), _) => (0, u32::MAX),
+                    (Trap::Broken(_) | Trap::Suspends(_), _) => (0, u32::MAX),
                     (_, I::If(_)) => (start, start + 2),
                     _ => (start, start),
                 };

@@ -9,7 +9,7 @@ use crate::ir::{Callee, Expr, ExprKind, Pattern, Place, Use};
 use crate::layout::{Cases, align_to};
 use crate::op::Op;
 use crate::types::{Con, Prim, Type};
-use std::collections::BTreeSet;
+use std::collections::HashSet;
 use wasm_encoder::{BlockType, Instruction as I, MemArg, ValType};
 
 /// A flat value that can be read again: how to get each part, and its type. Within a
@@ -237,6 +237,7 @@ impl Emitter<'_> {
         };
         let Some(cases) = self.layouts().cases(ty) else {
             match ty {
+                Type::Var(_) => unreachable!("code is specialized"),
                 Type::Prim(Prim::Unit) => {}
                 Type::Prim(prim) => body.extend([I::LocalGet(base), load_prim(*prim, offset)]),
                 Type::Con(..) => {
@@ -269,6 +270,7 @@ impl Emitter<'_> {
     ) {
         let Some(cases) = self.layouts().cases(ty) else {
             match ty {
+                Type::Var(_) => unreachable!("code is specialized"),
                 Type::Prim(Prim::Unit) => {}
                 Type::Prim(prim) => {
                     body.push(I::LocalGet(base));
@@ -1007,14 +1009,14 @@ impl Emitter<'_> {
 
     /// Whether a value of one type can lead to one of the other.
     fn reaches(&self, from: &Type, to: &Type) -> bool {
-        let (mut seen, mut open) = (BTreeSet::new(), vec![from.clone()]);
+        let (mut seen, mut open) = (HashSet::new(), vec![from.clone()]);
         while let Some(ty) = open.pop() {
             if ty == *to {
                 return true;
             }
             match &ty {
-                Type::Con(Con::Fn, _) | Type::Prim(_) => {}
-                Type::Con(Con::Named(named), _) if !seen.insert(named.id) => {}
+                Type::Con(Con::Fn, _) | Type::Prim(_) | Type::Var(_) => {}
+                Type::Con(Con::Named(_), _) if !seen.insert(ty.clone()) => {}
                 Type::Con(Con::Named(_), _) => {
                     let cases = self.layouts().cases(&ty).unwrap().cases;
                     open.extend(cases.into_iter().flatten().map(|slot| slot.ty));

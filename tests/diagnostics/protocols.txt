@@ -1,0 +1,39 @@
+error: `Point` doesn't implement `Show`
+  --> protocols.abel:25:3
+25 |   (show p))
+   |   ^^^^^^^^ `show` is a method of `Show`
+
+error: `Point` doesn't implement `Show`
+  --> protocols.abel:28:3
+19 |   (str "<" (show x) ">"))
+   |            -------- `show` is a method of `Show`
+   ...
+22 |   (str (describe x) (describe y)))
+   |                     ------------ `describe` needs `Show`
+   ...
+28 |   (describe-all (some "text") p))
+   |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `describe-all` needs `Show`
+
+error: `Point` doesn't implement `Show`
+  --> protocols.abel:31:3
+19 |   (str "<" (show x) ">"))
+   |            -------- `show` is a method of `Show`
+   ...
+31 |   (describe (some p)))
+   |   ^^^^^^^^^^^^^^^^^^^ `describe` needs `Show`
+   = `(Option Point)` implements `Show` only if `Point` implements `Show`
+
+error: this implementation lacks `name`
+  --> protocols.abel:33:1
+ 6 | (defprotocol Area
+   |              ---- declared here
+   ...
+33 | (extend Area Point
+   | ^^^^^^^^^^^^^^^^^^
+
+error: expected `string`, found `s64`
+  --> protocols.abel:37:14
+37 |   (show ^s64 [self] 1))
+   |          --- declared `s64` here
+   |              ^^^^^^ this is `s64`
+   = the protocol `Show` has `string` here

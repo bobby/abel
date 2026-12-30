@@ -153,10 +153,10 @@ fn mistakes_in_the_project_file() {
 #[test]
 fn a_piped_session() {
     let project = Project::math();
-    let input = "(ns user (:require [math.core :as m]))\n(m/add 1 2)\n(def x\n  5)\n(+ x 1.5)\nx :repl/quit x";
+    let input = "(ns user (:require [math.core :as m]))\n(m/add 1 2)\n(def x\n  5)\n(bit-and x 1.5)\nx :repl/quit x";
     let output = project.abel_with(&["repl"], input);
     let text = String::from_utf8(output.stdout).unwrap();
-    assert!(text.starts_with("in user\n3 : u32\nx : s64\nerror: expected `s64`"), "{text}");
+    assert!(text.starts_with("in user\n3 : u32\nx : s64\nerror: expected an integer"), "{text}");
     assert!(text.ends_with("\n5 : s64\n"), "{text}");
 }
 

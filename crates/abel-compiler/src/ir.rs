@@ -133,6 +133,19 @@ impl Expr {
         Self { ty, span, kind }
     }
 
+    /// Whether it doesn't matter when this is evaluated.
+    pub fn is_settled(&self) -> bool {
+        matches!(
+            self.kind,
+            ExprKind::Unit
+                | ExprKind::Bool(_)
+                | ExprKind::Char(_)
+                | ExprKind::Int(_)
+                | ExprKind::Float(_)
+                | ExprKind::Local(..)
+        )
+    }
+
     /// Calls `visit` on each direct part, in the order they are evaluated.
     pub fn parts(&self, visit: &mut dyn FnMut(&Expr)) {
         match &self.kind {

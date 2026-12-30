@@ -92,6 +92,9 @@ parameter vector for the result:
 - `(~> r)` marks a result that may suspend. An annotated result without it promises
   that the function never suspends, and the compiler checks this.
 - `(Fn [a b] r)` is a function type: parameter types, then the result.
+- A single lowercase letter is a type variable, as in `^(Array a)`. Nothing else is, so
+  a misspelled type is still an error. A variable promises that the function works for
+  any type within the inferred limits, and that different letters can be different types.
 
 Annotations are optional except where inference needs help. With no result annotation,
 both the type and whether the function suspends are inferred, so there is no separate
@@ -108,7 +111,16 @@ complain about these annotations.
 - **Functions** have type `(Fn [a b] r)`, or `(Fn [a b] (~> r))` if they may suspend
   (section 5).
 - **Generics** are inferred for top-level functions, in the Hindley–Milner style.
-  Local bindings are not generalized.
+  Local bindings are not generalized. Records and variants declare parameters in the
+  way that the type is then written:
+
+```clojure
+(defrecord (Pair a b) [^a first ^b second])
+(defvariant (Tree a) (leaf) (node (Tree a) a (Tree a)))
+(defn flip [^(Pair a b) p] (->Pair (:second p) (:first p)))
+```
+
+  A generic type may not contain itself with ever larger arguments.
 
 ```clojure
 (->Item "tea" 450 2)                          ; fields in order
@@ -125,14 +137,76 @@ anything, or `_`. A missing case is an error with an example of what isn't cover
 so is a pattern that can never match. Constructors and built-in operations can be
 passed as functions.
 
-Integer literals default to `s64` and decimal literals to `f64` when context doesn't
-decide. There are no implicit numeric conversions. Integer overflow and division by
-zero trap; wrapping and checked variants are separate functions. `(wrapping-add a b)`
-keeps the low bits, and `(add-overflows? a b)` tells whether `(+ a b)` would trap.
-`checked-add` and the like return an `Option`.
+#### Numbers
 
-A numeric type's name converts to it, as in `(u8 n)`, and traps if the value doesn't
-fit; `(wrapping-u8 n)` never does. Decimals are cut off toward zero.
+The numbers are WIT's ten types, with WIT's sizes and nothing added at run time: a `u8`
+is a `u8` in memory, in an array and in an interface. When types are mixed, the compiler
+inserts the conversion, usually one instruction or none.
+
+Operations on two types first convert both to one type, which is also the result's:
+
+| Operands | Converted to |
+|---|---|
+| The same type | That type |
+| Both signed, or both unsigned | The wider one |
+| Signed and unsigned | The smallest signed type that holds both |
+| `u64` and a signed type | `s64`; traps if the `u64` doesn't fit |
+| `f32` and an integer of up to 16 bits | `f32` |
+| Any other mix with `f32` or `f64` | `f64` |
+
+These conversions are exact, except that `s64` and `u64` are rounded when they become
+`f64`.
+
+- **Where a type is expected**, as for an argument, a field, a result or an annotated
+  binding, a number converts if the table gives the expected type. `u64` to `s64` is the
+  exception: it must be written. So must anything narrower. Types that contain numbers
+  don't convert: an `(Array u8)` is never an `(Array s64)`.
+- **Literals** take the type of the other operand, or the type that is expected. One
+  that doesn't fit the other operand counts as `s64`, or `f64` for a decimal. With
+  nothing to decide, they are `s64` and `f64`.
+- **A `let` or `loop` name** that starts as an integer literal is `s64`, or `f64` if it
+  meets decimals. The total in a loop that starts at 0 and adds bytes is therefore not a
+  `u8`. An annotation, as in `(loop [^u32 i 2] …)`, chooses another type.
+- **Division:** `/` always gives a decimal: `f32` for two `f32`s, otherwise `f64`. `quot`,
+  `rem` and `mod` are for integers.
+- **Comparison:** `<` and the like, and `==`, accept any two numbers. Integers are
+  compared exactly, whatever their types. `=` also accepts integers of different types,
+  but an integer and a decimal are an error that suggests `==`, because Clojure's `=`
+  would always be false.
+- **Overflow** and integer division by zero trap. A result never changes type to fit its
+  value. `(wrapping-add a b)` keeps the low bits, `(add-overflows? a b)` tells whether
+  `(+ a b)` would trap, and `(checked-add a b)` returns an `Option`.
+- **Explicit conversion** uses the type's name, as in `(u8 n)`, and traps if the value
+  doesn't fit; `(wrapping-u8 n)` never does. Decimals are cut off toward zero.
+
+There are no big integers, ratios or big decimals. They would need allocation and have no
+WIT type, so they belong in a library, with types and functions of their own.
+
+#### Generic functions
+
+A function whose types nothing decides is generic. What it does with a value becomes a
+constraint, which is inferred too:
+
+```clojure
+(defn add [a b] (+ a b))        ; (Fn [a a] a), where a is a number
+(add 1 2)                       ; 3 : s64
+(add (u8 1) 2.5)                ; 3.5 : f64
+```
+
+- The built-in constraints are number, integer, decimal, equality and order. Records,
+  variants, arrays and the rest have equality if their parts do.
+- Operands of unknown type share one type variable. The table is applied to the
+  arguments of each call, before the call. The function is then compiled for that one
+  type, so its body contains no conversions for them.
+- If one operand's type is known, the unknown one takes it.
+- If a type variable is also part of another parameter's type, as `b` is in
+  `(Fn [b a] b)`, that decides it first, and the argument is converted to it. If nothing
+  does, an integer literal counts as a name that starts as one: `(reduce + 0 bytes)`
+  adds up an `s64`.
+- A literal in the function's body limits the types to those that it fits in.
+- A function that is exported without WIT isn't generic.
+- Where one type is needed, as for a result at the prompt or an export without WIT, an
+  undecided number is `s64`, or `f64` for a decimal.
 
 Conditions must be `bool`. There is no truthiness, because there is no `nil`.
 
@@ -171,7 +245,24 @@ specialized for each concrete layout it is used with.
 
 An implementation must live with its protocol or its type, so there is at most one
 per pair. `(Dyn Show)` is an explicit dynamically dispatched value. A protocol method
-that may suspend must say so in its declaration.
+that may suspend must say so in its declaration, with `(~> r)`.
+
+- The first parameter of a method has the type that implements the protocol. Other
+  parameters and the result need types, in which `Self` is that type and single letters
+  are types that the caller chooses.
+- A type with arguments is implemented for all of them at once: `(extend Show (Option a)
+  ...)`, but not `(extend Show (Option s64) ...)`. What `a` must implement is inferred
+  from the methods. It can't be limited to numbers.
+- Function types can't implement protocols.
+- What a function needs is inferred and is part of its type, next to the requirements
+  for numbers, `=` and `<`: `(Fn [a] string), where a implements `Show``.
+- An error about a missing implementation shows the calls that need it, down to the
+  method.
+
+Which implementation a call uses depends on types, so the compiler finds out what
+implementations need only after it has inferred all types. This works because a protocol
+never decides a type. For the same reason, the order in which values are initialized
+follows compiled code, and not names.
 
 ### 3.5 Collections
 
@@ -186,6 +277,12 @@ that may suspend must say so in its declaration.
 All are immutable values. An update copies only what is shared, and happens in place
 when the value has a single owner (section 4.2). Updating a shared `Array` copies all
 of it.
+
+Values are stored inline, so copying a node of a tree costs more the wider its elements
+are, and every counted part of them gains a reference. In M2, copying a shared array of
+32 records took about 0.17 µs with one string in each, and 2.3 µs with 16. Trees may
+therefore hold wide elements through a pointer. M3.8 measures where that pays off.
+`Array` always keeps WIT's layout.
 
 Reading past the end of an array with `nth` traps, and `get` returns an `Option`.
 `conj`, `assoc`, `concat` and `slice` make new arrays. Strings are joined with `str`,
@@ -339,6 +436,23 @@ Whether a function may suspend is part of its type. It is inferred from the func
 body, starting from WIT `async func` imports. Higher-order functions are
 generic over it, so there is one `map`, specialized for each case.
 
+Function types have a part for this, next to the result, and it can be a type variable.
+Each call adds a lower bound for the function that contains it, and the least solution is
+chosen:
+
+- `(~> r)` as the result of a function or of a function type says that it may suspend. A
+  function that never does fits where one may, because each mention of a function as a
+  value gets a type of its own.
+- `r` alone promises that it doesn't. A parameter `^(Fn [a] b)` therefore takes only
+  functions that can't suspend, and in a function with a plain result, so do unannotated
+  parameters that it calls.
+- Without annotations, a function may suspend if anything that it calls may, including
+  the functions that it is given. No syntax says so; the REPL shows it.
+- An error shows the calls that lead from the promise to what suspends.
+
+M3 infers and checks this, so that the core library's types don't have to change in M4.
+Until M4.2, code that calls an async import compiles only in the cases of section 5.6.
+
 ### 5.2 Controlling interleaving
 
 State can change under a task only while that task is suspended. Suspension is
@@ -391,6 +505,19 @@ In Wasmtime 52, component async is on by default, while stackful async, componen
 threading and core stack switching are off, and the first two are documented as very
 incomplete. Direct style hides this choice, so Abel could move to one of them later
 without source changes.
+
+A frame needs no analysis of its own. Once ownership is decided, the locals that the
+rest of a function mentions are exactly those that still have a value, so they are what
+a frame holds. The rest of the function becomes a function that takes the frame, and
+cancelling drops what is in it. M3.0 showed this for calls in a straight line. It also
+showed that:
+
+- A call's arguments and the space for its result belong in the frame, because both must
+  stay in place while the call is pending.
+- What comes before a suspending call in the same expression gets a local first, as it
+  does before an early return.
+- A frame's result is undefined until the call is done, so whatever follows references
+  through memory, such as the session's repair after a trap, must know that.
 
 The prototypes add these rules for generated code:
 
@@ -470,11 +597,13 @@ source → reader → macro expansion → name resolution → type and suspensio
   → typed IR → specialization → ownership → suspension lowering → Wasm → component
 ```
 
-- **Typed IR** is the last stage that generic code reaches unspecialized. It is what
-  gets cached for each module.
-- **Specialization** creates a copy per concrete layout, sharing copies whose layouts
-  and operations match. Only reachable code is specialized, which also removes dead
-  code.
+- **Typed IR** has a concrete type for every expression. A generic function is kept as
+  resolved source with its inferred type. Specializing it infers it again and fills in
+  the type variables, so later stages never see one.
+- **Specialization** creates a copy for each combination of types. Only reachable code is
+  specialized, which also removes dead code. A copy that needs ever larger types is an
+  error. Copies whose layouts and operations match could be shared; M3.11 measures
+  whether that is worthwhile.
 - **Ownership** runs before suspension lowering, so saved frames have known owners.
 - **Tail calls** use Wasm tail calls. `loop`/`recur` becomes a Wasm loop.
 
@@ -514,7 +643,9 @@ containing components after any trap or interrupt, so with one store, an overflo
 the prompt would end the session.
 
 The standard library and the bridge's components for WASI ship with the binary as
-native code for a baseline processor, so startup involves no compilation. If Wasmtime rejects that code, the
+native code for a baseline processor, so startup involves no compilation. Generic
+functions can only be shipped compiled for common types. The typed form of the others is
+loaded when it is needed and compiled for the types in use. If Wasmtime rejects that code, the
 session compiles the embedded Wasm instead.
 
 ### 8.2 Redefinition
@@ -654,12 +785,14 @@ as git issues: run `git issue ls`, or `git issue ls -l M0` for one milestone.
 | **M0: Prototypes** | Hand-written modules prove the REPL bridge with a `stream<u8>` and a stream of records, a callback-ABI state machine, and startup from precompiled code |
 | **M1: Scalars** | Reader, inference, functions and WIT exports for scalar types; the REPL and `abel build` share one compiler |
 | **M2: Data** | Records, variants, `match`, strings, arrays, closures, naive reference counting, synchronous WIT imports |
-| **M3: Abstraction** | Generics, protocols, macros, atoms, persistent collections, core library |
-| **M4: Async** | Suspension inference, `par`, `spawn`, scopes, cancellation, streams and futures |
+| **M3: Abstraction** | Automatic number conversion, generics, suspension inference, protocols, macros, atoms, persistent collections, core library |
+| **M4: Async** | Suspending functions, `par`, `spawn`, scopes, cancellation, streams and futures |
 | **M5: WASI** | Resources, CLI, filesystem, clocks, sockets and an HTTP service, in both the REPL and components |
 | **M6: Refinement** | Ownership optimization, in-place updates, size and startup targets, editor support |
 
-M0 comes first because a failure there would change sections 5 or 8.
+M0 comes first because a failure there would change sections 5 or 8. M3 starts with a
+small compiled program that suspends while it holds a string, because M0 tested
+suspension only in hand-written modules.
 
 ## 13. Risks
 
@@ -669,6 +802,8 @@ M0 comes first because a failure there would change sections 5 or 8.
 | Byte streams are slow in the REPL | Measure in M4; add a direct path for `stream<u8>` |
 | Bridge and component behavior drift apart | Run the whole corpus through both |
 | Specialization makes components large | Share identical layouts; track size in CI |
+| Compiled values don't survive suspension or cancellation correctly | Compile one small case at the start of M3 |
+| Automatic conversion hides a rounded or widened number | Only 64-bit integers round; narrowing is always written; the REPL shows types |
 | Hidden suspension causes surprising races | `atomic`, types that show suspension, tooling |
 | Inference errors are hard to understand | Annotated boundaries, nominal types, tested diagnostics |
 | Cycles leak in long-lived services | Compiler warning, `Weak`, live-allocation reports |

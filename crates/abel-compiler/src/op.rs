@@ -27,6 +27,8 @@ pub enum Op {
     SubOverflows,
     MulOverflows,
     Eq,
+    /// Equality of numbers by value, which lowering replaces by `Eq`.
+    SameNumber,
     Ne,
     Lt,
     Le,
@@ -143,6 +145,7 @@ pub const BUILTINS: &[(&str, Builtin)] = {
         ("sub-overflows?", Exact(Op::SubOverflows, 2)),
         ("mul-overflows?", Exact(Op::MulOverflows, 2)),
         ("=", Chain(Op::Eq)),
+        ("==", Chain(Op::SameNumber)),
         ("not=", Exact(Op::Ne, 2)),
         ("<", Chain(Op::Lt)),
         ("<=", Chain(Op::Le)),
@@ -226,7 +229,7 @@ impl Builtin {
 impl Op {
     /// Whether it compares any two values of one type.
     pub fn is_equality(self) -> bool {
-        matches!(self, Op::Eq | Op::Ne)
+        matches!(self, Op::Eq | Op::Ne | Op::SameNumber)
     }
 
     pub fn is_comparison(self) -> bool {
@@ -317,6 +320,7 @@ impl Op {
             | Op::SubOverflows
             | Op::MulOverflows
             | Op::Eq
+            | Op::SameNumber
             | Op::Ne
             | Op::Lt
             | Op::Le

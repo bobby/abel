@@ -38,11 +38,69 @@ true
 (let [^f32 x 16777217] x)
 ;=> error: `f32` can't represent 16777217 exactly
 
-; There are no implicit conversions, and no truthiness.
+; Numbers of different types are converted to one that holds both.
 (+ (s32 1) (s64 1))
-;=> error: expected `s32`, found `s64`
+;=> 2 : s64
+(+ (u8 200) (s8 100))
+;=> 300 : s16
+(+ (u8 200) (u8 100))
+;=> trap: integer overflow
+(+ (u32 4000000000) (s8 -1))
+;=> 3999999999 : s64
+(+ (u64 5) (s8 -6))
+;=> -1 : s64
+(+ (u64 18446744073709551615) (s8 -1))
+;=> trap: the value doesn't fit in `s64`
 (+ (s64 1) 1.5)
-;=> error: expected `s64`, found a decimal number
+;=> 2.5 : f64
+(+ (f32 0.5) (u16 1))
+;=> 1.5 : f32
+(+ (f32 0.5) (u32 1))
+;=> 1.5 : f64
+(+ (u8 200) 100)
+;=> trap: integer overflow
+(+ (u8 200) 1000)
+;=> 1200 : s64
+(+ (u8 1) 2.5)
+;=> 3.5 : f64
+(/ (u8 1) (u8 2))
+;=> 0.5 : f64
+(/ (f32 1) (f32 2))
+;=> 0.5 : f32
+(/ (f32 1) (u8 2))
+;=> 0.5 : f64
+(sqrt 16)
+;=> 4.0 : f64
+(< (s64 -1) (u64 18446744073709551615))
+;=> true : bool
+(= (s8 -1) (u64 18446744073709551615))
+;=> false : bool
+(= (u8 1) (s64 1))
+;=> true : bool
+(== 1 1.0 (u8 1))
+;=> true : bool
+(= (s64 1) (f64 1.0))
+;=> error: an integer and a decimal number are never equal
+(== "a" "a")
+;=> error: expected a number, found `string`
+(let [^s64 x (u32 7)] x)
+;=> 7 : s64
+(let [^u8 x (u32 7)] x)
+;=> error: expected `u8`, found `u32`
+(let [^s64 x (u64 7)] x)
+;=> error: expected `s64`, found `u64`
+^f64 (s32 7)
+;=> 7.0 : f64
+
+; A name that starts as a literal isn't narrowed by what it meets.
+(loop [total 0 i (u8 0)] (if (< i 100) (recur (+ total (u8 200)) (inc i)) total))
+;=> 20000 : s64
+(loop [total 0 i 0] (if (< i 3) (recur (+ total 1.5) (inc i)) total))
+;=> 4.5 : f64
+(let [x 1] (+ x (u8 255)))
+;=> 256 : s64
+
+; There is no truthiness.
 (if 1 2 3)
 ;=> error: expected `bool`, found a number
 (if true 1 false)

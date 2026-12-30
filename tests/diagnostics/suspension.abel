@@ -1,0 +1,22 @@
+(ns suspension)
+
+(defn fetch ^(~> string) [key]
+  (str "value of " key))
+
+(defn load-user [id]
+  (str "user " (fetch id)))
+
+(defn apply [f x]
+  (f x))
+
+(defn render ^string [id]
+  (load-user id))
+
+(defn render-all ^string [id]
+  (apply (fn [x] (load-user x)) id))
+
+(defn quickly ^string [^(Fn [string] string) f]
+  (f "now"))
+
+(defn use-quickly []
+  (quickly fetch))

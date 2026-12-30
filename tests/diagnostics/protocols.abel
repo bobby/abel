@@ -1,0 +1,37 @@
+(ns protocols)
+
+(defprotocol Show
+  (show ^string [self]))
+
+(defprotocol Area
+  (area ^f64 [self])
+  (name ^string [self]))
+
+(extend Show (Option a)
+  (show [self]
+    (match self
+      (some x) (show x)
+      (none) "nothing")))
+
+(defrecord Point [^s64 x ^s64 y])
+
+(defn describe [x]
+  (str "<" (show x) ">"))
+
+(defn describe-all [x y]
+  (str (describe x) (describe y)))
+
+(defn direct [^Point p]
+  (show p))
+
+(defn through-functions [^Point p]
+  (describe-all (some "text") p))
+
+(defn through-types [^Point p]
+  (describe (some p)))
+
+(extend Area Point
+  (area [self] 0.0))
+
+(extend Show string
+  (show ^s64 [self] 1))

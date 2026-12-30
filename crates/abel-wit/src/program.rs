@@ -3,7 +3,7 @@
 
 use abel_compiler::{Compiler, Con, DefId, Prim, State, Type, TypeKind};
 use abel_syntax::Diagnostic;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write;
 use wit_parser::Resolve;
 
@@ -14,7 +14,7 @@ struct Types<'a> {
     /// Names in the world that are taken.
     names: BTreeSet<String>,
     /// The names given to types, or `None` for one that isn't finished.
-    known: BTreeMap<DefId, Option<String>>,
+    known: HashMap<Type, Option<String>>,
     text: String,
 }
 
@@ -56,7 +56,9 @@ impl Types<'_> {
         };
         Ok(match con {
             Con::String => "string".into(),
-            Con::Fn => return Err("functions can't be passed between components".into()),
+            Con::Fn | Con::Suspension(_) => {
+                return Err("functions can't be passed between components".into());
+            }
             Con::Array => format!("list<{}>", self.show(&parts[0])?),
             Con::Option => format!("option<{}>", self.show(&parts[0])?),
             Con::Tuple => self.tuple(parts)?,
@@ -70,16 +72,16 @@ impl Types<'_> {
             }
             Con::Named(named) => {
                 let def = self.state.type_def(named.id).def;
-                match self.known.get(&def) {
+                match self.known.get(ty) {
                     Some(Some(name)) => return Ok(format!("%{name}")),
                     Some(None) => {
                         return Err(format!("`{ty}` contains itself, which WIT doesn't allow"));
                     }
                     None => {}
                 }
-                self.known.insert(def, None);
-                let name = self.define(def, &self.state.type_def(named.id).kind)?;
-                self.known.insert(def, Some(name.clone()));
+                self.known.insert(ty.clone(), None);
+                let name = self.define(def, &self.state.type_kind(ty).unwrap())?;
+                self.known.insert(ty.clone(), Some(name.clone()));
                 format!("%{name}")
             }
         })
@@ -163,7 +165,7 @@ pub fn describe(resolve: &Resolve, compiler: &Compiler) -> Result<String, Vec<Di
         state,
         interfaces: resolve.interfaces.iter().filter_map(|(id, _)| resolve.id_of(id)).collect(),
         names: exports.iter().map(|(_, _, name)| name.to_string()).collect(),
-        known: BTreeMap::new(),
+        known: HashMap::new(),
         text: String::new(),
     };
     let mut functions = String::new();
