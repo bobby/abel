@@ -104,8 +104,8 @@ pub struct Output {
 pub enum Holder {
     /// The environment of a function, with what follows its first word.
     Environment(Vec<Type>),
-    /// The arguments of a call that hasn't started.
-    Arguments(Type),
+    /// The arguments of a call that hasn't started, or what one borrows, with their offset.
+    Arguments(Type, u32),
     /// The frame of a function that waits: for each place, where values are.
     Frame(Vec<(u32, Vec<(u32, Type)>)>),
     /// The frame of `Op::Finally`.
@@ -113,12 +113,14 @@ pub enum Holder {
 }
 
 /// Where the arguments of `Holder::Arguments` are.
-pub const ARGUMENTS: u32 = suspend::ARGS;
+const ARGUMENTS: u32 = suspend::ARGS;
 
 /// The module of a session's functions for streams and futures. `new` is followed by the name
 /// of what it makes. The others get the number of an end and, except for those that only
 /// drop it, where the items are and how many.
 pub const CHANNEL: &str = "channel";
+/// The one there that drops a resource, given its number.
+pub const DROP_RESOURCE: &str = "drop-resource";
 
 /// The function that puts back what `with-redefs` replaced.
 pub const RESTORE: &str = "with-redefs-end";
@@ -342,9 +344,13 @@ enum Key {
     /// Drops what such a frame holds, and the frame.
     Cancel(Option<DefId>, usize),
     /// Drops the arguments of a call of an import, given its frame.
-    DropArgs(Type),
+    DropArgs(Type, Arc<[bool]>),
+    /// Drops the resources that such a call borrowed, which are at an offset.
+    DropLent(Type, u32),
     TakeResult(Type),
-    /// Converts the streams and futures in a value, given its address.
+    /// Gives up a reference to a resource.
+    DropResource(Type),
+    /// Converts the streams, futures and resources in a value, given its address.
     Convert(Type, wit::Convert),
     /// Drops the result of such a call, which nobody will read.
     DropResult(Type),
@@ -912,7 +918,8 @@ impl<'a> Emitter<'a> {
             let holder = match key {
                 Key::DropCaptures(types) => Holder::Environment(types.clone()),
                 Key::DropGuard(ty) => Holder::Environment(vec![ty.clone()]),
-                Key::DropArgs(ty) => Holder::Arguments(ty.clone()),
+                Key::DropArgs(ty, _) => Holder::Arguments(ty.clone(), ARGUMENTS),
+                Key::DropLent(ty, offset) => Holder::Arguments(ty.clone(), *offset),
                 Key::Cancel(owner, index) => Holder::Frame(self.saved(*owner, *index)),
                 Key::Runtime(function) if function.name() == "fiber_guard_cancel" => {
                     Holder::Finally
@@ -938,7 +945,7 @@ impl<'a> Emitter<'a> {
             slots: self.table.len() as u32,
             imports: (self.imports.into_iter())
                 .map(|(import, _)| import)
-                .filter(|import| !import.name.starts_with('['))
+                .filter(|import| !import.is_builtin())
                 .collect(),
             old: self.old,
             steps: self.steps,
@@ -985,7 +992,8 @@ impl<'a> Emitter<'a> {
             Key::Start(id) | Key::Done(id) | Key::Run(id) => self.state.def(*id).name.clone(),
             Key::Resume(id, i) => format!("resume {}", code(&self.owner_code(*id), *i)),
             Key::Cancel(id, i) => format!("cancel {}", code(&self.owner_code(*id), *i)),
-            Key::DropArgs(ty) => helper("drop-args", ty),
+            Key::DropArgs(ty, _) | Key::DropLent(ty, _) => helper("drop-args", ty),
+            Key::DropResource(ty) => helper("drop", ty),
             Key::DropResult(ty) => helper("drop-result", ty),
             Key::TakeResult(ty) | Key::Convert(ty, _) => helper("convert", ty),
             Key::PostReturn(ty) => helper("post-return", ty),
@@ -1007,7 +1015,8 @@ impl<'a> Emitter<'a> {
             Key::Run(id) => return self.run(id),
             Key::Resume(id, index) => return self.resume(id, index),
             Key::Cancel(id, index) => return self.cancel(id, index),
-            Key::DropArgs(ty) => return self.drop_args(&ty),
+            Key::DropArgs(ty, borrows) => return self.drop_args(&ty, &borrows),
+            Key::DropLent(ty, offset) => return self.drop_lent(&ty, offset),
             Key::DropResult(ty) => return self.drop_result(&ty),
             Key::TakeResult(ty) => return self.take_result(&ty),
             Key::Convert(ty, how) => return self.converter(&ty, how),
@@ -1221,12 +1230,12 @@ impl<'a> Emitter<'a> {
                 }
                 body.push(I::Br(body.depth - body.loops[id]));
             }
-            ExprKind::Import(import) => {
+            ExprKind::Import(import, borrows) => {
                 let code = self.owner_code(body.owner);
                 let params: Vec<_> = (code.functions[0].params.iter())
                     .map(|local| (body.names[local].clone(), body.types[local].clone()))
                     .collect();
-                self.import_body(body, import, &params, &expr.ty);
+                self.import_body(body, (import, borrows), &params, &expr.ty);
             }
             ExprKind::Return(value) => {
                 self.expr(body, value, true);

@@ -199,6 +199,9 @@ pub(crate) fn head(form: &Form) -> Option<&str> {
     form.list()?.first()?.name()
 }
 
+/// The core name of an export, and which parameters the world lends it.
+type Exported = (Option<String>, Vec<bool>);
+
 pub(crate) fn export_mark(name: &Form) -> std::result::Result<Option<Export>, Diagnostic> {
     for meta in &name.meta {
         match &meta.kind {
@@ -1105,7 +1108,8 @@ impl Compiler {
             self.unit.replaced.push((*global, ty.clone()));
         }
         let type_id = TypeId(self.state.types.len() as u32);
-        self.state.types.push(Arc::new(TypeDef { name, def: id, params, is_owned, kind }));
+        let new = TypeDef { name, def: id, params, is_owned, resource: None, kind };
+        self.state.types.push(Arc::new(new));
         self.state.def_mut(id).kind = Some(DefKind::Type(type_id));
         Ok(())
     }
@@ -1221,7 +1225,7 @@ impl Compiler {
         let name = def.name.clone();
         let (params, is_owned) = (params.len(), has_mark(&def.form, OWNED));
         self.state.types[type_id.0 as usize] =
-            Arc::new(TypeDef { name, def: id, params, is_owned, kind });
+            Arc::new(TypeDef { name, def: id, params, is_owned, resource: None, kind });
         Ok(())
     }
 
@@ -1280,7 +1284,7 @@ impl Compiler {
             }
             let name = self.state.def(id).name.clone();
             self.state.types[old_id.0 as usize] =
-                Arc::new(TypeDef { name, def: id, params, is_owned, kind });
+                Arc::new(TypeDef { name, def: id, params, is_owned, resource: None, kind });
             self.state.types.pop();
             self.state.def_mut(id).kind = Some(DefKind::Type(old_id));
         }
@@ -1293,11 +1297,12 @@ impl Compiler {
     }
 
     /// Resolves a definition's names, returning what `infer` needs.
-    fn resolve(&mut self, id: DefId) -> Result<(Input, Option<String>)> {
+    fn resolve(&mut self, id: DefId) -> Result<(Input, Exported)> {
         let def = self.state.def(id);
         let form = def.form.clone();
         if let Some(Part::Implementation(protocol, ty)) = &def.part {
-            return Ok((self.resolve_implementation(id, *protocol, ty)?, None));
+            let input = self.resolve_implementation(id, *protocol, ty)?;
+            return Ok((input, Exported::default()));
         }
         let syntax = def_syntax(&form).map_err(one)?;
         let resolver = Resolver::new(&self.state, def.scope(), self.expander());
@@ -1310,7 +1315,7 @@ impl Compiler {
                 unreachable!("these are defined before functions")
             }
         };
-        let (mut expected, mut core_name) = (None, None);
+        let (mut expected, mut exported) = (None, Exported::default());
         // A component's functions have one type each, and a value has one too.
         let concrete =
             def.export.is_some() || def.class == Class::Value || def.is_macro() || def.is_test;
@@ -1320,10 +1325,10 @@ impl Compiler {
         {
             let signature = self.wit_signature(&found.signature, export.span)?;
             expected = Some((signature, found.description));
-            core_name = Some(found.core_name);
+            exported = (Some(found.core_name), found.signature.borrows);
         }
         let implementation = None;
-        Ok((Input { id: Some(id), name, body, expected, concrete, implementation }, core_name))
+        Ok((Input { id: Some(id), name, body, expected, concrete, implementation }, exported))
     }
 
     /// Compiles definitions in dependency order, returning those whose type changed.
@@ -1343,11 +1348,12 @@ impl Compiler {
         let mut failed: BTreeSet<DefId> = BTreeSet::new();
         for id in ids {
             match self.resolve(*id) {
-                Ok((mut input, core_name)) => {
+                Ok((mut input, (core_name, borrows))) => {
                     self.expansions.append(&mut input.body.expansions);
                     let def = self.state.def_mut(*id);
                     def.deps = input.body.deps.clone();
                     def.export_name = core_name;
+                    def.borrows = borrows;
                     inputs.insert(*id, input);
                 }
                 Err(errors) => {

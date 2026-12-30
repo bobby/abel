@@ -91,7 +91,8 @@ pub enum ExprKind {
     Return(Box<Expr>),
     /// Calls an import with the function's parameters, which it drops. Nothing else is
     /// in such a function.
-    Import(Arc<Import>),
+    /// Calls an import, given which parameters are handles that it gives back.
+    Import(Arc<Import>, Arc<[bool]>),
     /// Drops locals, then evaluates the expression.
     Drop(Vec<LocalId>, Box<Expr>),
 }
@@ -203,7 +204,7 @@ impl Expr {
             | ExprKind::String(_)
             | ExprKind::Local(..)
             | ExprKind::Value(_)
-            | ExprKind::Import(_)
+            | ExprKind::Import(..)
             | ExprKind::Project(_)
             | ExprKind::Matches(..) => {}
         }

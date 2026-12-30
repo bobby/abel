@@ -363,7 +363,8 @@ fn all_types_of_the_library_are_covered() {
     for def in state.public_library().filter(|def| def.class == abel_compiler::Class::Type) {
         const ORDINARY: &[&str] = &["Step", "ReadError"];
         // What these print isn't source. `tests/corpus` has examples.
-        const UNREADABLE: &[&str] = &["Task", "Reader", "Writer", "Future", "Promise", "Buffer"];
+        const UNREADABLE: &[&str] =
+            &["Task", "Reader", "Writer", "Future", "Promise", "Buffer", "Shared"];
         let is_covered =
             [SIMPLE, APPLIED, ORDINARY, UNREADABLE].iter().any(|names| names.contains(&&*def.name));
         assert!(is_covered, "`{}` isn't among the random types", def.name);

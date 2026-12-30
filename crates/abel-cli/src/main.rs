@@ -3,10 +3,10 @@
 mod repl;
 mod test;
 
-use abel_compiler::{Compiler, Loader, NoWit};
+use abel_compiler::{Compiler, Loader};
 use abel_session::{Error, MacroHost, Program, Project};
 use abel_syntax::{Kind, Sources, read_one};
-use abel_wit::Component;
+use abel_wit::{Component, Packages};
 use clap::{Parser, Subcommand};
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
@@ -194,7 +194,7 @@ impl Built {
     }
 
     fn finish(compiler: Compiler, project: Option<Project>, output: PathBuf) -> Result<Self> {
-        let packages = project.as_ref().map(|p| p.packages.clone()).unwrap_or_default();
+        let packages = project.as_ref().map(|p| p.packages.clone()).unwrap_or_else(Packages::wasi);
         match packages.build(&compiler) {
             Ok(component) => Ok(Self { compiler, component, project, output }),
             Err(errors) => Err(render(&compiler, errors)),
@@ -204,7 +204,8 @@ impl Built {
     fn file(file: &Path) -> Result<Self> {
         let text = read_source(file)?;
         let directory = source_root(file, &text);
-        let mut compiler = Compiler::new(Box::new(Directory(directory)), Box::new(NoWit));
+        let mut compiler =
+            Compiler::new(Box::new(Directory(directory)), Box::new(Packages::wasi()));
         compiler.macros = Box::new(MacroHost::new().map_err(plain)?);
         compiler
             .load_file(&file.display().to_string(), &text)

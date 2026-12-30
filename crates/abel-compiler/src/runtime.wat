@@ -472,7 +472,8 @@
   ;;   frame + 8   the caller's frame
   ;;   frame + 16  the result of the function that it calls
   ;;
-  ;;   leaf + 0    the function that drops the arguments of the call, or 0
+  ;;   leaf + 0    the function that drops the arguments of the call, or 0. For a call that
+  ;;               borrows some, it leaves the one that drops those
   ;;   leaf + 4    the function that drops its result, or 0
   ;;   leaf + 8    the caller's frame
   ;;   leaf + 12   the subtask, or 0 if another fiber wakes this one, which ends the leaf
@@ -662,13 +663,23 @@
               (local.get $leaf)
               (i32.load offset=16 (local.get $leaf))))))))
 
+  ;; Drops the arguments of a call. The function for that can leave another one.
+  (func $fiber_drop_args (export "fiber_drop_args") (param $leaf i32)
+    (local $drop i32)
+    (local.set $drop (i32.load (local.get $leaf)))
+    (if (local.get $drop)
+      (then
+        (i32.store (local.get $leaf) (i32.const 0))
+        (call_indirect (param i32) (local.get $leaf) (local.get $drop)))))
+
   ;; Frees all that belongs to a call that is over, returning the caller's frame.
   (func $fiber_end_leaf (export "fiber_end_leaf") (param $leaf i32) (result i32)
     (local $parent i32)
     (if (i32.load offset=12 (local.get $leaf))
       (then (call $subtask_drop (i32.load offset=12 (local.get $leaf)))))
-    (if (i32.load (local.get $leaf))
-      (then (call_indirect (param i32) (local.get $leaf) (i32.load (local.get $leaf)))))
+    (call $fiber_drop_args (local.get $leaf))
+    ;; What the call borrowed.
+    (call $fiber_drop_args (local.get $leaf))
     (local.set $parent (i32.load offset=8 (local.get $leaf)))
     (call $free (local.get $leaf))
     (local.get $parent))
@@ -814,7 +825,7 @@
   ;; Tells the root of the current call about an event.
   (func (export "fiber_deliver") (param $event i32) (param $handle i32) (param $state i32)
     (result i32)
-    (local $root i32) (local $fiber i32) (local $leaf i32) (local $unfinished i32)
+    (local $root i32) (local $fiber i32) (local $unfinished i32)
     (local.set $root (call $context_get))
     (i32.store (i32.const 4) (local.get $root))
     ;; The caller cancelled the call.
@@ -853,11 +864,7 @@
           (then (call $fiber_resume (local.get $fiber)))
           (else
             ;; A call that has only started no longer needs its arguments.
-            (local.set $leaf (i32.load (local.get $fiber)))
-            (if (i32.load (local.get $leaf))
-              (then
-                (call_indirect (param i32) (local.get $leaf) (i32.load (local.get $leaf)))
-                (i32.store (local.get $leaf) (i32.const 0))))))))
+            (call $fiber_drop_args (i32.load (local.get $fiber)))))))
     (call $fiber_proceed (local.get $root)))
 
   ;; Asks for the result of an operation on a stream or future, given its handle and a block

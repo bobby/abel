@@ -1,0 +1,80 @@
+package demo:things@1.0.0;
+
+/// Things that someone has to give back.
+interface things {
+  resource item {
+    constructor(name: string);
+    name: func() -> string;
+    rename: func(name: string);
+    /// Puts the name of one after that of another, which is gone then.
+    join: static func(a: borrow<item>, b: item) -> item;
+    /// Fails for an item without a name.
+    split: func() -> result<tuple<item, item>, string>;
+    /// Returns the name later.
+    wait: async func(other: borrow<item>) -> string;
+    make-later: static async func(name: string) -> item;
+  }
+  type thing = item;
+  record labelled { label: string, item: thing }
+  variant maybe { nothing, one(item), text(string) }
+
+  /// How many items there are.
+  count: func() -> u32;
+  label: func(label: string, item: option<item>) -> maybe;
+  add-label: func(item: item) -> labelled;
+  /// Has more parameters than are passed directly.
+  many: func(a: string, b: borrow<item>, c: string, d: labelled, e: string, f: string, g: string,
+    h: borrow<thing>) -> string;
+  many-later: async func(a: string, b: borrow<item>, c: labelled, d: u64) -> string;
+  consume: async func(item: item) -> string;
+  /// The future has the item, or an error for an empty name.
+  promise: async func(name: string) -> future<result<option<item>, string>>;
+  /// Waits for an item and returns its name.
+  receive: async func(item: future<result<option<item>, string>>) -> string;
+  /// Never looks at the future.
+  ignore: func(item: future<result<option<item>, string>>);
+  sent: async func(item: item) -> tuple<item, future<result<_, string>>>;
+  fail: func(item: borrow<item>);
+  /// Whether calls of async functions must wait before they start.
+  hold: func(on: bool);
+}
+
+interface unsupported {
+  use things.{item};
+  all: func() -> list<item>;
+  each: func(items: stream<item>);
+  look: func(item: option<borrow<item>>);
+  works: func() -> u32;
+}
+
+world rust { export things; }
+world app {
+  import things;
+  export run: func(n: u32) -> string;
+  export run-async: async func(n: u32) -> string;
+}
+/// Functions that are given items of another component.
+interface lending {
+  use things.{item};
+  look: func(item: borrow<item>) -> string;
+  look-later: async func(item: borrow<item>) -> string;
+  pass: func(item: item) -> item;
+  swap: async func(items: tuple<item, item>) -> tuple<item, item>;
+  later: async func(item: item) -> future<item>;
+}
+/// What the host has.
+interface files {
+  resource file {
+    constructor(name: string);
+    size: func() -> u64;
+    read: async func(count: u32) -> string;
+    open: static async func(name: string) -> result<file, string>;
+  }
+  /// Whether both are the same.
+  same: func(a: borrow<file>, b: borrow<file>) -> bool;
+  close: func(file: file) -> string;
+  open-later: async func(name: string) -> future<file>;
+}
+
+world lender { import things; export lending; }
+world all { import things; import unsupported; import files; import lending; }

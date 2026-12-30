@@ -340,7 +340,7 @@ fn channel(
         "read" | "write"
             if caller.data().running.as_ref().is_none_or(|r| r.flow_of(id).is_none()) =>
         {
-            Err(Lost.into())
+            Err(Lost::End.into())
         }
         "read" => caller
             .data_mut()
@@ -348,13 +348,19 @@ fn channel(
         "write" => {
             let memory = caller.data().memory.unwrap();
             let flow = caller.data().running.as_ref().and_then(|running| running.flow_of(id));
+            // A future has one item, even if the array says that it holds nothing.
+            let count = if flow.as_ref().is_some_and(|flow| flow.is_future) { 1 } else { word(2) };
             let items = match flow {
-                Some(flow) => flow.load(memory.data(&caller), word(1), word(2))?,
+                Some(flow) => flow.load(memory.data(&caller), word(1), count)?,
                 None => Vec::new(),
             };
             caller
                 .data_mut()
-                .with(|host, running, _| host.transfer(running, id, 0, word(2), Some(items)))
+                .with(|host, running, _| host.transfer(running, id, 0, count, Some(items)))
+        }
+        emit::DROP_RESOURCE if caller.data().running.is_none() => Ok(()),
+        emit::DROP_RESOURCE => {
+            caller.data_mut().with(|host, running, _| host.drop_resource(running, id))
         }
         "drop-readable" | "drop-writable" if caller.data().running.is_none() => Ok(()),
         "drop-readable" | "drop-writable" => caller
@@ -588,9 +594,11 @@ impl Session {
         let heap = Heap { state: self.compiler.state(), holders: &self.holders, tags: &self.tags };
         let links = heap.check(self.memory.data(&self.store), &roots, self.root())?;
         let running = self.store.data().running.as_ref();
-        match running.map_or(0, |running| running.unused_ends(&links).count()) {
-            0 => Ok(()),
-            count => Err(format!("{count} ends of streams or futures are still open")),
+        let Some(running) = running else { return Ok(()) };
+        match (running.unused_ends(&links).count(), running.unused_resources(&links).count()) {
+            (0, 0) => Ok(()),
+            (0, count) => Err(format!("{count} resources are still there")),
+            (count, _) => Err(format!("{count} ends of streams or futures are still open")),
         }
     }
 
@@ -1046,7 +1054,7 @@ impl Session {
             return Ok(*func);
         }
         let is_channel = import.module == emit::CHANNEL;
-        let is_builtin = import.module.ends_with("$root") && import.name.starts_with('[');
+        let is_builtin = import.module.ends_with("$root") && import.is_builtin();
         if self.store.data().support.is_none() && !(is_builtin && self.is_starting) {
             self.is_starting = true;
             let module = Module::new(self.store.engine(), emit::support(self.options))?;

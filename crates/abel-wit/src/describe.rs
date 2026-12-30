@@ -5,8 +5,8 @@ use abel_compiler::wit::{Import, Interface, Item, ItemKind, WitSignature, WitTyp
 use abel_syntax::Diagnostic;
 use std::fmt::Write;
 use wit_parser::{
-    Docs, Function, FunctionKind, InterfaceId, Resolve, Type, TypeDefKind, TypeId, TypeOwner,
-    WorldId, WorldItem,
+    Docs, Function, FunctionKind, Handle, InterfaceId, Resolve, Type, TypeDefKind, TypeId,
+    TypeOwner, WorldId, WorldItem,
 };
 
 /// The module that a world's own functions are imported from.
@@ -23,27 +23,49 @@ fn unsupported(what: &str) -> String {
     format!("{what} aren't supported yet")
 }
 
-/// Whether a type has a stream or future.
-fn has_channel(resolve: &Resolve, ty: &Type) -> bool {
-    let has = |ty: &Type| has_channel(resolve, ty);
+/// Whether a type is or has something that `is_wanted` accepts.
+fn has(resolve: &Resolve, ty: &Type, is_wanted: &dyn Fn(TypeId) -> bool) -> bool {
+    let has = |ty: &Type| has(resolve, ty, is_wanted);
     let Type::Id(id) = ty else { return false };
-    match &resolve.types[*id].kind {
-        TypeDefKind::Stream(_) | TypeDefKind::Future(_) => true,
+    let is_part = match &resolve.types[*id].kind {
         TypeDefKind::Type(ty) | TypeDefKind::List(ty) | TypeDefKind::Option(ty) => has(ty),
+        TypeDefKind::Stream(item) | TypeDefKind::Future(item) => item.as_ref().is_some_and(has),
+        TypeDefKind::Handle(Handle::Own(id) | Handle::Borrow(id)) => has(&Type::Id(*id)),
         TypeDefKind::Result(result) => [&result.ok, &result.err].into_iter().flatten().any(has),
         TypeDefKind::Tuple(tuple) => tuple.types.iter().any(has),
         TypeDefKind::Record(record) => record.fields.iter().any(|field| has(&field.ty)),
         TypeDefKind::Variant(all) => all.cases.iter().any(|case| case.ty.as_ref().is_some_and(has)),
         _ => false,
-    }
+    };
+    is_part || is_wanted(*id)
 }
 
-/// The type of the items of a list, stream or future, which can't have owners of their own.
-fn map_item(resolve: &Resolve, ty: &Type) -> Result<Box<WitType>, String> {
-    match has_channel(resolve, ty) {
-        true => Err(unsupported("lists, streams and futures of streams or futures")),
-        false => map_type(resolve, ty).map(Box::new),
+/// The type of the items of a list, stream or future. Only those of a future can have an
+/// owner of their own, and that must be a resource.
+fn map_item(resolve: &Resolve, ty: &Type, is_future: bool) -> Result<Box<WitType>, String> {
+    let kind = |id| &resolve.types[id].kind;
+    let is_channel = |id| matches!(kind(id), TypeDefKind::Stream(_) | TypeDefKind::Future(_));
+    if has(resolve, ty, &is_channel) {
+        return Err(unsupported("lists, streams and futures of streams or futures"));
     }
+    if !is_future && has(resolve, ty, &|id| matches!(kind(id), TypeDefKind::Resource)) {
+        return Err(unsupported("lists and streams of resources"));
+    }
+    map_type(resolve, ty).map(Box::new)
+}
+
+/// The type of a parameter, and whether the function only borrows it.
+fn map_param(resolve: &Resolve, ty: &Type) -> Result<(WitType, bool), String> {
+    if let Type::Id(id) = ty {
+        match &resolve.types[*id].kind {
+            TypeDefKind::Type(ty) => return map_param(resolve, ty),
+            TypeDefKind::Handle(Handle::Borrow(id)) => {
+                return Ok((map_type(resolve, &Type::Id(*id))?, true));
+            }
+            _ => {}
+        }
+    }
+    Ok((map_type(resolve, ty)?, false))
 }
 
 pub fn map_type(resolve: &Resolve, ty: &Type) -> Result<WitType, String> {
@@ -51,8 +73,8 @@ pub fn map_type(resolve: &Resolve, ty: &Type) -> Result<WitType, String> {
         Some(ty) => map_type(resolve, ty).map(Box::new),
         None => Ok(Box::new(WitType::Prim(Prim::Unit))),
     };
-    let item_or_unit = |ty: &Option<Type>| match ty {
-        Some(ty) => map_item(resolve, ty),
+    let item_or_unit = |ty: &Option<Type>, is_future| match ty {
+        Some(ty) => map_item(resolve, ty, is_future),
         None => Ok(Box::new(WitType::Prim(Prim::Unit))),
     };
     Ok(match ty {
@@ -72,7 +94,7 @@ pub fn map_type(resolve: &Resolve, ty: &Type) -> Result<WitType, String> {
         Type::ErrorContext => return Err(unsupported("`error-context` values")),
         Type::Id(id) => match &resolve.types[*id].kind {
             TypeDefKind::Type(ty) => map_type(resolve, ty)?,
-            TypeDefKind::List(item) => WitType::List(map_item(resolve, item)?),
+            TypeDefKind::List(item) => WitType::List(map_item(resolve, item, false)?),
             TypeDefKind::Option(some) => WitType::Option(Box::new(map_type(resolve, some)?)),
             TypeDefKind::Result(result) => {
                 WitType::Result(optional(&result.ok)?, optional(&result.err)?)
@@ -81,7 +103,10 @@ pub fn map_type(resolve: &Resolve, ty: &Type) -> Result<WitType, String> {
                 let parts = tuple.types.iter().map(|ty| map_type(resolve, ty));
                 WitType::Tuple(parts.collect::<Result<_, _>>()?)
             }
-            TypeDefKind::Record(_) | TypeDefKind::Variant(_) | TypeDefKind::Enum(_) => {
+            TypeDefKind::Record(_)
+            | TypeDefKind::Variant(_)
+            | TypeDefKind::Enum(_)
+            | TypeDefKind::Resource => {
                 // Its parts must be supported too.
                 map_definition(resolve, *id)?;
                 let ty = &resolve.types[*id];
@@ -93,10 +118,11 @@ pub fn map_type(resolve: &Resolve, ty: &Type) -> Result<WitType, String> {
                 let home = home.ok_or_else(|| unsupported("types of interfaces without a name"))?;
                 WitType::Named(home, ty.name.clone().unwrap())
             }
-            TypeDefKind::Stream(item) => WitType::Stream(item_or_unit(item)?),
-            TypeDefKind::Future(item) => WitType::Future(item_or_unit(item)?),
-            TypeDefKind::Resource | TypeDefKind::Handle(_) => {
-                return Err(unsupported("resources"));
+            TypeDefKind::Stream(item) => WitType::Stream(item_or_unit(item, false)?),
+            TypeDefKind::Future(item) => WitType::Future(item_or_unit(item, true)?),
+            TypeDefKind::Handle(Handle::Own(id)) => map_type(resolve, &Type::Id(*id))?,
+            TypeDefKind::Handle(Handle::Borrow(_)) => {
+                return Err(unsupported("`borrow` types inside of others"));
             }
             kind => return Err(unsupported(&format!("{} types", kind.as_str()))),
         },
@@ -121,25 +147,53 @@ fn map_definition(resolve: &Resolve, id: TypeId) -> Result<ItemKind, String> {
         TypeDefKind::Enum(all) => {
             ItemKind::Variant(all.cases.iter().map(|case| (case.name.clone(), None)).collect())
         }
+        TypeDefKind::Resource => ItemKind::Resource(match resolve.types[id].owner {
+            TypeOwner::Interface(id) => {
+                let name = resolve.id_of(id);
+                name.ok_or_else(|| unsupported("types of interfaces without a name"))?
+            }
+            _ => ROOT.to_owned(),
+        }),
         _ => ItemKind::Alias(map_type(resolve, &Type::Id(id))?),
     })
 }
 
 pub fn map_function(resolve: &Resolve, function: &Function) -> Result<WitSignature, String> {
-    let suspends = match function.kind {
-        FunctionKind::Freestanding => false,
-        FunctionKind::AsyncFreestanding => true,
-        _ => return Err(unsupported("resources")),
-    };
-    let params = function.params.iter().map(|p| map_type(resolve, &p.ty));
+    let params = function.params.iter().map(|p| map_param(resolve, &p.ty));
+    let (params, borrows) = params.collect::<Result<Vec<_>, _>>()?.into_iter().unzip();
     Ok(WitSignature {
-        params: params.collect::<Result<_, _>>()?,
+        params,
+        borrows,
         ret: match &function.result {
             Some(ty) => map_type(resolve, ty)?,
             None => WitType::Prim(Prim::Unit),
         },
-        suspends,
+        suspends: function.kind.is_async(),
     })
+}
+
+/// The same for a function that a world exports. Abel can't implement resources yet.
+pub fn map_export(
+    resolve: &Resolve,
+    world: WorldId,
+    function: &Function,
+) -> Result<WitSignature, String> {
+    let exports = &resolve.worlds[world].exports;
+    let is_exported = |id: TypeId| {
+        let ty = &resolve.types[id];
+        let is_same = |item: &WorldItem| match (item, ty.owner) {
+            (WorldItem::Interface { id, .. }, TypeOwner::Interface(owner)) => *id == owner,
+            _ => false,
+        };
+        matches!(ty.kind, TypeDefKind::Resource) && exports.values().any(is_same)
+    };
+    let is_freestanding =
+        matches!(function.kind, FunctionKind::Freestanding | FunctionKind::AsyncFreestanding);
+    let mut types = function.params.iter().map(|p| &p.ty).chain(&function.result);
+    if !is_freestanding || types.any(|ty| has(resolve, ty, &is_exported)) {
+        return Err(unsupported("exported resources"));
+    }
+    map_function(resolve, function)
 }
 
 /// Writes a type as WIT does.
@@ -170,6 +224,8 @@ fn show(resolve: &Resolve, ty: &Type) -> String {
         TypeDefKind::Type(ty) => show(ty),
         TypeDefKind::Stream(Some(item)) => format!("stream<{}>", show(item)),
         TypeDefKind::Future(Some(item)) => format!("future<{}>", show(item)),
+        TypeDefKind::Handle(Handle::Own(id)) => show(&Type::Id(*id)),
+        TypeDefKind::Handle(Handle::Borrow(id)) => format!("borrow<{}>", show(&Type::Id(*id))),
         kind => kind.as_str().into(),
     }
 }
@@ -195,10 +251,7 @@ pub fn structure(resolve: &Resolve, import: &Import) -> Option<String> {
         .map(|p| format!("{}: {}", p.name, expand(resolve, &p.ty)))
         .collect();
     let ret = function.result.as_ref().map(|ty| format!(" -> {}", expand(resolve, ty)));
-    let kind = match function.kind {
-        FunctionKind::AsyncFreestanding => "async func",
-        _ => "func",
-    };
+    let kind = if function.kind.is_async() { "async func" } else { "func" };
     Some(format!("{kind}({}){}", params.join(", "), ret.unwrap_or_default()))
 }
 
@@ -231,6 +284,9 @@ fn expand(resolve: &Resolve, ty: &Type) -> String {
         TypeDefKind::Enum(all) => {
             format!("enum {{ {} }}", join(all.cases.iter().map(|case| case.name.clone()).collect()))
         }
+        // Components don't say which resource it is.
+        TypeDefKind::Handle(Handle::Own(_)) => "own".into(),
+        TypeDefKind::Handle(Handle::Borrow(_)) => "borrow".into(),
         kind => kind.as_str().into(),
     }
 }
@@ -289,7 +345,7 @@ impl Writer<'_> {
 
     fn function(&mut self, module: &str, function: &Function) {
         let docs = self.docs(&function.docs);
-        let at = self.push(&function.name);
+        let at = self.push(&own_name(function));
         let suspends = function.kind.is_async();
         self.push(if suspends { ": async func(" } else { ": func(" });
         let mut params = Vec::new();
@@ -307,7 +363,16 @@ impl Writer<'_> {
             Ok(signature) => ItemKind::Function { import, signature, params },
             Err(reason) => ItemKind::Unsupported(reason),
         };
-        self.items.push(Item { name: function.name.clone(), at, docs, kind });
+        self.items.push(Item { name: own_name(function), at, docs, kind });
+    }
+}
+
+/// The name of a function in Abel. Those of a resource have its name too.
+fn own_name(function: &Function) -> String {
+    match function.name.strip_prefix('[').and_then(|name| name.split_once(']')) {
+        Some(("constructor", name)) => format!("->{name}"),
+        Some((_, name)) => name.to_owned(),
+        None => function.name.clone(),
     }
 }
 
@@ -348,6 +413,10 @@ pub fn interface(resolve: &Resolve, name: &str) -> Result<Interface, Diagnostic>
             let message = format!("can't find the WIT interface `{name}`");
             let known: Vec<_> =
                 all.iter().filter(|(_, source)| matches!(source, Source::Interface(_))).collect();
+            // Those of WASI are always there, and don't help with others.
+            let is_wasi = |name: &str| name.starts_with("wasi:");
+            let known: Vec<_> =
+                known.into_iter().filter(|(full, _)| is_wasi(full) == is_wasi(name)).collect();
             let base = unversioned(name);
             let same: Vec<_> =
                 known.iter().copied().filter(|(full, _)| unversioned(full) == base).collect();

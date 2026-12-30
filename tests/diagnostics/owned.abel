@@ -87,3 +87,8 @@
 (defn collects ^(~> unit) [^(Reader (Future s64)) reader]
   (read! reader)
   ())
+
+; Shared values
+(defn gives-shared [^(Shared Token) s] (close @s))
+(defn returns-shared [^(Shared Token) s] (let [t @s] (fn [] (show t))))
+(defn shares-late [^Token t] (let [s (share t)] (str (show @s) (show t))))

@@ -13,7 +13,7 @@
    ^bool single
    ;; What is written but not yet read. It includes what a cancelled read has received.
    ^(Atom (Array a)) items
-   ;; Room for a read that another component fills.
+   ;; Room for a read that another component fills, or what one reads from.
    ^(Atom (Array a)) room
    ;; Whether a part of what is being written has been read.
    ^(Atom bool) begun
@@ -131,7 +131,7 @@
         count (if (:single flow) (if (= status 0) 1 0) (s64 (quot result 16)))
         room @(:room flow)]
     (reset! (:room flow) (array))
-    (when (> count 0) (reset! (:items flow) (array-filled room count)) ())
+    (when (> count 0) (reset! (:items flow) (channel-taken room count)) ())
     (when (or (= status 1) (:single flow)) (reset! (:writes flow) (= status 2)) ())))
 
 ;; Reads up to `max` items from another component.
@@ -162,7 +162,9 @@
         items @(:items flow)
         all (array-count items)
         count (if (:single flow) (if (= status 0) 1 0) (s64 (quot result 16)))]
+    (reset! (:room flow) (array))
     (when (> count 0)
+      (channel-given items count)
       (reset! (:begun flow) true)
       (reset! (:items flow) (array-slice items count all))
       ())
@@ -173,8 +175,9 @@
 
 ;; Offers the items to another component.
 (defn ^:private ^:trusted send ^(~> unit) [^(Flow a) flow ^u32 handle]
+  (reset! (:room flow) (channel-lend @(:items flow)))
   (let [single (:single flow)
-        result (channel-write @(:items flow) single handle)]
+        result (channel-write @(:room flow) single handle)]
     (if (not= result (blocked))
       (end-write flow result)
       (let [event (array (task-current) (blocked))]

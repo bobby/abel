@@ -1,0 +1,480 @@
+//! Resources of a component that is written in Rust, or of the host.
+
+use abel_compiler::emit::Options;
+use abel_compiler::{Compiler, NoLoader};
+use abel_session::{Error, Host, MacroHost, Session};
+use abel_syntax::read_all;
+use abel_wit::Packages;
+use std::path::Path;
+use std::process::Command;
+use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+use std::sync::{Arc, LazyLock};
+use std::time::Duration;
+use wasmtime::component::{FutureReader, Linker, Resource, ResourceType};
+use wasmtime::{Engine, ResourceLimiter, Store, StoreContextMut};
+use wit_component::ComponentEncoder;
+
+const WIT: &str = include_str!("../../../tests/components/things/wit/things.wit");
+const APP: &str = include_str!("resources/app.abel");
+const LENDER: &str = include_str!("resources/lender.abel");
+
+static THINGS: LazyLock<Vec<u8>> = LazyLock::new(|| {
+    let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/components");
+    let target = directory.join("../../target/components");
+    let status = Command::new(env!("CARGO"))
+        .args(["build", "--quiet", "--release", "--locked", "--target", "wasm32-unknown-unknown"])
+        .current_dir(directory.join("things"))
+        .env("CARGO_TARGET_DIR", &target)
+        .env_remove("RUSTFLAGS")
+        .status()
+        .unwrap();
+    assert!(status.success(), "try `rustup target add wasm32-unknown-unknown`");
+    let module = std::fs::read(target.join("wasm32-unknown-unknown/release/things.wasm")).unwrap();
+    ComponentEncoder::default().validate(true).module(&module).unwrap().encode().unwrap()
+});
+
+fn build(world: &str, text: &str) -> Result<Vec<u8>, String> {
+    let packages = Packages::parse(WIT, Some(world)).unwrap();
+    let mut compiler = Compiler::new(Box::new(NoLoader), Box::new(packages.clone()));
+    compiler.macros = Box::new(MacroHost::new().unwrap());
+    let built = compiler.load_file("app.abel", text).and_then(|_| packages.build(&compiler));
+    match built {
+        Ok(component) => Ok(component.bytes),
+        Err(errors) => Err(Error::Compile(errors).render(&compiler.sources, false)),
+    }
+}
+
+const EXPECTED: [&str; 34] = [
+    "a",
+    "1b0",
+    "2a+ab0",
+    "le+ft",
+    "nothing to split",
+    "x",
+    "yx",
+    "nothing",
+    "the x x",
+    "a b c d i e f g h0",
+    "a b d i 70",
+    "abbaaa0",
+    "late",
+    "eaten",
+    "p",
+    "no name",
+    "ignored",
+    "sent",
+    "unwanted",
+    "s ok",
+    "shared1shared0",
+    "ss0",
+    "ssss0",
+    "lx",
+    "20",
+    "truefalse#<item>",
+    "aaaaa00",
+    "none0",
+    "at oncea",
+    "at once",
+    "ab0",
+    "none y c m d 20",
+    "back",
+    "none0",
+];
+
+#[test]
+fn resources_between_components() {
+    let engine = Engine::default();
+    let mut host = Host::new(&engine);
+    host.add("things", &THINGS).unwrap();
+    let component = host.join(&build("app", APP).unwrap_or_else(|e| panic!("{e}"))).unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+    runtime.block_on(async {
+        let mut failures = Vec::new();
+        for (number, expected) in (0..).zip(EXPECTED) {
+            let mut store = Store::new(&engine, ());
+            let instance =
+                Linker::new(&engine).instantiate_async(&mut store, &component).await.unwrap();
+            let run =
+                instance.get_typed_func::<(u32,), (String,)>(&mut store, "run-async").unwrap();
+            // The second call of each finds what the first left behind.
+            for (n, expected) in [(number, expected), (number, expected), (100, "0")] {
+                let call = store.run_concurrent(async |a| run.call_concurrent(a, (n,)).await);
+                match tokio::time::timeout(Duration::from_secs(20), call).await {
+                    Ok(Ok(Ok((found,)))) if found == expected => {}
+                    found => {
+                        failures.push(format!("{number}, {n}: {found:?}, not {expected:?}"));
+                        break;
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    });
+}
+
+/// Counts how often a memory grows.
+#[derive(Default)]
+struct Growth(u32);
+
+impl ResourceLimiter for Growth {
+    fn memory_growing(&mut self, _: usize, _: usize, _: Option<usize>) -> wasmtime::Result<bool> {
+        self.0 += 1;
+        Ok(true)
+    }
+
+    fn table_growing(&mut self, _: usize, _: usize, _: Option<usize>) -> wasmtime::Result<bool> {
+        Ok(true)
+    }
+}
+
+/// Blocks that aren't freed would need more and more memory.
+#[test]
+fn resources_leave_no_memory_behind() {
+    let engine = Engine::default();
+    let mut host = Host::new(&engine);
+    host.add("things", &THINGS).unwrap();
+    let component = host.join(&build("app", APP).unwrap_or_else(|e| panic!("{e}"))).unwrap();
+    let grown = |number: usize| {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        runtime.block_on(async {
+            let mut store = Store::new(&engine, Growth::default());
+            store.limiter(|growth| growth);
+            let instance =
+                Linker::new(&engine).instantiate_async(&mut store, &component).await.unwrap();
+            let run =
+                instance.get_typed_func::<(u32,), (String,)>(&mut store, "run-async").unwrap();
+            let mut before = 0;
+            for turn in 0..8000 {
+                if turn == 300 {
+                    before = store.data().0;
+                }
+                let args = (number as u32,);
+                let call = store.run_concurrent(async |a| run.call_concurrent(a, args).await);
+                assert_eq!(call.await.unwrap().unwrap().0, EXPECTED[number], "{number}");
+            }
+            store.data().0 - before
+        })
+    };
+    std::thread::scope(|scope| {
+        let threads: Vec<_> = (0..4)
+            .map(|part| {
+                let grown = &grown;
+                scope.spawn(move || {
+                    let numbers = (part..EXPECTED.len()).step_by(4);
+                    numbers.map(|number| (number, grown(number))).collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        let all = threads.into_iter().flat_map(|thread| thread.join().unwrap());
+        let failures: Vec<_> = all.filter(|(_, count)| *count > 0).collect();
+        assert!(failures.is_empty(), "case and how often memory grew: {failures:?}");
+    });
+}
+
+fn session() -> Session {
+    let packages = Packages::parse(WIT, None).unwrap();
+    let options = Options { checked: true, fault: None };
+    let mut session = Session::with_options(Box::new(NoLoader), packages, options).unwrap();
+    session.host().add("things", &THINGS).unwrap();
+    session
+}
+
+fn show(session: &Session, error: &Error) -> String {
+    error.render(&session.compiler.sources, false)
+}
+
+fn eval(session: &mut Session, text: &str) -> Result<String, String> {
+    let file = session.compiler.sources.add("prompt", text);
+    let mut last = String::new();
+    for form in read_all(file, text).unwrap() {
+        match session.eval(&form) {
+            Ok(found) => last = found.to_string(),
+            Err(error) => return Err(show(session, &error)),
+        }
+        session.check_memory().unwrap_or_else(|e| panic!("{text}: {e}"));
+    }
+    Ok(last)
+}
+
+#[test]
+fn resources_in_a_session() {
+    let mut session = session();
+    session.load_file("app.abel", APP).unwrap_or_else(|e| panic!("{}", show(&session, &e)));
+    let mut failures = Vec::new();
+    for turn in 0..2 {
+        for (number, expected) in EXPECTED.iter().enumerate() {
+            let mut run = |number, expected: &str| {
+                let expected = Ok(format!("{expected:?} : string"));
+                let found = eval(&mut session, &format!("(run-async {number})"));
+                (found != expected).then(|| format!("{number}, {turn}: {found:?}"))
+            };
+            failures.extend(run(number, expected));
+            // What nobody took from a future comes back a little later.
+            if run(100, "0").is_some() {
+                failures.extend(run(11, EXPECTED[11]));
+                failures.extend(run(100, "0"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+const REQUIRE: &str = "(ns user (:require [\"demo:things/things\" :as t]
+                                         [\"demo:things/unsupported\" :as u]))";
+
+/// Forms, each with its result or a part of its error.
+fn check_forms(session: &mut Session, forms: &[(&str, Result<&str, &str>)]) {
+    for (form, expected) in forms {
+        match (eval(session, form), expected) {
+            (Ok(found), Ok(expected)) if *expected == found => {}
+            (Err(error), Err(expected)) if error.contains(expected) => {}
+            (found, _) => panic!("{form}: {found:?} instead of {expected:?}"),
+        }
+    }
+}
+
+#[test]
+fn a_session_holds_resources() {
+    let session = &mut session();
+    check_forms(
+        session,
+        &[
+            (REQUIRE, Ok("in user")),
+            ("(def a (t/->item \"a\"))", Ok("a : item")),
+            ("a", Ok("#<t/item> : item")),
+            ("(pr-str a)", Ok("\"#<item>\" : string")),
+            ("(t/item.name a)", Ok("\"a\" : string")),
+            ("(t/item.rename a \"b\")", Ok("() : unit")),
+            ("(t/item.wait a a)", Ok("\"bb\" : string")),
+            ("(t/count)", Ok("1 : u32")),
+            ("[(= a a) (= a (t/->item \"b\"))]", Ok("[true false] : (Vec bool)")),
+            ("(t/consume a)", Err("`a` can't be given away")),
+            // It goes when its name gets another value.
+            ("(def a (t/->item \"c\"))", Ok("a : item")),
+            ("(t/count)", Ok("1 : u32")),
+            ("(def l (t/add-label (t/->item \"x\")))", Ok("l : labelled")),
+            ("l", Ok("(t/->labelled \"the x\" #<t/item>) : labelled")),
+            ("(def s (share (t/->item \"s\")))", Ok("s : (Shared item)")),
+            ("s", Ok("#<shared> : (Shared item)")),
+            ("(def u [s s])", Ok("u : (Vec (Shared item))")),
+            ("(def s 1)", Ok("s : s64")),
+            ("(t/item.name @(nth u 1))", Ok("\"s\" : string")),
+            ("(t/count)", Ok("3 : u32")),
+            ("(def u 1)", Ok("u : s64")),
+            ("(t/count)", Ok("2 : u32")),
+            // Other mistakes leave everything as it was.
+            ("(let [b (t/->item \"b\")] (nth [1] 2) (t/item.name b))", Err("out of range")),
+            ("(t/count)", Ok("2 : u32")),
+        ],
+    );
+}
+
+#[test]
+fn mistakes_with_resources() {
+    let session = &mut session();
+    let away = "is used after it was given away";
+    check_forms(
+        session,
+        &[
+            (REQUIRE, Ok("in user")),
+            ("(defn f [^t/item a] (t/consume a) (t/item.name a))", Err(away)),
+            ("(defn f [^t/item a] (t/item.join a a))", Err(away)),
+            ("(defn f [^t/item a] [a])", Err("t/item")),
+            (
+                "(defn f [^(Shared t/item) s] (t/consume @s))",
+                Err("a shared value can't be given away"),
+            ),
+            (
+                "(defn f [^(Shared t/item) s] (let [a @s] (t/consume a)))",
+                Err("a shared value can't be given away"),
+            ),
+            ("(defn f [^(Shared t/item) s] (fn [] @s))", Err("a shared value can't be given away")),
+            ("(let [a (t/->item \"a\") s (share a)] (t/item.name a))", Err(away)),
+            ("(u/all)", Err("lists and streams of resources")),
+            ("(u/each 1)", Err("lists and streams of resources")),
+            ("(u/look (none))", Err("`borrow` types inside of others")),
+            // `@` still works for atoms, also where the type is found later.
+            ("(defn g [a] (+ 1 @a))", Ok("g : (Fn [(Atom a)] a), where a is a number")),
+        ],
+    );
+    // Components can't be given what is shared.
+    let packages = Packages::parse(WIT, None).unwrap();
+    let mut compiler = Compiler::new(Box::new(NoLoader), Box::new(packages.clone()));
+    let text = "(ns app (:require [\"demo:things/things\" :as t]))
+        (defn ^:export f [^(Shared t/item) s] ())";
+    let built = compiler.load_file("app.abel", text).and_then(|_| packages.build(&compiler));
+    let error = Error::Compile(built.err().unwrap()).render(&compiler.sources, false);
+    assert!(error.contains("shared values can't be passed"), "{error}");
+}
+
+/// A program without a world says which resources it only borrows.
+#[test]
+fn inferred_worlds_with_resources() {
+    let packages = Packages::parse(WIT, None).unwrap();
+    let mut compiler = Compiler::new(Box::new(NoLoader), Box::new(packages.clone()));
+    let text = "(ns app (:require [\"demo:things/things\" :as t]))
+        (defn ^:export look [^t/item item] (t/item.name item))
+        (defn ^:export pass ^t/item [^t/item item] item)
+        (defn ^:export pair [^t/item a ^t/item b] (tuple a (t/item.name b)))";
+    let built = compiler.load_file("app.abel", text).and_then(|_| packages.build(&compiler));
+    let built = built.unwrap_or_else(|e| {
+        panic!("{}", Error::Compile(e).render(&compiler.sources, false));
+    });
+    let text = wasmprinter::print_bytes(built.bytes).unwrap();
+    assert!(text.contains("(borrow "), "{text}");
+}
+
+/// A component whose exports have resources of another one, called from a session.
+#[test]
+fn exports_with_resources() {
+    let session = &mut session();
+    let lender = build("lender", LENDER).unwrap_or_else(|e| panic!("{e}"));
+    session.host().add("lender", &lender).unwrap();
+    let require =
+        "(ns user (:require [\"demo:things/things\" :as t] [\"demo:things/lending\" :as l]))";
+    check_forms(
+        session,
+        &[
+            (require, Ok("in user")),
+            ("(def a (t/->item \"a\"))", Ok("a : item")),
+            ("(l/look a)", Ok("\"look a\" : string")),
+            ("(l/look-later a)", Ok("\"later aa\" : string")),
+            ("(def b (l/pass (t/->item \"b\")))", Ok("b : item")),
+            ("(t/item.name b)", Ok("\"b\" : string")),
+            (
+                "(match (l/swap (tuple (t/->item \"c\") (t/->item \"d\")))
+                   (tuple d c) (str (t/item.name d) (t/item.name c)))",
+                Ok("\"dc\" : string"),
+            ),
+            ("(t/item.name (await (l/later (t/->item \"e\"))))", Ok("\"e\" : string")),
+            ("(def f (l/later (t/->item \"f\")))", Ok("f : (Future item)")),
+            ("(t/item.name (await f))", Err("`f` can't be given away")),
+            ("(def f 1)", Ok("f : s64")),
+            ("(t/item.wait b a)", Ok("\"ba\" : string")),
+            ("(t/count)", Ok("2 : u32")),
+        ],
+    );
+    for (function, reason) in [
+        ("look [item] (t/item.name (t/item.join item item))", "`item` can't be given away"),
+        ("look [item] (let [s (share item)] (t/item.name @s))", "`item` can't be given away"),
+    ] {
+        let start = LENDER.find("look [").unwrap();
+        let end = start + LENDER[start..].find('\n').unwrap();
+        let text = format!("{}{function}){}", &LENDER[..start], &LENDER[end..]);
+        let error = build("lender", &text).unwrap_err();
+        assert!(error.contains(reason) && error.contains("only lends it"), "{error}");
+    }
+}
+
+/// When a component fails, all of them start again, and what they gave is gone.
+#[test]
+fn failures_lose_resources() {
+    let session = &mut session();
+    check_forms(
+        session,
+        &[
+            (REQUIRE, Ok("in user")),
+            ("(def a (t/->item \"a\"))", Ok("a : item")),
+            ("(def s (share (t/->item \"s\")))", Ok("s : (Shared item)")),
+            ("(t/fail a)", Err("")),
+            ("(t/item.name a)", Err("this resource is gone")),
+            ("(t/item.name @s)", Err("this resource is gone")),
+            ("(t/item.wait @s a)", Err("this resource is gone")),
+            ("a", Ok("#<t/item> : item")),
+            ("(t/count)", Ok("0 : u32")),
+            ("(def a (t/->item \"b\"))", Ok("a : item")),
+            ("(t/item.name a)", Ok("\"b\" : string")),
+            ("(def s 1)", Ok("s : s64")),
+            ("(t/count)", Ok("1 : u32")),
+        ],
+    );
+}
+
+/// Files of the host, and how many it has dropped.
+fn add_files(session: &mut Session) -> Arc<AtomicU32> {
+    struct File;
+    let dropped = Arc::new(AtomicU32::new(0));
+    let count = dropped.clone();
+    let mut files = session.host().linker.instance("demo:things/files@1.0.0").unwrap();
+    let ty = ResourceType::host::<File>();
+    let drop = move |_: StoreContextMut<'_, ()>, _| {
+        count.fetch_add(1, SeqCst);
+        Ok(())
+    };
+    files.resource("file", ty, drop).unwrap();
+    let make = |name: &str| Resource::<File>::new_own(name.len() as u32);
+    files.func_wrap("[constructor]file", move |_, (name,): (String,)| Ok((make(&name),))).unwrap();
+    let size =
+        |_: StoreContextMut<'_, ()>, (file,): (Resource<File>,)| Ok((u64::from(file.rep()),));
+    files.func_wrap("[method]file.size", size).unwrap();
+    files
+        .func_wrap_concurrent("[method]file.read", |_, (file, n): (Resource<File>, u32)| {
+            Box::pin(async move {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                Ok(("x".repeat(file.rep().min(n) as usize),))
+            })
+        })
+        .unwrap();
+    files
+        .func_wrap_concurrent("[static]file.open", move |_, (name,): (String,)| {
+            Box::pin(async move {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                Ok((if name.is_empty() { Err("no name".to_owned()) } else { Ok(make(&name)) },))
+            })
+        })
+        .unwrap();
+    let same = |_: StoreContextMut<'_, ()>, (a, b): (Resource<File>, Resource<File>)| {
+        Ok((a.rep() == b.rep(),))
+    };
+    files.func_wrap("same", same).unwrap();
+    let count = dropped.clone();
+    files
+        .func_wrap("close", move |_, (file,): (Resource<File>,)| {
+            // What the host takes over isn't dropped by itself.
+            count.fetch_add(1, SeqCst);
+            Ok((format!("closed {}", file.rep()),))
+        })
+        .unwrap();
+    files
+        .func_wrap_concurrent("open-later", move |accessor, (name,): (String,)| {
+            Box::pin(async move {
+                accessor.with(|store| {
+                    let value = async move { wasmtime::error::Ok(make(&name)) };
+                    Ok((FutureReader::new(store, value)?,))
+                })
+            })
+        })
+        .unwrap();
+    dropped
+}
+
+/// WASI's resources are like these.
+#[test]
+fn resources_of_the_host() {
+    let session = &mut session();
+    let dropped = add_files(session);
+    check_forms(
+        session,
+        &[
+            ("(ns user (:require [\"demo:things/files\" :as f]))", Ok("in user")),
+            ("(def a (f/->file \"abc\"))", Ok("a : file")),
+            ("(f/file.size a)", Ok("3 : u64")),
+            ("(f/file.read a 2)", Ok("\"xx\" : string")),
+            ("(f/same a a)", Ok("true : bool")),
+            ("(f/same a (f/->file \"x\"))", Ok("false : bool")),
+        ],
+    );
+    assert_eq!(dropped.load(SeqCst), 1);
+    check_forms(
+        session,
+        &[
+            ("(match (f/file.open \"four\") (ok f) (f/file.size f) (err e) 0)", Ok("4 : u64")),
+            ("(match (f/file.open \"\") (ok f) \"ok\" (err e) e)", Ok("\"no name\" : string")),
+            ("(f/close (f/->file \"12\"))", Ok("\"closed 2\" : string")),
+            ("(f/file.size (await (f/open-later \"later\")))", Ok("5 : u64")),
+        ],
+    );
+    assert_eq!(dropped.load(SeqCst), 4);
+    check_forms(session, &[("(def a 1)", Ok("a : s64"))]);
+    assert_eq!(dropped.load(SeqCst), 5);
+}

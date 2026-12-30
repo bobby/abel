@@ -10,6 +10,7 @@ use crate::state::{Class, Def, Scope, State};
 use crate::types::{Collection, Con, Named, Signature, Type};
 use crate::wit::Import;
 use abel_syntax::{Diagnostic, Sources, Span, Symbol};
+use std::borrow::Cow;
 use std::sync::{Arc, LazyLock};
 
 /// The namespace of everything that needs no prefix, including what is built in.
@@ -27,7 +28,8 @@ const FILES: &[(&str, &str)] = &[
             include_str!("library/text.abel"),
             include_str!("library/task.abel"),
             include_str!("library/stream.abel"),
-            include_str!("library/buffer.abel")
+            include_str!("library/buffer.abel"),
+            include_str!("library/share.abel")
         ),
     ),
 ];
@@ -176,11 +178,21 @@ impl State {
         self.is_library_type(ty, "Link")
     }
 
-    /// Whether a type has a stream or future that components can give each other.
-    pub(crate) fn has_channel(&self, ty: &Type) -> bool {
-        let mut found = Vec::new();
-        self.channels_in(ty, &mut found);
-        !found.is_empty()
+    /// For the type of a resource, the module that has the function to drop it, and its name
+    /// there.
+    pub fn resource(&self, ty: &Type) -> Option<(&str, &str)> {
+        let def = self.type_def(ty.named()?.id);
+        Some((def.resource.as_ref()?, &def.name))
+    }
+
+    /// Whether a type has something that components give each other as a number, but that is a
+    /// block here: a stream, future or resource.
+    pub(crate) fn has_handle(&self, ty: &Type) -> bool {
+        self.channel(ty).is_some() || self.resource(ty).is_some() || {
+            let cases = crate::layout::Layouts::new(self).cases(ty);
+            let mut slots = cases.iter().flat_map(|cases| &cases.cases).flatten();
+            slots.any(|slot| !slot.boxed && self.has_handle(&slot.ty))
+        }
     }
 
     /// The streams and futures in a signature, in the order of their numbers in the names of
@@ -207,7 +219,10 @@ impl State {
     }
 
     /// How values are written that only their type tells something about.
-    pub fn unreadable(&self, ty: &Type) -> Option<&'static str> {
+    pub fn unreadable(&self, ty: &Type) -> Option<Cow<'static, str>> {
+        if self.resource(ty).is_some() {
+            return Some(format!("#<{ty}>").into());
+        }
         const ALL: &[(&str, &str)] = &[
             ("Task", "#<task>"),
             ("Reader", "#<reader>"),
@@ -215,16 +230,21 @@ impl State {
             ("Future", "#<future>"),
             ("Promise", "#<promise>"),
             ("Buffer", "#<buffer>"),
+            ("Shared", "#<shared>"),
         ];
-        ALL.iter().find(|(name, _)| self.is_library_type(ty, name)).map(|(_, text)| *text)
+        ALL.iter().find(|(name, _)| self.is_library_type(ty, name)).map(|(_, text)| (*text).into())
     }
 
     /// Whether what a type consists of is hidden outside of the library.
     pub fn is_opaque(&self, named: &Named) -> bool {
-        let def = self.type_def(named.id).def;
+        let def = self.type_def(named.id);
+        if def.resource.is_some() {
+            return true;
+        }
+        let def = def.def;
         let hidden = [
             "Vec", "Map", "Set", "MapNode", "Keyword", "Task", "Reader", "Writer", "Future",
-            "Promise", "Buffer",
+            "Promise", "Buffer", "Shared",
         ];
         hidden.into_iter().any(|name| self.core_def(name) == Some(def))
     }

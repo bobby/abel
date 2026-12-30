@@ -160,7 +160,7 @@ impl Builder<'_> {
             return self.call("write-syntax", vec![out, given]);
         }
         if let Some(text) = self.state.unreadable(ty) {
-            return self.write_text(out, text);
+            return self.write_text(out, &text);
         }
         match ty {
             Type::Prim(prim) => match prim {

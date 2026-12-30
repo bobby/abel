@@ -16,7 +16,7 @@ use wasm_encoder::{BlockType, Instruction as I, ValType};
 /// More flat parameters than this are passed in memory.
 const MAX_PARAMS: usize = 16;
 
-/// The streams and futures in a value are numbers for other components, but blocks here.
+/// The streams, futures and resources in a value are numbers for other components, but blocks here.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum Convert {
     /// To another component.
@@ -26,6 +26,10 @@ pub(super) enum Convert {
     /// Leaves nothing where the numbers are that others have now, so that the rest of the value
     /// can be dropped.
     Forget,
+    /// Puts the number of a resource where it was, which others can only borrow.
+    Lend,
+    /// Makes a resource whose number others have now one that need not be dropped.
+    Given,
 }
 
 /// The module of the functions of the canonical ABI for an export, and its name there.
@@ -63,7 +67,7 @@ impl Emitter<'_> {
         ty: &Type,
         how: Convert,
     ) {
-        if self.state.has_channel(ty) {
+        if self.state.has_handle(ty) {
             body.extend([I::LocalGet(base), I::I32Const(offset as i32), I::I32Add]);
             let function = self.function(Key::Convert(ty.clone(), how));
             body.push(I::Call(function));
@@ -72,6 +76,10 @@ impl Emitter<'_> {
 
     pub(super) fn converter(&mut self, ty: &Type, how: Convert) -> (u32, Body) {
         let (index, mut body) = self.new_function(vec![ValType::I32], Vec::new());
+        if self.state.resource(ty).is_some() {
+            self.convert_resource(&mut body, ty, how);
+            return (index, body);
+        }
         let Some((is_future, item)) = self.state.channel(ty) else {
             self.each_field(&mut body, ty, |this, body, offset, ty| {
                 this.convert(body, (0, offset), ty, how);
@@ -82,7 +90,8 @@ impl Emitter<'_> {
         body.push(I::LocalGet(0));
         match how {
             Convert::Forget => body.push(I::I32Const(super::data::EMPTY)),
-            _ => {
+            Convert::Lend | Convert::Given => unreachable!("a stream isn't lent"),
+            Convert::Give | Convert::Take => {
                 let name = if how == Convert::Give { give } else { take };
                 let generic = self.state.core_def(name).expect("the library has it");
                 let id = self.state.instances[&(generic, [item.clone()].into())];
@@ -94,9 +103,83 @@ impl Emitter<'_> {
         (index, body)
     }
 
+    /// A resource is a block with its number after a word that is zero once others have it.
+    fn convert_resource(&mut self, body: &mut Body, ty: &Type, how: Convert) {
+        let block = body.new_local(ValType::I32);
+        body.push(I::LocalGet(0));
+        match how {
+            Convert::Forget => body.push(I::I32Const(super::data::EMPTY)),
+            Convert::Take => {
+                let tag = self.tag(ty);
+                body.extend([I::I32Const(8), I::I32Const(tag)]);
+                self.runtime_call(body, "alloc");
+                body.extend([I::LocalTee(block), I::I32Const(1), super::suspend::store(0)]);
+                body.extend([I::LocalGet(block), I::LocalGet(0), super::suspend::load(0)]);
+                body.extend([super::suspend::store(4), I::LocalGet(block)]);
+            }
+            Convert::Give | Convert::Lend | Convert::Given => {
+                body.extend([super::suspend::load(0), I::LocalSet(block)]);
+                if how != Convert::Given {
+                    body.extend([I::LocalGet(0), I::LocalGet(block), super::suspend::load(4)]);
+                    body.push(super::suspend::store(0));
+                }
+                if how != Convert::Lend {
+                    body.extend([I::LocalGet(block), I::I32Const(0), super::suspend::store(0)]);
+                    body.extend([I::LocalGet(block), I::I32Const(0), super::suspend::store(4)]);
+                }
+                if how == Convert::Give {
+                    self.drop(body, &[(I::LocalGet(block), ValType::I32)], ty);
+                }
+                return;
+            }
+        }
+        body.push(super::suspend::store(0));
+    }
+
+    /// Frees the block of a resource, and drops that unless others have it.
+    pub(super) fn drop_resource(&mut self, body: &mut Body, ty: &Type) {
+        let [number, is_there] = [(); 2].map(|()| body.new_local(ValType::I32));
+        body.extend([I::LocalGet(0), super::suspend::load(4), I::LocalSet(number)]);
+        body.extend([I::LocalGet(0), super::suspend::load(0), I::LocalSet(is_there)]);
+        body.push(I::LocalGet(0));
+        self.counted_call(body, "free");
+        let (module, name) = self.state.resource(ty).expect("it is one");
+        let (module, name) = match self.session {
+            true => (super::CHANNEL, super::DROP_RESOURCE.to_owned()),
+            false => (module, format!("[resource-drop]{name}")),
+        };
+        let import = Import { module: module.to_owned(), name, suspends: false };
+        let index = self.type_index(vec![ValType::I32], Vec::new());
+        let function = self.imported_function(&import, index);
+        body.extend([I::LocalGet(is_there), I::If(BlockType::Empty)]);
+        body.extend([I::LocalGet(number), I::Call(function), I::End]);
+    }
+
+    /// Converts arguments in memory. The import only borrows some of them, whose owner still
+    /// has them after `Convert::Forget`.
+    pub(super) fn convert_args(
+        &mut self,
+        body: &mut Body,
+        (base, offset): (u32, u32),
+        args: &Type,
+        borrows: &[bool],
+        how: Convert,
+    ) {
+        let cases = self.layouts().cases(args).expect("it is a tuple");
+        let offsets = self.layouts().offsets(&cases, 0);
+        for ((slot, at), borrows) in cases.cases[0].iter().zip(offsets).zip(borrows) {
+            let how = match (borrows, how) {
+                (true, Convert::Give) => Convert::Lend,
+                (true, _) => Convert::Forget,
+                (false, how) => how,
+            };
+            self.convert(body, (base, offset + at), &slot.ty, how);
+        }
+    }
+
     /// Takes over the streams and futures in a value on the stack.
     pub(super) fn take_popped(&mut self, body: &mut Body, ty: &Type) {
-        if !self.state.has_channel(ty) {
+        if !self.state.has_handle(ty) {
             return;
         }
         let slots = body.pop(&self.flat(ty));
@@ -121,8 +204,9 @@ impl Emitter<'_> {
         let has_result_area = self.flat(&signature.ret).len() > 1;
         self.uses_realloc |=
             has_many || signature.params.iter().any(|ty| self.layouts().is_counted(ty));
-        let has_channel = !self.state.channels_of(signature).is_empty();
-        if !has_many && !has_result_area && !has_channel {
+        let mut types = signature.params.iter().chain([&signature.ret]);
+        let has_handle = types.any(|ty| self.state.has_handle(ty));
+        if !has_many && !has_result_area && !has_handle {
             return vec![(name.to_owned(), self.function(Key::Def(id, 0)))];
         }
         let mut exports = vec![(name.to_owned(), self.function(Key::Export(id)))];
@@ -169,7 +253,7 @@ impl Emitter<'_> {
         self.take_popped(&mut body, &tuple(signature));
         let function = self.function(Key::Def(id, 0));
         body.push(I::Call(function));
-        let gives = self.state.has_channel(&signature.ret);
+        let gives = self.state.has_handle(&signature.ret);
         if has_result_area || gives {
             let slots = body.pop(&ret);
             let area = self.area(&mut body, &signature.ret);
@@ -211,12 +295,12 @@ impl Emitter<'_> {
     pub(super) fn import_body(
         &mut self,
         body: &mut Body,
-        import: &Import,
+        (import, borrows): (&Import, &[bool]),
         params: &[(Slots, Type)],
         ret: &Type,
     ) {
         let Some(held) = self.replacement(body) else {
-            return self.call_import(body, import, params, ret);
+            return self.call_import(body, (import, borrows), params, ret);
         };
         let ty = self.type_of(held);
         let [is_some, index, environment] = &self.global(held)[..] else {
@@ -237,7 +321,7 @@ impl Emitter<'_> {
         let type_index = self.type_index(core_params, self.flat(ret));
         self.uses_table = true;
         body.extend([I::CallIndirect { type_index, table_index: 0 }, I::Else]);
-        self.call_import(body, import, params, ret);
+        self.call_import(body, (import, borrows), params, ret);
         body.push(I::End);
     }
 
@@ -246,7 +330,7 @@ impl Emitter<'_> {
     fn call_import(
         &mut self,
         body: &mut Body,
-        import: &Import,
+        (import, borrows): (&Import, &[bool]),
         params: &[(Slots, Type)],
         ret: &Type,
     ) {
@@ -258,11 +342,11 @@ impl Emitter<'_> {
         let mut args = None;
         let has_many = core_params.len() > MAX_PARAMS;
         let all = tuple(&signature);
-        let gives = self.state.has_channel(&all);
+        let gives = self.state.has_handle(&all);
         if has_many || gives {
             let area = self.area(body, &all);
             self.store(body, (area, 0), &slots, &all);
-            self.convert(body, (area, 0), &all, Convert::Give);
+            self.convert_args(body, (area, 0), &all, borrows, Convert::Give);
             args = Some(area);
         }
         if has_many {
@@ -287,8 +371,11 @@ impl Emitter<'_> {
             self.take_popped(body, ret);
         }
         if let Some(area) = args.filter(|_| gives) {
-            self.convert(body, (area, 0), &all, Convert::Forget);
+            self.convert_args(body, (area, 0), &all, borrows, Convert::Forget);
             self.drop_at(body, (area, 0), &all);
+            for ((slots, ty), _) in params.iter().zip(borrows).filter(|(_, borrows)| **borrows) {
+                self.drop(body, slots, ty);
+            }
         } else {
             for (slots, ty) in params {
                 self.drop(body, slots, ty);

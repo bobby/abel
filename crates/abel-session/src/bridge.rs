@@ -31,8 +31,19 @@ enum Kind {
     List(Box<Layout>),
     /// An end of a stream or future: a number for the session. Those of a function are counted.
     Channel(usize),
+    /// A resource, also as a number, and whether it is given away.
+    Handle(bool),
     /// Each case has fields with their offsets.
     Cases(Shape, u32, Vec<Vec<(u32, Layout)>>),
+}
+
+/// What the session knows by a number.
+#[derive(Clone, Copy)]
+pub enum Part<'a> {
+    /// The end of a stream or future.
+    End(&'a Arc<Flow>),
+    Own,
+    Borrow,
 }
 
 enum Shape {
@@ -122,6 +133,10 @@ impl Layout {
                 *channels += 1;
                 Layout { kind: Kind::Channel(*channels - 1), ..scalar(4, Flat::I32) }
             }
+            Type::Own(_) | Type::Borrow(_) => {
+                let kind = Kind::Handle(matches!(ty, Type::Own(_)));
+                Layout { kind, ..scalar(4, Flat::I32) }
+            }
             _ => bail!("Abel doesn't support this type yet"),
         })
     }
@@ -169,7 +184,7 @@ impl Layout {
     fn lift(&self, memory: &[u8], bits: &[u64]) -> Result<Val> {
         match &self.kind {
             Kind::Scalar(ty) => scalar(ty, bits[0]),
-            Kind::Channel(_) => Ok(Val::U32(bits[0] as u32)),
+            Kind::Channel(_) | Kind::Handle(_) => Ok(Val::U32(bits[0] as u32)),
             Kind::String | Kind::List(_) => self.lift_block(memory, bits[0] as u32, bits[1] as u32),
             Kind::Cases(shape, tag, cases) => {
                 let (case, mut rest) = match tag {
@@ -190,7 +205,7 @@ impl Layout {
     fn load(&self, memory: &[u8], at: u32) -> Result<Val> {
         match &self.kind {
             Kind::Scalar(ty) => scalar(ty, read(memory, at, self.size)?),
-            Kind::Channel(_) => Ok(Val::U32(read(memory, at, 4)? as u32)),
+            Kind::Channel(_) | Kind::Handle(_) => Ok(Val::U32(read(memory, at, 4)? as u32)),
             Kind::String | Kind::List(_) => {
                 let (pointer, length) = (read(memory, at, 4)?, read(memory, at + 4, 4)?);
                 self.lift_block(memory, pointer as u32, length as u32)
@@ -226,18 +241,22 @@ impl Layout {
         values.iter().try_for_each(|value| self.store(memory, places.next().unwrap(), value))
     }
 
-    /// Calls `convert` with each stream and future in a value and its number.
-    fn channels(
+    /// Calls `convert` with each stream, future and resource in a value.
+    pub fn parts(
         &self,
+        flows: &[Arc<Flow>],
         value: &mut Val,
-        convert: &mut dyn FnMut(&mut Val, usize) -> Result<()>,
+        convert: &mut dyn FnMut(&mut Val, Part) -> Result<()>,
     ) -> Result<()> {
         match &self.kind {
-            Kind::Channel(number) => convert(value, *number),
+            Kind::Channel(number) => convert(value, Part::End(&flows[*number])),
+            Kind::Handle(is_owned) => {
+                convert(value, if *is_owned { Part::Own } else { Part::Borrow })
+            }
             Kind::Cases(shape, _, cases) => {
                 let (case, values) = shape.take_apart_mut(value);
                 let mut all = cases[case].iter().zip(values);
-                all.try_for_each(|((_, field), value)| field.channels(value, convert))
+                all.try_for_each(|((_, field), value)| field.parts(flows, value, convert))
             }
             // Items of lists can't have an owner.
             Kind::Scalar(_) | Kind::String | Kind::List(_) => Ok(()),
@@ -247,7 +266,7 @@ impl Layout {
     /// Writes a value to memory.
     fn store(&self, memory: &mut dyn Memory, at: u32, value: &Val) -> Result<()> {
         match &self.kind {
-            Kind::Scalar(_) | Kind::Channel(_) => {
+            Kind::Scalar(_) | Kind::Channel(_) | Kind::Handle(_) => {
                 write(memory.data(), at, self.size, scalar_bits(value))
             }
             Kind::String | Kind::List(_) => {
@@ -269,7 +288,7 @@ impl Layout {
     /// Turns a value into flat parts.
     fn lower(&self, memory: &mut dyn Memory, value: &Val) -> Result<Vec<u64>> {
         Ok(match &self.kind {
-            Kind::Scalar(_) | Kind::Channel(_) => vec![scalar_bits(value)],
+            Kind::Scalar(_) | Kind::Channel(_) | Kind::Handle(_) => vec![scalar_bits(value)],
             Kind::String | Kind::List(_) => {
                 let (pointer, length) = self.lower_block(memory, value)?;
                 vec![pointer.into(), length.into()]
@@ -435,6 +454,9 @@ fn expand(ty: &Type) -> String {
         Type::Enum(all) => {
             format!("enum {{ {} }}", join(all.names().map(str::to_owned).collect()))
         }
+        // Which resource it is has no name here.
+        Type::Own(_) => "own".into(),
+        Type::Borrow(_) => "borrow".into(),
         // The names of scalars are the same in lower case.
         _ => format!("{ty:?}").to_lowercase(),
     }
@@ -480,27 +502,25 @@ impl Signature {
         Layout::new(&list.ty(), &mut 0).map(Some)
     }
 
-    /// Converts the streams and futures in arguments.
+    /// Converts the streams, futures and resources in arguments.
     pub fn in_args(
         &self,
         args: &mut [Val],
-        convert: &mut dyn FnMut(&mut Val, &Arc<Flow>) -> Result<()>,
+        convert: &mut dyn FnMut(&mut Val, Part) -> Result<()>,
     ) -> Result<()> {
         let Kind::Cases(_, _, cases) = &self.params.kind else { unreachable!("it is a tuple") };
         let mut all = cases[0].iter().zip(args);
-        all.try_for_each(|((_, layout), arg)| {
-            layout.channels(arg, &mut |value, number| convert(value, &self.flows[number]))
-        })
+        all.try_for_each(|((_, layout), arg)| layout.parts(&self.flows, arg, convert))
     }
 
     /// The same in a result.
     pub fn in_result(
         &self,
         result: &mut Val,
-        convert: &mut dyn FnMut(&mut Val, &Arc<Flow>) -> Result<()>,
+        convert: &mut dyn FnMut(&mut Val, Part) -> Result<()>,
     ) -> Result<()> {
         let Some(ret) = &self.ret else { return Ok(()) };
-        ret.channels(result, &mut |value, number| convert(value, &self.flows[number]))
+        ret.parts(&self.flows, result, convert)
     }
 
     /// The arguments for the caller.

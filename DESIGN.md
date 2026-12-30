@@ -1209,7 +1209,8 @@ The bridge calls imports through small **generated components**:
 
 - **A forwarder for each interface that the host implements.** The exports of another
   component can be called directly, but Wasmtime can't call a host function through
-  its component API.
+  its component API. A forwarder has functions of its own that use the interface's types.
+  Exporting the interface again would make other types of its resources.
 - **A caller for each interface with async functions.** The host can't cancel a call that
   it has started, but a component can. A caller therefore waits for either the result or a
   signal from the host, and cancels the call in the second case.
@@ -1221,8 +1222,12 @@ The bridge calls imports through small **generated components**:
   take this path as well: a session passed about 30 MB/s through another component and
   back (M4.11).
 
-They depend only on layouts, so they are simple to generate. A forwarder is compiled like
-any Abel program: it exports the functions that it imports. Compiling them is slow
+The session also knows each resource by a number, and its host has the real handle. What a
+call borrows goes to a generated component first, which must drop it before it returns. If
+a call is cancelled before it starts, that component drops what the call was given. The
+session drops a resource as a component does, straight after its last use.
+
+These components depend only on layouts, so they are simple to generate. Compiling them is slow
 (hundreds of milliseconds for all of WASI), so those for WASI are precompiled and
 those for other interfaces are generated on first use and cached.
 

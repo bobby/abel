@@ -9,7 +9,7 @@
 //! number of the session. An operation never returns at once. Until it is done it is a call
 //! like those of async imports, and it is cancelled in the same way (see `caller.rs`).
 
-use crate::bridge::{Layout, Memory, Signature};
+use crate::bridge::{Layout, Memory, Part, Signature};
 use crate::caller::{Names, SHARED, functions_of};
 use crate::calls::{Expected, New, Signal};
 use crate::host::{Host, Running};
@@ -78,10 +78,12 @@ pub struct Source {
     item: Option<String>,
     uses: String,
     size: u32,
+    /// Whether items have resources, which only the components that share them can pass on.
+    pub has_resources: bool,
 }
 
 /// The streams and futures in the type of a function, in the order of their numbers.
-fn sources(packages: &Packages, import: &Import) -> Vec<Source> {
+pub fn sources(packages: &Packages, import: &Import) -> Vec<Source> {
     let resolve = packages.resolve();
     let mut sizes = SizeAlign::default();
     sizes.fill(resolve);
@@ -101,13 +103,14 @@ fn sources(packages: &Packages, import: &Import) -> Vec<Source> {
             Some(ty) => Some(names.show(resolve, ty)?),
             None => None,
         };
-        Some(Source { is_future, item, uses: names.uses(), size })
+        let has_resources = names.has_resources;
+        Some(Source { is_future, item, uses: names.uses(), size, has_resources })
     };
     function.find_futures_and_streams(resolve).into_iter().filter_map(source).collect()
 }
 
-fn component(packages: &Packages, source: &Source, interface: &str) -> Result<Vec<u8>> {
-    let Source { is_future, item, uses, size } = source;
+pub fn component(packages: &Packages, source: &Source, interface: &str) -> Result<Vec<u8>> {
+    let Source { is_future, item, uses, size, .. } = source;
     let kind = if *is_future { "future" } else { "stream" };
     let ty = item.as_ref().map_or(kind.to_owned(), |item| format!("{kind}<{item}>"));
     let list = item.as_deref().unwrap_or("u8");
@@ -121,7 +124,8 @@ interface {own} {{
   release: func(handle: u32) -> {ty};
   make: func() -> u64;
   read: async func(ticket: u32, handle: u32, max: u32) -> tuple<list<{list}>, u32>;
-  write: async func(ticket: u32, handle: u32, count: u32, items: list<{list}>) -> u32;
+  write: async func(ticket: u32, handle: u32, count: u32, items: list<{list}>)
+    -> tuple<list<{list}>, u32>;
   drop-reader: func(handle: u32);
   drop-writer: func(handle: u32);
 }}
@@ -140,6 +144,11 @@ world flow {{ import signal; export {own}; }}"
             "(local.get $count)",
             "(i32.shr_u (local.get $code) (i32.const 4))",
         ),
+    };
+    // The value of a future that nobody took can have resources, which the session keeps.
+    let kept = match *is_future && item.is_some() {
+        true => "(i32.ne (i32.and (local.get $code) (i32.const 15)) (i32.const 0))",
+        false => "(i32.const 0)",
     };
     // Items without data are only counted.
     let read_count = if item.is_some() { read_count } else { "(i32.const 0)" };
@@ -196,9 +205,14 @@ world flow {{ import signal; export {own}; }}"
         "(param $count i32) (param $items i32) (param $length i32)",
         &format!(
             "(local.set $call (call $begin (i32.const 8)))
+             (i32.store offset=16 (local.get $call) (local.get $items))
              (local.set $code (call $write (local.get $handle) (local.get $items) {count}))"
         ),
-        "(call $return-write (local.get $code)) (drop (call $end))",
+        &format!(
+            "(call $return-write
+               (i32.load offset=16 (local.get $call)) {kept} (local.get $code))
+             (drop (call $end))"
+        ),
         "$cancel-write",
     );
     let wat = format!(
@@ -215,7 +229,7 @@ world flow {{ import signal; export {own}; }}"
   (import "{module}" "[{kind}-drop-readable-{number}]adopt" (func $drop-reader (param i32)))
   (import "{module}" "[{kind}-drop-writable-{number}]adopt" (func $drop-writer (param i32)))
   (import "{module}" "[task-return]read" (func $return-read (param i32 i32 i32)))
-  (import "{module}" "[task-return]write" (func $return-write (param i32)))
+  (import "{module}" "[task-return]write" (func $return-write (param i32 i32 i32)))
   {SHARED}
   ;; The calls of `read` that are over.
   (global $free (mut i32) (i32.const 0))
@@ -269,17 +283,25 @@ impl Host {
         packages: &Packages,
     ) -> Result<Arc<Flow>> {
         let is_future = source.is_future;
+        let joined = self.joined.as_ref();
+        let joined = joined.and_then(|joined| joined.flows.iter().find(|(s, _)| *s == source));
+        let joined = joined.map(|(_, interface)| interface.clone());
         if let Some(flow) = running.flows.get(&source) {
             return Ok(flow.clone());
         }
-        if !self.flows.contains_key(&source) {
+        if joined.is_none() && !self.flows.contains_key(&source) {
             let interface = format!("abel:caller/flow{}", self.flows.len());
             let bytes = component(packages, &source, &interface)?;
             let component = Component::new(&self.engine, bytes)?;
             self.flows.insert(source.clone(), (component, interface));
         }
-        let (component, interface) = &self.flows[&source];
-        let instance = self.instantiate(&mut running.store, component)?;
+        let (instance, interface) = match joined {
+            Some(interface) => (running.instance.expect("it has started"), interface),
+            None => {
+                let (component, interface) = &self.flows[&source];
+                (self.instantiate(&mut running.store, component)?, interface.clone())
+            }
+        };
         let mut find = |name: &str| {
             let name = name.to_owned();
             let own = Import { module: interface.clone(), name, suspends: false };
@@ -318,26 +340,42 @@ impl Host {
         args: &mut [Val],
     ) -> Result<()> {
         // If one is lost, the others stay.
-        signature.in_args(args, &mut |value, _| match value {
-            Val::U32(id) if running.ends.contains_key(id) => Ok(()),
-            _ => Err(Lost.into()),
+        signature.in_args(args, &mut |value, part| match (value, part) {
+            (Val::U32(id), Part::End(_)) if running.ends.contains_key(id) => Ok(()),
+            (_, Part::End(_)) => Err(Lost::End.into()),
+            (value, _) => running.resource(value).map(|_| ()),
         })?;
-        signature.in_args(args, &mut |value, _| {
+        signature.in_args(args, &mut |value, part| {
             let Val::U32(id) = *value else { unreachable!("numbers were read") };
-            let end = running.ends.remove(&id).expect("this was checked");
-            *value = self.ask(running, end.flow.release, Some(Val::U32(end.handle)))?;
+            *value = match part {
+                Part::End(_) => {
+                    let end = running.ends.remove(&id).expect("this was checked");
+                    self.ask(running, end.flow.release, Some(Val::U32(end.handle)))?
+                }
+                Part::Own | Part::Borrow => {
+                    let resource = running.resource(value)?;
+                    if let Part::Own = part {
+                        running.resources.remove(&id);
+                    }
+                    Val::Resource(resource)
+                }
+            };
             Ok(())
         })
     }
 
-    /// Takes over the ends in a result, which become numbers.
+    /// Takes over the ends and resources in a result, which become numbers.
     pub fn take(
         &self,
         running: &mut Running,
         signature: &Signature,
         result: &mut Val,
     ) -> Result<()> {
-        signature.in_result(result, &mut |value, flow| {
+        signature.in_result(result, &mut |value, part| {
+            let Part::End(flow) = part else {
+                running.add_resource(value);
+                return Ok(());
+            };
             let end = std::mem::replace(value, Val::Bool(false));
             let Val::U32(handle) = self.ask(running, flow.adopt, Some(end))? else {
                 unreachable!("it returns a number")
@@ -355,8 +393,15 @@ impl Host {
         self.call(&mut running.store, func, &[Val::U32(end.handle)], &mut [])
     }
 
-    /// Drops all ends except those with the given numbers, and stops all operations except
-    /// those that something is waiting for.
+    /// Drops a resource, unless it was lost.
+    pub fn drop_resource(&self, running: &mut Running, id: u32) -> Result<()> {
+        let Some(Some(resource)) = running.resources.remove(&id) else { return Ok(()) };
+        running.store.set_epoch_deadline(1);
+        self.runtime.block_on(resource.resource_drop_async(&mut running.store))
+    }
+
+    /// Drops all ends and resources except those with the given numbers, and stops all
+    /// operations except those that something is waiting for.
     pub fn keep_ends(
         &self,
         running: &mut Running,
@@ -375,6 +420,9 @@ impl Host {
             let is_writer = running.ends[&id].is_writer;
             self.drop_end(running, id, is_writer)?;
         }
+        for id in running.unused_resources(links).collect::<Vec<_>>() {
+            self.drop_resource(running, id)?;
+        }
         Ok(())
     }
 
@@ -387,11 +435,23 @@ impl Host {
         count: u32,
         items: Option<Vec<Val>>,
     ) -> Result<()> {
-        let end = running.ends.get(&id).ok_or(Lost)?;
+        let end = running.ends.get(&id).ok_or(Lost::End)?;
         let (flow, handle) = (end.flow.clone(), Val::U32(end.handle));
+        let mut lent = None;
         let (func, mut args) = match items {
             None => (flow.read, vec![handle, Val::U32(count)]),
-            Some(items) => (flow.write, vec![handle, Val::U32(count), Val::List(items)]),
+            Some(mut items) => {
+                let mut all = Vec::new();
+                flow.resources(&mut items, &mut |value| {
+                    let Val::U32(id) = *value else { unreachable!("numbers were read") };
+                    *value = Val::Resource(running.resource(value)?);
+                    running.resources.insert(id, None);
+                    all.push(id);
+                    Ok(())
+                })?;
+                lent = Some(all);
+                (flow.write, vec![handle, Val::U32(count), Val::List(items)])
+            }
         };
         let ticket = running.next_ticket();
         args.insert(0, Val::U32(ticket));
@@ -399,7 +459,7 @@ impl Host {
         let import = Import { module: "abel".into(), name: kind.into(), suspends: true };
         self.spawn(
             running,
-            New { id, ticket, import, expected: Expected::Items(flow), to },
+            New { id, ticket, import, expected: Expected::Items(flow), to, lent },
             func,
             args,
         )
@@ -408,11 +468,17 @@ impl Host {
 
 /// Why an operation fails after the components were started again. This does no harm to them.
 #[derive(Debug)]
-pub struct Lost;
+pub enum Lost {
+    End,
+    Resource,
+}
 
 impl std::fmt::Display for Lost {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("the other end of this stream or future is gone")
+        f.write_str(match self {
+            Lost::End => "the other end of this stream or future is gone",
+            Lost::Resource => "this resource is gone, because its component was started again",
+        })
     }
 }
 
@@ -422,6 +488,46 @@ impl Flow {
     /// Writes the items that a read got to where they were wanted.
     pub fn store(&self, memory: &mut dyn Memory, to: u32, done: &Done) -> Result<()> {
         self.item.as_ref().map_or(Ok(()), |item| item.store_all(memory, to, &done.items))
+    }
+
+    /// Calls `convert` with each resource in some items.
+    fn resources(
+        &self,
+        items: &mut [Val],
+        convert: &mut dyn FnMut(&mut Val) -> Result<()>,
+    ) -> Result<()> {
+        let Some(layout) = &self.item else { return Ok(()) };
+        items
+            .iter_mut()
+            .try_for_each(|item| layout.parts(&[], item, &mut |value, _| convert(value)))
+    }
+
+    /// Makes the result of an operation what the session expects: the resources in what was
+    /// read get numbers, and those that nobody took from a write, which `lent` has, are the
+    /// session's again.
+    pub fn finish(
+        &self,
+        running: &mut Running,
+        lent: Option<Vec<u32>>,
+        mut value: Val,
+    ) -> Result<Val> {
+        let Val::Tuple(parts) = &mut value else { unreachable!("the component returns this") };
+        let [Val::List(items), code] = &mut parts[..] else { unreachable!("as above") };
+        let Some(lent) = lent else {
+            self.resources(items, &mut |value| {
+                running.add_resource(value);
+                Ok(())
+            })?;
+            return Ok(value);
+        };
+        lent.iter().for_each(|id| _ = running.resources.remove(id));
+        let mut ids = lent.into_iter();
+        self.resources(items, &mut |value| {
+            let Val::Resource(resource) = value else { unreachable!("its type says so") };
+            running.resources.insert(ids.next().unwrap(), Some(*resource));
+            Ok(())
+        })?;
+        Ok(code.clone())
     }
 
     /// Reads the items for a write.

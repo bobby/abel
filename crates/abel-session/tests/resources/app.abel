@@ -1,0 +1,137 @@
+;; Uses a component that has resources. Each case of `run` leaves none behind.
+(ns app (:require ["demo:things/things" :as t]))
+
+(defrecord Box [^string label ^t/item item])
+
+(defn both ^string [^t/item a ^t/item b] (str (t/item.name a) "+" (t/item.name b)))
+
+(defn ^:takes finish ^string [^t/item item] (t/item.name item))
+
+(defn name-of ^string [^(Shared t/item) shared] (t/item.name @shared))
+
+(defn wait-shared ^(~> string) [^(Shared t/item) a ^(Shared t/item) b]
+  (t/item.wait @a @b))
+
+(defn await-nothing ^(~> unit) [] (match (promise) (tuple p f) (let [^unit u (await f)] (deliver p ()) u)))
+
+(defn ^:export run-async [n]
+  (case n
+    0 (let [a (t/->item "a")] (t/item.name a))
+    1 (let [a (t/->item "a")]
+        (t/item.rename a "b")
+        (str (t/count) (t/item.name a) (t/count)))
+    2 (let [a (t/->item "a") b (t/->item "b") c (t/item.join a b)]
+        (str (t/count) (both a c) (t/count)))
+    3 (match (t/item.split (t/->item "left"))
+        (ok (tuple a b)) (both a b)
+        (err e) e)
+    4 (match (t/item.split (t/->item ""))
+        (ok (tuple a b)) (both a b)
+        (err e) e)
+    5 (match (t/label "" (some (t/->item "x")))
+        (t/one item) (finish item)
+        (t/text text) text
+        (t/nothing) "nothing")
+    6 (match (t/label "y" (some (t/->item "x")))
+        (t/one item) (finish item)
+        (t/text text) text
+        (t/nothing) "nothing")
+    7 (match (t/label "y" (none))
+        (t/one item) (finish item)
+        (t/text text) text
+        (t/nothing) "nothing")
+    8 (let [l (t/add-label (t/->item "x"))] (str (:label l) " " (t/item.name (:item l))))
+    9 (let [b (t/->item "b") h (t/->item "h")]
+        (str (t/many "a" b "c" (t/->labelled "d" (t/->item "i")) "e" "f" "g" h) (t/count)))
+    10 (let [b (t/->item "b")]
+         (str (t/many-later "a" b (t/->labelled "d" (t/->item "i")) 7) (t/count)))
+    11 (let [a (t/->item "a") b (t/->item "b")]
+         (str (t/item.wait a b) (t/item.wait b a) (t/item.wait a a) (t/count)))
+    12 (let [a (t/item.make-later "late")] (t/item.name a))
+    13 (t/consume (t/->item "eaten"))
+    ; Futures that have one
+    14 (match (await (t/promise "p"))
+         (ok (some item)) (finish item)
+         (ok (none)) "nothing"
+         (err e) e)
+    15 (match (await (t/promise ""))
+         (ok (some item)) (finish item)
+         (ok (none)) "nothing"
+         (err e) e)
+    16 (do (t/promise "p") "ignored")
+    17 (match (promise)
+         (tuple promise future)
+           (let [name (spawn (t/receive future))]
+             (deliver promise (ok (some (t/->item "sent"))))
+             (join name)))
+    18 (match (promise)
+         (tuple promise future)
+           (do (t/ignore future)
+               (deliver promise (ok (some (t/->item "unwanted"))))
+               "unwanted"))
+    19 (match (t/sent (t/->item "s"))
+         (tuple item sent)
+           (str (t/item.name item) (match (await sent) (ok _) " ok" (err e) e)))
+    ; Sharing
+    20 (let [s (share (t/->item "shared")) u s]
+         (str (name-of s) (t/count) (name-of u) (t/count)))
+    21 (let [s (share (t/->item "s")) names (atom [s s])]
+         (str (reduce (fn [^string a s] (str a (name-of s))) "" @names) (t/count)))
+    22 (let [s (share (t/->item "s"))
+             a (spawn (wait-shared s s))
+             b (spawn (wait-shared s s))]
+         (str (join a) (join b) (t/count)))
+    ; In other values
+    23 (let [box (->Box "l" (t/->item "x"))] (str (:label box) (t/item.name (:item box))))
+    24 (let [items [(share (t/->item "a")) (share (t/->item "b"))]]
+         (str (count items) (t/count)))
+    25 (let [a (t/->item "a") b (t/->item "a")] (str (= a a) (= a b) a))
+    26 (let [a (t/->item "a")]
+         (str (loop [i 0 last (t/->item "0")]
+                (if (< i 5) (recur (inc i) (t/item.join a last)) (t/item.name last)))
+              (t/count)))
+    ; Calls that are cancelled
+    27 (let [a (t/->item "a") call (spawn (t/item.wait a (t/->item "b")))]
+         (cancel call)
+         (str (match (try-join call) (some text) text (none) "none") (t/count)))
+    28 (let [a (share (t/->item "a"))]
+         (str (select [x (wait-shared a a)] "waited" :default "at once") (t/item.name @a)))
+    ; An argument is still there while the call borrows it.
+    30 (let [a (t/->item "a") call (spawn (t/item.wait a (t/->item "b")))]
+         (str (join call) (t/count)))
+    29 (let [f (t/promise "p")] (select [_ (await f)] "waited" :default "at once"))
+    ; Calls that wait before they start: one is cancelled then, the other goes on.
+    31 (let [a (t/->item "a") b (t/->item "b") c (t/->item "c") d (t/->item "d")]
+         (t/hold true)
+         (let [first (spawn (t/many-later "x" a (t/->labelled "l" b) 1))
+               second (spawn (t/many-later "y" c (t/->labelled "m" d) 2))]
+           (select [_ (await-nothing)] () :default ())
+           (cancel first)
+           (t/hold false)
+           (str (match (try-join first) (some text) text (none) "none")
+             " " (join second) (t/count))))
+    32 (match (promise)
+         (tuple promise future)
+           (do
+             (t/hold true)
+             (let [call (spawn (t/receive future))]
+               (select [_ (await-nothing)] () :default ())
+               (cancel call)
+               (t/hold false)
+               (match (try-join call) (some _) () (none) ())
+               (deliver promise (ok (some (t/->item "back"))))
+               "back")))
+    33 (let [a (t/->item "a")]
+         (t/hold true)
+         (let [call (spawn (t/consume a))]
+           (select [_ (await-nothing)] () :default ())
+           (cancel call)
+           (t/hold false)
+           (str (match (try-join call) (some text) text (none) "none") (t/count))))
+    100 (str (t/count))
+    "?"))
+
+(defn ^:export run [n]
+  (case n
+    0 (let [a (t/->item "a")] (str (t/item.name a) (t/count)))
+    (str (t/count))))

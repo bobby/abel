@@ -44,7 +44,7 @@ fn open_session(color: bool) -> Result<Session> {
     let error = |e| plain(format!("{e:#}"));
     let current = std::env::current_dir().map_err(plain)?;
     let Some(root) = Project::find(&current) else {
-        return Session::new(Box::new(NoLoader), Packages::default()).map_err(error);
+        return Session::new(Box::new(NoLoader), Packages::wasi()).map_err(error);
     };
     let mut project = Project::open(&root, color)?;
     project.finds_tests = true;

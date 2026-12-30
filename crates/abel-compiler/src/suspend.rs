@@ -168,6 +168,6 @@ fn save(expr: &mut Expr, live: &mut Live, loops: &mut HashMap<LoopId, Live>) {
         | ExprKind::Float(_)
         | ExprKind::String(_)
         | ExprKind::Value(_)
-        | ExprKind::Import(_) => {}
+        | ExprKind::Import(..) => {}
     }
 }

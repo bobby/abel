@@ -178,6 +178,12 @@ pub enum Op {
     ChannelCancelWrite,
     ChannelDropReader,
     ChannelDropWriter,
+    /// The array to write from: the same, or for items with resources, one with their numbers.
+    ChannelLend,
+    /// Forgets the resources in the first items of an array, which others have now.
+    ChannelGiven,
+    /// Like `ArrayFilled`, and takes over the resources whose numbers were put there.
+    ChannelTaken,
     /// Asks for the result of such an operation, which is then put into an array after the
     /// task that waits for it.
     WaitableWatch,
@@ -417,6 +423,9 @@ const INTERNAL: &[(&str, Builtin)] = &[
     ("array-fits", Builtin::Exact(Op::ArrayFits, 2)),
     ("array-room", Builtin::Exact(Op::ArrayRoom, 2)),
     ("array-filled", Builtin::Exact(Op::ArrayFilled, 2)),
+    ("channel-lend", Builtin::Exact(Op::ChannelLend, 1)),
+    ("channel-given", Builtin::Exact(Op::ChannelGiven, 2)),
+    ("channel-taken", Builtin::Exact(Op::ChannelTaken, 2)),
     ("channel-new", Builtin::Exact(Op::ChannelNew, 2)),
     ("channel-read", Builtin::Exact(Op::ChannelRead, 4)),
     ("channel-write", Builtin::Exact(Op::ChannelWrite, 3)),
@@ -531,6 +540,7 @@ impl Op {
                     | Op::ArrayFits
                     | Op::ArrayRoom
                     | Op::WaitableWatch
+                    | Op::ChannelGiven
             )
             || self.is_channel()
     }
@@ -645,7 +655,9 @@ impl Op {
             Op::Fail(_) => (&[], Any),
             Op::OnDrop => (&[Thunk(&UNIT, Some(false))], Thunk(&UNIT, Some(false))),
             Op::ArrayFits => (&[ARRAY, INDEX], INDEX),
-            Op::ArrayRoom | Op::ArrayFilled => (&[ARRAY, INDEX], ARRAY),
+            Op::ArrayRoom | Op::ArrayFilled | Op::ChannelTaken => (&[ARRAY, INDEX], ARRAY),
+            Op::ChannelLend => (&[ARRAY], ARRAY),
+            Op::ChannelGiven => (&[ARRAY, INDEX], UNIT),
             Op::ChannelNew => (&[ARRAY, BOOL], Prim(crate::types::Prim::U64)),
             Op::ChannelRead => (&[ARRAY, BOOL, TASK, INDEX], TASK),
             Op::ChannelWrite | Op::ChannelCancelRead | Op::ChannelCancelWrite => {

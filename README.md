@@ -190,6 +190,21 @@ components: `(:require ["demo:shop/stock" :as stock])` imports a WIT interface, 
 `:components` in `abel.edn` lists what implements it in `abel repl`, `abel run` and
 `abel test`. They can import from each other, and their functions can be async.
 
+WASI 0.3's own interfaces need no setup. A resource has one owner and is dropped straight after its
+last use. `share` lets several others use it:
+
+```clojure
+(ns app (:require ["wasi:http/types" :as http]))
+(defn accepts-all? [^http/fields headers]
+  (not (http/fields.has headers "accept")))   ; only borrows them
+(let [headers (share (http/->fields))
+      both [headers headers]]
+  (map (fn [h] (accepts-all? @h)) both))
+```
+
+So far a component can use WASI's resources and functions when `wasmtime` runs it, but `abel run` and
+the REPL have no WASI host yet.
+
 Tests are written as with `clojure.test`, and a project's are in its `test` directory.
 `abel test` runs them, shows what each failed check compared, and reports memory that a test
 leaves behind. `with-redefs` replaces what is imported from other components:

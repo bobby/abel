@@ -3,14 +3,14 @@
 use crate::bridge::{Signature, structure};
 use crate::caller::{self, Caller};
 use crate::calls::{self, Call, Stops};
-use crate::flow::{End, Flow, Source};
+use crate::flow::{self, End, Flow, Lost, Source};
 use crate::join::join;
 use abel_compiler::wit::Import;
 use abel_wit::Packages;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use tokio::runtime::{Builder, Runtime};
-use wasmtime::component::{Component, Func, Instance, Linker, Val};
+use wasmtime::component::{Component, Func, Instance, Linker, ResourceAny, Val};
 use wasmtime::{Engine, Result, Store, format_err};
 use wit_component::DecodedWasm;
 use wit_parser::Resolve;
@@ -25,10 +25,10 @@ pub struct Host {
     components: Vec<(String, Vec<u8>)>,
     /// What each of them has.
     contents: Vec<Contents>,
-    /// All of them as one, with their callers.
-    joined: Option<(Component, Vec<(String, Caller)>)>,
-    /// Components that make the host's functions callable, by interface.
-    forwarders: HashMap<String, Component>,
+    /// All of them as one.
+    pub(crate) joined: Option<Joined>,
+    /// Callers of the host's other functions, by interface.
+    forwarders: HashMap<String, (Component, Caller)>,
     /// Callers of the host's async functions.
     callers: HashMap<Import, (Component, Caller)>,
     pub(crate) stops: Stops,
@@ -36,6 +36,15 @@ pub struct Host {
     pub(crate) flows: HashMap<Source, (Component, String)>,
     /// The highest number that anything of an earlier instance had.
     last_id: u32,
+}
+
+/// The components with what the session needs to use them.
+pub(crate) struct Joined {
+    component: Component,
+    /// The callers of their async functions.
+    callers: Vec<(String, Caller)>,
+    /// The interfaces for the streams and futures whose items have their resources.
+    pub flows: Vec<(Source, String)>,
 }
 
 /// The WIT of a component, with the names of what it exports.
@@ -48,7 +57,7 @@ struct Contents {
 /// they must be started again.
 pub struct Running {
     pub store: Store<()>,
-    instance: Option<Instance>,
+    pub(crate) instance: Option<Instance>,
     found: HashMap<Import, (Func, Arc<Signature>)>,
     /// Async calls that haven't ended, by number.
     pub calls: BTreeMap<u32, Call>,
@@ -56,6 +65,8 @@ pub struct Running {
     pub(crate) flows: HashMap<Source, Arc<Flow>>,
     /// The ends of streams and futures that the session has, by numbers that no call has.
     pub ends: BTreeMap<u32, End>,
+    /// The same for resources. One that is being written to a future isn't there.
+    pub(crate) resources: BTreeMap<u32, Option<ResourceAny>>,
     /// The session can still have ends of an earlier instance. Those have lower numbers.
     first_id: u32,
     last_id: u32,
@@ -171,23 +182,42 @@ impl Host {
 
     /// Joins all components with callers for their async functions. Those of the wrong type
     /// are left out, which matters only once they are called.
-    fn join_all(&self, packages: &Packages) -> Result<(Component, Vec<(String, Caller)>)> {
+    fn join_all(&self, packages: &Packages) -> Result<Joined> {
         let exports = self.contents.iter().flat_map(|contents| &contents.exports);
         let modules: BTreeSet<_> =
             exports.map(|e| if e.contains('/') { &e[..] } else { ROOT }).collect();
         let (mut all, mut callers) = (self.components.clone(), Vec::new());
+        let mut flows: Vec<(Source, String)> = Vec::new();
         for (number, module) in modules.into_iter().enumerate() {
             let is_right = |name: &str| {
                 let import = Import { module: module.into(), name: name.into(), suspends: true };
                 let actual = self.actual(&import);
                 actual.is_some() && actual == abel_wit::structure(packages.resolve(), &import)
             };
-            if let Some(caller) = caller::caller(packages, module, number, is_right)? {
+            for function in caller::functions_of(packages.resolve(), module) {
+                let import = Import {
+                    module: module.into(),
+                    name: function.name.clone(),
+                    suspends: function.kind.is_async(),
+                };
+                let sources = flow::sources(packages, &import);
+                for source in sources.into_iter().filter(|source| source.has_resources) {
+                    if flows.iter().any(|(known, _)| *known == source) || !is_right(&import.name) {
+                        continue;
+                    }
+                    let interface = format!("abel:caller/joined{}", flows.len());
+                    let bytes = flow::component(packages, &source, &interface)?;
+                    all.push((format!("the streams of {module}"), bytes));
+                    flows.push((source, interface));
+                }
+            }
+            if let Some(caller) = caller::caller(packages, module, number, true, is_right)? {
                 all.push((format!("the caller of {module}"), caller.bytes.clone()));
                 callers.push((module.to_owned(), caller));
             }
         }
-        Ok((Component::new(&self.engine, join(&all, None)?)?, callers))
+        let component = Component::new(&self.engine, join(&all, None)?)?;
+        Ok(Joined { component, callers, flows })
     }
 
     /// Starts all components.
@@ -199,7 +229,7 @@ impl Host {
             self.joined = Some(self.join_all(packages)?);
         }
         let instance = match &self.joined {
-            Some((component, _)) => Some(self.instantiate(&mut store, component)?),
+            Some(joined) => Some(self.instantiate(&mut store, &joined.component)?),
             None => None,
         };
         Ok(Running {
@@ -210,6 +240,7 @@ impl Host {
             last_call: 0,
             flows: HashMap::new(),
             ends: BTreeMap::new(),
+            resources: BTreeMap::new(),
             first_id: self.last_id + 1,
             last_id: self.last_id,
         })
@@ -252,26 +283,23 @@ impl Host {
             running.found.insert(import.clone(), found.clone());
             return Ok(found);
         }
-        let Import { module, .. } = import;
         let instance = running.instance;
-        let mut func = instance.and_then(|instance| running.function(&instance, import));
-        if func.is_none() && module != ROOT {
-            // The host may have it.
-            if let Some(forwarder) = self.forwarder(module, packages)
-                && let Some(instance) = self.of_host(&mut running.store, &forwarder)?
-            {
-                func = running.function(&instance, import);
+        let func = instance.and_then(|instance| running.function(&instance, import));
+        let ty = func.map(|func| func.ty(&running.store));
+        if let Some(ty) = &ty
+            && let Some(expected) = abel_wit::structure(packages.resolve(), import)
+        {
+            let actual = structure(ty);
+            if expected != actual {
+                return Err(mismatch(import, &expected, &actual));
             }
         }
-        let func = func.ok_or_else(|| missing(import))?;
+        let func = match func {
+            Some(func) => func,
+            // The host may have it.
+            None => self.forwarded(running, import, packages)?.ok_or_else(|| missing(import))?,
+        };
         let ty = func.ty(&running.store);
-        let actual = structure(&ty);
-        let expected = abel_wit::structure(packages.resolve(), import);
-        if let Some(expected) = expected
-            && expected != actual
-        {
-            return Err(mismatch(import, &expected, &actual));
-        }
         let mut signature = Signature::new(&ty)?;
         signature.flows = self.flows(running, import, packages)?;
         let found = (func, Arc::new(signature));
@@ -295,7 +323,7 @@ impl Host {
         import: &Import,
         packages: &Packages,
     ) -> Result<(Func, Signature)> {
-        let mut of_components = self.joined.iter().flat_map(|(_, callers)| callers);
+        let mut of_components = self.joined.iter().flat_map(|joined| &joined.callers);
         let found = of_components.find_map(|(module, caller)| {
             let shape = *caller.functions.get(&import.name).filter(|_| *module == import.module)?;
             Some((running.instance?, caller.interface.clone(), shape))
@@ -310,7 +338,7 @@ impl Host {
             if !self.callers.contains_key(import) {
                 let is_same = |name: &str| name == import.name;
                 let number = self.callers.len();
-                let caller = caller::caller(packages, &import.module, number, is_same)?;
+                let caller = caller::caller(packages, &import.module, number, true, is_same)?;
                 let caller = caller.ok_or_else(|| missing(import))?;
                 let component = Component::new(&self.engine, &caller.bytes)?;
                 self.callers.insert(import.clone(), (component, caller));
@@ -320,20 +348,33 @@ impl Host {
             let instance = instance.ok_or_else(|| missing(import))?;
             (instance, caller.interface.clone(), caller.functions[&import.name])
         };
-        let own = Import { module: interface, name: import.name.clone(), suspends: false };
+        let own = Import { module: interface, name: shape.name(), suspends: false };
         let func = running.function(&instance, &own).expect("callers export it");
         let signature = Signature::of_caller(&func.ty(&running.store), shape)?;
         Ok((func, signature))
     }
 
-    fn forwarder(&mut self, interface: &str, packages: &Packages) -> Option<Component> {
-        if let Some(known) = self.forwarders.get(interface) {
-            return Some(known.clone());
+    /// Finds the function that calls one of the host that isn't async.
+    fn forwarded(
+        &mut self,
+        running: &mut Running,
+        import: &Import,
+        packages: &Packages,
+    ) -> Result<Option<Func>> {
+        let Import { module, name, .. } = import;
+        if !self.forwarders.contains_key(module) {
+            let number = self.forwarders.len();
+            let Some(caller) = caller::caller(packages, module, number, false, |_| true)? else {
+                return Ok(None);
+            };
+            let component = Component::new(&self.engine, &caller.bytes)?;
+            self.forwarders.insert(module.clone(), (component, caller));
         }
-        let bytes = packages.forwarder(interface).ok()?;
-        let component = Component::new(&self.engine, bytes).ok()?;
-        self.forwarders.insert(interface.to_owned(), component.clone());
-        Some(component)
+        let (component, caller) = &self.forwarders[module];
+        let Some(shape) = caller.functions.get(name) else { return Ok(None) };
+        let own = Import { module: caller.interface.clone(), name: shape.name(), suspends: false };
+        let instance = self.of_host(&mut running.store, component)?;
+        Ok(instance.and_then(|instance| running.function(&instance, &own)))
     }
 }
 
@@ -356,9 +397,33 @@ impl Running {
         ends.filter(|(_, end)| !(end.is_writer && end.flow.is_future)).map(|(id, _)| *id)
     }
 
+    /// The resources that aren't among the given numbers.
+    pub fn unused_resources(&self, links: &HashSet<u32>) -> impl Iterator<Item = u32> {
+        self.resources.keys().filter(|id| !links.contains(id)).copied()
+    }
+
+    /// The resource with the number in a value.
+    pub(crate) fn resource(&self, value: &Val) -> Result<ResourceAny> {
+        let Val::U32(id) = value else { unreachable!("numbers were read") };
+        Ok(self.resources.get(id).copied().flatten().ok_or(Lost::Resource)?)
+    }
+
+    /// Replaces a resource by a number.
+    pub(crate) fn add_resource(&mut self, value: &mut Val) {
+        let Val::Resource(resource) = *value else { unreachable!("its type says so") };
+        let id = self.new_id();
+        self.last_id = self.last_id.max(id);
+        self.resources.insert(id, Some(resource));
+        *value = Val::U32(id);
+    }
+
     /// A number that nothing has.
     pub(crate) fn new_id(&self) -> u32 {
-        let is_free = |id: &u32| !self.calls.contains_key(id) && !self.ends.contains_key(id);
+        let is_free = |id: &u32| {
+            !(self.calls.contains_key(id)
+                || self.ends.contains_key(id)
+                || self.resources.contains_key(id))
+        };
         (self.first_id..).find(is_free).unwrap()
     }
 

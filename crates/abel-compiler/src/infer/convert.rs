@@ -379,6 +379,12 @@ impl<'a> Engine<'a> {
     pub(super) fn decide(&mut self) {
         loop {
             self.solve();
+            let is_deref = |pending: &Pending| matches!(pending, Pending::Deref { .. });
+            if let Some(index) = self.pending.iter().position(is_deref) {
+                let pending = self.pending.remove(index);
+                self.deref(&pending);
+                continue;
+            }
             let mut joins = Vec::new();
             for pending in &self.pending {
                 if let Pending::Join(join) = pending {

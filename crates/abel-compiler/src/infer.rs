@@ -177,6 +177,8 @@ enum Pending<'a> {
     Join(convert::Join<'a>),
     /// The case names a pattern uses belong to the type of what is matched.
     Case { value: Ty, pattern: &'a Pattern },
+    /// `result` is what `@` finds in the value, an atom unless it is known to be a `Shared`.
+    Deref { value: Ty, span: Span, name: &'a str, head: Span, result: Ty },
     /// Values of the type can be compared.
     Compare { ty: Ty, op: Op, name: &'a str, head: Span, span: Span },
     /// `value` is an `Option` or `Result` that `?` can unwrap.
@@ -1286,6 +1288,13 @@ impl<'a> Engine<'a> {
                 true
             }
             Pending::Case { value, pattern } => self.case_pattern(value, pattern),
+            Pending::Deref { value, .. } => {
+                let is_known = *self.shape(value) != Shape::Any;
+                if is_known {
+                    self.deref(pending);
+                }
+                is_known
+            }
             Pending::Compare { ty, op, name, head, span } => match self.comparable(ty, op) {
                 Some(true) => true,
                 None => false,
@@ -1470,6 +1479,22 @@ impl<'a> Engine<'a> {
         true
     }
 
+    /// Decides what the value is that `@` is applied to.
+    fn deref(&mut self, pending: &Pending<'a>) {
+        let Pending::Deref { value, span, name, head, result } = *pending else { unreachable!() };
+        let shared = self.state.core_con("Shared");
+        let expected = match self.shape(value) {
+            Shape::Con(con, _) if *con == shared => {
+                self.new_type(Shape::Con(shared, vec![result]), None)
+            }
+            _ => {
+                let mut vars = Vars { any: Some(result), ..Vars::default() };
+                self.instantiate(&Scheme::Atom(&Scheme::Any), &mut vars, name, head)
+            }
+        };
+        self.unify(value, expected, span);
+    }
+
     /// An operation whose operands or result have parts.
     fn heap_op(&mut self, op: Op, name: &'a str, head: Span, args: &'a [Expr]) -> Ty {
         let (params, result) = op.scheme().unwrap();
@@ -1581,6 +1606,12 @@ impl<'a> Engine<'a> {
     }
 
     fn op(&mut self, expr: &'a Expr, op: Op, name: &'a str, head: Span, args: &'a [Expr]) -> Ty {
+        if op == Op::AtomGet {
+            let (value, result) = (self.expr(&args[0]), self.any());
+            let span = result_span(&args[0]);
+            self.require(Pending::Deref { value, span, name, head, result });
+            return result;
+        }
         if op.scheme().is_some() {
             return self.heap_op(op, name, head, args);
         }
@@ -1992,7 +2023,7 @@ impl<'a> Engine<'a> {
             .note("add an annotation, such as `^(Option s64)`"),
             // A type that is still unknown is reported as such.
             Pending::Compare { .. } => return,
-            Pending::Join(_) => unreachable!("`decide` leaves none"),
+            Pending::Join(_) | Pending::Deref { .. } => unreachable!("`decide` leaves none"),
         };
         self.diagnostics.push(diagnostic);
     }
@@ -2211,6 +2242,13 @@ impl<'a> Engine<'a> {
                     }
                     _ => suspend::await_if(true, ir::ExprKind::Op(*op, args), &ty, span),
                 }
+            }
+            ExprKind::Op(Op::AtomGet, _, _, args) => {
+                let args = self.lower_all(args);
+                if self.state.is_shared(&args[0].ty) {
+                    return self.library_call(crate::owned::SHARED_VALUE, args, ty, span);
+                }
+                ir::ExprKind::Op(Op::AtomGet, args)
             }
             ExprKind::Op(op, _, _, args) => ir::ExprKind::Op(*op, self.lower_all(args)),
             ExprKind::Vector(items) => {

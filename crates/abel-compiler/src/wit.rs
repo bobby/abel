@@ -7,6 +7,7 @@
 use crate::compiler::{Compiler, one};
 use crate::infer::Request;
 use crate::ir::{Code, Expr, ExprKind, Function};
+use crate::owned::Ownership;
 use crate::state::{Case, Class, Def, DefKind, Export, Field, Namespace, State, TypeDef, TypeKind};
 use crate::types::{Con, Prim, Signature, Type, TypeId};
 use crate::{DefId, LocalId};
@@ -35,6 +36,8 @@ pub enum WitType {
 #[derive(Clone, Debug)]
 pub struct WitSignature {
     pub params: Vec<WitType>,
+    /// Which parameters are handles that the function gives back.
+    pub borrows: Vec<bool>,
     pub ret: WitType,
     /// Whether it is an `async func`.
     pub suspends: bool,
@@ -71,6 +74,8 @@ pub enum ItemKind {
     Record(Vec<(String, WitType)>),
     /// Cases with what they hold. An enum is a variant whose cases hold nothing.
     Variant(Vec<(String, Option<WitType>)>),
+    /// A resource, with the module that core modules import what drops it from.
+    Resource(String),
     /// Another name for a type.
     Alias(WitType),
     Function {
@@ -90,6 +95,15 @@ pub struct Import {
     pub name: String,
     /// Whether the caller may have to wait for the result.
     pub suspends: bool,
+}
+
+impl Import {
+    /// Whether it is a function of the canonical ABI, and not one of an interface. Those of
+    /// resources have names like these.
+    pub fn is_builtin(&self) -> bool {
+        let kind = self.name.strip_prefix('[').and_then(|name| name.split_once(']'));
+        kind.is_some_and(|(kind, _)| !["method", "static", "constructor"].contains(&kind))
+    }
 }
 
 /// The WIT packages that a program can use.
@@ -141,7 +155,7 @@ impl State {
         };
         // A broken function can have no code.
         match &code.functions.first()?.body.kind {
-            ExprKind::Import(import) => Some(import),
+            ExprKind::Import(import, _) => Some(import),
             _ => None,
         }
     }
@@ -186,7 +200,14 @@ impl Compiler {
         }
         for item in interface.items {
             let at = place(&item.at);
+            let mut resource = None;
             let kind = match item.kind {
+                ItemKind::Resource(module) => {
+                    resource = Some(module.into());
+                    // Only the compiler sees this. The number is gone once it is given away.
+                    let ty = Type::new(Con::Atom, [Prim::U32.into()]);
+                    TypeKind::Record(vec![Field { name: "handle".into(), ty, span: at }])
+                }
                 ItemKind::Record(fields) => {
                     let field = |(name, ty): (String, WitType)| {
                         self.wit_type(&ty, span).map(|ty| Field { name, ty, span: at })
@@ -230,20 +251,25 @@ impl Compiler {
                     continue;
                 }
                 ItemKind::Function { import, signature, params } => {
+                    let borrows = signature.borrows.clone();
                     let signature = self.wit_signature(&signature, span)?;
                     self.add_channels(&signature)?;
                     for (index, key) in self.state.channels_of(&signature).into_iter().enumerate() {
                         let all = self.state.channels.entry(key).or_default();
                         all.push((import.clone(), index as u32));
                     }
+                    let owned = signature.params.iter().zip(&borrows);
+                    let takes = owned.map(|(ty, borrows)| self.state.is_owned(ty) && !borrows);
+                    let ownership = Ownership { takes: takes.collect(), misuse: None };
                     let kind = DefKind::Function {
                         slot: self.slots(),
-                        code: Arc::new(import_code(import, &signature, at)),
+                        code: Arc::new(import_code(import, borrows, &signature, at)),
                         signature,
                     };
                     self.reserve_slots(1);
                     let params = params.iter().map(place).collect();
                     let id = self.add_wit_def(&full, item.name, at, item.docs, kind, params);
+                    self.state.def_mut(id).ownership = ownership.normal();
                     self.add_replacement(id);
                     continue;
                 }
@@ -256,7 +282,8 @@ impl Compiler {
                 name,
                 def,
                 params: 0,
-                is_owned: false,
+                is_owned: resource.is_some(),
+                resource,
                 kind,
             }));
             self.add_cases(&full, def);
@@ -472,7 +499,7 @@ impl Compiler {
     }
 }
 
-fn import_code(import: Import, signature: &Signature, span: Span) -> Code {
+fn import_code(import: Import, borrows: Vec<bool>, signature: &Signature, span: Span) -> Code {
     let name = import.name.clone();
     let ret = signature.ret.clone();
     let function = Function {
@@ -481,7 +508,7 @@ fn import_code(import: Import, signature: &Signature, span: Span) -> Code {
         params: (0..signature.params.len() as u32).map(LocalId).collect(),
         ret: ret.clone(),
         suspends: import.suspends,
-        body: Expr::new(ret, span, ExprKind::Import(Arc::new(import))),
+        body: Expr::new(ret, span, ExprKind::Import(Arc::new(import), borrows.into())),
     };
     Code { functions: vec![function], locals: signature.params.clone(), names: Vec::new() }
 }

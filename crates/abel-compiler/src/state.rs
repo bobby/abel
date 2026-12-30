@@ -44,6 +44,8 @@ pub struct TypeDef {
     pub params: usize,
     /// Whether `^:owned` marks it: each value has one owner.
     pub is_owned: bool,
+    /// For a resource of another component, the module that has the function to drop it.
+    pub resource: Option<Arc<str>>,
     pub kind: TypeKind,
 }
 
@@ -111,6 +113,8 @@ pub struct Def {
     pub export: Option<Export>,
     /// The core export name that a WIT world gives it.
     pub export_name: Option<String>,
+    /// Which parameters a WIT world only lends it.
+    pub(crate) borrows: Vec<bool>,
     pub(crate) deps: BTreeSet<DefId>,
     /// Missing only while the definition is being compiled for the first time.
     pub(crate) kind: Option<DefKind>,
@@ -178,6 +182,7 @@ impl Def {
             docs: None,
             export: None,
             export_name: None,
+            borrows: Vec::new(),
             deps: BTreeSet::new(),
             kind: None,
             class,
