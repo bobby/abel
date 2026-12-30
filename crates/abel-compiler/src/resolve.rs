@@ -1059,6 +1059,36 @@ impl<'a> Resolver<'a> {
             && self.state.record(&self.state.type_of_def(id)).is_some()
     }
 
+    fn is_flags(&self, id: DefId) -> bool {
+        self.state.flags(&self.state.type_of_def(id)).is_some()
+    }
+
+    /// Resolves `(->open-flags :create :truncate)`: a record of whether each flag is there.
+    fn make_flags(&mut self, head: &Form, id: DefId, args: &[Form]) -> ExprKind {
+        let state = self.state;
+        let ty = state.type_of_def(id);
+        let fields = state.record(&ty).unwrap();
+        let mut found = vec![false; fields.len()];
+        for form in args {
+            let Some(name) = field_name(form) else {
+                let message = "expected the name of a flag, such as `:name`";
+                let note = "`(assoc flags :name condition)` changes a flag";
+                self.diagnostics.push(Diagnostic::at(form.span, message, "").note(note));
+                continue;
+            };
+            match fields.iter().position(|f| f.name == name) {
+                Some(index) => found[index] = true,
+                None => {
+                    let own = &state.def(id).name;
+                    self.diagnostics.push(unknown_field(own, &fields, &name, form.span));
+                }
+            }
+        }
+        let flag = |value| self.new_expr(head.span, ExprKind::Bool(value));
+        let values = found.into_iter().map(flag).collect();
+        ExprKind::Make(Maker::Case(id, 0), shown(head), values)
+    }
+
     /// The closest known name, if one is close.
     fn similar(&self, namespace: Option<&str>, name: &str) -> Option<String> {
         let mut names = self.state.visible_names(self.ns, namespace);
@@ -1129,6 +1159,9 @@ impl<'a> Resolver<'a> {
             Ok(Found::Make(maker)) => {
                 if let Maker::Case(id, _) = maker {
                     self.deps.insert(id);
+                    if self.is_flags(id) {
+                        return self.make_flags(head, id, args);
+                    }
                 }
                 let args = self.args(args);
                 match self.arity(maker) {
@@ -1313,6 +1346,9 @@ impl<'a> Resolver<'a> {
                 };
                 if let Some(Maker::Case(id, _)) = maker {
                     self.deps.insert(id);
+                    if self.is_flags(id) {
+                        return Err(flags_pattern(form.span));
+                    }
                 }
                 let args = items[1..].iter().map(|form| self.pattern(form)).collect();
                 let name = head.symbol().unwrap().name.to_string();
@@ -2268,6 +2304,12 @@ fn shown(form: &Form) -> String {
 }
 
 /// The field that a keyword names.
+/// Says that flags have no parts that a pattern could name.
+pub(crate) fn flags_pattern(span: Span) -> Diagnostic {
+    Diagnostic::at(span, "flags can't be matched", "")
+        .note("`(:name flags)` tells whether a flag is there, and `=` compares all of them")
+}
+
 fn field_name(form: &Form) -> Option<String> {
     match &form.kind {
         Kind::Keyword(name) => Some(name.to_string()),

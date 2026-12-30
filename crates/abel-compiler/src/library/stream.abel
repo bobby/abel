@@ -177,7 +177,7 @@
 (defn ^:private ^:trusted send ^(~> unit) [^(Flow a) flow ^u32 handle]
   (reset! (:room flow) (channel-lend @(:items flow)))
   (let [single (:single flow)
-        result (channel-write @(:room flow) single handle)]
+        result (channel-write @(:room flow) single handle (array-count @(:items flow)))]
     (if (not= result (blocked))
       (end-write flow result)
       (let [event (array (task-current) (blocked))]

@@ -5,7 +5,7 @@ use exports::demo::things::things::{
 };
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicU32, Ordering};
-use wit_bindgen::{FutureReader, spawn_local, yield_async};
+use wit_bindgen::{FutureReader, StreamReader, spawn_local, yield_async};
 
 wit_bindgen::generate!({ path: "wit", world: "rust" });
 
@@ -142,5 +142,40 @@ impl Guest for Component {
     }
     fn fail(_: ItemBorrow<'_>) {
         panic!("as asked");
+    }
+}
+
+impl exports::demo::things::many::Guest for Component {
+    fn make(names: Vec<String>) -> Vec<Item> {
+        names.into_iter().map(item).collect()
+    }
+    fn names(items: Vec<Item>) -> Vec<String> {
+        items.iter().map(text).collect()
+    }
+    fn noted(names: Vec<String>) -> Vec<(Item, Option<String>)> {
+        let note = |(i, name)| (item(name), (i % 2 == 0).then(|| format!("note {i}")));
+        names.into_iter().enumerate().map(note).collect()
+    }
+    async fn notes(items: Vec<(Item, Option<String>)>) -> Vec<Result<Item, String>> {
+        yield_async().await;
+        let result = |(item, note): (Item, Option<_>)| note.is_some().then_some(item).ok_or("none".into());
+        items.into_iter().map(result).collect()
+    }
+    async fn each(names: Vec<String>) -> StreamReader<Item> {
+        let (mut writer, reader) = wit_stream::new();
+        spawn_local(async move {
+            yield_async().await;
+            writer.write_all(names.into_iter().map(item).collect()).await;
+        });
+        reader
+    }
+    async fn take(mut items: StreamReader<Item>, max: u32) -> Vec<String> {
+        let mut names = Vec::new();
+        while names.len() < max as usize
+            && let Some(item) = items.next().await
+        {
+            names.push(text(&item));
+        }
+        names
     }
 }

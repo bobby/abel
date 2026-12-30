@@ -44,7 +44,7 @@ fn build(world: &str, text: &str) -> Result<Vec<u8>, String> {
     }
 }
 
-const EXPECTED: [&str; 34] = [
+const EXPECTED: [&str; 44] = [
     "a",
     "1b0",
     "2a+ab0",
@@ -79,6 +79,16 @@ const EXPECTED: [&str; 34] = [
     "none y c m d 20",
     "back",
     "none0",
+    "33abc0",
+    "ab0",
+    "anote 0b-",
+    "anonec0",
+    "ab20",
+    "abc0",
+    "a",
+    "abc0",
+    "abfalse0",
+    "00",
 ];
 
 #[test]
@@ -220,6 +230,7 @@ fn resources_in_a_session() {
 }
 
 const REQUIRE: &str = "(ns user (:require [\"demo:things/things\" :as t]
+                                         [\"demo:things/many\" :as m]
                                          [\"demo:things/unsupported\" :as u]))";
 
 /// Forms, each with its result or a part of its error.
@@ -262,6 +273,12 @@ fn a_session_holds_resources() {
             ("(t/count)", Ok("3 : u32")),
             ("(def u 1)", Ok("u : s64")),
             ("(t/count)", Ok("2 : u32")),
+            ("(def all (m/make (array \"x\" \"y\")))", Ok("all : (Array (Shared item))")),
+            ("(t/count)", Ok("4 : u32")),
+            ("(m/names all)", Ok("(array \"x\" \"y\") : (Array string)")),
+            ("(t/item.name @(nth all 0))", Err("this resource was given to another component")),
+            ("(m/names all)", Err("this resource was given to another component")),
+            ("(t/count)", Ok("2 : u32")),
             // Other mistakes leave everything as it was.
             ("(let [b (t/->item \"b\")] (nth [1] 2) (t/item.name b))", Err("out of range")),
             ("(t/count)", Ok("2 : u32")),
@@ -290,8 +307,9 @@ fn mistakes_with_resources() {
             ),
             ("(defn f [^(Shared t/item) s] (fn [] @s))", Err("a shared value can't be given away")),
             ("(let [a (t/->item \"a\") s (share a)] (t/item.name a))", Err(away)),
-            ("(u/all)", Err("lists and streams of resources")),
-            ("(u/each 1)", Err("lists and streams of resources")),
+            ("(u/all)", Err("lists and streams of records or variants with resources")),
+            ("(u/each 1)", Err("lists, streams and futures of streams or futures")),
+            ("(u/later)", Err("streams and futures of lists with resources")),
             ("(u/look (none))", Err("`borrow` types inside of others")),
             // `@` still works for atoms, also where the type is found later.
             ("(defn g [a] (+ 1 @a))", Ok("g : (Fn [(Atom a)] a), where a is a number")),
@@ -315,7 +333,8 @@ fn inferred_worlds_with_resources() {
     let text = "(ns app (:require [\"demo:things/things\" :as t]))
         (defn ^:export look [^t/item item] (t/item.name item))
         (defn ^:export pass ^t/item [^t/item item] item)
-        (defn ^:export pair [^t/item a ^t/item b] (tuple a (t/item.name b)))";
+        (defn ^:export pair [^t/item a ^t/item b] (tuple a (t/item.name b)))
+        (defn ^:export all [^t/item a] (array (tuple (share a) 1)))";
     let built = compiler.load_file("app.abel", text).and_then(|_| packages.build(&compiler));
     let built = built.unwrap_or_else(|e| {
         panic!("{}", Error::Compile(e).render(&compiler.sources, false));

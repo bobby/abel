@@ -465,6 +465,35 @@
                                (if (= count 1) " argument, found " " arguments, found ")
                                (pr-str (array-count args)))))))
 
+(defn ^:private write-flag ^(Array u8) [^(Array u8) out ^bool is-set ^string text]
+  (if is-set (write-text out text) out))
+
+;; Flags are written as keywords. Those of WIT have no namespace.
+(defn ^:private flag-name ^(Option string) [^Syntax form]
+  (match (:kind form)
+    (abel.syntax/keyword (none) name) (some name)
+    _ (none)))
+
+(defn ^:private has-flag ^bool [^(Array Syntax) forms ^string flag]
+  (array-any? forms 0 (fn [form] (= (flag-name form) (some flag)))))
+
+(defn ^:private array-any? ^bool [^(Array a) items ^s64 at ^(Fn [a] bool) accepts]
+  (cond
+    (= at (array-count items)) false
+    (accepts (array-nth items at)) true
+    :else (recur items (inc at) accepts)))
+
+(defn ^:private check-flags ^(Result unit ReadError) [^(Array Syntax) forms ^(Array string) flags]
+  (loop [i 0]
+    (if (= i (array-count forms))
+      (ok ())
+      (let [form (array-nth forms i)]
+        (match (flag-name form)
+          (none) (err (wrong-form form "a flag"))
+          (some name) (if (array-any? flags 0 (fn [flag] (= flag name)))
+                        (recur (inc i))
+                        (err (form-error form (str "there is no flag `:" name "`")))))))))
+
 (defn ^:private read-unit ^(Result unit ReadError) [^Syntax form]
   (match (:kind form)
     (abel.syntax/list items) (if (= (array-count items) 0)

@@ -72,6 +72,9 @@ impl<'a> Layouts<'a> {
                     boxed: self.contains(inner, ty, &mut HashSet::new()),
                 };
                 match &*self.state.type_kind(ty)? {
+                    _ if let Some(bits) = self.state.flags(ty) => {
+                        Some(Cases { tag: 0, cases: vec![vec![plain(&bits.into())]] })
+                    }
                     TypeKind::Record(fields) => {
                         let slots = fields.iter().map(|f| slot(&f.ty)).collect();
                         Some(Cases { tag: 0, cases: vec![slots] })

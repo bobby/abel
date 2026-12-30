@@ -75,6 +75,9 @@ pub fn explain<'a>(
                 "the initializer of a lazy value needs that value".to_owned()
             }
             Trap::Unable(Unable::Busy) => "another task is using this end of the stream".to_owned(),
+            Trap::Unable(Unable::Given) => {
+                "this resource was given to another component, which has it now".to_owned()
+            }
             Trap::Unable(Unable::Undelivered) => {
                 "the promise of this future is gone without a value".to_owned()
             }

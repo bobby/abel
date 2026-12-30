@@ -10,10 +10,14 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::LazyLock;
-use wasmtime::component::types::{ComponentFunc, ComponentItem, Type};
+use wasmtime::component::types::{ComponentFunc, ComponentItem};
 use wasmtime::component::{Component, Func, Linker, Val};
 use wasmtime::{Engine, Store};
 use wit_component::ComponentEncoder;
+
+mod values;
+
+use values::Generator;
 
 const ECHO: &str = "demo:echo/echo@1.0.0";
 const RELAY: &str = "demo:echo/relay@1.0.0";
@@ -60,80 +64,6 @@ fn abel(world: &str, file: &str) -> Vec<u8> {
 
 static ABEL: LazyLock<Vec<u8>> = LazyLock::new(|| abel("direct", "echo.abel"));
 static ABEL_RELAY: LazyLock<Vec<u8>> = LazyLock::new(|| abel("relayed", "relay.abel"));
-
-/// Random numbers (xorshift), so that failures can be repeated.
-struct Generator(u64);
-
-impl Generator {
-    fn next(&mut self) -> u64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        self.0
-    }
-
-    fn below(&mut self, n: usize) -> usize {
-        (self.next() % n as u64) as usize
-    }
-
-    fn text(&mut self) -> String {
-        let length = [0, 1, 3, 20, 300][self.below(5)];
-        let mut character = || ['a', '"', '\\', '\n', 'é', '→', '😀', '\0'][self.below(8)];
-        (0..length).map(|_| character()).collect()
-    }
-
-    fn value(&mut self, ty: &Type) -> Val {
-        // Often the limits of a type.
-        let bits = match self.below(4) {
-            0 => 0,
-            1 => u64::MAX,
-            2 => 1 << 63 | 1 << 31 | 1 << 15 | 1 << 7,
-            _ => self.next(),
-        };
-        match ty {
-            Type::Bool => Val::Bool(bits & 1 == 1),
-            Type::S8 => Val::S8(bits as i8),
-            Type::U8 => Val::U8(bits as u8),
-            Type::U16 => Val::U16(bits as u16),
-            Type::S32 => Val::S32(bits as i32),
-            Type::S64 => Val::S64(bits as i64),
-            Type::U64 => Val::U64(bits),
-            Type::Float32 => Val::Float32(bits as i32 as f32 / 8.0),
-            Type::Float64 => Val::Float64(bits as i64 as f64 / 8.0),
-            Type::Char => Val::Char(self.text().chars().next().unwrap_or(char::MAX)),
-            Type::String => Val::String(self.text()),
-            Type::List(list) => {
-                let length = [0, 1, 2, 9][self.below(4)];
-                Val::List((0..length).map(|_| self.value(&list.ty())).collect())
-            }
-            Type::Record(record) => {
-                let field = record.fields().map(|f| (f.name.to_owned(), self.value(&f.ty)));
-                Val::Record(field.collect())
-            }
-            Type::Tuple(tuple) => Val::Tuple(tuple.types().map(|ty| self.value(&ty)).collect()),
-            Type::Variant(variant) => {
-                let case = variant.cases().nth(self.below(variant.cases().len())).unwrap();
-                Val::Variant(case.name.to_owned(), self.payload(case.ty))
-            }
-            Type::Enum(all) => {
-                Val::Enum(all.names().nth(self.below(all.names().len())).unwrap().to_owned())
-            }
-            Type::Option(option) => {
-                let some = self.below(3) > 0;
-                Val::Option(some.then(|| Box::new(self.value(&option.ty()))))
-            }
-            Type::Result(result) => Val::Result(match self.below(2) {
-                0 => Ok(self.payload(result.ok())),
-                _ => Err(self.payload(result.err())),
-            }),
-            _ => panic!("unexpected type {ty:?}"),
-        }
-    }
-
-    fn payload(&mut self, ty: Option<Type>) -> Option<Box<Val>> {
-        ty.map(|ty| Box::new(self.value(&ty)))
-    }
-}
 
 /// Writes a value as Abel does.
 fn write(value: &Val) -> String {
@@ -456,7 +386,8 @@ package demo:lib@2.0.0 {
     enum left { a, b }
     enum right { b, c, get }
     get: func() -> string;
-    open: func(mode: mode) -> file;
+    set: func(mode: mode);
+    open: func(errors: list<error-context>) -> file;
     later: async func();
     pick: func(l: left) -> right;
   }
@@ -478,6 +409,19 @@ package demo:lib@2.0.0 {
     assert!(error.contains("have \"demo:lib/items@1.0.0\", \"demo:lib/items@2.0.0\""), "{error}");
     let error = program("demo:lib/items@2.0.0", "(do (i/open 1) \"\")").unwrap_err();
     assert!(error.contains("`i/open` can't be used: "), "{error}");
+    for (code, message) in [
+        ("(i/set (i/->mode :fast :slow))", "`mode` has no field `:slow`"),
+        ("(i/set (i/->mode true))", "expected the name of a flag"),
+        ("(match (i/->mode) (i/->mode :fast) ())", "flags can't be matched"),
+        ("(match (i/->mode) {:fast fast} (assert fast))", "flags can't be matched"),
+    ] {
+        let error = program("demo:lib/items@2.0.0", &format!("(do {code} \"\")")).unwrap_err();
+        assert!(error.contains(message), "{code}: {error}");
+    }
+    let text = "(let [m (i/->mode :fast) n (assoc m :safe (:fast m) :fast false)]
+                  (i/set n)
+                  (str (:fast n) (:safe n) (= n (i/->mode :safe))))";
+    program("demo:lib/items@2.0.0", text).unwrap();
     let error = program("demo:lib/items@2.0.0", "(do (i/later) \"\")").unwrap_err();
     assert!(error.contains("`run` can't suspend, but it calls `later`, which may"), "{error}");
     // A case that shares its name is written with its type.

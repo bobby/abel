@@ -1018,18 +1018,20 @@ impl Emitter<'_> {
             Op::ChannelLend => {
                 let item = item.as_ref().unwrap();
                 if self.state.has_handle(item) {
-                    // Only futures have such items, and they have one.
-                    let count = body.temp(ValType::I32);
-                    body.extend([I::I32Const(1), I::LocalSet(count)]);
+                    let count = body.new_local(ValType::I32);
+                    word(body, &slots[0][1]);
+                    body.push(I::LocalSet(count));
                     let address = self.new_items(body, &expr.ty, count, item_size);
                     body.push(I::LocalGet(address));
                     word(body, &slots[0][0]);
-                    body.push(I::I32Const(item_size as i32));
+                    body.extend([I::LocalGet(count), I::I32Const(item_size as i32), I::I32Mul]);
                     body.push(I::MemoryCopy { src_mem: 0, dst_mem: 0 });
-                    self.convert(body, (address, 0), item, Convert::Lend);
+                    self.each_item(body, (address, count, item_size), |this, body, at| {
+                        this.convert(body, (at, 0), item, Convert::Lend);
+                    });
                     self.drop(body, slots[0], &args[0].ty);
                     body.extend([I::LocalGet(address), I::I32Const(0)]);
-                    [count, address].into_iter().for_each(|temp| body.free_word(temp));
+                    body.free_word(address);
                 } else {
                     slots[0].iter().for_each(|slot| word(body, slot));
                 }
@@ -1384,7 +1386,7 @@ impl Emitter<'_> {
     }
 
     /// Runs `emit` for each item of an array, giving it the item's address.
-    fn each_item(
+    pub(super) fn each_item(
         &mut self,
         body: &mut Body,
         (array, count, size): (u32, u32, u32),

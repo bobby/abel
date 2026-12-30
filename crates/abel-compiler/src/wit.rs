@@ -29,7 +29,9 @@ pub enum WitType {
     /// The type of the items is `unit` if there are none.
     Stream(Box<WitType>),
     Future(Box<WitType>),
-    /// A record, variant or enum, by the full name of its interface and its own name.
+    /// Something with an owner in a list or stream, where Abel shares it.
+    Shared(Box<WitType>),
+    /// A record, variant, enum or type of flags, by the full name of its interface and its own name.
     Named(String, String),
 }
 
@@ -72,6 +74,7 @@ pub struct Item {
 
 pub enum ItemKind {
     Record(Vec<(String, WitType)>),
+    Flags(Vec<String>),
     /// Cases with what they hold. An enum is a variant whose cases hold nothing.
     Variant(Vec<(String, Option<WitType>)>),
     /// A resource, with the module that core modules import what drops it from.
@@ -215,12 +218,18 @@ impl Compiler {
         for item in interface.items {
             let at = place(&item.at);
             let mut resource = None;
+            let is_flags = matches!(item.kind, ItemKind::Flags(_));
             let kind = match item.kind {
                 ItemKind::Resource(module) => {
                     resource = Some(module.into());
                     // Only the compiler sees this. The number is gone once it is given away.
                     let ty = Type::new(Con::Atom, [Prim::U32.into()]);
                     TypeKind::Record(vec![Field { name: "handle".into(), ty, span: at }])
+                }
+                ItemKind::Flags(names) => {
+                    let ty = Type::from(Prim::Bool);
+                    let field = |name| Field { name, ty: ty.clone(), span: at };
+                    TypeKind::Record(names.into_iter().map(field).collect())
                 }
                 ItemKind::Record(fields) => {
                     let field = |(name, ty): (String, WitType)| {
@@ -298,6 +307,7 @@ impl Compiler {
                 params: 0,
                 is_owned: resource.is_some(),
                 resource,
+                is_flags,
                 kind,
             }));
             self.add_cases(&full, def);
@@ -414,6 +424,9 @@ impl Compiler {
                 let is_future = matches!(ty, WitType::Future(_));
                 let con = self.state.core_con(if is_future { "Future" } else { "Reader" });
                 Type::new(con, [self.wit_type(item, span)?])
+            }
+            WitType::Shared(owned) => {
+                Type::new(self.state.core_con("Shared"), [self.wit_type(owned, span)?])
             }
             WitType::Named(interface, name) => {
                 let interface = self.require_interface(interface, span)?;

@@ -40,18 +40,53 @@ fn has(resolve: &Resolve, ty: &Type, is_wanted: &dyn Fn(TypeId) -> bool) -> bool
     is_part || is_wanted(*id)
 }
 
-/// The type of the items of a list, stream or future. Only those of a future can have an
-/// owner of their own, and that must be a resource.
+fn has_resource(resolve: &Resolve, ty: &Type) -> bool {
+    has(resolve, ty, &|id| matches!(resolve.types[id].kind, TypeDefKind::Resource))
+}
+
+/// The type of the items of a list, stream or future. Those of a future have an owner if they
+/// are or have resources. Those of the others share them.
 fn map_item(resolve: &Resolve, ty: &Type, is_future: bool) -> Result<Box<WitType>, String> {
     let kind = |id| &resolve.types[id].kind;
     let is_channel = |id| matches!(kind(id), TypeDefKind::Stream(_) | TypeDefKind::Future(_));
     if has(resolve, ty, &is_channel) {
         return Err(unsupported("lists, streams and futures of streams or futures"));
     }
-    if !is_future && has(resolve, ty, &|id| matches!(kind(id), TypeDefKind::Resource)) {
-        return Err(unsupported("lists and streams of resources"));
+    match is_future {
+        true => map_type(resolve, ty).map(Box::new),
+        false => map_shared(resolve, ty).map(Box::new),
     }
-    map_type(resolve, ty).map(Box::new)
+}
+
+/// The same as `map_type`, but the resources in it are shared.
+fn map_shared(resolve: &Resolve, ty: &Type) -> Result<WitType, String> {
+    let optional = |ty: &Option<Type>| match ty {
+        Some(ty) => map_shared(resolve, ty).map(Box::new),
+        None => Ok(Box::new(WitType::Prim(Prim::Unit))),
+    };
+    let Type::Id(id) = ty else { return map_type(resolve, ty) };
+    if !has_resource(resolve, ty) {
+        return map_type(resolve, ty);
+    }
+    Ok(match &resolve.types[*id].kind {
+        TypeDefKind::Type(ty) => map_shared(resolve, ty)?,
+        TypeDefKind::Resource | TypeDefKind::Handle(Handle::Own(_)) => {
+            WitType::Shared(Box::new(map_type(resolve, ty)?))
+        }
+        TypeDefKind::Option(some) => WitType::Option(Box::new(map_shared(resolve, some)?)),
+        TypeDefKind::Result(result) => {
+            WitType::Result(optional(&result.ok)?, optional(&result.err)?)
+        }
+        TypeDefKind::Tuple(tuple) => {
+            let parts = tuple.types.iter().map(|ty| map_shared(resolve, ty));
+            WitType::Tuple(parts.collect::<Result<_, _>>()?)
+        }
+        // Its fields have the types that they have elsewhere.
+        TypeDefKind::Record(_) | TypeDefKind::Variant(_) => {
+            return Err(unsupported("lists and streams of records or variants with resources"));
+        }
+        _ => map_type(resolve, ty)?,
+    })
 }
 
 /// The type of a parameter, and whether the function only borrows it.
@@ -106,6 +141,7 @@ pub fn map_type(resolve: &Resolve, ty: &Type) -> Result<WitType, String> {
             TypeDefKind::Record(_)
             | TypeDefKind::Variant(_)
             | TypeDefKind::Enum(_)
+            | TypeDefKind::Flags(_)
             | TypeDefKind::Resource => {
                 // Its parts must be supported too.
                 map_definition(resolve, *id)?;
@@ -117,6 +153,14 @@ pub fn map_type(resolve: &Resolve, ty: &Type) -> Result<WitType, String> {
                 };
                 let home = home.ok_or_else(|| unsupported("types of interfaces without a name"))?;
                 WitType::Named(home, ty.name.clone().unwrap())
+            }
+            TypeDefKind::Stream(Some(item)) | TypeDefKind::Future(Some(item))
+                if has(resolve, item, &|id| {
+                    matches!(resolve.types[id].kind, TypeDefKind::List(_))
+                        && has_resource(resolve, &Type::Id(id))
+                }) =>
+            {
+                return Err(unsupported("streams and futures of lists with resources"));
             }
             TypeDefKind::Stream(item) => WitType::Stream(item_or_unit(item, false)?),
             TypeDefKind::Future(item) => WitType::Future(item_or_unit(item, true)?),
@@ -147,6 +191,10 @@ fn map_definition(resolve: &Resolve, id: TypeId) -> Result<ItemKind, String> {
         TypeDefKind::Enum(all) => {
             ItemKind::Variant(all.cases.iter().map(|case| (case.name.clone(), None)).collect())
         }
+        TypeDefKind::Flags(all) if (1..=32).contains(&all.flags.len()) => {
+            ItemKind::Flags(all.flags.iter().map(|flag| flag.name.clone()).collect())
+        }
+        TypeDefKind::Flags(_) => return Err(unsupported("types of more than 32 flags")),
         TypeDefKind::Resource => ItemKind::Resource(match resolve.types[id].owner {
             TypeOwner::Interface(id) => {
                 let name = resolve.id_of(id);
@@ -284,6 +332,9 @@ fn expand(resolve: &Resolve, ty: &Type) -> String {
         TypeDefKind::Enum(all) => {
             format!("enum {{ {} }}", join(all.cases.iter().map(|case| case.name.clone()).collect()))
         }
+        TypeDefKind::Flags(all) => {
+            format!("flags {{ {} }}", join(all.flags.iter().map(|f| f.name.clone()).collect()))
+        }
         // Components don't say which resource it is.
         TypeDefKind::Handle(Handle::Own(_)) => "own".into(),
         TypeDefKind::Handle(Handle::Borrow(_)) => "borrow".into(),
@@ -332,6 +383,9 @@ impl Writer<'_> {
             }
             TypeDefKind::Enum(all) => {
                 ("enum", parts(all.cases.iter().map(|case| case.name.clone()).collect()))
+            }
+            TypeDefKind::Flags(all) => {
+                ("flags", parts(all.flags.iter().map(|flag| flag.name.clone()).collect()))
             }
             TypeDefKind::Type(ty) => ("type", format!(" = {};", show(resolve, ty))),
             kind => (kind.as_str(), ";".into()),

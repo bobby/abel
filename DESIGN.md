@@ -606,7 +606,7 @@ kind of value isn't finished until it follows all of them.
 | Values | Print as | Read | Compare and hash |
 |---|---|---|---|
 | Scalars, strings, keywords, `Syntax` | Source | Yes | By value |
-| Records, variants, `Option`, `Result`, tuples | Source | If their parts do | If their parts do |
+| Records, flags, variants, `Option`, `Result`, tuples | Source | If their parts do | If their parts do |
 | `Vec`, `Map`, `Set`, `Array` | Source | If their parts do | If their parts do |
 | Atoms | `(atom 1)` | No, it would be another one | By identity |
 | Tasks | `#<task>` | No | By identity |
@@ -960,8 +960,8 @@ The prototypes add these rules for generated code:
 | `tuple<...>` | Tuple |
 | `record`, `variant` | Record, variant |
 | `enum` | Variant with no payloads |
-| `flags` | Generated set-like type, stored as bits |
-| `own<R>`, `borrow<R>` | Owned value, borrowed parameter |
+| `flags` | A type of its own, stored as bits |
+| `own<R>`, `borrow<R>` | Owned value, borrowed parameter; `(Shared R)` in lists and streams |
 | `stream<T>`, `future<T>` | Owned read end |
 | `async func` | Function that may suspend |
 
@@ -981,8 +981,38 @@ a record:
 
 The type is `http/fields`, also where WIT says `borrow<fields>`: what a function does with
 its argument is inferred (section 4.3). An export whose parameter is a `borrow` can't give it
-away. Lists and streams of resources aren't supported until the filesystem and sockets need
-them, and neither is a `borrow` inside another type.
+away.
+
+In a list or stream, a resource is shared: `list<tuple<descriptor, string>>` is an
+`(Array (Tuple (Shared descriptor) string))`. Values with one owner can't be in arrays, vectors
+or maps, and what a program does with several resources is `map`, `doseq` and the like. Each
+is dropped with the last reference to it, as usual. An array of them can also be given to
+another component. After that the resources belong to that component, and using one of them
+through what still refers to it is a trap. For a single resource, the compiler finds that
+mistake.
+
+Flags are made with the names of those that are there, and are otherwise used like a record of
+booleans:
+
+```clojure
+(let [flags (fs/->open-flags :create :truncate)]
+  (:create flags)                         ; true
+  (assoc flags :exclusive (not again)))
+```
+
+They are written in the same way. A name that the type doesn't have is a compile error. In memory
+they are the number that WIT defines, so they need no conversion. They can be compared with
+`=`, but not matched.
+
+What Abel can't pass between components yet is reported when it is used:
+
+- `borrow` inside another type, such as `option<borrow<R>>`
+- Streams and futures in lists, streams or futures
+- Records and variants with resources in lists or streams, whose fields can't be both owned and
+  shared. A tuple can be used instead.
+- Lists with resources in streams or futures
+- `error-context`, `map`, and lists of a fixed length
+- Resources that a world exports
 
 An interface's types are the same Abel types wherever the interface is used, and values
 cross the boundary in place: lists and strings that arrive are used where they are.

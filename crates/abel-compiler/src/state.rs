@@ -3,7 +3,7 @@ use crate::infer::Input;
 use crate::ir::Code;
 use crate::library::{CLI, HTTP, always_visible};
 use crate::protocol::{Head, Implementation, Part};
-use crate::types::{Con, Generic, Named, Signature, Type, TypeId};
+use crate::types::{Con, Generic, Named, Prim, Signature, Type, TypeId};
 use crate::wit::Import;
 use abel_syntax::{Diagnostic, Form, Span, Symbol};
 use std::borrow::Cow;
@@ -48,6 +48,9 @@ pub struct TypeDef {
     pub is_owned: bool,
     /// For a resource of another component, the module that has the function to drop it.
     pub resource: Option<Arc<str>>,
+    /// Whether it is a WIT type of flags. The compiler treats it as a record of booleans, but
+    /// each takes only one bit.
+    pub is_flags: bool,
     pub kind: TypeKind,
 }
 
@@ -405,6 +408,17 @@ impl State {
             Con::Tuple => 1,
             Con::Fn | Con::Array | Con::String | Con::Atom | Con::Suspension(_) => 0,
         }
+    }
+
+    /// The type of the number that holds the flags of a type, if it is one of flags.
+    pub fn flags(&self, ty: &Type) -> Option<Prim> {
+        let def = self.type_def(ty.named()?.id);
+        let TypeKind::Record(fields) = &def.kind else { return None };
+        def.is_flags.then_some(match fields.len() {
+            0..=8 => Prim::U8,
+            9..=16 => Prim::U16,
+            _ => Prim::U32,
+        })
     }
 
     /// The fields of a record type.

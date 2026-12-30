@@ -1237,7 +1237,8 @@ impl Compiler {
             self.unit.replaced.push((*global, ty.clone()));
         }
         let type_id = TypeId(self.state.types.len() as u32);
-        let new = TypeDef { name, def: id, params, is_owned, resource: None, kind };
+        let new =
+            TypeDef { name, def: id, params, is_owned, resource: None, is_flags: false, kind };
         self.state.types.push(Arc::new(new));
         self.state.def_mut(id).kind = Some(DefKind::Type(type_id));
         Ok(())
@@ -1353,8 +1354,15 @@ impl Compiler {
         let Some(DefKind::Type(type_id)) = def.kind else { unreachable!() };
         let name = def.name.clone();
         let (params, is_owned) = (params.len(), has_mark(&def.form, OWNED));
-        self.state.types[type_id.0 as usize] =
-            Arc::new(TypeDef { name, def: id, params, is_owned, resource: None, kind });
+        self.state.types[type_id.0 as usize] = Arc::new(TypeDef {
+            name,
+            def: id,
+            params,
+            is_owned,
+            resource: None,
+            is_flags: false,
+            kind,
+        });
         Ok(())
     }
 
@@ -1412,8 +1420,15 @@ impl Compiler {
                 }
             }
             let name = self.state.def(id).name.clone();
-            self.state.types[old_id.0 as usize] =
-                Arc::new(TypeDef { name, def: id, params, is_owned, resource: None, kind });
+            self.state.types[old_id.0 as usize] = Arc::new(TypeDef {
+                name,
+                def: id,
+                params,
+                is_owned,
+                resource: None,
+                is_flags: false,
+                kind,
+            });
             self.state.types.pop();
             self.state.def_mut(id).kind = Some(DefKind::Type(old_id));
         }

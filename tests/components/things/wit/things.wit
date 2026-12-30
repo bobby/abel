@@ -39,17 +39,33 @@ interface things {
   hold: func(on: bool);
 }
 
-interface unsupported {
+/// Several items at once.
+interface many {
   use things.{item};
-  all: func() -> list<item>;
-  each: func(items: stream<item>);
+  make: func(names: list<string>) -> list<item>;
+  names: func(items: list<item>) -> list<string>;
+  /// Every other item has a note.
+  noted: func(names: list<string>) -> list<tuple<item, option<string>>>;
+  /// Items without a note are errors.
+  notes: async func(items: list<tuple<item, option<string>>>) -> list<result<item, string>>;
+  each: async func(names: list<string>) -> stream<item>;
+  /// Reads at most so many, one at a time, and drops the stream.
+  take: async func(items: stream<item>, max: u32) -> list<string>;
+}
+
+interface unsupported {
+  use things.{item, labelled};
+  all: func() -> list<labelled>;
+  each: func(items: stream<stream<u8>>);
   look: func(item: option<borrow<item>>);
+  later: func() -> future<list<item>>;
   works: func() -> u32;
 }
 
-world rust { export things; }
+world rust { export things; export many; }
 world app {
   import things;
+  import many;
   export run: func(n: u32) -> string;
   export run-async: async func(n: u32) -> string;
 }
@@ -77,4 +93,4 @@ interface files {
 }
 
 world lender { import things; export lending; }
-world all { import things; import unsupported; import files; import lending; }
+world all { import things; import many; import unsupported; import files; import lending; }

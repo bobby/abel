@@ -208,6 +208,8 @@ pub enum Unable {
     Busy,
     /// A promise that is gone without its value.
     Undelivered,
+    /// A resource that others use as well was given to another component.
+    Given,
     /// Something that needs a task to go on after the function is done.
     NoTask,
 }
@@ -484,7 +486,7 @@ const INTERNAL: &[(&str, Builtin)] = &[
     ("channel-taken", Builtin::Exact(Op::ChannelTaken, 2)),
     ("channel-new", Builtin::Exact(Op::ChannelNew, 2)),
     ("channel-read", Builtin::Exact(Op::ChannelRead, 4)),
-    ("channel-write", Builtin::Exact(Op::ChannelWrite, 3)),
+    ("channel-write", Builtin::Exact(Op::ChannelWrite, 4)),
     ("channel-cancel-read", Builtin::Exact(Op::ChannelCancelRead, 3)),
     ("channel-cancel-write", Builtin::Exact(Op::ChannelCancelWrite, 3)),
     ("channel-drop-reader", Builtin::Exact(Op::ChannelDropReader, 3)),
@@ -725,10 +727,8 @@ impl Op {
             Op::ChannelLend => (&[ARRAY], ARRAY),
             Op::ChannelGiven => (&[ARRAY, INDEX], UNIT),
             Op::ChannelNew => (&[ARRAY, BOOL], Prim(crate::types::Prim::U64)),
-            Op::ChannelRead => (&[ARRAY, BOOL, TASK, INDEX], TASK),
-            Op::ChannelWrite | Op::ChannelCancelRead | Op::ChannelCancelWrite => {
-                (&[ARRAY, BOOL, TASK], TASK)
-            }
+            Op::ChannelRead | Op::ChannelWrite => (&[ARRAY, BOOL, TASK, INDEX], TASK),
+            Op::ChannelCancelRead | Op::ChannelCancelWrite => (&[ARRAY, BOOL, TASK], TASK),
             Op::ChannelDropReader | Op::ChannelDropWriter => (&[ARRAY, BOOL, TASK], UNIT),
             Op::WaitableWatch => (&[Array(&TASK), TASK], UNIT),
             Op::WaitableForget => (&[TASK], UNIT),

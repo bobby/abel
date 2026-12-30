@@ -80,6 +80,14 @@ impl Emitter<'_> {
             self.convert_resource(&mut body, ty, how);
             return (index, body);
         }
+        if let Some(resource) = self.state.shared_resource(ty) {
+            self.convert_shared(&mut body, (ty, resource), how);
+            return (index, body);
+        }
+        if let Type::Con(Con::Array, items) = ty {
+            self.convert_items(&mut body, (ty, &items[0]), how);
+            return (index, body);
+        }
         let Some((is_future, item)) = self.state.channel(ty) else {
             self.each_field(&mut body, ty, |this, body, offset, ty| {
                 this.convert(body, (0, offset), ty, how);
@@ -120,6 +128,13 @@ impl Emitter<'_> {
             Convert::Give | Convert::Lend | Convert::Given => {
                 body.extend([super::suspend::load(0), I::LocalSet(block)]);
                 if how != Convert::Given {
+                    // This can only be so if it was shared.
+                    let shared = self.state.core_def("Shared").expect("the library has it");
+                    let span = self.state.def(shared).span;
+                    body.extend([I::LocalGet(block), super::suspend::load(0), I::I32Eqz]);
+                    body.trap_if(span, super::Trap::Unable(crate::Unable::Given));
+                }
+                if how != Convert::Given {
                     body.extend([I::LocalGet(0), I::LocalGet(block), super::suspend::load(4)]);
                     body.push(super::suspend::store(0));
                 }
@@ -134,6 +149,59 @@ impl Emitter<'_> {
             }
         }
         body.push(super::suspend::store(0));
+    }
+
+    /// What shares a resource refers to an atom. Once that resource is given away, nothing that
+    /// shares it can use it.
+    fn convert_shared(&mut self, body: &mut Body, (ty, resource): (&Type, &Type), how: Convert) {
+        let atom = body.new_local(ValType::I32);
+        // An atom has an option, whose case comes first.
+        let held_at = 4;
+        let load = super::suspend::load;
+        match how {
+            Convert::Forget => {
+                body.extend([I::LocalGet(0), I::I32Const(super::data::EMPTY)]);
+                body.push(super::suspend::store(0));
+            }
+            Convert::Take => {
+                self.convert(body, (0, 0), resource, how);
+                let held = Type::new(Con::Option, [resource.clone()]);
+                let new = self.function(Key::Box(held));
+                body.extend([I::LocalGet(0), I::I32Const(1), I::LocalGet(0), load(0)]);
+                body.extend([I::Call(new), super::suspend::store(0)]);
+            }
+            Convert::Give | Convert::Lend | Convert::Given => {
+                body.extend([I::LocalGet(0), load(0), I::LocalSet(atom)]);
+                if how == Convert::Given {
+                    // Only the resource changes.
+                    return self.convert(body, (atom, held_at), resource, how);
+                }
+                body.extend([I::LocalGet(0), I::LocalGet(atom), load(held_at)]);
+                body.push(super::suspend::store(0));
+                self.convert(body, (0, 0), resource, Convert::Lend);
+                if how == Convert::Give {
+                    self.convert(body, (atom, held_at), resource, Convert::Given);
+                    self.drop(body, &[(I::LocalGet(atom), ValType::I32)], ty);
+                }
+            }
+        }
+    }
+
+    /// Converts the items of an array, which nothing else may refer to then.
+    fn convert_items(&mut self, body: &mut Body, (ty, item): (&Type, &Type), how: Convert) {
+        let [array, count] = [(); 2].map(|()| body.new_local(ValType::I32));
+        let load = super::suspend::load;
+        body.extend([I::LocalGet(0), load(4), I::LocalSet(count)]);
+        if how == Convert::Give {
+            body.extend([I::LocalGet(0), I::LocalGet(0), load(0), I::LocalGet(count)]);
+            let unique = self.function(Key::Unique(ty.clone()));
+            body.extend([I::Call(unique), super::suspend::store(0)]);
+        }
+        body.extend([I::LocalGet(0), load(0), I::LocalSet(array)]);
+        let size = self.layouts().size_align(item).0;
+        self.each_item(body, (array, count, size), |this, body, address| {
+            this.convert(body, (address, 0), item, how);
+        });
     }
 
     /// Frees the block of a resource, and drops that unless others have it.
@@ -423,10 +491,8 @@ impl Emitter<'_> {
             if transfers {
                 params.extend([word, word]);
                 body.push(slots[0][0].0.clone());
-                match op {
-                    Op::ChannelRead => body.extend([slots[3][0].0.clone(), I::I32WrapI64]),
-                    _ => body.push(slots[0][1].0.clone()),
-                }
+                // How many items there are, or can be.
+                body.extend([slots[3][0].0.clone(), I::I32WrapI64]);
             }
             let ty = self.type_index(params, results);
             let import =
@@ -467,12 +533,7 @@ impl Emitter<'_> {
                         body.push(slots[0][0].0.clone());
                         if !is_future {
                             params.push(word);
-                            match op {
-                                Op::ChannelRead => {
-                                    body.extend([slots[3][0].0.clone(), I::I32WrapI64]);
-                                }
-                                _ => body.push(slots[0][1].0.clone()),
-                            }
+                            body.extend([slots[3][0].0.clone(), I::I32WrapI64]);
                         }
                     }
                     let ty = self.type_index(params, results.clone());
