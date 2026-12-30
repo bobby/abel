@@ -395,6 +395,12 @@
   "A name that stands for itself, such as `:name`."
   [^string name])
 
+(defn keyword "The keyword with a name: `(keyword \"a\")` is `:a`." ^Keyword [^string name]
+  (->Keyword name))
+
+(defn name "The name of a keyword, without the colon." ^string [^Keyword keyword]
+  (:name keyword))
+
 ;;; Arrays
 
 (defn ^:private array-contains ^bool [^(Array a) items ^s64 at]
@@ -1093,27 +1099,6 @@
   (cond (< a b) -1
         (< b a) 1
         :else 0))
-
-;;; Text
-
-(defn ^:private join-str*1 [items]
-  (join-str "" items))
-
-(defn join-str
-  "The given strings after each other, with a separator between them if there is one:
-  `(join-str items)` or `(join-str separator items)`."
-  [^string separator items]
-  (let [separator (bytes separator)
-        all (reduce (fn [all item]
-                      (match all
-                        (some all)
-                        (some (array-concat (array-concat all separator) (bytes item)))
-                        (none) (some (bytes item))))
-                    (none)
-                    items)]
-    (match all
-      (some all) (match (bytes->string all) (some text) text (none) "")
-      (none) "")))
 
 ;;; Macros
 ;;;

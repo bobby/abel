@@ -13,6 +13,8 @@ enum Contents {
     Value(Type),
     Items(Type, u32),
     Environment,
+    /// The number of a resource, unless others have it now.
+    Resource,
 }
 
 /// A task, as `runtime.wat` describes it.
@@ -94,6 +96,9 @@ impl Heap<'_> {
 
     /// Finds the references in a flat value.
     fn in_flat(&self, ty: &Type, bits: &[u64], found: &mut Vec<(u32, Contents)>) {
+        if self.state.resource(ty).is_some() {
+            return found.push((bits[0] as u32, Contents::Resource));
+        }
         let Some(cases) = self.layouts().cases(ty) else {
             if let Type::Con(..) = ty {
                 self.in_words(ty, bits[0] as u32, bits[1] as u32, found);
@@ -117,6 +122,9 @@ impl Heap<'_> {
     fn in_memory(&self, memory: &[u8], ty: &Type, at: u32, found: &mut Vec<(u32, Contents)>) {
         if !self.layouts().is_counted(ty) {
             return;
+        }
+        if self.state.resource(ty).is_some() {
+            return found.push((number(memory, at, 4) as u32, Contents::Resource));
         }
         let Some(cases) = self.layouts().cases(ty) else {
             let [a, b] = [at, at + 4].map(|at| number(memory, at, 4) as u32);
@@ -176,14 +184,15 @@ impl Heap<'_> {
                 }
             }
             found.push((fiber.leaf, Contents::Nothing));
-            if let Some(Holder::Arguments(ty)) = self.holders.get(&word(fiber.leaf)) {
-                self.in_memory(memory, ty, fiber.leaf + abel_compiler::emit::ARGUMENTS, found);
+            if let Some(Holder::Arguments(ty, offset)) = self.holders.get(&word(fiber.leaf)) {
+                self.in_memory(memory, ty, fiber.leaf + offset, found);
             }
         }
     }
 
     /// Counts the references to each block that can be reached from some flat values. Also
-    /// finds the numbers of the ends of streams and futures whose other end is elsewhere.
+    /// finds the numbers of resources, and of the ends of streams and futures whose other end is
+    /// elsewhere.
     /// What is in a block that has been freed means nothing.
     fn references(
         &self,
@@ -210,6 +219,11 @@ impl Heap<'_> {
             }
             match contents {
                 Contents::Nothing => {}
+                Contents::Resource => {
+                    if number(memory, address, 4) != 0 {
+                        links.insert(number(memory, address + 4, 4) as u32);
+                    }
+                }
                 // An atom holds an option. This is `some`, and the other end is in a component.
                 Contents::Value(Type::Con(Con::Option, parts)) if self.state.is_link(&parts[0]) => {
                     let at = address as usize;

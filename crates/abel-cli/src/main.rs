@@ -3,10 +3,10 @@
 mod repl;
 mod test;
 
-use abel_compiler::{Compiler, Loader, NoWit};
-use abel_session::{Error, MacroHost, Program, Project};
+use abel_compiler::{Compiler, Loader};
+use abel_session::{Error, MacroHost, Program, Project, Source};
 use abel_syntax::{Kind, Sources, read_one};
-use abel_wit::Component;
+use abel_wit::{Component, Packages};
 use clap::{Parser, Subcommand};
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
@@ -23,14 +23,29 @@ struct Args {
 #[derive(Subcommand)]
 enum Command {
     /// Start an interactive session, loading the current project if there is one
-    Repl,
+    Repl {
+        /// Let programs make HTTP requests
+        #[arg(long)]
+        http: bool,
+    },
     /// Run a source file, a component, or the current project
     Run {
         /// An `.abel` file or a component
         file: Option<PathBuf>,
-        /// The function to call, with its arguments, such as 'add(1, 2)'
-        #[arg(long, value_name = "CALL", default_value = "main()")]
-        invoke: String,
+        /// The function to call, with its arguments, such as 'add(1, 2)', instead of the one
+        /// that is marked `^:main`
+        #[arg(long, value_name = "CALL")]
+        invoke: Option<String>,
+        /// An environment variable that the program can see. Without a value, it has that
+        /// which `abel` sees
+        #[arg(long, value_name = "NAME[=VALUE]")]
+        env: Vec<String>,
+        /// Let the program make HTTP requests
+        #[arg(long)]
+        http: bool,
+        /// The program's own arguments, after `--`
+        #[arg(last = true)]
+        args: Vec<String>,
     },
     /// Compile a source file or the current project to a component
     Build {
@@ -47,6 +62,9 @@ enum Command {
         /// Only run tests whose full name, such as `shop.pricing-test/discounts`, contains this
         #[arg(short, long, value_name = "TEXT")]
         filter: Vec<String>,
+        /// Let the tests make HTTP requests
+        #[arg(long)]
+        http: bool,
     },
     /// Report errors without writing anything
     Check {
@@ -75,15 +93,19 @@ fn main() -> ExitCode {
 
 fn run(command: Command) -> Result<ExitCode> {
     match command {
-        Command::Repl => return repl::run(),
-        Command::Test { file, filter } => return test::run(file.as_deref(), &filter),
-        Command::Run { file: Some(file), invoke } if !is_source(&file) => {
-            let bytes = read(&file)?;
-            let program =
-                Program::new(&bytes).map_err(|e| plain(format!("{}: {e:#}", file.display())))?;
-            print_result(program.call(&invoke, None), &Sources::default())?;
+        Command::Repl { http } => return repl::run(http),
+        Command::Test { file, filter, http } => {
+            return test::run(file.as_deref(), &filter, http);
         }
-        Command::Run { file, invoke } => {
+        Command::Run { file: Some(file), invoke, env, http, args } if !is_source(&file) => {
+            let bytes = read(&file)?;
+            let mut program =
+                Program::new(&bytes).map_err(|e| plain(format!("{}: {e:#}", file.display())))?;
+            grant(&mut program, Some(&file), &env, args);
+            program.host.grants.http = http;
+            return start(&program, invoke.as_deref(), None, &Sources::default());
+        }
+        Command::Run { file, invoke, env, http, args } => {
             let built = Built::new(file.as_deref())?;
             let mut program =
                 Program::new(&built.component.bytes).map_err(|e| plain(format!("{e:#}")))?;
@@ -92,7 +114,9 @@ fn run(command: Command) -> Result<ExitCode> {
             }
             let source =
                 Some((built.compiler.state(), &built.compiler.sources, &built.component.sites[..]));
-            print_result(program.call(&invoke, source), &built.compiler.sources)?;
+            grant(&mut program, file.as_deref(), &env, args);
+            program.host.grants.http = http;
+            return start(&program, invoke.as_deref(), source, &built.compiler.sources);
         }
         Command::Build { file, output } => {
             let built = Built::new(file.as_deref())?;
@@ -149,16 +173,38 @@ fn open_project() -> Result<Project> {
     Project::open(&root, use_color(std::io::stderr()))
 }
 
-fn print_result(
-    result: std::result::Result<Option<String>, Error>,
+/// Gives a program its arguments and environment variables.
+fn grant(program: &mut Program, file: Option<&Path>, env: &[String], args: Vec<String>) {
+    let name = file.map_or("program".into(), |file| file.display().to_string());
+    let grants = &mut program.host.grants;
+    grants.args = std::iter::once(name).chain(args).collect();
+    grants.env = (env.iter())
+        .filter_map(|text| match text.split_once('=') {
+            Some((name, value)) => Some((name.to_owned(), value.to_owned())),
+            None => Some((text.clone(), std::env::var(text).ok()?)),
+        })
+        .collect();
+}
+
+/// Runs a program and prints what a function returns.
+fn start(
+    program: &Program,
+    invoke: Option<&str>,
+    source: Option<Source>,
     sources: &Sources,
-) -> Result<()> {
+) -> Result<ExitCode> {
+    let result = match invoke {
+        None if program.has_main() => program.main(source),
+        _ => program.call(invoke.unwrap_or("main()"), source).map(|value| {
+            value.into_iter().for_each(|value| println!("{value}"));
+            0
+        }),
+    };
     match result {
-        Ok(Some(value)) => println!("{value}"),
-        Ok(None) => {}
-        Err(error) => return Err(error.render(sources, use_color(std::io::stderr()))),
+        // Systems have no larger ones.
+        Ok(status) | Err(Error::Exit(status)) => Ok(ExitCode::from(status as u8)),
+        Err(error) => Err(error.render(sources, use_color(std::io::stderr()))),
     }
-    Ok(())
 }
 
 /// A compiled program.
@@ -194,7 +240,7 @@ impl Built {
     }
 
     fn finish(compiler: Compiler, project: Option<Project>, output: PathBuf) -> Result<Self> {
-        let packages = project.as_ref().map(|p| p.packages.clone()).unwrap_or_default();
+        let packages = project.as_ref().map(|p| p.packages.clone()).unwrap_or_else(Packages::wasi);
         match packages.build(&compiler) {
             Ok(component) => Ok(Self { compiler, component, project, output }),
             Err(errors) => Err(render(&compiler, errors)),
@@ -204,7 +250,8 @@ impl Built {
     fn file(file: &Path) -> Result<Self> {
         let text = read_source(file)?;
         let directory = source_root(file, &text);
-        let mut compiler = Compiler::new(Box::new(Directory(directory)), Box::new(NoWit));
+        let mut compiler =
+            Compiler::new(Box::new(Directory(directory)), Box::new(Packages::wasi()));
         compiler.macros = Box::new(MacroHost::new().map_err(plain)?);
         compiler
             .load_file(&file.display().to_string(), &text)

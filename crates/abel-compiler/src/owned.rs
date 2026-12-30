@@ -31,6 +31,9 @@ const TAKES: &str = "takes";
 /// The same if the type of an argument is applied to one whose values have one owner.
 const TAKES_OWNED: &str = "takes-owned";
 
+/// The library function that borrows what a `Shared` holds.
+pub(crate) const SHARED_VALUE: &str = "shared-value";
+
 /// Library functions that run a function they are given before they return.
 const NOW: &[&str] = &["with-scope*", "par*", "select*", "select-start"];
 /// Library functions that run it once, at some time.
@@ -54,6 +57,7 @@ impl State {
         let Type::Con(con, parts) = ty else { return false };
         match con {
             Con::Fn | Con::String | Con::Suspension(_) => false,
+            Con::Named(_) if self.is_shared(ty) => false,
             Con::Named(named) => {
                 self.type_def(named.id).is_owned
                     || (seen.insert(ty.clone())
@@ -68,6 +72,16 @@ impl State {
         }
     }
 
+    /// Whether a type is that of `share`, which counts who uses an owned value.
+    pub(crate) fn is_shared(&self, ty: &Type) -> bool {
+        self.is_library_type(ty, "Shared")
+    }
+
+    /// Whether a function takes over an argument, so that its caller has it no more.
+    pub fn takes(&self, id: DefId, index: usize) -> bool {
+        self.def(id).ownership.takes(index)
+    }
+
     fn is_lazy_type(&self, ty: &Type) -> bool {
         self.is_library_type(ty, "Lazy")
     }
@@ -78,6 +92,7 @@ impl State {
         let shares = match con {
             Con::Atom | Con::Array => true,
             Con::Fn => return None,
+            Con::Named(_) if self.is_shared(ty) => return None,
             Con::Named(_) => self.collection(con).is_some() || self.is_lazy_type(ty),
             _ => false,
         };
@@ -103,7 +118,7 @@ impl Ownership {
     }
 
     /// Makes one that takes nothing equal to one that was never set.
-    fn normal(mut self) -> Self {
+    pub fn normal(mut self) -> Self {
         if !self.takes.contains(&true) {
             self.takes.clear();
         }
@@ -115,6 +130,8 @@ impl Ownership {
 enum Root {
     Local(LocalId),
     Global(DefId),
+    /// What some `Shared` holds.
+    Shared,
 }
 
 /// A value or a part of it.
@@ -216,6 +233,7 @@ impl<'a> Checker<'a> {
             trusted: is_marked(TRUSTED)
                 || id.is_some_and(|id| self.state.is_derived(self.state.origin(id))),
             is_value: def.is_some_and(|def| def.class == crate::state::Class::Value),
+            lent: def.map_or(&[], |def| &def.borrows),
             local: vec![Vec::new(); code.functions.len()],
             index: 0,
             flow: None,
@@ -282,6 +300,8 @@ struct Walk<'a, 'b> {
     code: &'b Code,
     trusted: bool,
     is_value: bool,
+    /// Which parameters a WIT world only lends the definition.
+    lent: &'b [bool],
     /// Which parameters each of the definition's functions takes over.
     local: Vec<Vec<bool>>,
     index: usize,
@@ -302,9 +322,10 @@ impl Walk<'_, '_> {
         self.flow = Some(BTreeMap::new());
         self.aliases.clear();
         self.loops.clear();
-        if let ExprKind::Import(_) = &function.body.kind {
+        if let ExprKind::Import(_, borrows) = &function.body.kind {
             let owned = |l: &LocalId| self.is_owned(&self.code.locals[l.0 as usize]);
-            self.local[index] = function.params.iter().map(owned).collect();
+            let params = function.params.iter().zip(&**borrows);
+            self.local[index] = params.map(|(l, borrows)| owned(l) && !borrows).collect();
             return;
         }
         for param in &function.params {
@@ -366,6 +387,7 @@ impl Walk<'_, '_> {
                 self.code.names.get(local.0 as usize).cloned().unwrap_or_default()
             }
             Root::Global(id) => self.checker.state.def(id).name.clone(),
+            Root::Shared => return "a shared value".into(),
         };
         // The reader and macros make names that no program has.
         match name.is_empty() || name.contains("__") {
@@ -399,12 +421,23 @@ impl Walk<'_, '_> {
                 .note("the value of a `def` stays there, so that others can use it later");
             return self.report(diagnostic);
         }
+        if let Root::Shared = place.0 {
+            let diagnostic = Diagnostic::at(span, "a shared value can't be given away", how)
+                .note("`@` only borrows it, because others can still use it");
+            return self.report(diagnostic);
+        }
         if let Root::Local(local) = place.0
             && let Some(index) =
                 self.code.functions[self.index].params.iter().position(|p| *p == local)
             && self.flow.is_some()
         {
             self.local[self.index][index] = true;
+            if self.index == 0 && self.lent.get(index) == Some(&true) {
+                let message = format!("{} can't be given away", self.name(place.0));
+                let diagnostic = Diagnostic::at(span, message, how)
+                    .note("the WIT world only lends it: there, the parameter is a `borrow`");
+                self.report(diagnostic);
+            }
         }
         if let Some(gone) = &mut self.flow {
             gone.entry(place).or_insert(Gone { span, how: how.to_owned() });
@@ -420,8 +453,16 @@ impl Walk<'_, '_> {
             ExprKind::Local(local, _) => Some(self.path(*local, &[])),
             ExprKind::Project(place) => Some(self.path(place.local, &place.path)),
             ExprKind::Value(id) => Some((Root::Global(*id), Vec::new())),
+            _ if self.shared(expr).is_some() => Some((Root::Shared, Vec::new())),
             _ => None,
         }
+    }
+
+    /// What `@` is applied to, if that is a `Shared`.
+    fn shared<'e>(&self, expr: &'e Expr) -> Option<&'e Expr> {
+        let ExprKind::Call(Callee::Def(id), args) = &expr.kind else { return None };
+        let state = self.checker.state;
+        (state.core_def(SHARED_VALUE) == Some(state.origin(*id))).then(|| &args[0])
     }
 
     fn place(&mut self, place: &Place, span: Span) {
@@ -488,6 +529,9 @@ impl Walk<'_, '_> {
 
     fn expr(&mut self, expr: &Expr, want: Want) {
         self.sharing(&expr.ty, expr.span);
+        if let Some(shared) = self.shared(expr) {
+            self.expr(shared, Want::Look);
+        }
         if let Some(place) = self.named(expr) {
             return match want {
                 Want::Look => self.look(&place, expr.span, true),
@@ -515,6 +559,9 @@ impl Walk<'_, '_> {
                     // Another name for the same thing.
                     Some(place) => {
                         self.sharing(&value.ty, value.span);
+                        if let Some(shared) = self.shared(value) {
+                            self.expr(shared, Want::Look);
+                        }
                         self.look(&place, value.span, true);
                         self.aliases.insert(*local, place);
                     }
@@ -584,7 +631,7 @@ impl Walk<'_, '_> {
                 let is_lost = |(path, _): &(&Path, &Gone)| match path.0 {
                     _ if before.contains(path) => false,
                     Root::Local(local) => !new.contains(&local) && !again.contains(&local),
-                    Root::Global(_) => false,
+                    Root::Global(_) | Root::Shared => false,
                 };
                 let lost = self.flow.iter().flatten().find(is_lost);
                 if let Some((path, gone)) = lost
@@ -612,7 +659,7 @@ impl Walk<'_, '_> {
             | ExprKind::String(_)
             | ExprKind::Local(..)
             | ExprKind::Value(_)
-            | ExprKind::Import(_) => {}
+            | ExprKind::Import(..) => {}
         }
     }
 

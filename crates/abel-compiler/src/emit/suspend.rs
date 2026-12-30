@@ -20,11 +20,12 @@ use super::data::{At, Slots, parameters};
 use super::wit::{Convert, export_module, tuple};
 use super::{Body, Emitter, Fault, Key, Trap};
 use crate::ir::{Await, Callee, Expr, ExprKind, Function};
+use crate::layout::align_to;
 use crate::op::Op;
 use crate::runtime::{FINISHED, Runtime};
 use crate::state::DefKind;
 use crate::suspend::{first_point, points};
-use crate::types::Type;
+use crate::types::{Con, Type};
 use crate::wit::Import;
 use crate::{DefId, LocalId};
 use std::sync::Arc;
@@ -47,7 +48,8 @@ const POINT: u32 = 12;
 const RESULT: u32 = 16;
 
 // For an import, the frame ends with its arguments, and has these instead.
-/// The function in the table that drops the arguments, or zero once that is done.
+/// The function in the table that drops the arguments, or zero once that is done. If the call
+/// borrows some, another one takes its place, which drops them at the end.
 const DROP_ARGS: u32 = 0;
 /// The function that drops the result, or zero if nothing has to be dropped.
 const DROP_RESULT: u32 = 4;
@@ -183,8 +185,8 @@ impl Emitter<'_> {
     ) {
         let (parent, frame) = (first, first + 1);
         self.uses_memory = true;
-        if let ExprKind::Import(import) = &function.body.kind {
-            return self.async_import(body, import, function, parent);
+        if let ExprKind::Import(import, borrows) = &function.body.kind {
+            return self.async_import(body, (import, borrows), function, parent);
         }
         let owner = body.owner;
         let layout = self.frame_layout(owner, index);
@@ -533,17 +535,39 @@ impl Emitter<'_> {
         body.free_slots(slots);
     }
 
-    pub(super) fn drop_args(&mut self, ty: &Type) -> (u32, Body) {
+    /// Drops the arguments of a call that has started or was cancelled before that. What it
+    /// only borrows is dropped when it is over.
+    pub(super) fn drop_args(&mut self, ty: &Type, borrows: &[bool]) -> (u32, Body) {
         let (index, mut body) = self.new_function(vec![WORD], Vec::new());
-        if self.state.has_channel(ty) {
+        if self.state.has_handle(ty) {
             body.extend([I::LocalGet(0), load(NOT_STARTED), I::If(BlockType::Empty)]);
-            self.convert(&mut body, (0, ARGS), ty, Convert::Take);
+            self.convert_args(&mut body, (0, ARGS), ty, borrows, Convert::Take);
             body.push(I::Else);
-            self.convert(&mut body, (0, ARGS), ty, Convert::Forget);
+            self.convert_args(&mut body, (0, ARGS), ty, borrows, Convert::Forget);
             body.push(I::End);
         }
         self.drop_at(&mut body, (0, ARGS), ty);
+        if let Some(lent) = self.lent(ty, borrows) {
+            let next = self.table_slot(Key::DropLent(lent.0, lent.1));
+            body.extend([I::LocalGet(0), next, store(DROP_ARGS)]);
+        }
         (index, body)
+    }
+
+    pub(super) fn drop_lent(&mut self, ty: &Type, offset: u32) -> (u32, Body) {
+        let (index, mut body) = self.new_function(vec![WORD], Vec::new());
+        self.drop_at(&mut body, (0, offset), ty);
+        (index, body)
+    }
+
+    /// The resources that a call borrows, and where its frame keeps them: after the arguments,
+    /// which have their numbers.
+    fn lent(&self, args: &Type, borrows: &[bool]) -> Option<(Type, u32)> {
+        let Type::Con(_, parts) = args else { unreachable!("it is a tuple") };
+        let lent = parts.iter().zip(borrows).filter(|(_, borrows)| **borrows);
+        let lent = Type::new(Con::Tuple, lent.map(|(ty, _)| ty.clone()));
+        let offset = align_to(ARGS + self.layouts().size_align(args).0, 4);
+        borrows.contains(&true).then_some((lent, offset))
     }
 
     /// Takes over the streams and futures in the result of an import.
@@ -566,27 +590,42 @@ impl Emitter<'_> {
     /// The body of a function that stands for an async import. The import reads its
     /// arguments when it starts, which can be later, and writes its result to the caller's
     /// frame.
-    fn async_import(&mut self, body: &mut Body, import: &Import, function: &Function, parent: u32) {
+    fn async_import(
+        &mut self,
+        body: &mut Body,
+        (import, borrows): (&Import, &Arc<[bool]>),
+        function: &Function,
+        parent: u32,
+    ) {
         let types: Vec<_> = function.params.iter().map(|l| body.types[l].clone()).collect();
         let slots: Slots = function.params.iter().flat_map(|l| body.names[l].clone()).collect();
         self.replaced_async_import(body, &slots, &types, parent);
         let args = Type::new(crate::types::Con::Tuple, types);
         let is_counted = self.layouts().is_counted(&args);
-        let size = ARGS + self.layouts().size_align(&args).0;
+        let lent = self.lent(&args, borrows);
+        let size = match &lent {
+            Some((ty, offset)) => offset + self.layouts().size_align(ty).0,
+            None => ARGS + self.layouts().size_align(&args).0,
+        };
         let name = format!("call of {}", import.name);
         let leaf = body.new_local(WORD);
         let status = body.new_local(WORD);
         let mut params = self.flat(&args);
         let has_many = params.len() > MAX_IMPORT_PARAMS;
-        let gives = self.state.has_channel(&args);
-        let takes = self.state.has_channel(&function.ret);
+        let gives = self.state.has_handle(&args);
+        let takes = self.state.has_handle(&function.ret);
         let in_memory = has_many || gives;
         if in_memory {
             self.new_frame(body, size, name.clone(), leaf);
             self.store(body, (leaf, ARGS), &slots, &args);
         }
         if gives {
-            self.convert(body, (leaf, ARGS), &args, Convert::Give);
+            self.convert_args(body, (leaf, ARGS), &args, borrows, Convert::Give);
+        }
+        if let Some((ty, offset)) = &lent {
+            let params = function.params.iter().zip(&**borrows).filter(|(_, borrows)| **borrows);
+            let slots: Slots = params.flat_map(|(l, _)| body.names[l].clone()).collect();
+            self.store(body, (leaf, *offset), &slots, ty);
         }
         if has_many {
             params = vec![WORD];
@@ -611,7 +650,7 @@ impl Emitter<'_> {
             body.extend([I::LocalGet(state), I::I32Const(STARTING), I::I32Ne]);
             body.push(I::If(BlockType::Empty));
             if gives {
-                self.convert(body, (leaf, ARGS), &args, Convert::Forget);
+                self.convert_args(body, (leaf, ARGS), &args, borrows, Convert::Forget);
                 self.drop_at(body, (leaf, ARGS), &args);
             } else {
                 self.drop(body, &slots, &args);
@@ -620,6 +659,9 @@ impl Emitter<'_> {
         }
         body.extend([I::LocalGet(state), I::I32Const(RETURNED), I::I32Eq]);
         body.push(I::If(BlockType::Empty));
+        if let Some((ty, offset)) = &lent {
+            self.drop_at(body, (leaf, *offset), ty);
+        }
         if in_memory {
             self.free_area(body, leaf);
         }
@@ -636,8 +678,12 @@ impl Emitter<'_> {
         }
         body.push(I::LocalGet(leaf));
         if is_counted {
-            let drop = self.table_slot(Key::DropArgs(args));
-            body.extend([drop, I::I32Const(0), I::LocalGet(state)]);
+            let drop = self.table_slot(Key::DropArgs(args, borrows.clone()));
+            let later = match lent {
+                Some((ty, offset)) => self.table_slot(Key::DropLent(ty, offset)),
+                None => I::I32Const(0),
+            };
+            body.extend([drop, later, I::LocalGet(state)]);
             body.extend([I::I32Const(STARTING), I::I32Eq, I::Select]);
         } else {
             body.push(I::I32Const(0));
@@ -794,7 +840,7 @@ impl Emitter<'_> {
         let (module, name) = export_module(&lifted);
         let name = format!("[task-return]{name}");
         let mut flat = self.flat(ret);
-        let gives = self.state.has_channel(ret);
+        let gives = self.state.has_handle(ret);
         if gives {
             self.convert(&mut body, (0, FIBER_FRAME + RESULT), ret, Convert::Give);
         }

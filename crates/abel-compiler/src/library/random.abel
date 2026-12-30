@@ -1,0 +1,42 @@
+(ns abel.random
+  "Random values, from a source that is good enough for secrets."
+  (:require ["wasi:random/random@0.3.0" :as wasi]))
+
+(defn rand
+  "A random number that is at least 0 and less than 1."
+  ^f64 []
+  ;; As many bits as an `f64` holds exactly.
+  (/ (f64 (bit-shift-right (wasi/get-random-u64) 11)) 9007199254740992.0))
+
+(defn ^:private below
+  "A number less than `limit`, each with the same probability."
+  ^u64 [^u64 limit]
+  (let [found (wasi/get-random-u64)
+        most (u64 0xffffffffffffffff)]
+    ;; The last numbers aren't enough for all results.
+    (if (< found (- most (rem most limit))) (rem found limit) (recur limit))))
+
+(defn rand-int
+  "A random integer from 0 to `n`, without `n` itself. It is 0 if `n` is."
+  ^s64 [^s64 n]
+  (cond (> n 0) (s64 (below (u64 n)))
+        (< n 0) (- (s64 (below (u64 (- n)))))
+        :else 0))
+
+(defn rand-nth
+  "A random item of a vector or array, which must have one."
+  [items]
+  (nth items (rand-int (count items))))
+
+(defn shuffle
+  "A vector of the items of a collection in a random order."
+  [items]
+  (let [all (into-array items)]
+    (loop [all all
+           left (count all)]
+      (if (< left 2)
+        (into [] all)
+        (let [last (- left 1)
+              other (rand-int left)
+              item (nth all last)]
+          (recur (assoc (assoc all last (nth all other)) other item) last))))))

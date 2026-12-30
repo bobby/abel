@@ -2,12 +2,13 @@
 
 mod describe;
 mod program;
+mod wasi;
 
 use abel_compiler::emit::{self, Site};
 use abel_compiler::suspend::LIFT;
 use abel_compiler::wit::{ExportType, Import, Interface, Wit, WitSignature};
-use abel_compiler::{Compiler, DefId, Export, NoLoader, State};
-use abel_syntax::{Diagnostic, read_one};
+use abel_compiler::{Compiler, DefId, Export, State};
+use abel_syntax::Diagnostic;
 use std::path::Path;
 use std::sync::Arc;
 use wit_component::{ComponentEncoder, DecodedWasm, StringEncoding, embed_component_metadata};
@@ -35,6 +36,11 @@ struct WitFunction {
     core_name: String,
     /// The mapped type, or what isn't supported about it.
     signature: Result<WitSignature, String>,
+}
+
+/// A core name without what only the canonical ABI needs.
+pub(crate) fn plain(core_name: &str) -> &str {
+    core_name.strip_prefix(LIFT).unwrap_or(core_name)
 }
 
 impl WitFunction {
@@ -67,13 +73,14 @@ pub struct Component {
 
 impl Packages {
     /// Reads WIT packages, and the WIT of components, which are given with their names.
-    /// The world can be left out if there is only one, or none at all.
+    /// The world can be left out if there is only one, or none at all. The packages of WASI are
+    /// always there.
     pub fn load(
         packages: &[impl AsRef<Path>],
         components: &[(String, Vec<u8>)],
         world: Option<&str>,
     ) -> Result<Self, String> {
-        let mut resolve = Resolve::default();
+        let mut resolve = wasi::before(packages);
         let mut ids = Vec::new();
         for path in packages {
             let path = path.as_ref();
@@ -82,6 +89,7 @@ impl Packages {
                 .map_err(|e| format!("reading {}: {e:?}", path.display()))?;
             ids.push(id);
         }
+        wasi::after(&mut resolve);
         let has_world = ids.iter().any(|id| !resolve.packages[*id].worlds.is_empty());
         let id = match world.is_some() || has_world {
             true => Some(resolve.select_world(&ids, world).map_err(|e| format!("{e:#}"))?),
@@ -105,6 +113,11 @@ impl Packages {
         Ok(Self::new(resolve, id))
     }
 
+    /// Those of WASI, for programs without a project.
+    pub fn wasi() -> Self {
+        Self::new(wasi::before(&[] as &[&Path]), None)
+    }
+
     /// Reads a package from WIT text.
     pub fn parse(text: &str, world: Option<&str>) -> Result<Self, String> {
         Self::add(Resolve::default(), text, world)
@@ -123,22 +136,26 @@ impl Packages {
 
     fn new(resolve: Resolve, world: Option<WorldId>) -> Self {
         let mut exports = Vec::new();
-        let mut add = |interface: Option<String>, function: &Function| {
+        let mut add = |world, interface: Option<String>, function: &Function| {
             let core_name = function.core_export_name(interface.as_deref(), Mangling::Legacy);
             let prefix = if function.kind.is_async() { LIFT } else { "" };
             exports.push(WitFunction {
                 name: function.name.clone(),
                 core_name: format!("{prefix}{core_name}"),
-                signature: describe::map_function(&resolve, function),
+                signature: describe::map_export(&resolve, world, function),
                 interface,
             });
         };
-        for (key, item) in world.iter().flat_map(|id| &resolve.worlds[*id].exports) {
+        let all = world.iter().flat_map(|id| {
+            let exports = resolve.worlds[*id].exports.iter();
+            exports.map(|(key, item)| (*id, key, item))
+        });
+        for (world, key, item) in all {
             match item {
-                WorldItem::Function(function) => add(None, function),
+                WorldItem::Function(function) => add(world, None, function),
                 WorldItem::Interface { id, .. } => {
                     for function in resolve.interfaces[*id].functions.values() {
-                        add(Some(resolve.name_world_key(key)), function);
+                        add(world, Some(resolve.name_world_key(key)), function);
                     }
                 }
                 WorldItem::Type { .. } => {}
@@ -173,7 +190,7 @@ impl Packages {
             if let Some((_, first)) = exports.iter().find(|(n, _)| *n == name) {
                 let first = state.def(*first);
                 diagnostics.push(
-                    Diagnostic::at(def.span, format!("`{name}` is exported twice"), "")
+                    Diagnostic::at(def.span, format!("`{}` is exported twice", plain(&name)), "")
                         .label(first.span, "first exported here"),
                 );
                 continue;
@@ -233,7 +250,12 @@ impl Packages {
             let mut deps = state.dependencies(id);
             deps.any(|dep| state.import(dep) == Some(import))
         };
-        let diagnostic = match state.defs().find(|(id, _)| is_user(*id)) {
+        let prints = |id: DefId| {
+            !state.is_library(id)
+                && state.reachable(id).any(|id| state.standard_streams(id).contains(&&**module))
+        };
+        let user = state.defs().find(|(id, _)| is_user(*id));
+        let diagnostic = match user.or_else(|| state.defs().find(|(id, _)| prints(*id))) {
             Some((_, def)) => diagnostic.label(def.span, "used here"),
             None => diagnostic,
         };
@@ -248,33 +270,6 @@ impl Packages {
         embed_component_metadata(&mut module, self.resolve(), world, StringEncoding::UTF8)?;
         ComponentEncoder::default().validate(true).module(&module)?.encode()
     }
-
-    /// Makes a component that imports an interface and exports it again. Wasmtime can
-    /// call the functions of a component, but not those that a host defines for one.
-    pub fn forwarder(&self, interface: &str) -> Result<Vec<u8>, Vec<Diagnostic>> {
-        let text = format!(
-            "package abel:forwarder;\nworld forwarder {{ import {interface}; export {interface}; }}"
-        );
-        let packages = Self::add(self.resolve().clone(), &text, Some("forwarder"))
-            .map_err(|e| vec![Diagnostic::new(e)])?;
-        let mut compiler = Compiler::new(Box::new(NoLoader), Box::new(packages.clone()));
-        let text = format!("(ns forwarder (:require [\"{interface}\"]))");
-        let file = compiler.sources.add("forwarder", &*text);
-        let (form, _) = read_one(file, &text, 0).unwrap().unwrap();
-        compiler.eval(&form)?;
-        let state = compiler.state();
-        let mut exports = Vec::new();
-        for function in &packages.inner.exports {
-            if let Err(reason) = &function.signature {
-                let message = format!("can't call `{}`: {reason}", function.path());
-                return Err(vec![Diagnostic::new(message)]);
-            }
-            let is_same = |id| state.import(id).is_some_and(|import| import.name == function.name);
-            let (id, _) = state.defs().find(|(id, _)| is_same(*id)).unwrap();
-            exports.push((function.core_name.clone(), id));
-        }
-        packages.emit(state, &exports).map(|component| component.bytes)
-    }
 }
 
 impl Wit for Packages {
@@ -285,7 +280,28 @@ impl Wit for Packages {
         arity: usize,
     ) -> Result<Option<ExportType>, Diagnostic> {
         if self.inner.world.is_none() {
-            return Ok(None);
+            // Exports to an interface have its types.
+            let Some((interface, function)) =
+                export.path.as_ref().and_then(|path| path.split_once('#'))
+            else {
+                return Ok(None);
+            };
+            let known = describe::interface(self.resolve(), interface);
+            let known = known.map_err(|error| {
+                error
+                    .notes
+                    .iter()
+                    .fold(Diagnostic::at(export.span, error.message, ""), |d, n| d.note(n))
+            })?;
+            let interface = &known.name;
+            let text = format!("package abel:program;\nworld program {{ export {interface}; }}\n");
+            let program = Self::add(self.resolve().clone(), &text, Some("program"))
+                .map_err(|e| Diagnostic::at(export.span, e, ""))?;
+            if !program.inner.exports.iter().any(|f| f.name == function) {
+                let message = format!("the interface `{interface}` has no function `{function}`");
+                return Err(Diagnostic::at(export.span, message, ""));
+            }
+            return program.export(name, export, arity);
         }
         let wanted = export.path.as_deref().unwrap_or(name);
         let found: Vec<_> = match &export.path {

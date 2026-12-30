@@ -360,10 +360,13 @@ fn all_types_of_the_library_are_covered() {
     for name in prims {
         assert!(SIMPLE.contains(&name), "`{name}` isn't among the random types");
     }
-    for def in state.public_library().filter(|def| def.class == abel_compiler::Class::Type) {
+    for def in
+        state.public_library("abel.core").filter(|def| def.class == abel_compiler::Class::Type)
+    {
         const ORDINARY: &[&str] = &["Step", "ReadError"];
         // What these print isn't source. `tests/corpus` has examples.
-        const UNREADABLE: &[&str] = &["Task", "Reader", "Writer", "Future", "Promise", "Buffer"];
+        const UNREADABLE: &[&str] =
+            &["Task", "Reader", "Writer", "Future", "Promise", "Buffer", "Shared"];
         let is_covered =
             [SIMPLE, APPLIED, ORDINARY, UNREADABLE].iter().any(|names| names.contains(&&*def.name));
         assert!(is_covered, "`{}` isn't among the random types", def.name);
@@ -466,7 +469,9 @@ fn random_value(random: &mut Random, ty: &str, depth: usize) -> String {
                 .into()
         }
         "unit" => "()".into(),
-        "Keyword" => (*random.pick(&[":a", ":b-c", ":x/y"])).into(),
+        "Keyword" => {
+            (*random.pick(&[":a", ":b-c", ":x/y", "(keyword \"a b\")", "(keyword \"\")"])).into()
+        }
         "Syntax" => {
             (*random.pick(&["'a", "'(f ^s64 x [1 :k])", "'(quote \"s\")", "'#{\\a}", "'()", "'-5"]))
                 .into()

@@ -1,0 +1,363 @@
+(ns abel.string
+  "Functions for text, with the names of `clojure.string`. Text is matched as it is written:
+  there are no regular expressions, and an accented letter that is written as two characters
+  isn't the same as one that is written as one.")
+
+(defn ^:private text-of ^string [^(Array u8) all]
+  (match (bytes->string all) (some text) text (none) ""))
+
+;;; Searching
+
+(defn ^:private matches-at? ^bool [^(Array u8) all ^(Array u8) part ^s64 at]
+  (loop [i 0]
+    (cond (= i (array-count part)) true
+          (not= (array-nth all (+ at i)) (array-nth part i)) false
+          :else (recur (+ i 1)))))
+
+(defn ^:private find-part
+  "Where `part` is in some bytes, not before `from`, or -1."
+  ^s64 [^(Array u8) all ^(Array u8) part ^s64 from]
+  (let [last (- (array-count all) (array-count part))]
+    (loop [at from]
+      (cond (> at last) -1
+            (matches-at? all part at) at
+            :else (recur (+ at 1))))))
+
+(defn includes?
+  "Whether a string contains another. Every string contains the empty one."
+  ^bool [^string text ^string part]
+  (>= (find-part (bytes text) (bytes part) 0) 0))
+
+(defn starts-with?
+  "Whether a string starts with another."
+  ^bool [^string text ^string start]
+  (and (<= (byte-count start) (byte-count text)) (matches-at? (bytes text) (bytes start) 0)))
+
+(defn ends-with?
+  "Whether a string ends with another."
+  ^bool [^string text ^string end]
+  (let [at (- (byte-count text) (byte-count end))]
+    (and (>= at 0) (matches-at? (bytes text) (bytes end) at))))
+
+;;; White space
+
+(defn ^:private char-size
+  "How many bytes a character has, given the first."
+  ^s64 [^u8 byte]
+  (cond (< byte 0x80) 1 (< byte 0xe0) 2 (< byte 0xf0) 3 :else 4))
+
+(defn ^:private code-at
+  "The character at a position, as its number."
+  ^u32 [^(Array u8) all ^s64 at]
+  (let [first (array-nth all at)
+        size (char-size first)]
+    (loop [code (u32 (cond (= size 1) first
+                           (= size 2) (bit-and first 0x1f)
+                           (= size 3) (bit-and first 0x0f)
+                           :else (bit-and first 0x07)))
+           i 1]
+      (if (= i size)
+        code
+        (recur (bit-or (bit-shift-left code 6) (u32 (bit-and (array-nth all (+ at i)) 0x3f)))
+               (+ i 1))))))
+
+(defn ^:private skip-space
+  "The position of the first character that isn't white space."
+  ^s64 [^(Array u8) all]
+  (loop [at 0]
+    (if (and (< at (array-count all)) (abel.core/is-space (code-at all at)))
+      (recur (+ at (char-size (array-nth all at))))
+      at)))
+
+(defn ^:private char-before
+  "Where the character starts that ends at a position."
+  ^s64 [^(Array u8) all ^s64 end]
+  (loop [at (- end 1)]
+    (if (= (bit-and (array-nth all at) 0xc0) 0x80) (recur (- at 1)) at)))
+
+(defn ^:private skip-space-back
+  "The position after the last character that isn't white space."
+  ^s64 [^(Array u8) all]
+  (loop [end (array-count all)]
+    (if (= end 0)
+      0
+      (let [at (char-before all end)]
+        (if (abel.core/is-space (code-at all at)) (recur at) end)))))
+
+(defn blank?
+  "Whether a string is empty or has only white space, as Unicode defines it."
+  ^bool [^string text]
+  (= (skip-space (bytes text)) (byte-count text)))
+
+(defn triml
+  "A string without the white space at its start, as Unicode defines it."
+  ^string [^string text]
+  (subs text (skip-space (bytes text)) (byte-count text)))
+
+(defn trimr
+  "A string without the white space at its end, as Unicode defines it."
+  ^string [^string text]
+  (subs text 0 (skip-space-back (bytes text))))
+
+(defn trim
+  "A string without the white space at both ends, as Unicode defines it."
+  ^string [^string text]
+  (triml (trimr text)))
+
+(defn trim-newline
+  "A string without the `\\n` and `\\r` characters at its end."
+  ^string [^string text]
+  (let [all (bytes text)]
+    (loop [end (array-count all)]
+      (if (and (> end 0) (let [byte (array-nth all (- end 1))] (or (= byte 10) (= byte 13))))
+        (recur (- end 1))
+        (subs text 0 end)))))
+
+;;; Dividing and joining
+
+(defn split
+  "The parts of a string between separators, as a vector. All parts are there, also empty
+  ones at the end, so that `join` gives the same string. An empty separator divides it into
+  its characters. `(split text separator limit)` makes at most `limit` parts, the last of
+  which can still have separators."
+  ^(Vec string) [^string text ^string separator]
+  (split-parts text separator 0x7fffffffffffffff))
+
+(defn ^:private split*3 ^(Vec string) [^string text ^string separator ^s64 limit]
+  (split-parts text separator limit))
+
+(defn ^:private split-parts ^(Vec string) [^string text ^string separator ^s64 limit]
+  (let [all (bytes text)
+        separator (bytes separator)
+        end (array-count all)]
+    (loop [parts []
+           from 0
+           left limit]
+      (let [at (cond (<= left 1) -1
+                     (> (array-count separator) 0) (find-part all separator from)
+                     (= from end) -1
+                     :else (+ from (char-size (array-nth all from))))]
+        (if (or (< at 0) (and (= at end) (= (array-count separator) 0)))
+          (conj parts (subs text from end))
+          (recur (conj parts (subs text from at))
+                 (+ at (array-count separator))
+                 (- left 1)))))))
+
+(defn split-once
+  "What is before and after the first separator, or `none` if there is no separator."
+  ^(Option (Tuple string string)) [^string text ^string separator]
+  (let [at (find-part (bytes text) (bytes separator) 0)]
+    (if (< at 0)
+      (none)
+      (some (tuple (subs text 0 at)
+                   (subs text (+ at (byte-count separator)) (byte-count text)))))))
+
+(defn split-lines
+  "The lines of a string, without the `\\n` or `\\r\\n` at the end of each."
+  ^(Vec string) [^string text]
+  (let [all (bytes text)
+        count (array-count all)]
+    (loop [lines []
+           from 0]
+      (let [at (find-part all (array 10) from)]
+        (cond (= from count) lines
+              (< at 0) (conj lines (subs text from count))
+              :else
+                (let [has-return (and (> at from) (= (array-nth all (- at 1)) 13))]
+                  (recur (conj lines (subs text from (if has-return (- at 1) at)))
+                         (+ at 1))))))))
+
+(defn join
+  "The given strings after each other, with a separator between them if there is one:
+  `(join items)` or `(join separator items)`."
+  ^string [^string separator items]
+  (let [separator (bytes separator)
+        all (reduce (fn [^(Option (Array u8)) all ^string item]
+                      (match all
+                        (some all)
+                        (some (array-concat (array-concat all separator) (bytes item)))
+                        (none) (some (bytes item))))
+                    (none)
+                    items)]
+    (match all (some all) (text-of all) (none) "")))
+
+(defn ^:private join*1 ^string [items]
+  (join "" items))
+
+;;; Changing
+
+(defn replace
+  "A string with every `part` in it replaced. Those are found from the left, and don't
+  overlap. An empty `part` is before and after every character."
+  ^string [^string text ^string part ^string new]
+  (let [all (bytes text)
+        size (byte-count part)]
+    (cond
+      (and (= size 0) (= (array-count all) 0)) new
+      (= size 0) (str new (join new (split text "")) new)
+      :else
+        (loop [out (array)
+               from 0]
+          (let [at (find-part all (bytes part) from)]
+            (if (< at 0)
+              (if (= from 0)
+                text
+                (text-of (array-concat out (array-slice all from (array-count all)))))
+              (recur (array-concat (array-concat out (array-slice all from at)) (bytes new))
+                     (+ at size))))))))
+
+(defn replace-first
+  "A string with the first `part` in it replaced, if there is one."
+  ^string [^string text ^string part ^string new]
+  (match (split-once text part)
+    (some (tuple before after)) (str before new after)
+    (none) text))
+
+(defn escape
+  "A string with each character that a map has replaced by the string there."
+  ^string [^string text ^(Map char string) replacements]
+  (text-of
+    (reduce (fn [^(Array u8) out ^char c]
+              (abel.core/write-text out
+                (match (get replacements c) (some new) new (none) (abel.core/char-text c))))
+            (array)
+            (chars text))))
+
+(defn reverse
+  "The characters of a string from last to first. An accent that is a character of its own
+  then follows another letter."
+  ^string [^string text]
+  (let [all (chars text)]
+    (loop [out (array)
+           i (array-count all)]
+      (if (= i 0)
+        (chars->string out)
+        (recur (array-conj out (array-nth all (- i 1))) (- i 1))))))
+
+;;; Case
+
+(defn ^:private is-ascii? ^bool [^(Array u8) all]
+  (loop [i 0]
+    (cond (= i (array-count all)) true
+          (>= (array-nth all i) 0x80) false
+          :else (recur (+ i 1)))))
+
+(defn ^:private flip-letters
+  "Changes the case of the 26 letters from `first` on."
+  ^string [^(Array u8) all ^u8 first]
+  (loop [all all
+         i 0]
+    (if (= i (array-count all))
+      (text-of all)
+      (let [byte (array-nth all i)]
+        (if (and (>= byte first) (< byte (+ first 26)))
+          (recur (array-assoc all i (bit-xor byte 32)) (+ i 1))
+          (recur all (+ i 1)))))))
+
+(defn upper-case-ascii
+  "A string with the letters `a` to `z` in upper case. All others stay as they are."
+  ^string [^string text]
+  (flip-letters (bytes text) 97))
+
+(defn lower-case-ascii
+  "A string with the letters `A` to `Z` in lower case. All others stay as they are, which is
+  what protocols such as HTTP expect."
+  ^string [^string text]
+  (flip-letters (bytes text) 65))
+
+(defn ^:private change-char
+  "The other case of a character. Each range is four characters: the first and last that it
+  is for, what the first becomes, and whether it has all in between or every other one."
+  ^char [^(Array char) ranges ^char c]
+  (loop [low 0
+         high (quot (array-count ranges) 4)]
+    (if (= low high)
+      c
+      (let [middle (quot (+ low high) 2)
+            at (* middle 4)
+            first (array-nth ranges at)]
+        (cond
+          (< c first) (recur low middle)
+          (> c (array-nth ranges (+ at 1))) (recur (+ middle 1) high)
+          (and (= (array-nth ranges (+ at 3)) \2)
+               (= (bit-and (- (u32 c) (u32 first)) 1) 1)) c
+          :else
+            (char (+ (u32 (array-nth ranges (+ at 2))) (- (u32 c) (u32 first)))))))))
+
+(defn ^:private add-special
+  "Adds what a character becomes if that is more than one: up to three, after it in the
+  table. Returns `none` if it isn't there."
+  ^(Option (Array char)) [^(Array char) out ^(Array char) table ^char c]
+  (loop [at 0]
+    (cond
+      (= at (array-count table)) (none)
+      (= (array-nth table at) c)
+        (let [out (array-conj (array-conj out (array-nth table (+ at 1)))
+                              (array-nth table (+ at 2)))
+              third (array-nth table (+ at 3))]
+          (some (if (= third \space) out (array-conj out third))))
+      :else (recur (+ at 4)))))
+
+(defn ^:private change-case ^string [^string text ^string ranges ^string special]
+  (let [ranges (chars ranges)
+        special (chars special)]
+    (chars->string
+      (reduce (fn [^(Array char) out ^char c]
+                (if (< c \u0080)
+                  (array-conj out (change-char ranges c))
+                  (match (add-special out special c)
+                    (some out) out
+                    (none) (array-conj out (change-char ranges c)))))
+              (array)
+              (chars text)))))
+
+(defn upper-case
+  "A string in upper case, as Unicode defines it for all languages: `ß` becomes `SS`. This
+  needs a table of about 3 kB. `upper-case-ascii` doesn't."
+  ^string [^string text]
+  (let [all (bytes text)]
+    (if (is-ascii? all)
+      (flip-letters all 97)
+      (change-case text (upper-ranges) (upper-special)))))
+
+(defn ^:private has-case? ^bool [^char c]
+  (or (not= (change-char (chars (upper-ranges)) c) c)
+      (not= (change-char (chars (lower-ranges)) c) c)
+      (some? (add-special (array) (chars (upper-special)) c))
+      (some? (add-special (array) (chars (lower-special)) c))))
+
+(defn ^:private end-sigmas
+  "Replaces each `Σ` that ends a word by `ς`."
+  ^string [^string text]
+  (let [all (chars text)]
+    (loop [out all
+           i 0]
+      (cond
+        (= i (array-count all)) (chars->string out)
+        (and (= (array-nth all i) \Σ)
+             (> i 0)
+             (has-case? (array-nth all (- i 1)))
+             (or (= (+ i 1) (array-count all)) (not (has-case? (array-nth all (+ i 1))))))
+          (recur (array-assoc out i \ς) (+ i 1))
+        :else (recur out (+ i 1))))))
+
+(defn lower-case
+  "A string in lower case, as Unicode defines it for all languages: `Σ` becomes `ς` at the
+  end of a word, and otherwise `σ`. This needs a table of about 3 kB. `lower-case-ascii`
+  doesn't."
+  ^string [^string text]
+  (let [all (bytes text)]
+    (if (is-ascii? all)
+      (flip-letters all 65)
+      (change-case (if (includes? text "Σ") (end-sigmas text) text)
+                   (lower-ranges) (lower-special)))))
+
+(defn capitalize
+  "A string with its first character in upper case and all others in lower case, as
+  `upper-case` and `lower-case` change them."
+  ^string [^string text]
+  (if (= text "")
+    ""
+    (let [size (char-size (array-nth (bytes text) 0))]
+      (str (upper-case (subs text 0 size)) (lower-case (subs text size (byte-count text)))))))
+

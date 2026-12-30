@@ -1,0 +1,29 @@
+; `share` lets several others use a value that has one owner.
+(defrecord ^:owned Token [^s64 id])
+(defn close ^s64 [^Token t] (:id t))
+
+(let [s (share (->Token 1))] (:id @s))
+;=> 1 : s64
+(let [s (share (->Token 2)) all [s s]] (map (fn [s] (:id @s)) all))
+;=> [2 2] : (Vec s64)
+(pr-str (share (->Token 3)))
+;=> "#<shared>" : string
+; Two are equal only if they are the same.
+(let [s (share (->Token 1))] [(= s s) (= s (share (->Token 1)))])
+;=> [true false] : (Vec bool)
+
+; It can be in other values, and tasks and functions can hold it.
+(let [s (share (->Token 4)) cell (atom {:a s}) f (fn [] (:id @s))]
+  [(f) (match (get @cell :a) (some s) (:id @s) (none) 0) (count @cell)])
+;=> [4 4 1] : (Vec s64)
+(let [s (share (->Token 5)) t (spawn (:id @s))] (+ (join t) (:id @s)))
+;=> 10 : s64
+
+; `@` takes atoms and shared values, also if that is known only later.
+(defn twice [a] (+ @a @a))
+(twice (atom 4))
+;=> 8 : s64
+(let [f (fn [^(Shared Token) s] (let [t @s] (:id t)))] (f (share (->Token 6))))
+;=> 6 : s64
+(map (fn [s] (:id @s)) [(share (->Token 7))])
+;=> [7] : (Vec s64)

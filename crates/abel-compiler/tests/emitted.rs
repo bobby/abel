@@ -55,6 +55,26 @@ fn scalars_need_no_memory() {
     assert!(found.sections.is_empty(), "{:?}", found.sections);
 }
 
+/// Versions of a function for types that look the same are one, also if they call each other.
+#[test]
+fn equal_functions_are_shared() {
+    let text = |second: &str| {
+        format!(
+            "(defrecord A [^s64 a]) (defrecord B [^s64 b])
+             (defn last-of [items i] (if (< (+ i 1) (count items)) (last-of items (+ i 1)) (nth items i)))
+             (defn main ^s64 [^s64 n]
+               (+ (:a (last-of [(->A n) (->A 2)] 0)) {second}))"
+        )
+    };
+    let (same, equal, other) = (
+        compile(&text("(:a (last-of [(->A n) (->A 3)] 0))")),
+        compile(&text("(:b (last-of [(->B n) (->B 3)] 0))")),
+        compile(&text("(if (last-of [true false] 0) 1 2)")),
+    );
+    assert_eq!(same.functions, equal.functions);
+    assert!(other.functions > equal.functions, "{} {}", other.functions, equal.functions);
+}
+
 #[test]
 fn known_functions_are_called_directly() {
     let found = compile(

@@ -1,7 +1,7 @@
 use crate::DefId;
 use crate::infer::Input;
 use crate::ir::Code;
-use crate::library::always_visible;
+use crate::library::{CLI, HTTP, always_visible};
 use crate::protocol::{Head, Implementation, Part};
 use crate::types::{Con, Generic, Named, Signature, Type, TypeId};
 use crate::wit::Import;
@@ -31,6 +31,8 @@ pub struct State {
     /// The imports that have a stream with items of a type or, if the first part is true, such
     /// a future, and which of their streams and futures it is.
     pub(crate) channels: HashMap<(bool, Type), Vec<(Import, u32)>>,
+    /// The files of Abel's namespaces that were required.
+    pub(crate) bundled_files: Vec<abel_syntax::FileId>,
     /// The value of the last expression, which `*1` names, if a session keeps it.
     pub(crate) last: Option<DefId>,
 }
@@ -44,6 +46,8 @@ pub struct TypeDef {
     pub params: usize,
     /// Whether `^:owned` marks it: each value has one owner.
     pub is_owned: bool,
+    /// For a resource of another component, the module that has the function to drop it.
+    pub resource: Option<Arc<str>>,
     pub kind: TypeKind,
 }
 
@@ -111,6 +115,8 @@ pub struct Def {
     pub export: Option<Export>,
     /// The core export name that a WIT world gives it.
     pub export_name: Option<String>,
+    /// Which parameters a WIT world only lends it.
+    pub(crate) borrows: Vec<bool>,
     pub(crate) deps: BTreeSet<DefId>,
     /// Missing only while the definition is being compiled for the first time.
     pub(crate) kind: Option<DefKind>,
@@ -129,6 +135,8 @@ pub struct Def {
     pub(crate) expanded: bool,
     /// Whether only its own namespace can name it. The library uses this.
     pub(crate) is_private: bool,
+    /// Whether it is part of one of Abel's namespaces that must be required.
+    pub(crate) is_bundled: bool,
     /// Whether `^:test` marks it as a test.
     pub is_test: bool,
     /// Whether a session gave up its value, which nothing uses any more.
@@ -178,6 +186,7 @@ impl Def {
             docs: None,
             export: None,
             export_name: None,
+            borrows: Vec::new(),
             deps: BTreeSet::new(),
             kind: None,
             class,
@@ -189,6 +198,7 @@ impl Def {
             macro_params: None,
             expanded: false,
             is_private: false,
+            is_bundled: crate::library::is_bundled(ns),
             is_test: false,
             is_released: false,
         }
@@ -571,8 +581,11 @@ impl State {
         let scope @ Scope { ns, .. } = scope.into();
         let current = &self.namespaces[ns];
         let prefix = symbol.namespace.as_deref().unwrap();
+        // `^:main` and `^:http-handler` make code that uses these without requiring them.
+        let known = self.namespaces.get_key_value(prefix).filter(|_| [CLI, HTTP].contains(&prefix));
+        let known = known.map(|(name, _)| name.as_str());
         if scope.expanded
-            && let Some(full) = self.reached_namespace(ns, prefix)
+            && let Some(full) = self.reached_namespace(ns, prefix).or(known)
         {
             return match current.aliases.get(prefix) {
                 Some(other) if other != full => {

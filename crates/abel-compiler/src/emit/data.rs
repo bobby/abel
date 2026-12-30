@@ -3,13 +3,16 @@
 //! What a type needs is generated once per module, as helper functions that are named
 //! by a [`Key`]. Helpers take values in their flat form.
 
+use super::wit::Convert;
 use super::{Body, Emitter, Key, Trap, val_type};
 use crate::DefId;
 use crate::ir::{Callee, Expr, ExprKind, Pattern, Place, Use};
 use crate::layout::{Cases, align_to};
 use crate::op::Op;
 use crate::quote::SPAN_FIELD;
+use crate::runtime::Runtime;
 use crate::types::{Con, Prim, Type};
+use crate::wit::Import;
 use abel_syntax::Span;
 use std::collections::HashSet;
 use wasm_encoder::{BlockType, Instruction as I, MemArg, ValType};
@@ -91,6 +94,9 @@ fn is_array(ty: &Type) -> Option<&Type> {
         _ => None,
     }
 }
+
+/// The first number of a type. Smaller ones are reserved.
+const FIRST_TAG: i32 = 8;
 
 impl Body {
     /// Moves the value on the stack to locals that stay reserved until they are freed.
@@ -178,9 +184,13 @@ impl Emitter<'_> {
     }
 
     pub(super) fn tag_named(&mut self, name: String) -> i32 {
+        // Nothing reads it in a finished component.
+        if !self.session && !self.options.checked {
+            return FIRST_TAG;
+        }
         // FNV-1a. The first numbers are reserved.
         let hash = name.bytes().fold(0x811c_9dc5u32, |h, b| (h ^ b as u32).wrapping_mul(16777619));
-        let tag = ((hash >> 8) ^ (hash & 0xff)).max(8);
+        let tag = ((hash >> 8) ^ (hash & 0xff)).max(FIRST_TAG as u32);
         self.tags.insert(tag, name);
         tag as i32
     }
@@ -352,6 +362,10 @@ impl Emitter<'_> {
     fn count(&mut self, body: &mut Body, slots: &[(I<'static>, ValType)], ty: &Type, drop: bool) {
         if !self.layouts().is_counted(ty) {
             return;
+        }
+        if drop && self.state.resource(ty).is_some() {
+            body.push_slots(slots, &[ValType::I32]);
+            return self.call(body, Key::DropResource(ty.clone()));
         }
         let Some(cases) = self.layouts().cases(ty) else {
             let Type::Con(con, parts) = ty else { unreachable!() };
@@ -1001,6 +1015,60 @@ impl Emitter<'_> {
             Op::ArrayFilled => {
                 body.extend([slots[0][0].0.clone(), slots[1][0].0.clone(), I::I32WrapI64]);
             }
+            Op::ChannelLend => {
+                let item = item.as_ref().unwrap();
+                if self.state.has_handle(item) {
+                    // Only futures have such items, and they have one.
+                    let count = body.temp(ValType::I32);
+                    body.extend([I::I32Const(1), I::LocalSet(count)]);
+                    let address = self.new_items(body, &expr.ty, count, item_size);
+                    body.push(I::LocalGet(address));
+                    word(body, &slots[0][0]);
+                    body.push(I::I32Const(item_size as i32));
+                    body.push(I::MemoryCopy { src_mem: 0, dst_mem: 0 });
+                    self.convert(body, (address, 0), item, Convert::Lend);
+                    self.drop(body, slots[0], &args[0].ty);
+                    body.extend([I::LocalGet(address), I::I32Const(0)]);
+                    [count, address].into_iter().for_each(|temp| body.free_word(temp));
+                } else {
+                    slots[0].iter().for_each(|slot| word(body, slot));
+                }
+            }
+            Op::ChannelGiven | Op::ChannelTaken => {
+                let item = item.as_ref().unwrap();
+                let is_taken = op == Op::ChannelTaken;
+                if self.state.has_handle(item) {
+                    let how = if is_taken { Convert::Take } else { Convert::Given };
+                    let [array, count] = [(); 2].map(|()| body.new_local(ValType::I32));
+                    word(body, &slots[0][0]);
+                    body.push(I::LocalSet(array));
+                    body.extend([slots[1][0].0.clone(), I::I32WrapI64, I::LocalSet(count)]);
+                    self.each_item(body, (array, count, item_size), |this, body, address| {
+                        this.convert(body, (address, 0), item, how);
+                    });
+                }
+                if is_taken {
+                    body.extend([slots[0][0].0.clone(), slots[1][0].0.clone(), I::I32WrapI64]);
+                }
+            }
+            Op::Standard(which) => {
+                for slot in slots.iter().flat_map(|slots| slots.iter()) {
+                    body.push_slots(std::slice::from_ref(slot), &[slot.1]);
+                }
+                if self.session {
+                    let source = Runtime::named(which.name()).source();
+                    let ty = self.type_index(source.params.clone(), source.results.clone());
+                    let import = Import {
+                        module: super::STANDARD.into(),
+                        name: which.name().into(),
+                        suspends: false,
+                    };
+                    let function = self.imported_function(&import, ty);
+                    body.push(I::Call(function));
+                } else {
+                    self.runtime_call(body, which.name());
+                }
+            }
             Op::WaitableWatch => {
                 body.extend([slots[0][0].0.clone(), slots[1][0].0.clone()]);
                 self.runtime_call(body, "fiber_watch");
@@ -1446,6 +1514,11 @@ impl Emitter<'_> {
                     this.counted_call(body, "free");
                     this.drop(body, &value, ty);
                 });
+                (index, body)
+            }
+            Key::DropResource(ty) => {
+                let (index, mut body) = self.new_function(vec![word], Vec::new());
+                self.counted_drop(&mut body, key, |this, body| this.drop_resource(body, ty));
                 (index, body)
             }
             Key::DropEnv => {

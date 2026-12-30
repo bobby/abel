@@ -250,7 +250,7 @@ impl State {
     }
 
     /// Everything that running a definition can use, starting with itself.
-    pub(crate) fn reachable(&self, id: DefId) -> impl Iterator<Item = DefId> {
+    pub fn reachable(&self, id: DefId) -> impl Iterator<Item = DefId> {
         let (mut seen, mut open) = (HashSet::from([id]), vec![id]);
         std::iter::from_fn(move || {
             let id = open.pop()?;

@@ -6,6 +6,7 @@
 use crate::bridge::Signature;
 use crate::flow::Flow;
 use crate::host::{Host, Running};
+use crate::wasi::Wasi;
 use abel_compiler::wit::Import;
 use std::collections::HashMap;
 use std::future::{Future, poll_fn};
@@ -60,6 +61,8 @@ pub struct Call {
     pub expected: Expected,
     /// Where the session wants the result.
     pub to: u32,
+    /// For a write, the resources in the items, by their numbers.
+    lent: Option<Vec<u32>>,
     /// The set of the session that it is in, or zero.
     pub set: u32,
     result: oneshot::Receiver<Result<Vec<Val>>>,
@@ -82,6 +85,7 @@ pub struct New {
     pub import: Import,
     pub expected: Expected,
     pub to: u32,
+    pub lent: Option<Vec<u32>>,
 }
 
 /// A call that has ended, with its result unless it was cancelled.
@@ -117,24 +121,24 @@ impl Host {
         let args = signature.caller_args(ticket, args);
         let import = import.clone();
         let expected = Expected::Result(signature);
-        self.spawn(running, New { id, ticket, import, expected, to }, func, args)?;
+        self.spawn(running, New { id, ticket, import, expected, to, lent: None }, func, args)?;
         Ok(id)
     }
 
     /// Starts a call of a function that also waits for `stop`.
     pub fn spawn(&self, running: &mut Running, new: New, func: Func, args: Vec<Val>) -> Result<()> {
-        let New { id, ticket, import, expected, to } = new;
+        let New { id, ticket, import, expected, to, lent } = new;
         let (done, result) = oneshot::channel();
         let (stop, stopped) = oneshot::channel();
         self.stops.lock().unwrap().insert(ticket, stopped);
-        running.store.spawn(async move |accessor: &Accessor<()>| {
+        running.store.spawn(async move |accessor: &Accessor<Wasi>| {
             let mut results = [Val::Bool(false)];
             let ended = func.call_concurrent(accessor, &args, &mut results).await;
             // If nobody waits for it, the session has given up.
             let _ = done.send(ended.map(|()| results.to_vec()));
             Ok(())
         })?;
-        let call = Call { ticket, import, expected, to, set: 0, result, stop: Some(stop) };
+        let call = Call { ticket, import, expected, to, lent, set: 0, result, stop: Some(stop) };
         running.calls.insert(id, call);
         Ok(())
     }
@@ -165,8 +169,15 @@ impl Host {
         let Some((id, result)) = self.runtime.block_on(next)? else { return Ok(None) };
         // A call that returned at once never asked for this.
         self.stops.lock().unwrap().remove(&calls[&id].ticket);
-        let Expected::Result(signature) = calls[&id].expected.clone() else {
-            return Ok(Some((id, result.map(|mut values| values.pop()))));
+        let signature = match calls[&id].expected.clone() {
+            Expected::Result(signature) => signature,
+            Expected::Items(flow) => {
+                let lent = calls.get_mut(&id).unwrap().lent.take();
+                let finish = |mut values: Vec<Val>| {
+                    values.pop().map(|value| flow.finish(running, lent, value)).transpose()
+                };
+                return Ok(Some((id, result.and_then(finish))));
+            }
         };
         let has_result = signature.has_result();
         let result = result.map(|mut values| match values.pop() {

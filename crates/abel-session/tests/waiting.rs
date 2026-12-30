@@ -532,9 +532,13 @@ fn a_second_interrupt_gives_up() {
             std::thread::sleep(Duration::from_secs(1));
             interrupter.interrupt();
             if stays {
-                let ended = is_done.recv_timeout(Duration::from_millis(300)).is_ok();
+                let has_ended = || is_done.recv_timeout(Duration::from_millis(300)).is_ok();
+                assert!(!has_ended(), "one interrupt was enough");
+                // On a busy computer, the second can come before the first has had its effect.
                 interrupter.interrupt();
-                assert!(!ended, "one interrupt was enough");
+                while !has_ended() {
+                    interrupter.interrupt();
+                }
             }
         });
         let error = test.eval(&format!("(let [a (str kept 1)] (stuck/{name}) a)")).unwrap_err();

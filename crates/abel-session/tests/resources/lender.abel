@@ -1,0 +1,10 @@
+;; Has functions that are given resources of another component.
+(ns lender (:require ["demo:things/things" :as t]))
+(defn ^{:export "demo:things/lending#look"} look [item] (str "look " (t/item.name item)))
+(defn ^{:export "demo:things/lending#look-later"} look-later [item]
+  (str "later " (t/item.wait item item)))
+(defn ^{:export "demo:things/lending#pass"} pass [item] item)
+(defn ^{:export "demo:things/lending#swap"} swap [items]
+  (match items (tuple a b) (tuple b a)))
+(defn ^{:export "demo:things/lending#later"} later [item]
+  (match (promise) (tuple promise future) (do (deliver promise item) future)))

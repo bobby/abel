@@ -3,7 +3,7 @@
 A small, statically typed Lisp that compiles to WebAssembly components. So far it has
 records, variants, strings, vectors, maps, sets, arrays, atoms, generic functions and
 types, protocols, macros, a core library, and calls to other components through WIT.
-[DESIGN.md](DESIGN.md) describes where it is going, including WASI 0.3.
+[DESIGN.md](DESIGN.md) describes where it is going.
 
 ## Use
 
@@ -21,6 +21,25 @@ abel check fact.abel                     # only reports errors
 abel test fact.abel                      # runs the tests in it
 abel repl                                # evaluates forms as you type them
 ```
+
+A program starts with the function that is marked `^:main`. It works wherever WASI 0.3 does:
+
+```clojure
+; greet.abel
+(defn ^:main greet [args]
+  (println "Hello" (nth args 0) "- what do you want?")
+  (match (read-line)
+    (some line) (do (println "Here you are:" line) (ok ()))
+    (none) (err "nothing at all?")))        ; goes to standard error, with exit status 1
+```
+
+```sh
+echo tea | abel run greet.abel -- Ada
+abel build greet.abel
+echo tea | wasmtime run -S p3=y -W component-model-async=y greet.wasm Ada
+```
+
+`abel.cli` has `exit` and `env`, for environment variables that `--env` lets the program see.
 
 Numbers have WIT's types, such as `u8`, `s64` and `f64`. Operations can mix them, and
 convert to a type that holds both: `(+ (u8 1) 2.5)` is `3.5`. Making a number narrower
@@ -189,6 +208,77 @@ directory, the same commands work without a file name. A project can also use ot
 components: `(:require ["demo:shop/stock" :as stock])` imports a WIT interface, and
 `:components` in `abel.edn` lists what implements it in `abel repl`, `abel run` and
 `abel test`. They can import from each other, and their functions can be async.
+
+Clocks and random values are there too:
+
+```clojure
+(ns user (:require [abel.time :as time] [abel.random :as random]))
+(time/format (time/plus (time/now) (time/minutes 5)))   ; "2026-12-30T17:05:00.120Z"
+(select
+  [page (fetch url)]              page                  ; a function of yours that waits
+  [_ (time/sleep (time/seconds 2))] "too slow")
+(random/rand-nth ["red" "green"])
+```
+
+Functions for text have the names of `clojure.string`:
+
+```clojure
+(ns user (:require [abel.string :as string]))
+(string/join ", " (map string/capitalize (string/split "tea,milk" ",")))   ;=> "Tea, Milk"
+(string/split-once "name=tea" "=")                 ;=> (some (tuple "name" "tea"))
+```
+
+## An HTTP service
+
+`abel.http` follows Ring. A handler is a function from a request to a response:
+
+```clojure
+(ns app (:require [abel.http :as http]))
+
+(defn count-down ^(~> unit) [^(Writer u8) out ^s64 n]
+  (when (and (> n 0) (write! out (bytes (str n "\n"))))
+    (recur out (dec n))))
+
+(defn ^:http-handler app [^http/Request request]
+  (match (:uri request)
+    "/"      (-> (http/response "Hello") (http/content-type "text/plain"))
+    "/count" (match (stream)
+               (tuple out in)
+                 (do
+                   (spawn (count-down out 1000))   ; goes on after the response is returned
+                   (http/response in)))
+    _        (http/not-found "No such page")))
+```
+
+```sh
+abel build app.abel
+wasmtime serve app.wasm
+```
+
+At the REPL, `(app (http/->request :get "/"))` calls it. The same namespace makes requests,
+which `abel run`, `abel repl` and `abel test` allow with `--http`:
+
+```clojure
+(match (http/get "https://example.com/")
+  (ok response) (println (:status response) (http/body-string response))
+  (err error)   (println "failed:" error))
+```
+
+## More about WASI
+
+WASI 0.3's own interfaces need no setup. A resource has one owner and is dropped straight after its
+last use. `share` lets several others use it:
+
+```clojure
+(ns app (:require ["wasi:http/types" :as http]))
+(defn accepts-all? [^http/fields headers]
+  (not (http/fields.has headers "accept")))   ; only borrows them
+(let [headers (share (http/->fields))
+      both [headers headers]]
+  (map (fn [h] (accepts-all? @h)) both))
+```
+
+`abel run` and the REPL have all of WASI, but no directories or sockets yet.
 
 Tests are written as with `clojure.test`, and a project's are in its `test` directory.
 `abel test` runs them, shows what each failed check compared, and reports memory that a test

@@ -174,3 +174,23 @@ error: a `(Future s64)` can't be in something that is shared
 88 |   (read! reader)
    |   ^^^^^^^^^^^^^^ this has a `(Array (Future s64))`
    = a `(Future s64)` has one owner, which a local, record, variant or tuple can be
+
+error: a shared value can't be given away
+  --> owned.abel:92:47
+92 | (defn gives-shared [^(Shared Token) s] (close @s))
+   |                                               ^^ `close` takes it over here
+   = `@` only borrows it, because others can still use it
+
+error: a function value can't hold a shared value
+  --> owned.abel:93:54
+93 | (defn returns-shared [^(Shared Token) s] (let [t @s] (fn [] (show t))))
+   |                                                      ^^^^^^^^^^^^^^^^ made here
+   = a `Token` has one owner, but the function could be called again
+   = pass it as an argument, or use a loop
+
+error: `t` is used after it was given away
+  --> owned.abel:94:70
+94 | (defn shares-late [^Token t] (let [s (share t)] (str (show @s) (show t))))
+   |                                             - `share` takes it over here
+   |                                                                      ^ used here
+   = it has one owner at a time, and that is no longer this code

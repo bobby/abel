@@ -6,10 +6,12 @@
 
 use crate::DefId;
 use crate::compiler::Compiler;
+use crate::protocol::Part;
 use crate::state::{Class, Def, Scope, State};
 use crate::types::{Collection, Con, Named, Signature, Type};
 use crate::wit::Import;
 use abel_syntax::{Diagnostic, Sources, Span, Symbol};
+use std::borrow::Cow;
 use std::sync::{Arc, LazyLock};
 
 /// The namespace of everything that needs no prefix, including what is built in.
@@ -27,14 +29,31 @@ const FILES: &[(&str, &str)] = &[
             include_str!("library/text.abel"),
             include_str!("library/task.abel"),
             include_str!("library/stream.abel"),
-            include_str!("library/buffer.abel")
+            include_str!("library/buffer.abel"),
+            include_str!("library/share.abel"),
+            include_str!("library/io.abel")
         ),
     ),
 ];
 
 /// Namespaces that are compiled only when they are required: their names, files and text.
-pub(crate) const BUNDLED: &[(&str, &str, &str)] =
-    &[(TEST, "abel/test.abel", include_str!("library/test.abel"))];
+pub(crate) const BUNDLED: &[(&str, &str, &str)] = &[
+    (TEST, "abel/test.abel", include_str!("library/test.abel")),
+    (CLI, "abel/cli.abel", include_str!("library/cli.abel")),
+    (HTTP, "abel/http.abel", include_str!("library/http.abel")),
+    ("abel.time", "abel/time.abel", include_str!("library/time.abel")),
+    ("abel.random", "abel/random.abel", include_str!("library/random.abel")),
+    (
+        "abel.string",
+        "abel/string.abel",
+        concat!(include_str!("library/string.abel"), include_str!("library/case.abel")),
+    ),
+];
+
+/// Whether a namespace is one of those.
+pub(crate) fn is_bundled(namespace: &str) -> bool {
+    BUNDLED.iter().any(|(name, ..)| *name == namespace)
+}
 
 /// The functions that give the reading end of a stream or future to another component, and
 /// that take one over.
@@ -49,6 +68,12 @@ pub(crate) fn converters(is_future: bool) -> [&'static str; 2] {
 pub(crate) fn channel_name(is_future: bool, item: &Type) -> String {
     format!("{} {item:?}", if is_future { "future" } else { "stream" })
 }
+
+/// The namespace for command-line programs.
+pub(crate) const CLI: &str = "abel.cli";
+
+/// The namespace for HTTP.
+pub(crate) const HTTP: &str = "abel.http";
 
 /// The namespace for writing tests.
 pub const TEST: &str = "abel.test";
@@ -65,6 +90,8 @@ pub(crate) struct Library {
     pub sources: Sources,
     pub state: State,
     pub slots: u32,
+    pub globals: u32,
+    pub order: u32,
 }
 
 static COMPILED: LazyLock<Library> = LazyLock::new(|| {
@@ -76,16 +103,11 @@ static COMPILED: LazyLock<Library> = LazyLock::new(|| {
         }
     }
     let mut state = compiler.state;
-    for def in &mut state.defs {
-        // Messages name a function as programs do.
-        if let Some((name, _)) = def.name.split_once('*').filter(|(name, _)| !name.is_empty()) {
-            let name = name.into();
-            Arc::make_mut(def).name = name;
-        }
-    }
+    state.hide_arities(0);
     state.library = state.defs.len() as u32;
     state.installed.clear();
-    Library { sources: compiler.sources, state, slots: compiler.slots }
+    let (slots, globals, order) = (compiler.slots, compiler.globals, compiler.order);
+    Library { sources: compiler.sources, state, slots, globals, order }
 });
 
 /// The library's name for a namespace that need not be required.
@@ -102,7 +124,17 @@ impl Library {
 impl State {
     /// Whether something was defined in Abel's own namespaces.
     pub fn is_library(&self, id: DefId) -> bool {
-        id.0 < self.library || self.library == 0
+        id.0 < self.library || self.library == 0 || self.def(id).is_bundled
+    }
+
+    /// Makes messages name the functions from some definition on as programs do.
+    pub(crate) fn hide_arities(&mut self, start: usize) {
+        for def in &mut self.defs[start..] {
+            if let Some((name, _)) = def.name.split_once('*').filter(|(name, _)| !name.is_empty()) {
+                let name = name.into();
+                Arc::make_mut(def).name = name;
+            }
+        }
     }
 
     /// The tests, in the order in which they were defined.
@@ -176,11 +208,21 @@ impl State {
         self.is_library_type(ty, "Link")
     }
 
-    /// Whether a type has a stream or future that components can give each other.
-    pub(crate) fn has_channel(&self, ty: &Type) -> bool {
-        let mut found = Vec::new();
-        self.channels_in(ty, &mut found);
-        !found.is_empty()
+    /// For the type of a resource, the module that has the function to drop it, and its name
+    /// there.
+    pub fn resource(&self, ty: &Type) -> Option<(&str, &str)> {
+        let def = self.type_def(ty.named()?.id);
+        Some((def.resource.as_ref()?, &def.name))
+    }
+
+    /// Whether a type has something that components give each other as a number, but that is a
+    /// block here: a stream, future or resource.
+    pub(crate) fn has_handle(&self, ty: &Type) -> bool {
+        self.channel(ty).is_some() || self.resource(ty).is_some() || {
+            let cases = crate::layout::Layouts::new(self).cases(ty);
+            let mut slots = cases.iter().flat_map(|cases| &cases.cases).flatten();
+            slots.any(|slot| !slot.boxed && self.has_handle(&slot.ty))
+        }
     }
 
     /// The streams and futures in a signature, in the order of their numbers in the names of
@@ -207,7 +249,10 @@ impl State {
     }
 
     /// How values are written that only their type tells something about.
-    pub fn unreadable(&self, ty: &Type) -> Option<&'static str> {
+    pub fn unreadable(&self, ty: &Type) -> Option<Cow<'static, str>> {
+        if self.resource(ty).is_some() {
+            return Some(format!("#<{ty}>").into());
+        }
         const ALL: &[(&str, &str)] = &[
             ("Task", "#<task>"),
             ("Reader", "#<reader>"),
@@ -215,16 +260,21 @@ impl State {
             ("Future", "#<future>"),
             ("Promise", "#<promise>"),
             ("Buffer", "#<buffer>"),
+            ("Shared", "#<shared>"),
         ];
-        ALL.iter().find(|(name, _)| self.is_library_type(ty, name)).map(|(_, text)| *text)
+        ALL.iter().find(|(name, _)| self.is_library_type(ty, name)).map(|(_, text)| (*text).into())
     }
 
     /// Whether what a type consists of is hidden outside of the library.
     pub fn is_opaque(&self, named: &Named) -> bool {
-        let def = self.type_def(named.id).def;
+        let def = self.type_def(named.id);
+        if def.resource.is_some() {
+            return true;
+        }
+        let def = def.def;
         let hidden = [
             "Vec", "Map", "Set", "MapNode", "Keyword", "Task", "Reader", "Writer", "Future",
-            "Promise", "Buffer",
+            "Promise", "Buffer", "Shared",
         ];
         hidden.into_iter().any(|name| self.core_def(name) == Some(def))
     }
@@ -265,7 +315,8 @@ impl State {
         if !self.is_library(id) {
             return None;
         }
-        self.core_def(&format!("{}*{count}", self.def(id).name))
+        let def = self.def(id);
+        self.namespaces.get(&def.namespace)?.defs.get(&format!("{}*{count}", def.name)).copied()
     }
 
     /// Whether more arguments than two make more calls, as for `+`.
@@ -275,10 +326,15 @@ impl State {
         FOLDED.iter().any(|name| self.core_def(name) == Some(id))
     }
 
-    /// What programs can use of `abel.core`, apart from what is built in.
-    pub fn public_library(&self) -> impl Iterator<Item = &Def> {
+    /// What programs can use of one of Abel's namespaces, apart from what is built in.
+    pub fn public_library(&self, namespace: &str) -> impl Iterator<Item = &Def> {
         let all = self.defs().map(|(_, def)| def);
-        all.filter(|def| def.namespace == CORE && !def.is_private && def.instance.is_none())
+        all.filter(move |def| {
+            def.namespace == namespace
+                && !def.is_private
+                && def.instance.is_none()
+                && !matches!(def.part, Some(Part::Implementation(..)))
+        })
     }
 
     /// The record that a constructor such as `->ReadError` makes, if it needs no prefix.
@@ -301,12 +357,15 @@ impl State {
     /// Whether something in the library can't be named in a namespace, not even with its
     /// prefix.
     pub(crate) fn is_internal(&self, id: DefId, ns: &str) -> bool {
+        if is_bundled(ns) {
+            return false;
+        }
         self.is_library(id) && self.def(id).is_private && self.def(id).namespace != ns
     }
 
     /// Whether source is the library's.
     pub fn is_library_file(&self, span: Span) -> bool {
-        (span.file.index() as usize) < FILES.len()
+        (span.file.index() as usize) < FILES.len() || self.bundled_files.contains(&span.file)
     }
 
     /// The generic function that a version for some types was made from, or the same.

@@ -35,7 +35,7 @@ pub(crate) enum Data {
     Keyword(String),
     Function,
     /// Something of which only this says what it is.
-    Unreadable(&'static str),
+    Unreadable(String),
     /// An atom whose value is lost.
     Interrupted,
     /// A quoted form.
@@ -325,8 +325,12 @@ impl Reader<'_> {
 
     fn call(&self, ty: &Type, case: usize, args: Vec<Data>) -> Data {
         let Type::Con(con, _) = ty else { unreachable!() };
+        if self.state.resource(ty).is_some() {
+            let name = self.state.constructor(self.namespace, con, 0).replacen("->", "", 1);
+            return Data::Unreadable(format!("#<{name}>"));
+        }
         if let Some(text) = self.state.unreadable(ty) {
-            return Data::Unreadable(text);
+            return Data::Unreadable(text.into());
         }
         if let (Con::Atom, [Data::Call(_, held, _)]) = (con, &args[..]) {
             return match held.is_empty() {
@@ -431,7 +435,16 @@ impl fmt::Display for Data {
                 }
                 write!(f, "{{{}}}", all.join(", "))
             }
-            Data::Keyword(name) => write!(f, ":{name}"),
+            Data::Keyword(name) => {
+                let text = format!(":{name}");
+                let read = abel_syntax::read_all(Sources::default().add("", &*text), &text);
+                match read.as_deref() {
+                    Ok([Form { kind: Kind::Keyword(read), .. }]) if read.to_string() == *name => {
+                        f.write_str(&text)
+                    }
+                    _ => write!(f, "(keyword {})", Data::String(name.clone(), 0)),
+                }
+            }
             Data::Function => f.write_str("#<function>"),
             Data::Unreadable(text) => f.write_str(text),
             Data::Interrupted => f.write_str("#<interrupted atom>"),

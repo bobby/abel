@@ -7,9 +7,10 @@ use std::path::Path;
 use std::process::ExitCode;
 
 /// Runs the tests whose names contain any of `filter`, or all of them if that is empty.
-pub fn run(file: Option<&Path>, filter: &[String]) -> Result<ExitCode> {
+pub fn run(file: Option<&Path>, filter: &[String], http: bool) -> Result<ExitCode> {
     let color = use_color(std::io::stdout());
     let mut session = load(file)?;
+    session.host().grants.http = http;
     let mut tests = session.tests();
     let all = tests.len();
     tests.retain(|(_, name)| filter.is_empty() || filter.iter().any(|text| name.contains(text)));
@@ -49,7 +50,7 @@ fn load(file: Option<&Path>) -> Result<Session> {
     if let Some(file) = file {
         let text = read_source(file)?;
         let directory = Directory(source_root(file, &text));
-        let mut session = Session::new(Box::new(directory), Packages::default()).map_err(error)?;
+        let mut session = Session::new(Box::new(directory), Packages::wasi()).map_err(error)?;
         return match session.load_file(&file.display().to_string(), &text) {
             Ok(()) => Ok(session),
             Err(error) => Err(error.render(&session.compiler.sources, color)),

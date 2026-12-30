@@ -111,6 +111,7 @@ impl Check<'_> {
                     Type::Con(con, _) => {
                         let name = self.layouts.state.case_name(con, case);
                         match con {
+                            _ if self.layouts.state.is_library_type(first, "Keyword") => "_".into(),
                             // Named fields are clearer, and only some matter.
                             Con::Named(_) if name.starts_with("->") => {
                                 let fields = self.layouts.state.record(first).unwrap();

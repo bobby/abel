@@ -1,0 +1,34 @@
+(ns user (:require [abel.string :as s]))
+
+[(s/split "a,b,,c," ",") (s/split "a,b,c" "," 2) (s/split "" ",") (s/split "aλ" "")]
+;=> [["a" "b" "" "c" ""] ["a" "b,c"] [""] ["a" "λ"]] : (Vec (Vec string))
+[(s/split-once "key=a=b" "=") (s/split-once "key" "=")]
+;=> [(some (tuple "key" "a=b")) (none)] : (Vec (Option (Tuple string string)))
+(s/split-lines "a\r\nb\n\nc\n")
+;=> ["a" "b" "" "c"] : (Vec string)
+[(s/join ", " ["a" "b" "c"]) (s/join "-" #{"é"}) (s/join ["a" "é"]) (s/join "x" (slice ["a"] 1 1))]
+;=> ["a, b, c" "é" "aé" ""] : (Vec string)
+
+[(s/trim " \t a b\n") (s/triml " a ") (s/trimr " a ") (s/trim-newline "a \r\n\n") (s/trim "\u00a0a\u3000")]
+;=> ["a b" "a " " a" "a " "a"] : (Vec string)
+[(s/blank? "") (s/blank? " \n\u3000") (s/blank? " a")]
+;=> [true true false] : (Vec bool)
+[(s/includes? "abc" "bc") (s/includes? "abc" "bd") (s/starts-with? "abc" "ab") (s/ends-with? "abc" "bc") (s/ends-with? "c" "bc")]
+;=> [true false true true false] : (Vec bool)
+
+[(s/replace "a-b-c" "-" "+") (s/replace-first "a-b-c" "-" "+") (s/replace "aaa" "aa" "b") (s/replace "ab" "" "-")]
+;=> ["a+b+c" "a+b-c" "ba" "-a-b-"] : (Vec string)
+(s/escape "<a & b>" {\< "&lt;" \> "&gt;" \& "&amp;"})
+;=> "&lt;a &amp; b&gt;" : string
+(s/reverse "aλ😀")
+;=> "😀λa" : string
+
+; Beyond ASCII, a change of case can make a string longer.
+[(s/upper-case "Straße é ǆ") (s/lower-case "ΟΔΟΣ ΣΑ İ") (s/capitalize "éCOLE a") (s/capitalize "")]
+;=> ["STRASSE É Ǆ" "οδος σα i̇" "École a" ""] : (Vec string)
+[(s/upper-case-ascii "Straße é") (s/lower-case-ascii "ÀB Z[@")]
+;=> ["STRAßE é" "Àb z[@"] : (Vec string)
+(let [text "Same"] [(s/lower-case text) text])
+;=> ["same" "Same"] : (Vec string)
+(map s/upper-case ["a" "b"])
+;=> ["A" "B"] : (Vec string)

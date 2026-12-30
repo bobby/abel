@@ -22,6 +22,7 @@ impl Session {
         failures.extend(self.take_task_failures());
         match result {
             Ok(_) => {}
+            Err(Error::Exit(_)) => unreachable!("sessions go on"),
             Err(Error::Trap(diagnostic)) => failures.push(diagnostic),
             Err(Error::Compile(all)) => failures.extend(all),
         }

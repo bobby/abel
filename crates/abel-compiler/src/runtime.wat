@@ -43,6 +43,33 @@
   (import "$root" "[future-drop-readable-unit]" (func $future_drop_reader (param i32)))
   (import "$root" "[future-drop-writable-unit]" (func $future_drop_writer (param i32)))
   (import "[export]$root" "[task-cancel]" (func $task_cancel))
+  (import "$root" "[waitable-set-wait]" (func $set_wait (param i32 i32) (result i32)))
+  (import "$root" "[waitable-set-poll]" (func $set_poll (param i32 i32) (result i32)))
+  ;; WASI's standard streams. Both outputs have streams of bytes, so what works on those of
+  ;; one also works on those of the other.
+  (import "wasi:cli/stdout@0.3.0" "write-via-stream" (func $stdout (param i32) (result i32)))
+  (import "wasi:cli/stderr@0.3.0" "write-via-stream" (func $stderr (param i32) (result i32)))
+  (import "wasi:cli/stdin@0.3.0" "read-via-stream" (func $stdin (param i32)))
+  (import "wasi:cli/stdout@0.3.0" "[stream-new-0]write-via-stream"
+    (func $bytes_new (result i64)))
+  (import "wasi:cli/stdout@0.3.0" "[async-lower][stream-write-0]write-via-stream"
+    (func $bytes_write (param i32 i32 i32) (result i32)))
+  (import "wasi:cli/stdout@0.3.0" "[stream-cancel-write-0]write-via-stream"
+    (func $bytes_cancel_write (param i32) (result i32)))
+  (import "wasi:cli/stdout@0.3.0" "[stream-drop-writable-0]write-via-stream"
+    (func $bytes_drop_writer (param i32)))
+  (import "wasi:cli/stdout@0.3.0" "[future-drop-readable-1]write-via-stream"
+    (func $stdout_forget (param i32)))
+  (import "wasi:cli/stderr@0.3.0" "[future-drop-readable-1]write-via-stream"
+    (func $stderr_forget (param i32)))
+  (import "wasi:cli/stdin@0.3.0" "[async-lower][stream-read-0]read-via-stream"
+    (func $bytes_read (param i32 i32 i32) (result i32)))
+  (import "wasi:cli/stdin@0.3.0" "[stream-cancel-read-0]read-via-stream"
+    (func $bytes_cancel_read (param i32) (result i32)))
+  (import "wasi:cli/stdin@0.3.0" "[stream-drop-readable-0]read-via-stream"
+    (func $bytes_drop_reader (param i32)))
+  (import "wasi:cli/stdin@0.3.0" "[future-drop-readable-1]read-via-stream"
+    (func $stdin_forget (param i32)))
   (table 0 funcref)
 
   (memory (export "memory") 1)
@@ -472,7 +499,8 @@
   ;;   frame + 8   the caller's frame
   ;;   frame + 16  the result of the function that it calls
   ;;
-  ;;   leaf + 0    the function that drops the arguments of the call, or 0
+  ;;   leaf + 0    the function that drops the arguments of the call, or 0. For a call that
+  ;;               borrows some, it leaves the one that drops those
   ;;   leaf + 4    the function that drops its result, or 0
   ;;   leaf + 8    the caller's frame
   ;;   leaf + 12   the subtask, or 0 if another fiber wakes this one, which ends the leaf
@@ -662,13 +690,23 @@
               (local.get $leaf)
               (i32.load offset=16 (local.get $leaf))))))))
 
+  ;; Drops the arguments of a call. The function for that can leave another one.
+  (func $fiber_drop_args (export "fiber_drop_args") (param $leaf i32)
+    (local $drop i32)
+    (local.set $drop (i32.load (local.get $leaf)))
+    (if (local.get $drop)
+      (then
+        (i32.store (local.get $leaf) (i32.const 0))
+        (call_indirect (param i32) (local.get $leaf) (local.get $drop)))))
+
   ;; Frees all that belongs to a call that is over, returning the caller's frame.
   (func $fiber_end_leaf (export "fiber_end_leaf") (param $leaf i32) (result i32)
     (local $parent i32)
     (if (i32.load offset=12 (local.get $leaf))
       (then (call $subtask_drop (i32.load offset=12 (local.get $leaf)))))
-    (if (i32.load (local.get $leaf))
-      (then (call_indirect (param i32) (local.get $leaf) (i32.load (local.get $leaf)))))
+    (call $fiber_drop_args (local.get $leaf))
+    ;; What the call borrowed.
+    (call $fiber_drop_args (local.get $leaf))
     (local.set $parent (i32.load offset=8 (local.get $leaf)))
     (call $free (local.get $leaf))
     (local.get $parent))
@@ -814,7 +852,7 @@
   ;; Tells the root of the current call about an event.
   (func (export "fiber_deliver") (param $event i32) (param $handle i32) (param $state i32)
     (result i32)
-    (local $root i32) (local $fiber i32) (local $leaf i32) (local $unfinished i32)
+    (local $root i32) (local $fiber i32) (local $unfinished i32)
     (local.set $root (call $context_get))
     (i32.store (i32.const 4) (local.get $root))
     ;; The caller cancelled the call.
@@ -853,11 +891,7 @@
           (then (call $fiber_resume (local.get $fiber)))
           (else
             ;; A call that has only started no longer needs its arguments.
-            (local.set $leaf (i32.load (local.get $fiber)))
-            (if (i32.load (local.get $leaf))
-              (then
-                (call_indirect (param i32) (local.get $leaf) (i32.load (local.get $leaf)))
-                (i32.store (local.get $leaf) (i32.const 0))))))))
+            (call $fiber_drop_args (i32.load (local.get $fiber)))))))
     (call $fiber_proceed (local.get $root)))
 
   ;; Asks for the result of an operation on a stream or future, given its handle and a block
@@ -1122,4 +1156,73 @@
     (if (i32.eq (local.get $fiber) (i32.load offset=24 (local.get $root)))
       (then (i32.store offset=24 (local.get $root) (i32.const 0))))
     (i32.store (i32.const 4) (i32.const 0)))
+
+  ;; Opens a stream to standard output, or to standard error. Returns the end that writes.
+  (func (export "output_open") (param $is_error i32) (result i32)
+    (local $ends i64) (local $reader i32)
+    (local.set $ends (call $bytes_new))
+    (local.set $reader (i32.wrap_i64 (local.get $ends)))
+    ;; The future only tells why a stream ended.
+    (if (local.get $is_error)
+      (then (call $stderr_forget (call $stderr (local.get $reader))))
+      (else (call $stdout_forget (call $stdout (local.get $reader)))))
+    (i32.wrap_i64 (i64.shr_u (local.get $ends) (i64.const 32))))
+
+  ;; These return what the canonical ABI does.
+  (func (export "output_write") (param $items i32) (param $count i32) (param $writer i32)
+    (result i32)
+    (call $bytes_write (local.get $writer) (local.get $items) (local.get $count)))
+
+  (func (export "output_cancel") (param $writer i32) (result i32)
+    (call $bytes_cancel_write (local.get $writer)))
+
+  (func (export "output_close") (param $writer i32)
+    (call $bytes_drop_writer (local.get $writer)))
+
+  ;; Opens a stream from standard input.
+  (func (export "input_open") (result i32)
+    (local $ends i32) (local $reader i32)
+    (local.set $ends (call $alloc (i32.const 8) (i32.const 1)))
+    (call $stdin (local.get $ends))
+    (local.set $reader (i32.load (local.get $ends)))
+    (call $stdin_forget (i32.load offset=4 (local.get $ends)))
+    (call $free (local.get $ends))
+    (local.get $reader))
+
+  (func (export "input_read") (param $room i32) (param $none i32) (param $count i64)
+    (param $reader i32) (result i32)
+    (call $bytes_read
+      (local.get $reader)
+      (local.get $room)
+      (i32.wrap_i64 (local.get $count))))
+
+  (func (export "input_cancel") (param $reader i32) (result i32)
+    (call $bytes_cancel_read (local.get $reader)))
+
+  ;; Waits for what was started with a stream, while nothing else in the program goes on.
+  (func (export "wait_here") (param $handle i32) (result i32)
+    (call $fiber_ask (local.get $handle) (i32.const 1)))
+
+  ;; The same without waiting. Returns -1 if there is no result yet.
+  (func (export "poll_here") (param $handle i32) (result i32)
+    (call $fiber_ask (local.get $handle) (i32.const 0)))
+
+  (func $fiber_ask (export "fiber_ask") (param $handle i32) (param $waits i32) (result i32)
+    (local $set i32) (local $event i32) (local $result i32)
+    (local.set $set (call $set_new))
+    (local.set $event (call $alloc (i32.const 8) (i32.const 1)))
+    (call $set_join (local.get $handle) (local.get $set))
+    (local.set $result (i32.const -1))
+    (if (if (result i32) (local.get $waits)
+          (then (call $set_wait (local.get $set) (local.get $event)))
+          (else (call $set_poll (local.get $set) (local.get $event))))
+      (then (local.set $result (i32.load offset=4 (local.get $event)))))
+    (call $free (local.get $event))
+    (call $set_join (local.get $handle) (i32.const 0))
+    (call $set_drop (local.get $set))
+    (local.get $result))
+
+  ;; Whether that is possible, which it is in async exports.
+  (func (export "can_wait_here") (result i32)
+    (i32.ne (i32.load (i32.const 4)) (i32.const 0)))
 )

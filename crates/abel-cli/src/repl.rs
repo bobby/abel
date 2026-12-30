@@ -44,7 +44,7 @@ fn open_session(color: bool) -> Result<Session> {
     let error = |e| plain(format!("{e:#}"));
     let current = std::env::current_dir().map_err(plain)?;
     let Some(root) = Project::find(&current) else {
-        return Session::new(Box::new(NoLoader), Packages::default()).map_err(error);
+        return Session::new(Box::new(NoLoader), Packages::wasi()).map_err(error);
     };
     let mut project = Project::open(&root, color)?;
     project.finds_tests = true;
@@ -58,10 +58,11 @@ fn open_session(color: bool) -> Result<Session> {
     Ok(session)
 }
 
-pub fn run() -> Result<ExitCode> {
+pub fn run(http: bool) -> Result<ExitCode> {
     let interactive = std::io::stdin().is_terminal();
     let color = use_color(std::io::stdout());
     let mut session = open_session(color)?;
+    session.host().grants.http = http;
     session.compiler.keep_last = true;
     let interrupter = session.interrupter();
     // While a line is being edited, the terminal doesn't send this signal.

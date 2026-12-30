@@ -86,12 +86,19 @@ impl Types<'_> {
                             pass the `Array`"
                     .into());
             }
-            Con::Named(_) if self.state.unreadable(ty).is_some() => {
+            Con::Named(_) if self.state.is_library_type(ty, "Shared") => {
+                return Err("shared values can't be passed between components".into());
+            }
+            Con::Named(_)
+                if self.state.unreadable(ty).is_some() && self.state.resource(ty).is_none() =>
+            {
                 return Err("the end that writes can't be passed between components; \
                             pass the one that reads"
                     .into());
             }
-            Con::Named(named) if self.state.is_opaque(named) => {
+            Con::Named(named)
+                if self.state.is_opaque(named) && self.state.resource(ty).is_none() =>
+            {
                 return Err(format!("`{ty}` can't be passed between components; use an `Array`"));
             }
             Con::Named(named) => {
@@ -170,10 +177,14 @@ pub fn describe(resolve: &Resolve, compiler: &Compiler) -> Result<String, Vec<Di
     let state = compiler.state();
     let mut diagnostics = Vec::new();
     let mut exports = Vec::new();
+    let mut interfaces = BTreeSet::new();
     for (id, def) in state.defs() {
         let Some(export) = &def.export else { continue };
         let name = export.path.as_deref().unwrap_or(&def.name);
-        if name.contains('#') {
+        let core_name = def.export_name.as_deref().map(crate::plain);
+        if let Some((interface, _)) = core_name.and_then(|name| name.split_once('#')) {
+            interfaces.insert(format!("  export {interface};\n"));
+        } else if name.contains('#') {
             diagnostics.push(
                 Diagnostic::at(export.span, "exporting to an interface needs a WIT world", "")
                     .note("name the project's world in `abel.edn`"),
@@ -207,7 +218,12 @@ pub fn describe(resolve: &Resolve, compiler: &Compiler) -> Result<String, Vec<Di
                 let own = wit_parser::validate_id(own).is_ok().then(|| own.to_owned());
                 let name = own.filter(|name| used.insert(name.clone()));
                 let name = name.unwrap_or_else(|| format!("p{i}"));
-                params.push(format!("%{name}: {}", types.show(ty)?));
+                let shown = types.show(ty)?;
+                // A function that only uses a resource leaves it to the caller.
+                params.push(match state.resource(ty).is_some() && !state.takes(id, i) {
+                    true => format!("%{name}: borrow<{shown}>"),
+                    false => format!("%{name}: {shown}"),
+                });
             }
             let ret = match &signature.ret {
                 &Type::UNIT => String::new(),
@@ -236,6 +252,11 @@ pub fn describe(resolve: &Resolve, compiler: &Compiler) -> Result<String, Vec<Di
             imports.insert(format!("  import {};\n", def.namespace));
         }
     }
-    let imports: String = imports.into_iter().collect();
+    let exported = state.defs().filter(|(_, def)| def.export.is_some());
+    for id in exported.flat_map(|(id, _)| state.reachable(id)) {
+        let streams = state.standard_streams(id).iter();
+        imports.extend(streams.map(|name| format!("  import {name};\n")));
+    }
+    let imports: String = imports.into_iter().chain(interfaces).collect();
     Ok(format!("package abel:program;\nworld program {{\n{imports}{}{functions}}}\n", types.text))
 }

@@ -5,6 +5,7 @@ use crate::flow::{self, Done, Lost};
 use crate::heap::{self, Heap};
 use crate::host::{Host, ImportFailed, Running};
 use crate::macros::MacroHost;
+use crate::standard::Streams;
 use crate::trap::explain;
 use crate::value::{Value, bits};
 use abel_compiler::emit::{
@@ -25,6 +26,7 @@ use wasmtime::{
     Memory, MemoryType, Module, Mutability, Ref, RefType, Store, StoreContextMut, Table, TableType,
     Val, ValType,
 };
+use wasmtime_wasi::I32Exit;
 
 /// An evaluation that failed. The session is as it was before.
 #[derive(Debug)]
@@ -33,6 +35,8 @@ pub enum Error {
     Compile(Vec<Diagnostic>),
     /// The code stopped while running.
     Trap(Diagnostic),
+    /// The program ended itself with this status.
+    Exit(i32),
 }
 
 impl Error {
@@ -42,6 +46,10 @@ impl Error {
                 all.iter().map(|d| d.render(sources, color)).collect::<Vec<_>>().join("\n")
             }
             Error::Trap(diagnostic) => diagnostic.render(sources, color),
+            Error::Exit(status) => {
+                Diagnostic::new(format!("the program ended with status {status}"))
+                    .render(sources, color)
+            }
         }
     }
 }
@@ -140,6 +148,7 @@ impl Interrupter {
 /// What imported functions need.
 struct Outside {
     packages: Packages,
+    streams: Streams,
     host: Host,
     /// The components, once an import has been called.
     running: Option<Running>,
@@ -317,6 +326,25 @@ fn cancel(
     })
 }
 
+/// What the standard streams need.
+fn standard(
+    mut caller: Caller<'_, Outside>,
+    name: &str,
+    params: &[Val],
+    results: &mut [Val],
+) -> wasmtime::Result<()> {
+    let outside = caller.data_mut();
+    let (memory, signal, count) =
+        (outside.memory.unwrap(), outside.signal.clone(), outside.signals);
+    let mut streams = std::mem::take(&mut outside.streams);
+    let is_interrupted = || signal.count() > count;
+    let store = caller.as_context_mut();
+    let result = streams.call(name, params, (memory, store), &is_interrupted);
+    caller.data_mut().streams = streams;
+    results.iter_mut().zip(result?).for_each(|(to, result)| *to = result);
+    Ok(())
+}
+
 /// The operations of streams and futures whose other end is in a component.
 fn channel(
     mut caller: Caller<'_, Outside>,
@@ -340,7 +368,7 @@ fn channel(
         "read" | "write"
             if caller.data().running.as_ref().is_none_or(|r| r.flow_of(id).is_none()) =>
         {
-            Err(Lost.into())
+            Err(Lost::End.into())
         }
         "read" => caller
             .data_mut()
@@ -348,13 +376,19 @@ fn channel(
         "write" => {
             let memory = caller.data().memory.unwrap();
             let flow = caller.data().running.as_ref().and_then(|running| running.flow_of(id));
+            // A future has one item, even if the array says that it holds nothing.
+            let count = if flow.as_ref().is_some_and(|flow| flow.is_future) { 1 } else { word(2) };
             let items = match flow {
-                Some(flow) => flow.load(memory.data(&caller), word(1), word(2))?,
+                Some(flow) => flow.load(memory.data(&caller), word(1), count)?,
                 None => Vec::new(),
             };
             caller
                 .data_mut()
-                .with(|host, running, _| host.transfer(running, id, 0, word(2), Some(items)))
+                .with(|host, running, _| host.transfer(running, id, 0, count, Some(items)))
+        }
+        emit::DROP_RESOURCE if caller.data().running.is_none() => Ok(()),
+        emit::DROP_RESOURCE => {
+            caller.data_mut().with(|host, running, _| host.drop_resource(running, id))
         }
         "drop-readable" | "drop-writable" if caller.data().running.is_none() => Ok(()),
         "drop-readable" | "drop-writable" => caller
@@ -440,6 +474,11 @@ fn failed(import: &Import, error: wasmtime::Error) -> wasmtime::Error {
     if is_interrupt(&error) {
         return wasmtime::Trap::Interrupt.into();
     }
+    if let Some(I32Exit(status)) = error.downcast_ref() {
+        let message = format!("the program asked to end with status {status}");
+        let notes = vec!["a session goes on".to_owned()];
+        return ImportFailed { message, notes }.into();
+    }
     let message = format!("the import `{}` failed: {}", import.name, error.root_cause());
     let notes = vec![format!("it belongs to `{}`, which will be started again", import.module)];
     ImportFailed { message, notes }.into()
@@ -463,6 +502,7 @@ impl Session {
         let signal = Arc::new(Signal::default());
         let outside = Outside {
             packages,
+            streams: Streams::default(),
             host,
             running: None,
             memory: None,
@@ -507,6 +547,11 @@ impl Session {
 
     pub fn interrupter(&self) -> Interrupter {
         self.interrupter.clone()
+    }
+
+    /// What `println` and `read-line` use.
+    pub fn streams(&mut self) -> &mut Streams {
+        &mut self.store.data_mut().streams
     }
 
     /// The components and host functions that the session can import. Those that are
@@ -588,9 +633,11 @@ impl Session {
         let heap = Heap { state: self.compiler.state(), holders: &self.holders, tags: &self.tags };
         let links = heap.check(self.memory.data(&self.store), &roots, self.root())?;
         let running = self.store.data().running.as_ref();
-        match running.map_or(0, |running| running.unused_ends(&links).count()) {
-            0 => Ok(()),
-            count => Err(format!("{count} ends of streams or futures are still open")),
+        let Some(running) = running else { return Ok(()) };
+        match (running.unused_ends(&links).count(), running.unused_resources(&links).count()) {
+            (0, 0) => Ok(()),
+            (0, count) => Err(format!("{count} resources are still there")),
+            (count, _) => Err(format!("{count} ends of streams or futures are still open")),
         }
     }
 
@@ -750,7 +797,7 @@ impl Session {
         std::mem::take(&mut self.failures)
     }
 
-    /// Cancels all tasks.
+    /// Cancels all tasks, except for those that send what a component still relies on.
     pub fn cancel_tasks(&mut self) {
         self.listen();
         if self.has_tasks() {
@@ -759,7 +806,8 @@ impl Session {
             let _ = self.step(deliver, &[EVENT_CANCELLED, 0, 0]);
         }
         // One may have started others at its end.
-        debug_assert!(!self.has_tasks());
+        let goes_on = |fiber: &heap::Fiber| self.word(fiber.address + 28) & 4 != 0;
+        debug_assert!(self.fibers().iter().all(goes_on));
     }
 
     /// Lets tasks go on until none of them can, or until `is_enough`. Whoever sets that must
@@ -1046,8 +1094,10 @@ impl Session {
             return Ok(*func);
         }
         let is_channel = import.module == emit::CHANNEL;
-        let is_builtin = import.module.ends_with("$root") && import.name.starts_with('[');
-        if self.store.data().support.is_none() && !(is_builtin && self.is_starting) {
+        let is_standard = import.module == emit::STANDARD;
+        let is_builtin = import.module.ends_with("$root") && import.is_builtin();
+        if self.store.data().support.is_none() && !is_standard && !(is_builtin && self.is_starting)
+        {
             self.is_starting = true;
             let module = Module::new(self.store.engine(), emit::support(self.options))?;
             let mut imports: Vec<Extern> = Vec::new();
@@ -1074,6 +1124,8 @@ impl Session {
         let func = Func::new(&mut self.store, ty.clone(), move |caller, params, results| {
             if is_builtin {
                 builtin(caller, &import.name, params, results)
+            } else if is_standard {
+                standard(caller, &import.name, params, results)
             } else if is_channel {
                 channel(caller, &import.name, params, results)
             } else if import.suspends {

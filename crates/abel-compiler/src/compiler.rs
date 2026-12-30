@@ -6,7 +6,7 @@ use crate::expand::{
 use crate::infer::{Inferred, Input, Output, Request, Solved, infer, specialize};
 use crate::ir::{self, Code};
 use crate::layout::Layouts;
-use crate::library::{BUNDLED, LAST, Library, always_visible};
+use crate::library::{BUNDLED, CLI, HTTP, LAST, Library, always_visible};
 use crate::owned::{Checker, OWNED, has_mark};
 use crate::protocol::{Extended, Part, check_methods, method_names};
 use crate::resolve::{
@@ -19,7 +19,7 @@ use crate::state::{
 };
 use crate::types::{Con, Generic, Limits, Prim, Type, TypeId};
 use crate::wit::{NoWit, Wit};
-use abel_syntax::{Diagnostic, Form, Kind, Sources, Span, read_all};
+use abel_syntax::{Diagnostic, Form, Kind, Sources, Span, Symbol, read_all};
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
@@ -80,7 +80,7 @@ pub struct Compiler {
     /// Namespaces being loaded, with where each was required.
     loading: Vec<(String, Option<Span>)>,
     pub(crate) slots: u32,
-    globals: u32,
+    pub(crate) globals: u32,
     pub(crate) order: u32,
     /// Specialized functions that must be compiled.
     unfinished: Vec<DefId>,
@@ -199,6 +199,9 @@ pub(crate) fn head(form: &Form) -> Option<&str> {
     form.list()?.first()?.name()
 }
 
+/// The core name of an export, and which parameters the world lends it.
+type Exported = (Option<String>, Vec<bool>);
+
 pub(crate) fn export_mark(name: &Form) -> std::result::Result<Option<Export>, Diagnostic> {
     for meta in &name.meta {
         match &meta.kind {
@@ -246,6 +249,94 @@ fn documentation(form: &Form) -> Option<Arc<str>> {
 fn test_mark(form: &Form) -> Option<Span> {
     let is_mark = |meta: &&Form| matches!(&meta.kind, Kind::Keyword(k) if *k.name == *"test");
     form.list()?.get(1)?.meta.iter().find(is_mark).map(|meta| meta.span)
+}
+
+/// A mark that exports a definition through one of Abel's libraries.
+struct Entry {
+    mark: &'static str,
+    /// The library that is needed for it.
+    library: &'static str,
+    /// What the definition is exported as.
+    export: &'static str,
+    wrong: &'static str,
+    example: &'static str,
+}
+
+const ENTRIES: [Entry; 2] = [
+    Entry {
+        mark: "main",
+        library: CLI,
+        export: "wasi:cli/run@0.3.0#run",
+        wrong: "`^:main` marks a function with at most one parameter",
+        example: "such as `(defn ^:main greet [args] ...)`",
+    },
+    Entry {
+        mark: "http-handler",
+        library: HTTP,
+        export: "wasi:http/handler@0.3.0#handle",
+        wrong: "`^:http-handler` marks a function with one parameter",
+        example: "such as `(defn ^:http-handler app [request] ...)`",
+    },
+];
+
+impl Entry {
+    /// The mark in a definition.
+    fn find(&self, form: &Form) -> Option<Span> {
+        let is_mark =
+            |meta: &&Form| matches!(&meta.kind, Kind::Keyword(k) if *k.name == *self.mark);
+        is_definition(form).then_some(())?;
+        form.list()?.get(1)?.meta.iter().find(is_mark).map(|meta| meta.span)
+    }
+
+    /// The definition that exports what is marked.
+    fn definition(&self, form: &Form, mark: Span) -> Option<Form> {
+        let syntax = def_syntax(form).ok()?;
+        let params = match &syntax.content {
+            Content::Function(function) => match &function.params.kind {
+                Kind::Vector(params) => Some(params.len()),
+                _ => return None,
+            },
+            // Middleware returns handlers as values.
+            Content::Value(..) if self.library == HTTP => None,
+            _ => return None,
+        };
+        let make = |kind| Form::new(kind, mark);
+        let symbol = |name: &str| {
+            let (namespace, name) = match name.split_once('/') {
+                Some((namespace, name)) => (Some(namespace.into()), name),
+                None => (None, name),
+            };
+            make(Kind::Symbol(Symbol { namespace, name: name.into() }))
+        };
+        let list = |items: Vec<Form>| make(Kind::List(items));
+        // Names with parentheses can't be written in source, so they hide nothing.
+        let mut name = symbol(&format!("({})", self.mark));
+        let key = make(Kind::Keyword(Symbol::plain("export")));
+        name.meta.push(make(Kind::Map(vec![key, make(Kind::String(self.export.into()))])));
+        let marked = symbol(syntax.name);
+        let (own, body) = match (self.library, params) {
+            (HTTP, None | Some(1)) => {
+                let request = symbol("(request)");
+                let params = || make(Kind::Vector(vec![request.clone()]));
+                // A value may be a function that never waits.
+                let call = list(vec![marked, request.clone()]);
+                let handler = list(vec![symbol("fn"), params(), call]);
+                (params(), vec![symbol("abel.http/serve"), handler, request.clone()])
+            }
+            (CLI, Some(count @ (0 | 1))) => {
+                let mut call = vec![marked];
+                if count == 1 {
+                    call.push(list(vec![symbol("abel.cli/arguments")]));
+                }
+                let result = list(vec![symbol("Result"), symbol("unit"), symbol("unit")]);
+                let mut own = make(Kind::Vector(Vec::new()));
+                own.meta.push(list(vec![symbol("~>"), result]));
+                (own, vec![symbol("abel.cli/finish"), list(call)])
+            }
+            _ => return None,
+        };
+        Some(list(vec![symbol("defn"), name, own, list(body)]))
+    }
 }
 
 /// Checks a form that names a new definition.
@@ -362,9 +453,19 @@ fn def_syntax(form: &Form) -> std::result::Result<DefSyntax<'_>, Diagnostic> {
 
 impl Compiler {
     pub fn new(loader: Box<dyn Loader>, wit: Box<dyn Wit>) -> Self {
-        let Library { sources, mut state, slots } = Library::compiled();
+        let Library { sources, mut state, slots, globals, order } = Library::compiled();
         state.namespaces.insert("user".into(), Namespace::default());
-        Self { sources, state, slots, namespace: "user".into(), loader, wit, ..Self::empty() }
+        Self {
+            sources,
+            state,
+            slots,
+            globals,
+            order,
+            namespace: "user".into(),
+            loader,
+            wit,
+            ..Self::empty()
+        }
     }
 
     /// A compiler without the library, for compiling that.
@@ -512,6 +613,8 @@ impl Compiler {
             let ns = c.namespace.clone();
             if head(form) == Some("ns") {
                 c.namespace = c.ns_form(form, None)?;
+                // Not what the files that this loads define.
+                (c.unit.defined, c.unit.extended) = (None, None);
                 return Ok(());
             }
             let forms = c.expand_top(&ns, form)?;
@@ -670,6 +773,7 @@ impl Compiler {
             (*name == namespace).then(|| ((*file).to_owned(), (*text).to_owned()))
         };
         let found = BUNDLED.iter().find_map(bundled);
+        let (is_bundled, start) = (found.is_some(), self.state.defs.len());
         let (name, text) = match found.map_or_else(|| self.loader.load(namespace), |f| Ok(Some(f)))
         {
             Ok(Some(found)) => found,
@@ -678,6 +782,9 @@ impl Compiler {
         };
         self.loading.push((namespace.to_owned(), span));
         self.load(&name, &text, Some(namespace))?;
+        if is_bundled {
+            self.state.hide_arities(start);
+        }
         self.loading.pop();
         Ok(())
     }
@@ -685,6 +792,9 @@ impl Compiler {
     /// Loads a file's definitions, returning its namespace.
     fn load(&mut self, name: &str, text: &str, expected: Option<&str>) -> Result<String> {
         let file = self.sources.add(name, text);
+        if expected.is_some_and(crate::library::is_bundled) {
+            self.state.bundled_files.push(file);
+        }
         let forms = read_all(file, text).map_err(|e| one(e.diagnostic))?;
         let (ns, forms) = match forms.first() {
             Some(first) if head(first) == Some("ns") => {
@@ -720,6 +830,28 @@ impl Compiler {
             match self.expand_top(&ns, form) {
                 Ok(forms) => expanded_forms.extend(forms),
                 Err(errors) => diagnostics.extend(errors),
+            }
+        }
+        for entry in &ENTRIES {
+            let mut first: Option<Span> = None;
+            for index in 0..expanded_forms.len() {
+                let form = &expanded_forms[index].0;
+                let Some(mark) = entry.find(form) else { continue };
+                let Some(definition) = entry.definition(form, mark) else {
+                    let diagnostic = Diagnostic::at(mark, entry.wrong, "").note(entry.example);
+                    diagnostics.push(diagnostic);
+                    continue;
+                };
+                if let Some(first) = first {
+                    let message = format!("a program can only have one `^:{}`", entry.mark);
+                    diagnostics.push(Diagnostic::at(mark, message, "").label(first, "the first"));
+                    continue;
+                }
+                first = Some(mark);
+                match self.require_from(entry.library, Some(mark)) {
+                    Ok(()) => expanded_forms.push((definition, true)),
+                    Err(errors) => diagnostics.extend(errors),
+                }
             }
         }
         for (form, expanded) in &expanded_forms {
@@ -1105,7 +1237,8 @@ impl Compiler {
             self.unit.replaced.push((*global, ty.clone()));
         }
         let type_id = TypeId(self.state.types.len() as u32);
-        self.state.types.push(Arc::new(TypeDef { name, def: id, params, is_owned, kind }));
+        let new = TypeDef { name, def: id, params, is_owned, resource: None, kind };
+        self.state.types.push(Arc::new(new));
         self.state.def_mut(id).kind = Some(DefKind::Type(type_id));
         Ok(())
     }
@@ -1221,7 +1354,7 @@ impl Compiler {
         let name = def.name.clone();
         let (params, is_owned) = (params.len(), has_mark(&def.form, OWNED));
         self.state.types[type_id.0 as usize] =
-            Arc::new(TypeDef { name, def: id, params, is_owned, kind });
+            Arc::new(TypeDef { name, def: id, params, is_owned, resource: None, kind });
         Ok(())
     }
 
@@ -1280,7 +1413,7 @@ impl Compiler {
             }
             let name = self.state.def(id).name.clone();
             self.state.types[old_id.0 as usize] =
-                Arc::new(TypeDef { name, def: id, params, is_owned, kind });
+                Arc::new(TypeDef { name, def: id, params, is_owned, resource: None, kind });
             self.state.types.pop();
             self.state.def_mut(id).kind = Some(DefKind::Type(old_id));
         }
@@ -1293,11 +1426,12 @@ impl Compiler {
     }
 
     /// Resolves a definition's names, returning what `infer` needs.
-    fn resolve(&mut self, id: DefId) -> Result<(Input, Option<String>)> {
+    fn resolve(&mut self, id: DefId) -> Result<(Input, Exported)> {
         let def = self.state.def(id);
         let form = def.form.clone();
         if let Some(Part::Implementation(protocol, ty)) = &def.part {
-            return Ok((self.resolve_implementation(id, *protocol, ty)?, None));
+            let input = self.resolve_implementation(id, *protocol, ty)?;
+            return Ok((input, Exported::default()));
         }
         let syntax = def_syntax(&form).map_err(one)?;
         let resolver = Resolver::new(&self.state, def.scope(), self.expander());
@@ -1310,7 +1444,7 @@ impl Compiler {
                 unreachable!("these are defined before functions")
             }
         };
-        let (mut expected, mut core_name) = (None, None);
+        let (mut expected, mut exported) = (None, Exported::default());
         // A component's functions have one type each, and a value has one too.
         let concrete =
             def.export.is_some() || def.class == Class::Value || def.is_macro() || def.is_test;
@@ -1320,10 +1454,10 @@ impl Compiler {
         {
             let signature = self.wit_signature(&found.signature, export.span)?;
             expected = Some((signature, found.description));
-            core_name = Some(found.core_name);
+            exported = (Some(found.core_name), found.signature.borrows);
         }
         let implementation = None;
-        Ok((Input { id: Some(id), name, body, expected, concrete, implementation }, core_name))
+        Ok((Input { id: Some(id), name, body, expected, concrete, implementation }, exported))
     }
 
     /// Compiles definitions in dependency order, returning those whose type changed.
@@ -1343,11 +1477,12 @@ impl Compiler {
         let mut failed: BTreeSet<DefId> = BTreeSet::new();
         for id in ids {
             match self.resolve(*id) {
-                Ok((mut input, core_name)) => {
+                Ok((mut input, (core_name, borrows))) => {
                     self.expansions.append(&mut input.body.expansions);
                     let def = self.state.def_mut(*id);
                     def.deps = input.body.deps.clone();
                     def.export_name = core_name;
+                    def.borrows = borrows;
                     inputs.insert(*id, input);
                 }
                 Err(errors) => {

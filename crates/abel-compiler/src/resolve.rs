@@ -3,8 +3,8 @@
 
 use crate::expand::{Expander, Expansion, endless, explain_expansion};
 use crate::ir::LoopId;
-use crate::library::CORE;
-use crate::op::{Builtin, Maker, Op, builtin, internal};
+use crate::library::{CORE, is_bundled};
+use crate::op::{Builtin, Maker, Op, Printed, builtin, internal};
 use crate::quote::core_name;
 use crate::state::{Class, Field, Scope, State, TypeKind};
 use crate::types::{Con, Prim, Type};
@@ -189,6 +189,8 @@ pub enum PatternKind {
     Char(char),
     Int(i128),
     String(Arc<str>),
+    /// The name of a keyword.
+    Keyword(Arc<str>),
     /// A case with a pattern for each of its fields. The name decides the case if the
     /// type is known already, and what it means in the current scope otherwise.
     Case(String, Span, Option<Maker>, Vec<Pattern>),
@@ -988,7 +990,7 @@ impl<'a> Resolver<'a> {
                 ));
             }
         }
-        let own = |name: &str| internal(name).filter(|_| self.ns == CORE);
+        let own = |name: &str| internal(name).filter(|_| self.ns == CORE || is_bundled(self.ns));
         let built_in = |name: &str| {
             builtin(name).or_else(|| own(name)).map(|builtin| match builtin {
                 Builtin::Make(maker) => Found::Make(maker),
@@ -1283,6 +1285,7 @@ impl<'a> Resolver<'a> {
             Kind::Char(c) => PatternKind::Char(*c),
             Kind::Int(value) => PatternKind::Int(*value),
             Kind::String(text) => PatternKind::String((&**text).into()),
+            Kind::Keyword(name) => PatternKind::Keyword(name.to_string().into()),
             Kind::Float(_) => {
                 return Err(Diagnostic::at(form.span, "decimal numbers can't be patterns", "")
                     .note("compare with `=` or `<` instead"));
@@ -1784,6 +1787,26 @@ impl<'a> Resolver<'a> {
             (Builtin::Get, _) => self.report(wrong("2 or 3 arguments")),
             (Builtin::Array, _) => ExprKind::Array(args),
             (Builtin::Str, _) => op(Op::Str, args),
+            (Builtin::Print(function, how), _) => {
+                let text = |this: &mut Self, text: &str| {
+                    this.new_expr(form.span, ExprKind::String(text.into()))
+                };
+                let mut parts = Vec::new();
+                for arg in args {
+                    if !parts.is_empty() {
+                        parts.push(text(self, " "));
+                    }
+                    parts.push(match how {
+                        Printed::Source => self.library_call(arg.span, "pr-str", vec![arg]),
+                        _ => arg,
+                    });
+                }
+                if how != Printed::Text {
+                    parts.push(text(self, "\n"));
+                }
+                let text = self.new_expr(form.span, op(Op::Str, parts));
+                self.library_call(form.span, function, vec![text]).kind
+            }
             (
                 Builtin::Make(_)
                 | Builtin::Swap

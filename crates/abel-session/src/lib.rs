@@ -11,10 +11,12 @@ mod join;
 mod macros;
 mod project;
 mod session;
+pub mod standard;
 mod syntax;
 mod test;
 mod trap;
 mod value;
+pub mod wasi;
 
 pub use component::{Program, Source};
 pub use host::{Host, ImportFailed};

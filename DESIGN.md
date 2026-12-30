@@ -1,8 +1,8 @@
 # Abel design
 
-Status: revised 2026-12-29 after the milestone 0 prototypes, whose results are in
-[FINDINGS.md](prototypes/m0/FINDINGS.md). Milestone 1 (scalars) is implemented; the
-rest is not yet.
+The initial prototype results are in [FINDINGS.md](prototypes/m0/FINDINGS.md).
+Work and milestones are tracked as git issues (`git issue ls`).
+
 ## 1. Purpose
 
 Abel is a small, statically typed, functional Lisp that compiles to WASI 0.3
@@ -343,7 +343,8 @@ chooses a program's keys can make its maps slow.
 A keyword such as `:name` is a value of the type `Keyword`, which has a name and works
 with `=`. `(assoc m :name value)` sets a field of a record or the value of a keyword in a
 map, depending on the type of `m`. `(:name m)` only reads fields of records, which are
-always there; `(get m :name)` finds a key, which may not be.
+always there; `(get m :name)` finds a key, which may not be. A keyword can be a pattern of
+`match`. `(name :a)` is its text and `(keyword "a")` makes one.
 
 Maps are homogeneous: every value has the same type. Data with a fixed set of
 differently typed fields is a record, not a keyword map. This is the largest change
@@ -410,6 +411,8 @@ knows the type. At the REPL, `*1` is the last value with its exact type.
 Functions are written `#<function>`, tasks `#<task>`, and atoms with their value. None can be
 read: a function would be code, and an atom would be a new one. A type with one is an error at
 `read-string`, and types of functions say so: `a works with read-string`.
+
+A keyword whose name can't follow a colon is written as `(keyword "a b")`, and can be read.
 
 A `Syntax` is written with a quote before it, and can be read from any form. The reader is
 the same as the compiler's, which tests ensure. Like that, it allows 200 levels of nesting,
@@ -794,7 +797,7 @@ Cancellation arrives only at suspension points. The task's live values are dropp
 which releases memory and handles; pending reads, writes and calls are cancelled
 first. `with-redefs` puts back what it replaced.
 
-A task can't run code of its own when it is cancelled (section 14).
+A task can't run code of its own when it is cancelled (section 13).
 
 ### 5.5 Streams and futures
 
@@ -1030,9 +1033,14 @@ It has the names of `clojure.string`, such as `split`, `join`, `trim`, `replace`
 
 - Changing case follows Unicode, without rules for single languages. There are separate
   versions for ASCII, which are much smaller and are what protocols such as HTTP need.
+  They are `upper-case-ascii` and `lower-case-ascii`. The tables come from Rust's, and only
+  components that use them have them (about 8 kB for `upper-case`).
+- `Σ` becomes `ς` at the end of a word, which here ends before any character without case.
+  Unicode also looks past accents and apostrophes.
 - Nothing uses positions of characters, because strings are UTF-8. `split-once` divides a
   string at the first match.
-- There are no regular expressions.
+- There are no regular expressions. `split`, `replace` and the others take a string.
+- Unlike in Clojure, `split` keeps empty parts at the end, so that `join` always undoes it.
 
 #### Programs: `^:main` and `abel.cli`
 
@@ -1043,7 +1051,9 @@ It has the names of `clojure.string`, such as `split`, `join`, `trim`, `replace`
 
 `^:main` exports the function as `wasi:cli/run`. The parameter can be left out. Returning
 `unit` or an `ok` is success. An `err` is printed to standard error, and the exit status is
-1. `abel.cli` has `exit`, for any other status, and access to environment variables.
+1. `abel.cli` has `exit`, for any other status, `arguments` and `env`: `(env "HOME")` is an
+`Option`, and `(env)` a map. A function such as `exit`, whose result can have any type and
+therefore never comes, fits wherever something else is expected, or nothing.
 
 `print`, `println`, `prn`, `eprintln` and `read-line` are in `abel.core`. WASI only has
 asynchronous output, so each exists in two versions:
@@ -1052,11 +1062,21 @@ asynchronous output, so each exists in two versions:
   `atomic`. While it waits, every task of the program waits.
 - **The one that ends in `-async`,** such as `println-async`, suspends, so that other tasks go
   on.
-- An export that isn't `async` can't block in WASI. Output there is written if it is taken at
-  once, and otherwise dropped, because a message shouldn't end the program. `read-line` traps if
-  it would have to wait.
-- What different tasks print is never mixed within one call. If the output is closed, printing
-  does nothing. `read-line` returns `none` at the end.
+- An export that isn't `async` can't block in WASI, and can't withdraw a write either. If the
+  host doesn't take output at once, the write stays open, and what is printed until the host has
+  taken it is dropped: a message shouldn't end the program or fill its memory. `read-line` traps
+  if it would have to wait.
+- What different tasks print is never mixed within one call. A call that blocks also finishes
+  what a waiting task was printing. What a cancelled task was printing can still appear, with the
+  next output. If the output is closed, printing does nothing.
+- `read-line` returns `none` at the end. What isn't UTF-8 becomes U+FFFD.
+- Several values are separated by spaces, and written as `str` does. `prn` uses `pr-str`.
+- The value of a `def` in a file and macros can't print, since both run where nothing can be
+  imported.
+- A project whose world is named must import `wasi:cli/stdout` and `wasi:cli/stderr` itself, or
+  `wasi:cli/stdin`. Inferred worlds import what is used.
+- In a session these functions use the streams of `abel` directly, so the `-async` versions never
+  let other tasks go on. `abel.cli/exit` ends only the form.
 
 These are the only functions with two versions. Whatever else waits, such as `sleep`, HTTP and
 files, suspends.
@@ -1086,7 +1106,12 @@ that is off by default. Both were tried with components written by hand.
   `none` if `b` is before `a`.
 - `(time/format instant)` gives text such as `2026-12-30T17:00:00Z`. Calendars and time zones
   are left to other libraries.
+  A part of a second has 3, 6 or 9 digits.
+- `ms`, `seconds` and `minutes` take a `u64`, so other numbers must be converted: `(u64 n)`
+  fails for a negative one.
+- A timeout is a `select` with a `sleep`.
 - `abel.random` has `rand`, `rand-int`, `rand-nth` and `shuffle`, from WASI's secure source.
+  Every result of `rand-int` has exactly the same probability.
 
 #### HTTP: `abel.http`
 
@@ -1099,8 +1124,12 @@ It follows Ring. A handler is a function from a request to a response, both of t
     _   (http/not-found "No such page")))
 ```
 
-- `^:http-handler` exports the function as `wasi:http/handler`. It can also return a `Result`
-  whose error is WASI's `error-code`. At the REPL, a handler is called with a record.
+- `^:http-handler` exports the function as `wasi:http/handler`, which `wasmtime serve` and
+  other hosts call. It can also mark a `def` whose value is a function, such as the result of
+  middleware. A handler can also return a `Result` whose error is WASI's `error-code`.
+- Requests and responses are ordinary values, so a handler can be called at the REPL and in
+  tests: `(app (http/->request :get "/users?id=1"))`. `->request` takes a URL or only a path,
+  and is also how requests for the client are built.
 - A request has `:request-method`, `:uri`, `:query-string`, `:headers`, `:scheme`,
   `:server-name`, `:server-port` and `:body`. WASI doesn't tell the client's address, so there
   is no `:remote-addr`. A response has `:status`, `:headers` and `:body`.
@@ -1108,12 +1137,25 @@ It follows Ring. A handler is a function from a request to a response, both of t
   `content-type` and `get-header` are as in `ring.util.response`.
 - Headers are a map from names in lower case to a `Vec` of values, so one can occur more than
   once.
-- A protocol decides what can be a body: strings, `(Array u8)` and `(Reader u8)`, which
-  streams.
+- `Body` is a variant: nothing, text, bytes or a stream. The protocol `Content` decides what
+  can become one: strings, `(Array u8)`, `(Reader u8)`, which streams, `()`, and any type that
+  implements it. Text and bytes set `content-length`. A body that came in can be passed on
+  without reading it.
+- `body-string` and `body-bytes` wait for a whole body, and `body-reader` takes it as a
+  stream. The first two return a `Result`, because a connection can break in the middle.
+  A stream can be read once.
+- A task that a handler has spawned can go on writing to a stream after the response has been
+  returned.
 - Middleware is a function that takes a handler and returns one, named `wrap-…`.
-- The client is like `clj-http`: `(http/get url)`, `(http/post url options)` and
-  `(http/request options)`.
-- Trailers are only in WASI's own interface.
+- The client is like `clj-http`: `get`, `head`, `delete`, and `post`, `put` and `patch` with
+  the content after the URL. `request` sends any request. There is no map of options as in
+  Clojure, since a record has all of its fields: headers are added with `header`. Every status
+  is `ok`, and an `err` is WASI's `error-code`. Requests made in several tasks run at the same
+  time. A timeout is a `select` with a `sleep`.
+- `abel run`, `abel repl` and `abel test` refuse outgoing requests without `--http`: those fail
+  with `HTTP-request-denied`.
+- Trailers are only in WASI's own interface. Parameters in queries and forms, cookies and
+  serving files are left to other libraries.
 
 Interceptors, as in Pedestal, and routing can be libraries on either level.
 
@@ -1129,8 +1171,9 @@ source → reader → macro expansion → name resolution → type and suspensio
   the type variables, so later stages never see one.
 - **Specialization** creates a copy for each combination of types. Only reachable code is
   specialized, which also removes dead code. A copy that needs ever larger types is an
-  error. Copies whose layouts and operations match could be shared; M3.11 measures
-  whether that is worthwhile.
+  error. In a finished component, functions with the same code become one, also if they call
+  each other. Most of those are copies for types with the same layout. Functions that can
+  fail in different places stay separate, so that failures can be explained.
 - **Ownership** runs before suspension lowering, so saved frames have known owners.
 - **Tail calls** use Wasm tail calls. `loop`/`recur` becomes a Wasm loop.
 
@@ -1209,7 +1252,8 @@ The bridge calls imports through small **generated components**:
 
 - **A forwarder for each interface that the host implements.** The exports of another
   component can be called directly, but Wasmtime can't call a host function through
-  its component API.
+  its component API. A forwarder has functions of its own that use the interface's types.
+  Exporting the interface again would make other types of its resources.
 - **A caller for each interface with async functions.** The host can't cancel a call that
   it has started, but a component can. A caller therefore waits for either the result or a
   signal from the host, and cancels the call in the second case.
@@ -1221,8 +1265,12 @@ The bridge calls imports through small **generated components**:
   take this path as well: a session passed about 30 MB/s through another component and
   back (M4.11).
 
-They depend only on layouts, so they are simple to generate. A forwarder is compiled like
-any Abel program: it exports the functions that it imports. Compiling them is slow
+The session also knows each resource by a number, and its host has the real handle. What a
+call borrows goes to a generated component first, which must drop it before it returns. If
+a call is cancelled before it starts, that component drops what the call was given. The
+session drops a resource as a component does, straight after its last use.
+
+These components depend only on layouts, so they are simple to generate. Compiling them is slow
 (hundreds of milliseconds for all of WASI), so those for WASI are precompiled and
 those for other interfaces are generated on first use and cached.
 
@@ -1278,8 +1326,8 @@ can disagree with the real one, so every test runs through both (section 11).
 
 | Command | Purpose |
 |---|---|
-| `abel repl` | Start a session, loading the project if there is one |
-| `abel run <file or component>` | Build if needed, then run. `--invoke 'add(1, 2)'` calls one function |
+| `abel repl` | Start a session, loading the project if there is one. `--http` allows outgoing requests, also in `run` and `test` |
+| `abel run <file or component>` | Build if needed, then run the function marked `^:main`, with the arguments after `--`. `--env NAME=value`, or only the name, lets it see an environment variable. `--invoke 'add(1, 2)'` calls another function |
 | `abel build` | Produce a component |
 | `abel check` | Type-check only |
 | `abel test` | Run the tests of a project or file in a session. `--filter` chooses them by name |
@@ -1318,6 +1366,11 @@ For context, on the author's Mac on 2026-12-29, `suss -e '(+ 1 2)'` took about 5
 warm and 33 s on its first run. The installed Wasmtime CLI ran an empty core module
 in about 17 ms. CI should track all four measures from the first milestone that
 produces them.
+
+On 2026-12-30, the core module of an HTTP "hello" that uses `abel.http` had 69 KB of code, and the
+component 80 KB, or 24 KB with gzip. The target is not met. Streams of bytes take about 13 KB
+of it, WASI's two types of futures 12 KB and maps with strings as keys 6 KB; the rest is
+spread over many functions.
 
 ## 11. Testing
 
@@ -1383,26 +1436,7 @@ checks need no import and work in any code.
   `par`, and work that continues after an export returns.
 - **Diagnostics.** Error messages have expected-output tests.
 
-## 12. Milestones
-
-Each milestone ends with something that runs. The work is tracked
-as git issues: run `git issue ls`, or `git issue ls -l M0` for one milestone.
-
-| Milestone | Result |
-|---|---|
-| **M0: Prototypes** | Hand-written modules prove the REPL bridge with a `stream<u8>` and a stream of records, a callback-ABI state machine, and startup from precompiled code |
-| **M1: Scalars** | Reader, inference, functions and WIT exports for scalar types; the REPL and `abel build` share one compiler |
-| **M2: Data** | Records, variants, `match`, strings, arrays, closures, naive reference counting, synchronous WIT imports |
-| **M3: Abstraction** | Automatic number conversion, generics, suspension inference, protocols, macros, atoms, persistent collections, core library |
-| **M4: Async** | Suspending functions, `par`, `spawn`, scopes, cancellation, streams and futures |
-| **M5: WASI** | Resources, CLI, filesystem, clocks, sockets and an HTTP service, in both the REPL and components |
-| **M6: Refinement** | Ownership optimization, in-place updates, size and startup targets, editor support |
-
-M0 comes first because a failure there would change sections 5 or 8. M3 starts with a
-small compiled program that suspends while it holds a string, because M0 tested
-suspension only in hand-written modules.
-
-## 13. Risks
+## 12. Risks
 
 | Risk | Response |
 |---|---|
@@ -1417,7 +1451,7 @@ suspension only in hand-written modules.
 | Cycles leak in long-lived services | Compiler warning, `Weak`, live-allocation reports |
 | WASI 0.3 and Wasmtime change | Pin versions; upgrade deliberately |
 
-## 14. Deferred
+## 13. Deferred
 
 - `defer`, or another way to run code when a task is cancelled. Memory, handles and pending
   calls are released without it, and cleanup that waits, such as flushing a stream, couldn't

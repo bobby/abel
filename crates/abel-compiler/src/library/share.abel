@@ -1,0 +1,13 @@
+;;; Sharing what has one owner
+
+(defrecord Shared
+  "A value with one owner, such as a resource, that any number of others can use. It is
+  dropped with the last of them."
+  [^(Atom a) value])
+
+(defn ^:trusted ^:takes share
+  "Makes a `Shared` of a value that has one owner. `@shared` borrows what is in it."
+  ^(Shared a) [^a value]
+  (->Shared (atom value)))
+
+(defn ^:private ^:trusted shared-value ^a [^(Shared a) shared] @(:value shared))

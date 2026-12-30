@@ -480,3 +480,127 @@ world app { import names; import greetings; export both: async func(id: u32) -> 
     assert!(text.contains("hello n1, m2"), "{text}");
     assert!(text.contains("1 passed, 1 failed"), "{text}");
 }
+
+#[test]
+fn programs_with_arguments_and_streams() {
+    let project = Project::empty();
+    project.write(
+        "greet.abel",
+        "(ns greet (:require [abel.cli :as cli]))
+         (defn ^:main greet [args]
+           (println \"Hello\" (nth args 0) (or-else (cli/env \"PLACE\") \"-\"))
+           (match (read-line)
+             (some line) (do (println line) (ok ()))
+             (none) (err \"no input\")))
+         (defn ^:export add [^s64 a ^s64 b] (+ a b))",
+    );
+    let output =
+        project.abel_with(&["run", "greet.abel", "--env", "PLACE=here", "--", "Ada"], "hi\n");
+    assert_eq!(stdout(output), "Hello Ada here\nhi\n");
+    stdout(project.abel(&["build", "greet.abel"]));
+    let output = project.abel(&["run", "greet.wasm", "--", "Ada", "--env"]);
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "Hello Ada -\n");
+    assert_eq!(stderr(output), "no input\n");
+    assert_eq!(stdout(project.abel(&["run", "greet.abel", "--invoke", "add(1, 2)"])), "3\n");
+
+    project.write(
+        "stop.abel",
+        "(ns stop (:require [abel.cli :as cli]))
+         (defn ^:main stop [] (println \"a\") (cli/exit 42))",
+    );
+    let output = project.abel(&["run", "stop.abel"]);
+    assert_eq!((output.status.code(), &*output.stdout), (Some(42), &b"a\n"[..]));
+}
+
+/// A project's main function can be in any of its namespaces.
+#[test]
+fn a_project_with_a_main_function() {
+    let project = Project::empty();
+    project.write("abel.edn", "{}");
+    project.write("src/app/main.abel", "(ns app.main)\n(defn ^:main run [] (println \"runs\"))");
+    project.write(
+        "test/app/main-test.abel",
+        "(ns app.main-test (:require [abel.test :refer [is]]))
+         (defn ^:test speaks [] (println \"in a test\") (is (= 1 1)))",
+    );
+    assert_eq!(stdout(project.abel(&["run"])), "runs\n");
+    let tests = stdout(project.abel(&["test"]));
+    assert!(tests.starts_with("in a test\nok     app.main-test/speaks"), "{tests}");
+    project.write("src/app/other.abel", "(ns app.other)\n(defn ^:main also [] ())");
+    let error = stderr(project.abel(&["build"]));
+    assert!(error.contains("`wasi:cli/run@0.3.0#run` is exported twice"), "{error}");
+}
+
+/// Stops the server also if the test fails.
+struct Server(std::process::Child);
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.0.kill().unwrap();
+        self.0.wait().unwrap();
+    }
+}
+
+/// Wasmtime's own server runs a service.
+#[test]
+fn a_service() {
+    use std::io::{BufRead, BufReader, Read};
+    let project = Project::empty();
+    project.write(
+        "app.abel",
+        "(ns app (:require [abel.http :as http]))
+         (defn send-all ^(~> unit) [^(Writer u8) writer ^s64 n]
+           (when (and (> n 0) (write! writer (bytes (str n \" \")))) (recur writer (dec n))))
+         (defn ^:http-handler app [^http/Request request]
+           (match (:uri request)
+             \"/numbers\" (match (stream)
+                          (tuple writer reader)
+                            (do (spawn (send-all writer 5)) (http/response reader)))
+             uri (http/not-found (str \"no \" uri))))",
+    );
+    stdout(project.abel(&["build", "app.abel"]));
+    let mut server = Command::new("wasmtime");
+    server.args(["serve", "-S", "cli", "--addr", "127.0.0.1:0"]);
+    server.arg(project.0.path().join("app.wasm")).stderr(Stdio::piped());
+    let mut server = Server(server.spawn().unwrap());
+    let mut lines = BufReader::new(server.0.stderr.take().unwrap()).lines().map_while(Result::ok);
+    let line = lines.find(|line| line.contains("http://")).expect("it says where it listens");
+    let address = line.split("http://").nth(1).unwrap().trim_end_matches('/').to_owned();
+    let get = |path: &str| {
+        let mut connection = std::net::TcpStream::connect(&address).unwrap();
+        // Version 1.0 has no chunks.
+        write!(connection, "GET {path} HTTP/1.0\r\nHost: a\r\n\r\n").unwrap();
+        let mut answer = String::new();
+        connection.read_to_string(&mut answer).unwrap();
+        answer
+    };
+    let numbers = get("/numbers");
+    assert!(numbers.contains(" 200 OK") && numbers.ends_with("\r\n\r\n5 4 3 2 1 "), "{numbers}");
+    let other = get("/a");
+    assert!(other.contains(" 404 ") && other.ends_with("no /a"), "{other}");
+}
+
+/// Nothing can make requests unless a flag allows it.
+#[test]
+fn a_program_that_makes_requests() {
+    let project = Project::empty();
+    project.write(
+        "ask.abel",
+        "(ns ask (:require [abel.http :as http] [abel.test :refer [is]]))
+         (defn ask [] (str (http/get \"http://127.0.0.1:1/\")))
+         (defn ^:main main [] (println (ask)))
+         (defn ^:test refused [] (is (= (ask) \"(err (connection-refused))\")))",
+    );
+    let denied = stdout(project.abel(&["run", "ask.abel"]));
+    assert_eq!(denied, "(err (HTTP-request-denied))\n");
+    let refused = "(err (connection-refused))\n";
+    assert_eq!(stdout(project.abel(&["run", "ask.abel", "--http"])), refused);
+    stdout(project.abel(&["build", "ask.abel"]));
+    assert_eq!(stdout(project.abel(&["run", "ask.wasm", "--http"])), refused);
+    assert_eq!(project.abel(&["test", "ask.abel"]).status.code(), Some(1));
+    stdout(project.abel(&["test", "ask.abel", "--http"]));
+    let form =
+        "(ns user (:require [abel.http :as http]))\n(str (http/get \"http://127.0.0.1:1/\"))";
+    let shown = stdout(project.abel_with(&["repl", "--http"], form));
+    assert!(shown.contains("(err (connection-refused))"), "{shown}");
+}

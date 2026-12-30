@@ -1,0 +1,228 @@
+;;; Standard output and input
+;;
+;; WASI has only asynchronous streams. What doesn't suspend waits by stopping the whole program,
+;; so it can meet a write or read that another task waits for. It then finishes that as well,
+;; and wakes the task.
+
+(defrecord ^:private Standard
+  [;; Bytes to write that the host hasn't taken, or bytes that were read and not used.
+   ^(Atom (Array u8)) bytes
+   ;; What the host reads or fills meanwhile.
+   ^(Atom (Array u8)) lent
+   ;; The number of the stream, or zero.
+   ^(Atom u32) stream
+   ;; The task that waits for the host, or zero, or `nobody` if the host has something but no
+   ;; task waits. And those that wait for that task.
+   ^(Atom u32) owner
+   ^(Atom (Array u32)) others
+   ;; How often everything was written, or whether input has ended.
+   ^(Atom s64) round
+   ^(Atom bool) ended])
+
+(defn ^:private new-standard ^Standard []
+  (->Standard (atom (array)) (atom (array)) (atom 0) (atom 0) (atom (array)) (atom 0) (atom false)))
+
+(def ^:private standard-output (new-standard))
+(def ^:private standard-error (new-standard))
+(def ^:private standard-input (new-standard))
+
+(defn ^:private nobody ^u32 [] 0xffffffff)
+
+(defn ^:private wake-others ^unit [^Standard of]
+  (let [all @(:others of)]
+    (reset! (:others of) (array))
+    (wake-all all)))
+
+;; Waits until the task that waits for the host is done.
+(defn ^:private wait-for-owner ^(~> unit) [^Standard of]
+  (let [me (task-current)]
+    (swap! (:others of) array-conj me)
+    (finally (fn [] (task-wait)) (fn [] (swap! (:others of) without me) ()))))
+
+;; Waits for the host in place of the task that does, which it wakes. Returns the result.
+(defn ^:private take-over ^u32 [^Standard of]
+  (let [task @(:owner of)]
+    (when (not= task (nobody)) (waitable-forget @(:stream of)))
+    (reset! (:owner of) 0)
+    (let [result (wait-here @(:stream of))]
+      (when (not= task (nobody)) (task-wake task))
+      result)))
+
+;; Waits for the host, and then calls a function with the result unless another task has.
+(defn ^:private wait-for-host
+  ^(~> unit) [^Standard of ^(Fn [u32] u32) cancel ^(Fn [u32] unit) end]
+  (let [me (task-current)
+        stream @(:stream of)
+        event (array me (blocked))]
+    (reset! (:owner of) me)
+    (waitable-watch event stream)
+    (finally
+      (fn [] (await-owned event (:owner of)))
+      (fn []
+        (when (= @(:owner of) me)
+          (reset! (:owner of) 0)
+          (if (= (array-nth event 1) (blocked))
+            (do
+              (waitable-forget stream)
+              (end (cancel stream))
+              ;; Another task goes on.
+              (wake-others of))
+            (end (array-nth event 1))))))))
+
+(defn ^:private await-owned ^(~> unit) [^(Array u32) event ^(Atom u32) owner]
+  (when (and (= (array-nth event 1) (blocked)) (= @owner (array-nth event 0)))
+    (task-wait)
+    (recur event owner)))
+
+;; Takes note of how much the host has taken.
+(defn ^:private end-output ^unit [^Standard out ^u32 result]
+  (let [bytes @(:bytes out)
+        count (s64 (quot result 16))]
+    (reset! (:lent out) (array))
+    ;; Nobody reads the rest if the stream was closed.
+    (reset! (:bytes out)
+      (if (= (bit-and result 15) 1) (array) (array-slice bytes count (array-count bytes))))
+    ()))
+
+;; Writes what the host takes at once. Returns whether there is more, which it will take later.
+(defn ^:private start-output ^bool [^Standard out ^bool error]
+  (let [bytes @(:bytes out)]
+    (if (= (array-count bytes) 0)
+      (do
+        (when (not= @(:stream out) 0)
+          (output-close @(:stream out))
+          (reset! (:stream out) 0)
+          ())
+        (swap! (:round out) + 1)
+        (wake-others out)
+        false)
+      (do
+        (when (= @(:stream out) 0) (reset! (:stream out) (output-open error)) ())
+        (reset! (:lent out) bytes)
+        (let [result (output-write bytes @(:stream out))]
+          (if (= result (blocked))
+            true
+            (do (end-output out result) (recur out error))))))))
+
+(defn ^:private write-here ^unit [^Standard out ^bool error]
+  (cond
+    (can-wait-here?)
+      (cond
+        (not= @(:owner out) 0) (do (end-output out (take-over out)) (recur out error))
+        (start-output out error)
+          (do (end-output out (wait-here @(:stream out))) (recur out error))
+        :else ())
+    (= @(:owner out) (nobody))
+      (let [result (poll-here @(:stream out))]
+        (if (= result (blocked))
+          ;; What isn't lent yet is dropped, or it could become more and more.
+          (do (reset! (:bytes out) @(:lent out)) ())
+          (do (reset! (:owner out) 0) (end-output out result) (recur out error))))
+    ;; If a task waits, it will write this too.
+    (= @(:owner out) 0) (when (start-output out error) (reset! (:owner out) (nobody)) ())
+    :else ()))
+
+(defn ^:private write-later ^(~> unit) [^Standard out ^bool error ^s64 round]
+  (when (= @(:round out) round)
+    (cond
+      (and (not= @(:owner out) 0) (not= @(:owner out) (nobody))) (wait-for-owner out)
+      (or (= @(:owner out) (nobody)) (start-output out error))
+        (wait-for-host out (fn [stream] (output-cancel stream)) (fn [result] (end-output out result)))
+      :else ())
+    (recur out error round)))
+
+(defn ^:private write-out ^unit [^string text]
+  (swap! (:bytes standard-output) write-text text)
+  (write-here standard-output false))
+
+(defn ^:private write-err ^unit [^string text]
+  (swap! (:bytes standard-error) write-text text)
+  (write-here standard-error true))
+
+(defn ^:private write-out-async ^(~> unit) [^string text]
+  (swap! (:bytes standard-output) write-text text)
+  (write-later standard-output false @(:round standard-output)))
+
+(defn ^:private write-err-async ^(~> unit) [^string text]
+  (swap! (:bytes standard-error) write-text text)
+  (write-later standard-error true @(:round standard-error)))
+
+;; The text of bytes. What isn't UTF-8 becomes U+FFFD.
+(defn ^:private lossy-text ^string [^(Array u8) bytes]
+  (match (bytes->string bytes)
+    (some text) text
+    (none) (lossy-part bytes 0 1 "")))
+
+(defn ^:private lossy-part ^string [^(Array u8) bytes ^s64 at ^s64 size ^string text]
+  (cond
+    (= at (array-count bytes)) text
+    (or (> size 4) (> (+ at size) (array-count bytes)))
+      (recur bytes (inc at) 1 (str text "\ufffd"))
+    :else
+      (match (bytes->string (array-slice bytes at (+ at size)))
+        (some part) (recur bytes (+ at size) 1 (str text part))
+        (none) (recur bytes at (inc size) text))))
+
+(defn ^:private line-end ^s64 [^(Array u8) bytes ^s64 at]
+  (if (or (= at (array-count bytes)) (= (array-nth bytes at) 10)) at (recur bytes (inc at))))
+
+;; The next line without its end, if all of it has been read.
+(defn ^:private take-line ^(Option string) [^Standard in]
+  (let [bytes @(:bytes in)
+        count (array-count bytes)
+        end (line-end bytes 0)]
+    (if (or (= count 0) (and (= end count) (not @(:ended in))))
+      (none)
+      (let [stop (if (and (< end count) (> end 0) (= (array-nth bytes (dec end)) 13)) (dec end) end)]
+        (reset! (:bytes in) (array-slice bytes (min count (inc end)) count))
+        (some (lossy-text (array-slice bytes 0 stop)))))))
+
+(defn ^:private end-input ^unit [^Standard in ^u32 result]
+  (let [room @(:lent in)]
+    (reset! (:lent in) (array))
+    (swap! (:bytes in) array-concat (array-filled room (s64 (quot result 16))))
+    (when (= (bit-and result 15) 1) (reset! (:ended in) true) ())))
+
+;; Reads what is there. Returns whether nothing is yet.
+(defn ^:private start-input ^bool [^Standard in]
+  (when (= @(:stream in) 0) (reset! (:stream in) (input-open)) ())
+  (reset! (:lent in) (array-room (array) 4096))
+  (let [result (input-read @(:lent in) 4096 @(:stream in))]
+    (when (not= result (blocked)) (end-input in result))
+    (= result (blocked))))
+
+(defn read-line
+  "The next line of standard input without its end, or `none` if there are no more. It doesn't
+  suspend: the whole program stops until the line is there. It traps if that isn't possible,
+  because an export that isn't `async` was called."
+  ^(Option string) []
+  (let [in standard-input
+        line (take-line in)]
+    (cond
+      (or (some? line) @(:ended in)) line
+      (not= @(:owner in) 0)
+        (do
+          (when (not (can-wait-here?)) ^unit (fail-no-input))
+          (end-input in (take-over in))
+          (recur))
+      (start-input in)
+        (do
+          (when (not (can-wait-here?)) ^unit (fail-no-input))
+          (end-input in (wait-here @(:stream in)))
+          (recur))
+      :else (recur))))
+
+(defn read-line-async
+  "Like `read-line`, but it suspends until the line is there, so that other tasks go on."
+  ^(~> (Option string)) []
+  (let [in standard-input
+        line (take-line in)]
+    (cond
+      (or (some? line) @(:ended in))
+        (do (wake-others in) line)
+      (not= @(:owner in) 0) (do (wait-for-owner in) (recur))
+      :else
+        (do
+          (when (start-input in)
+            (wait-for-host in (fn [stream] (input-cancel stream)) (fn [result] (end-input in result))))
+          (recur)))))

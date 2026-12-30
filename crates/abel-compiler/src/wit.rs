@@ -7,6 +7,7 @@
 use crate::compiler::{Compiler, one};
 use crate::infer::Request;
 use crate::ir::{Code, Expr, ExprKind, Function};
+use crate::owned::Ownership;
 use crate::state::{Case, Class, Def, DefKind, Export, Field, Namespace, State, TypeDef, TypeKind};
 use crate::types::{Con, Prim, Signature, Type, TypeId};
 use crate::{DefId, LocalId};
@@ -35,6 +36,8 @@ pub enum WitType {
 #[derive(Clone, Debug)]
 pub struct WitSignature {
     pub params: Vec<WitType>,
+    /// Which parameters are handles that the function gives back.
+    pub borrows: Vec<bool>,
     pub ret: WitType,
     /// Whether it is an `async func`.
     pub suspends: bool,
@@ -71,6 +74,8 @@ pub enum ItemKind {
     Record(Vec<(String, WitType)>),
     /// Cases with what they hold. An enum is a variant whose cases hold nothing.
     Variant(Vec<(String, Option<WitType>)>),
+    /// A resource, with the module that core modules import what drops it from.
+    Resource(String),
     /// Another name for a type.
     Alias(WitType),
     Function {
@@ -90,6 +95,15 @@ pub struct Import {
     pub name: String,
     /// Whether the caller may have to wait for the result.
     pub suspends: bool,
+}
+
+impl Import {
+    /// Whether it is a function of the canonical ABI, and not one of an interface. Those of
+    /// resources have names like these.
+    pub fn is_builtin(&self) -> bool {
+        let kind = self.name.strip_prefix('[').and_then(|name| name.split_once(']'));
+        kind.is_some_and(|(kind, _)| !["method", "static", "constructor"].contains(&kind))
+    }
 }
 
 /// The WIT packages that a program can use.
@@ -122,7 +136,21 @@ impl Wit for NoWit {
     }
 }
 
+/// The interfaces of the standard streams.
+const OUTPUT: &[&str] = &["wasi:cli/stderr@0.3.0", "wasi:cli/stdout@0.3.0"];
+const INPUT: &[&str] = &["wasi:cli/stdin@0.3.0"];
+
 impl State {
+    /// The interfaces of the standard streams that a function of the library calls itself.
+    pub fn standard_streams(&self, id: DefId) -> &'static [&'static str] {
+        let is = |name: &str| self.core_def(name) == Some(id);
+        match () {
+            () if is("start-output") => OUTPUT,
+            () if is("start-input") => INPUT,
+            () => &[],
+        }
+    }
+
     /// The session globals that hold what is called instead of imports. They are zero
     /// while that is nothing.
     pub fn replacements(&self) -> impl Iterator<Item = &DefKind> {
@@ -141,7 +169,7 @@ impl State {
         };
         // A broken function can have no code.
         match &code.functions.first()?.body.kind {
-            ExprKind::Import(import) => Some(import),
+            ExprKind::Import(import, _) => Some(import),
             _ => None,
         }
     }
@@ -186,7 +214,14 @@ impl Compiler {
         }
         for item in interface.items {
             let at = place(&item.at);
+            let mut resource = None;
             let kind = match item.kind {
+                ItemKind::Resource(module) => {
+                    resource = Some(module.into());
+                    // Only the compiler sees this. The number is gone once it is given away.
+                    let ty = Type::new(Con::Atom, [Prim::U32.into()]);
+                    TypeKind::Record(vec![Field { name: "handle".into(), ty, span: at }])
+                }
                 ItemKind::Record(fields) => {
                     let field = |(name, ty): (String, WitType)| {
                         self.wit_type(&ty, span).map(|ty| Field { name, ty, span: at })
@@ -230,20 +265,25 @@ impl Compiler {
                     continue;
                 }
                 ItemKind::Function { import, signature, params } => {
+                    let borrows = signature.borrows.clone();
                     let signature = self.wit_signature(&signature, span)?;
                     self.add_channels(&signature)?;
                     for (index, key) in self.state.channels_of(&signature).into_iter().enumerate() {
                         let all = self.state.channels.entry(key).or_default();
                         all.push((import.clone(), index as u32));
                     }
+                    let owned = signature.params.iter().zip(&borrows);
+                    let takes = owned.map(|(ty, borrows)| self.state.is_owned(ty) && !borrows);
+                    let ownership = Ownership { takes: takes.collect(), misuse: None };
                     let kind = DefKind::Function {
                         slot: self.slots(),
-                        code: Arc::new(import_code(import, &signature, at)),
+                        code: Arc::new(import_code(import, borrows, &signature, at)),
                         signature,
                     };
                     self.reserve_slots(1);
                     let params = params.iter().map(place).collect();
                     let id = self.add_wit_def(&full, item.name, at, item.docs, kind, params);
+                    self.state.def_mut(id).ownership = ownership.normal();
                     self.add_replacement(id);
                     continue;
                 }
@@ -256,7 +296,8 @@ impl Compiler {
                 name,
                 def,
                 params: 0,
-                is_owned: false,
+                is_owned: resource.is_some(),
+                resource,
                 kind,
             }));
             self.add_cases(&full, def);
@@ -401,7 +442,13 @@ impl Compiler {
                         self.unit.functions.push(import);
                     }
                 } else if is_ready(id) && self.state.installed.insert(id) {
-                    self.unit.functions.push(id);
+                    match self.state.def(id).class {
+                        // A value that a namespace of Abel has just defined is there already.
+                        Class::Value if self.unit.values.contains(&id) => {}
+                        // Others may need it.
+                        Class::Value => self.unit.values.insert(0, id),
+                        _ => self.unit.functions.push(id),
+                    }
                     open.push(id);
                 }
             }
@@ -447,19 +494,32 @@ impl Compiler {
         let mut next = 0;
         while next < reached.len() {
             let id = reached[next].0;
-            if let Some(import) = self.state.import(id) {
+            let import = self.state.import(id);
+            let streams = self.state.standard_streams(id);
+            if import.is_some() || !streams.is_empty() {
                 let (def, name) = (self.state.def(value), &self.state.def(id).name);
-                let message = format!("{what} `{}` can't use an import", def.name);
+                let use_what = match streams {
+                    [] => "use an import",
+                    streams if streams == INPUT => "read standard input",
+                    _ => "print",
+                };
+                let message = format!("{what} `{}` can't {use_what}", def.name);
                 let mut diagnostic = Diagnostic::at(def.span, message, "");
                 let mut at = reached[next].1;
                 while at != 0 {
                     let user = self.state.def(reached[at].0);
-                    diagnostic = diagnostic.label(user.span, format!("through `{}`", user.name));
                     at = reached[at].1;
+                    if self.state.is_library_file(user.span) {
+                        continue;
+                    }
+                    diagnostic = diagnostic.label(user.span, format!("through `{}`", user.name));
                 }
-                return Some(
-                    diagnostic.note(format!("`{name}` is imported from `{}`", import.module)),
-                );
+                return Some(match import {
+                    Some(import) => {
+                        diagnostic.note(format!("`{name}` is imported from `{}`", import.module))
+                    }
+                    None => diagnostic,
+                });
             }
             for dep in self.state.uses(id) {
                 if !reached.iter().any(|(known, _)| *known == dep) {
@@ -472,7 +532,7 @@ impl Compiler {
     }
 }
 
-fn import_code(import: Import, signature: &Signature, span: Span) -> Code {
+fn import_code(import: Import, borrows: Vec<bool>, signature: &Signature, span: Span) -> Code {
     let name = import.name.clone();
     let ret = signature.ret.clone();
     let function = Function {
@@ -481,7 +541,7 @@ fn import_code(import: Import, signature: &Signature, span: Span) -> Code {
         params: (0..signature.params.len() as u32).map(LocalId).collect(),
         ret: ret.clone(),
         suspends: import.suspends,
-        body: Expr::new(ret, span, ExprKind::Import(Arc::new(import))),
+        body: Expr::new(ret, span, ExprKind::Import(Arc::new(import), borrows.into())),
     };
     Code { functions: vec![function], locals: signature.params.clone(), names: Vec::new() }
 }

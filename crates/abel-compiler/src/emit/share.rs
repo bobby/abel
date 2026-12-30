@@ -1,0 +1,138 @@
+//! Leaves only one of the functions of a component that have the same code. Most are versions
+//! of a generic function for types that look the same to it.
+
+use super::{Body, Emitter, Key, OWN_GLOBALS, Trap};
+use abel_syntax::Span;
+use std::collections::{HashMap, HashSet};
+use wasm_encoder::{Encode, Instruction as I, ValType};
+
+/// What a function consists of, apart from which functions it refers to.
+#[derive(PartialEq, Eq, Hash)]
+struct Shape<'b> {
+    ty: u32,
+    locals: &'b [ValType],
+    code: Vec<u8>,
+    /// Failures must be explained in the same way.
+    sites: &'b [(usize, Option<Span>, Trap)],
+}
+
+impl Emitter<'_> {
+    /// Removes the functions that others can stand for. Calls, the table and `exports` refer
+    /// to those then.
+    pub(super) fn share(
+        &mut self,
+        bodies: Vec<(u32, Body)>,
+        exports: &mut [(String, u32)],
+    ) -> Vec<(u32, Body)> {
+        // The index of the function in each slot of the table that is this module's.
+        let slots: Vec<u32> = self.table.iter().map(|key| self.index[key]).collect();
+        let own = self.functions.len() as u32;
+        let first_slot = self.free_slot;
+        // Functions that drop values keep what is left to do in two globals that nothing else
+        // uses. If two of them are the same, one can do the work of both.
+        let mut is_work = HashSet::new();
+        for (key, index) in &self.own_globals {
+            if !matches!(key, Key::Literal(..)) {
+                is_work.insert(OWN_GLOBALS + index);
+            }
+        }
+        // No global has this number.
+        let own_count = 2 * self.own_globals.len() as u32;
+        let work = |index: u32| {
+            [0, 1].into_iter().find(|part| is_work.contains(&index.wrapping_sub(*part)))
+        };
+        let mut classes = Vec::with_capacity(bodies.len());
+        let mut references = Vec::with_capacity(bodies.len());
+        let mut shapes = HashMap::new();
+        for (ty, body) in &bodies {
+            let (mut code, mut used) = (Vec::new(), Vec::new());
+            for instruction in &body.instructions {
+                match instruction {
+                    I::Call(index) if *index < own => {
+                        used.push(*index);
+                        I::Call(0).encode(&mut code);
+                    }
+                    I::ReturnCall(index) if *index < own => {
+                        used.push(*index);
+                        I::ReturnCall(0).encode(&mut code);
+                    }
+                    I::RefFunc(slot) => {
+                        used.push(slots[(slot - first_slot) as usize]);
+                        I::RefFunc(0).encode(&mut code);
+                    }
+                    I::GlobalGet(index) if let Some(part) = work(*index) => {
+                        I::GlobalGet(OWN_GLOBALS + own_count + part).encode(&mut code);
+                    }
+                    I::GlobalSet(index) if let Some(part) = work(*index) => {
+                        I::GlobalSet(OWN_GLOBALS + own_count + part).encode(&mut code);
+                    }
+                    // A call of an import isn't one of the first function.
+                    I::Call(_) | I::ReturnCall(_) => {
+                        I::Unreachable.encode(&mut code);
+                        instruction.encode(&mut code);
+                    }
+                    other => other.encode(&mut code),
+                }
+            }
+            let shape = Shape { ty: *ty, locals: &body.locals, code, sites: &body.sites };
+            let next = shapes.len();
+            classes.push(*shapes.entry(shape).or_insert(next));
+            references.push(used);
+        }
+        // Assume that all with the same shape are the same, until what they refer to differs.
+        let mut count = shapes.len();
+        loop {
+            let mut known = HashMap::new();
+            let refined: Vec<usize> = (classes.iter().zip(&references))
+                .map(|(class, used)| {
+                    let used: Vec<_> = used.iter().map(|index| classes[*index as usize]).collect();
+                    let next = known.len();
+                    *known.entry((*class, used)).or_insert(next)
+                })
+                .collect();
+            let is_done = known.len() == count;
+            count = known.len();
+            classes = refined;
+            if is_done {
+                break;
+            }
+        }
+        // Classes are numbered in the order of their first functions.
+        let new = |index: u32| classes[index as usize] as u32;
+        let mut table = Vec::new();
+        let mut new_slots: HashMap<u32, u32> = HashMap::new();
+        let slot_of: Vec<u32> = (slots.iter().zip(&self.table))
+            .map(|(function, key)| {
+                *new_slots.entry(new(*function)).or_insert_with(|| {
+                    table.push(key.clone());
+                    first_slot + table.len() as u32 - 1
+                })
+            })
+            .collect();
+        let mut kept = Vec::with_capacity(count);
+        let mut functions = Vec::with_capacity(count);
+        for (index, (ty, mut body)) in bodies.into_iter().enumerate() {
+            if classes[index] != kept.len() {
+                continue;
+            }
+            for instruction in &mut body.instructions {
+                match instruction {
+                    I::Call(index) | I::ReturnCall(index) if *index < own => *index = new(*index),
+                    I::RefFunc(slot) => *slot = slot_of[(*slot - first_slot) as usize],
+                    _ => {}
+                }
+            }
+            kept.push((ty, body));
+            functions.push(self.functions[index].clone());
+        }
+        for (_, index) in exports {
+            *index = new(*index);
+        }
+        for index in self.index.values_mut() {
+            *index = classes[*index as usize] as u32;
+        }
+        self.functions = functions;
+        self.table = table;
+        kept
+    }
+}
