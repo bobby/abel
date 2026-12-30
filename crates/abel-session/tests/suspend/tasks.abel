@@ -105,6 +105,32 @@
     (cancel a)
     (str (match (try-join a) (some _) "" (none) "") (join b) config)))
 
+;; A replacement ends with its body, also if that is cancelled or `?` leaves it.
+(defn replaces [cancels]
+  (let [mark (str "m" 1)
+        t (spawn
+            (with-redefs [log/note (fn [text] (log/note (str mark text)))]
+              (with-redefs [log/note (fn [_] ())]
+                (source/fetch mark)
+                (log/note "never"))
+              (source/pause 1)
+              5))]
+    (when cancels (cancel t))
+    (let [end (match (try-join t) (some n) (str n) (none) "cancelled")]
+      (log/note "seen")
+      (if cancels "ended" end))))
+
+(defn leaves-body ^(~> (Option string)) [^(Option string) value]
+  (with-redefs [log/note (fn [_] ())]
+    (source/pause 1)
+    (some (str (? value) "!"))))
+
+(defn leaves-redefs []
+  (let [found (match (leaves-body (none)) (some x) x (none) "nothing")
+        more (match (leaves-body (some "a")) (some x) x (none) "nothing")]
+    (log/note "seen")
+    (str found more)))
+
 (defn ^:export run [n]
   (cond
     (= n 0) (both "a" "b")
@@ -120,4 +146,7 @@
     (= n 10) (many)
     (= n 11) (uses-lazy)
     (= n 12) (cancels-lazy)
+    (= n 13) (replaces false)
+    (= n 14) (replaces true)
+    (= n 15) (leaves-redefs)
     :else "?"))

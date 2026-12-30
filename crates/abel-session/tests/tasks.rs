@@ -16,6 +16,10 @@ use wasmtime::{
     StoreContextMut, TypedFunc, Val,
 };
 
+mod random;
+
+use self::random::{Generator, TYPES};
+
 const WIT: &str = include_str!("suspend/wait.wit");
 const TASKS: &str = include_str!("suspend/tasks.abel");
 
@@ -90,7 +94,7 @@ impl Model {
         }
         let choice = self.script.get(self.choices.len()).copied().unwrap_or(0);
         self.choices.push(options);
-        choice
+        choice % options
     }
 
     /// No two handles are the same.
@@ -430,6 +434,9 @@ fn tasks_end_in_any_order() {
         (10, "m1M1m2M2m3M3"),
         (11, "bconfCONFaconfCONFconfCONF"),
         (12, "bconfCONFconfCONF"),
+        (13, "5"),
+        (14, "ended"),
+        (15, "nothinga!"),
     ];
     std::thread::scope(|scope| {
         for (number, expected) in expected {
@@ -454,6 +461,7 @@ fn tasks_end_in_any_order() {
                             assert_eq!(notes.last().unwrap(), "computed");
                             assert!(notes.len() <= 3, "{notes:?}");
                         }
+                        13..=15 => assert_eq!(notes, &["seen"]),
                         // Those in a scope don't go on after it.
                         2 => {
                             assert_eq!(notes.last().unwrap(), "left");
@@ -463,7 +471,8 @@ fn tasks_end_in_any_order() {
                     }
                 });
                 println!("{number}: {count} orders, {cancelled} cancelled");
-                assert!(cancelled > 0 || number == 1);
+                // These return before they wait.
+                assert!(cancelled > 0 || [1, 14].contains(&number));
             });
         }
     });
@@ -490,6 +499,61 @@ fn exports_can_wait_for_each_others_tasks() {
     });
     assert!(again > 50, "{again}");
     assert!(wakes > 100 && got > 100, "{wakes} {got}");
+}
+
+/// Random programs give the same result in any order, and leave nothing behind.
+fn random_programs(seeds: std::ops::Range<u64>) {
+    let (mut waited, mut cancelled) = (0, 0);
+    for seed in seeds {
+        let body = Generator::program(seed, true, true);
+        let app = compile(&format!(
+            "(ns app (:require [\"demo:wait/source\" :as source]))\n{TYPES}
+             (defn fetch [^string k] (str \"<\" (source/fetch k) \">\"))
+             (defn f [^string text ^Item item ^List list] {body})
+             (defn ^:export run [n]
+               (match (f \"ab\" (->Item (fetch \"i\") 3 (none)) shared-list)
+                 (some s) (str \"some \" s)
+                 (none) \"none\"))"
+        ));
+        // Everything at once.
+        let expected = run(&app, &[1], &[1; 10_000]).unwrap_or_else(|e| panic!("{seed} {e:?}"));
+        let mut random = seed + 1;
+        for turn in 0..12 {
+            let script: Vec<_> = (0..10_000)
+                .map(|_| {
+                    random =
+                        random.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    // In some turns, a cancellation comes later.
+                    (random >> 33) as usize % [2, 7, 1000][turn % 3]
+                })
+                .collect();
+            let context = format!("seed {seed} {turn}\n{body}");
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                run(&app, &[1, 1], &script).unwrap_or_else(|e| panic!("{e:?}"))
+            }))
+            .unwrap_or_else(|_| panic!("{context}"));
+            waited += outcome.choices.len();
+            for result in outcome.results {
+                match &result[..] {
+                    "(cancelled)" => cancelled += 1,
+                    result => assert_eq!(result, expected.results[0], "{context}"),
+                }
+            }
+        }
+    }
+    println!("{waited} choices, {cancelled} cancelled");
+    assert!(waited > 1000 && cancelled > 50);
+}
+
+// In parts, so that they run in parallel.
+#[test]
+fn random_programs_1() {
+    random_programs(0..150);
+}
+
+#[test]
+fn random_programs_2() {
+    random_programs(1000..1150);
 }
 
 /// The same programs in a component that Wasmtime runs, with calls that overlap.

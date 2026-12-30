@@ -31,7 +31,7 @@ fn run(seeds: std::ops::Range<u64>, fault: Option<Fault>) -> Result<(), String> 
         Session::with_options(Box::new(NoLoader), Packages::default(), options).unwrap();
     eval(&mut session, TYPES).unwrap();
     for seed in seeds {
-        let body = Generator::program(seed, false);
+        let body = Generator::program(seed, false, false);
         let program = format!(
             "(defn f ^(Option string) [^string text ^Item item ^List list] {body})
              (array (f \"\" shared shared-list)

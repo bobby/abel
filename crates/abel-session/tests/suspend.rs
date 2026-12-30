@@ -558,7 +558,7 @@ fn random_programs(seeds: std::ops::Range<u64>) -> Result<()> {
     ];
     let (mut waited, mut cancelled) = (0, 0);
     for seed in seeds {
-        let body = Generator::program(seed, true);
+        let body = Generator::program(seed, true, false);
         let plain = program(&body, "(defn fetch [^string k] (str \"<\" k \">\"))");
         let expected = run(&Compiled::new(&plain, CHECKED), "greet", &[&["ab"]], None, &[])?.texts;
         let text = program(&body, ways[seed as usize % 2]);

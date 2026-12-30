@@ -1954,18 +1954,27 @@ impl<'a> Resolver<'a> {
             bindings.push((local, before));
             old.push((held, local, span));
         }
-        let params = Form::new(Kind::Vector(Vec::new()), form.span);
-        let body = self.lambda("with-redefs", None, &FnSyntax { params: &params, body });
-        let call = self.new_expr(form.span, ExprKind::CallLocal(body, Vec::new()));
-        let result = self.new_local("", form.span, None);
-        bindings.push((result, call));
-        let mut restored = Vec::new();
-        for (held, local, span) in old.into_iter().rev() {
-            let before = self.new_expr(span, ExprKind::Local(local));
-            restored.push(self.new_expr(span, ExprKind::Replace(held, Box::new(before))));
-        }
-        let result = self.new_expr(form.span, ExprKind::Local(result));
-        let last = self.new_expr(form.span, ExprKind::Do(restored, Box::new(result)));
+        let (body, is_left) =
+            self.inner("with-redefs", form.span, |this| this.body(body, form.span, None));
+        // This also runs if the body is cancelled.
+        let (restore, _) = self.inner(crate::emit::RESTORE, form.span, |this| {
+            let mut restored = Vec::new();
+            for (held, local, span) in old.into_iter().rev() {
+                this.capture(local);
+                let before = this.new_expr(span, ExprKind::Local(local));
+                restored.push(this.new_expr(span, ExprKind::Replace(held, Box::new(before))));
+            }
+            let unit = this.new_expr(form.span, ExprKind::Unit);
+            this.new_expr(form.span, ExprKind::Do(restored, Box::new(unit)))
+        });
+        let functions =
+            [body, restore].map(|index| self.new_expr(form.span, ExprKind::LocalFunction(index)));
+        let call = ExprKind::Op(Op::Finally, "with-redefs".into(), form.span, functions.into());
+        let call = self.new_expr(form.span, call);
+        let last = match is_left {
+            true => self.new_expr(form.span, ExprKind::Left(Box::new(call))),
+            false => call,
+        };
         ExprKind::Let(bindings, Box::new(last))
     }
 

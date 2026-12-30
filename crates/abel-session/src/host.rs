@@ -229,7 +229,7 @@ impl Host {
         if func.is_none() && module != ROOT {
             // The host may have it.
             if let Some(forwarder) = self.forwarder(module, packages)
-                && let Ok(instance) = self.instantiate(&mut running.store, &forwarder)
+                && let Some(instance) = self.of_host(&mut running.store, &forwarder)?
             {
                 func = running.function(&instance, import);
             }
@@ -246,6 +246,15 @@ impl Host {
         let found = (func, Arc::new(Signature::new(&ty)?));
         running.found.insert(import.clone(), found.clone());
         Ok(found)
+    }
+
+    /// Starts a component that uses functions of the host, or returns `None` if there are none.
+    fn of_host(&self, store: &mut Store<()>, component: &Component) -> Result<Option<Instance>> {
+        match self.instantiate(store, component) {
+            Ok(instance) => Ok(Some(instance)),
+            Err(error) if error.downcast_ref() == Some(&wasmtime::Trap::Interrupt) => Err(error),
+            Err(_) => Ok(None),
+        }
     }
 
     /// Finds the function that calls an async import.
@@ -276,8 +285,8 @@ impl Host {
                 self.callers.insert(import.clone(), (component, caller));
             }
             let (component, caller) = &self.callers[import];
-            let instance =
-                self.instantiate(&mut running.store, component).map_err(|_| missing(import))?;
+            let instance = self.of_host(&mut running.store, component)?;
+            let instance = instance.ok_or_else(|| missing(import))?;
             (instance, caller.interface.clone(), caller.functions[&import.name])
         };
         let own = Import { module: interface, name: import.name.clone(), suspends: false };

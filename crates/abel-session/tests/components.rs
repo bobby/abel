@@ -690,10 +690,16 @@ fn replacing_imports() {
     let all = "[\"<>a<>a\" \"ii\" \"<>c<>c\" \"4\"] : (Vec string)";
     assert_eq!(eval(s, text).unwrap(), all);
     assert_eq!(eval(s, "(twice \"a\")").unwrap(), "\"aa\" : string");
-    // `?` leaves only the body, and the functions are evaluated before any is in place.
-    let text = "(with-redefs [echo/same-text (fn [x] \"new\")]
-        (let [x (? (if true (err 5) (ok 1)))] (ok (+ x 1))))";
-    assert_eq!(eval(s, text).unwrap(), "(err 5) : (Result s64 s64)");
+    // `?` returns from the function around it, and what was replaced comes back.
+    let text = "(defn leave [^(Result s64 s64) a]
+        (let [n (with-redefs [echo/same-text (fn [x] \"new\")]
+                  (let [x (? a)] (tuple x (echo/same-text \"old\"))))]
+          (ok n)))";
+    eval(s, text).unwrap();
+    let text = "(tuple (leave (err 5)) (echo/same-text \"old\") (leave (ok 1)))";
+    let expected = "(tuple (err 5) \"old\" (ok (tuple 1 \"new\")))";
+    assert!(eval(s, text).unwrap().starts_with(expected));
+    // The functions are evaluated before any is in place.
     let text = "(with-redefs [echo/same-text (fn [x] \"new\")
                               echo/same-small (let [was (echo/same-text \"old\")]
                                                 (fn [n] (if (= was \"old\") n 0)))]

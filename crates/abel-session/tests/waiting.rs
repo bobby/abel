@@ -381,7 +381,7 @@ fn random_programs(seeds: std::ops::Range<u64>) {
     };
     let mut waited = 0;
     for seed in seeds {
-        let body = Generator::program(seed, true);
+        let body = Generator::program(seed, true, false);
         let plain = program(&body, "(defn fetch [^string k] (str \"<\" k \">\"))");
         let expected = Test::with_app(&plain).eval("(greet \"ab\")").unwrap();
         let fetch = "(defn fetch [^string k] (do (source/pause 1) (str \"<\" k \">\")))";
@@ -414,6 +414,49 @@ fn random_programs_2() {
 #[test]
 fn random_programs_3() {
     random_programs(2000..2150);
+}
+
+/// The same for programs that start tasks, which can go on after a form.
+#[test]
+fn random_programs_with_tasks() {
+    let mut waited = 0;
+    for seed in 0..100 {
+        let body = Generator::program(seed, true, true);
+        let program = |fetch: &str| {
+            format!(
+                "(ns app (:require [\"demo:wait/source\" :as source]))\n{TYPES}
+                 (defn fetch [^string k] {fetch})
+                 (defn f [^string text ^Item item ^List list] {body})
+                 (defn greet [name]
+                   (match (f name (->Item (str name \"i\") 3 (none)) shared-list)
+                     (some s) (str \"some \" s)
+                     (none) \"none\"))"
+            )
+        };
+        let greet = |test: &mut Test| eval_with_tasks(test, "(greet \"ab\")");
+        let expected = greet(&mut Test::with_app(&program("(str \"<\" k \">\")"))).unwrap();
+        let test = &mut Test::with_app(&program("(str \"<\" (do (source/pause 1) k) \">\")"));
+        assert_eq!(greet(test).unwrap(), expected, "seed {seed}\n{body}");
+        test.session.run_tasks(&ENOUGH);
+        assert!(!test.session.has_tasks(), "seed {seed}\n{body}");
+        let calls = test.calls();
+        waited += calls;
+        for call in (1..=calls).take(6) {
+            test.shared.interrupted.store(call, SeqCst);
+            // It could also be the call of a task that nothing waits for.
+            let result = greet(test);
+            assert!(result.is_err() || result.as_ref() == Ok(&expected), "seed {seed}\n{body}");
+            // A call that starts now could be the one that is interrupted.
+            test.shared.interrupted.store(0, SeqCst);
+            test.session.cancel_tasks();
+            test.session.check_memory().unwrap_or_else(|e| panic!("seed {seed}: {e}\n{body}"));
+            assert_eq!(test.shared.active.load(SeqCst), 0);
+            test.calls();
+        }
+        assert_eq!(failures(test), "", "seed {seed}\n{body}");
+    }
+    println!("waited {waited} times");
+    assert!(waited > 40);
 }
 
 /// An interrupt from another thread, while nothing else happens.
@@ -667,6 +710,38 @@ fn mistakes_with_tasks() {
     gate.add_permits(1);
     assert_eq!(run(test, "(match @t (some t) (join t) (none) \"\")").unwrap(), "\"X\" : string");
     assert_eq!(failures(test), "");
+}
+
+/// A replacement lasts as long as the task that made it, whatever happens to others.
+#[test]
+fn tasks_replace_imports() {
+    let (mut test, gate) = with_gates();
+    let test = &mut test;
+    let run = |test: &mut Test, text: &str| eval_with_tasks(test, text);
+    let task = "(spawn (let [m (str \"<\" 1)]
+        (with-redefs [source/fetch (fn [k] (str m k))] (jobs/quick \"a\") (source/fetch \"b\"))))";
+    run(test, &format!("(def t {task})")).unwrap();
+    assert_eq!(run(test, "(source/fetch \"k\")").unwrap(), "\"<1k\" : string");
+    assert!(run(test, "(quot 1 0)").is_err());
+    assert!(run(test, "(do (source/pause 1) (quot 1 0))").is_err());
+    assert_eq!(run(test, "(source/fetch \"k\")").unwrap(), "\"<1k\" : string");
+    gate.add_permits(1);
+    assert_eq!(run(test, "(join t)").unwrap(), "\"<1b\" : string");
+    assert_eq!(run(test, "(source/fetch \"k\")").unwrap(), "\"K\" : string");
+    run(test, &format!("(def t {task})")).unwrap();
+    test.session.cancel_tasks();
+    assert_eq!(run(test, "(source/fetch \"k\")").unwrap(), "\"K\" : string");
+    // Also if it traps
+    run(
+        test,
+        "(def t (spawn (with-redefs [source/fetch (fn [k] k)] (jobs/quick \"a\") (quot 1 0))))",
+    )
+    .unwrap();
+    assert_eq!(run(test, "(source/fetch \"k\")").unwrap(), "\"k\" : string");
+    gate.add_permits(1);
+    assert_eq!(run(test, "(try-join t)").unwrap(), "(none) : (Option s64)");
+    assert_eq!(run(test, "(source/fetch \"k\")").unwrap(), "\"K\" : string");
+    assert!(failures(test).contains("division by zero"));
 }
 
 /// What a test leaves behind doesn't go on during the next one.

@@ -1113,8 +1113,8 @@ What was there before comes back after the body, or after a trap. Unlike in Cloj
 imports can be replaced: other functions are called directly or specialized for their types.
 It works in components too, where only the imports that the program replaces somewhere pay
 for the check. Async imports can be replaced too, by functions that suspend or don't, and the
-body can wait. Other tasks of the same component see the replacement meanwhile. In a component,
-a task that is cancelled inside the body doesn't undo it yet; that needs the cleanup of M4.8.
+body can wait. Other tasks of the same component see the replacement meanwhile. It ends with
+the body even if `?` leaves that for the enclosing function, or if the task is cancelled there.
 
 Failures are kept in an atom of `abel.test`, which the host reads after each test, so
 checks need no import and work in any code.
