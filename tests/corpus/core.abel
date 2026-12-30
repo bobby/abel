@@ -113,8 +113,10 @@
 ;=> (err "missing") : (Result s64 string)
 
 ; Text.
-(array (join ", " ["a" "b" "c"]) (join "-" ["é"]) (join "x" (slice ["a"] 1 1)))
+(array (join-str ", " ["a" "b" "c"]) (join-str "-" ["é"]) (join-str "x" (slice ["a"] 1 1)))
 ;=> (array "a, b, c" "é" "") : (Array string)
+(array (join-str ["a" "é" "c"]) (join-str (slice ["a"] 1 1)))
+;=> (array "aéc" "") : (Array string)
 
 ; Suspending functions work wherever others do.
 (defn fetch ^(~> s64) [^s64 key] (* key 10))
