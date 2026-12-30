@@ -4,7 +4,7 @@
 use crate::expand::{Expander, Expansion, endless, explain_expansion};
 use crate::ir::LoopId;
 use crate::library::{CORE, is_bundled};
-use crate::op::{Builtin, Maker, Op, builtin, internal};
+use crate::op::{Builtin, Maker, Op, Printed, builtin, internal};
 use crate::quote::core_name;
 use crate::state::{Class, Field, Scope, State, TypeKind};
 use crate::types::{Con, Prim, Type};
@@ -1784,6 +1784,26 @@ impl<'a> Resolver<'a> {
             (Builtin::Get, _) => self.report(wrong("2 or 3 arguments")),
             (Builtin::Array, _) => ExprKind::Array(args),
             (Builtin::Str, _) => op(Op::Str, args),
+            (Builtin::Print(function, how), _) => {
+                let text = |this: &mut Self, text: &str| {
+                    this.new_expr(form.span, ExprKind::String(text.into()))
+                };
+                let mut parts = Vec::new();
+                for arg in args {
+                    if !parts.is_empty() {
+                        parts.push(text(self, " "));
+                    }
+                    parts.push(match how {
+                        Printed::Source => self.library_call(arg.span, "pr-str", vec![arg]),
+                        _ => arg,
+                    });
+                }
+                if how != Printed::Text {
+                    parts.push(text(self, "\n"));
+                }
+                let text = self.new_expr(form.span, op(Op::Str, parts));
+                self.library_call(form.span, function, vec![text]).kind
+            }
             (
                 Builtin::Make(_)
                 | Builtin::Swap

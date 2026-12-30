@@ -10,7 +10,9 @@ use crate::ir::{Callee, Expr, ExprKind, Pattern, Place, Use};
 use crate::layout::{Cases, align_to};
 use crate::op::Op;
 use crate::quote::SPAN_FIELD;
+use crate::runtime::Runtime;
 use crate::types::{Con, Prim, Type};
+use crate::wit::Import;
 use abel_syntax::Span;
 use std::collections::HashSet;
 use wasm_encoder::{BlockType, Instruction as I, MemArg, ValType};
@@ -1040,6 +1042,24 @@ impl Emitter<'_> {
                 }
                 if is_taken {
                     body.extend([slots[0][0].0.clone(), slots[1][0].0.clone(), I::I32WrapI64]);
+                }
+            }
+            Op::Standard(which) => {
+                for slot in slots.iter().flat_map(|slots| slots.iter()) {
+                    body.push_slots(std::slice::from_ref(slot), &[slot.1]);
+                }
+                if self.session {
+                    let source = Runtime::named(which.name()).source();
+                    let ty = self.type_index(source.params.clone(), source.results.clone());
+                    let import = Import {
+                        module: super::STANDARD.into(),
+                        name: which.name().into(),
+                        suspends: false,
+                    };
+                    let function = self.imported_function(&import, ty);
+                    body.push(I::Call(function));
+                } else {
+                    self.runtime_call(body, which.name());
                 }
             }
             Op::WaitableWatch => {

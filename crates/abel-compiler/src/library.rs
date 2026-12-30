@@ -29,7 +29,8 @@ const FILES: &[(&str, &str)] = &[
             include_str!("library/task.abel"),
             include_str!("library/stream.abel"),
             include_str!("library/buffer.abel"),
-            include_str!("library/share.abel")
+            include_str!("library/share.abel"),
+            include_str!("library/io.abel")
         ),
     ),
 ];
@@ -37,6 +38,7 @@ const FILES: &[(&str, &str)] = &[
 /// Namespaces that are compiled only when they are required: their names, files and text.
 pub(crate) const BUNDLED: &[(&str, &str, &str)] = &[
     (TEST, "abel/test.abel", include_str!("library/test.abel")),
+    (CLI, "abel/cli.abel", include_str!("library/cli.abel")),
     (
         "abel.string",
         "abel/string.abel",
@@ -63,6 +65,9 @@ pub(crate) fn channel_name(is_future: bool, item: &Type) -> String {
     format!("{} {item:?}", if is_future { "future" } else { "stream" })
 }
 
+/// The namespace for command-line programs.
+pub(crate) const CLI: &str = "abel.cli";
+
 /// The namespace for writing tests.
 pub const TEST: &str = "abel.test";
 
@@ -78,6 +83,8 @@ pub(crate) struct Library {
     pub sources: Sources,
     pub state: State,
     pub slots: u32,
+    pub globals: u32,
+    pub order: u32,
 }
 
 static COMPILED: LazyLock<Library> = LazyLock::new(|| {
@@ -92,7 +99,8 @@ static COMPILED: LazyLock<Library> = LazyLock::new(|| {
     state.hide_arities(0);
     state.library = state.defs.len() as u32;
     state.installed.clear();
-    Library { sources: compiler.sources, state, slots: compiler.slots }
+    let (slots, globals, order) = (compiler.slots, compiler.globals, compiler.order);
+    Library { sources: compiler.sources, state, slots, globals, order }
 });
 
 /// The library's name for a namespace that need not be required.

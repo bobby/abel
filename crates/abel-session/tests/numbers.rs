@@ -95,7 +95,7 @@ impl Built {
         match self.program.invoke(name, args, source) {
             Ok(val) => Ok(val.unwrap()),
             Err(Error::Trap(diagnostic)) => Err(diagnostic.message),
-            Err(Error::Compile(_)) => unreachable!(),
+            Err(Error::Compile(_) | Error::Exit(_)) => unreachable!(),
         }
     }
 }

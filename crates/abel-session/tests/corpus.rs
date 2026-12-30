@@ -63,6 +63,7 @@ fn describe(error: &Error) -> String {
     match error {
         Error::Compile(all) => format!("error: {}", all[0].message),
         Error::Trap(diagnostic) => format!("trap: {}", diagnostic.message),
+        Error::Exit(status) => format!("exit: {status}"),
     }
 }
 
@@ -404,8 +405,9 @@ fn the_library_is_documented_and_tested() {
     let compiler = compile("(ns user (:require [abel.string]))").unwrap_or_else(|_| panic!());
     let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus");
     let files = std::fs::read_dir(directory).unwrap();
-    let texts: Vec<_> =
+    let mut texts: Vec<_> =
         files.map(|file| std::fs::read_to_string(file.unwrap().path()).unwrap()).collect();
+    texts.push(include_str!("programs.rs").to_owned());
     let is_part = |c: char| !c.is_whitespace() && !"()[]{};\"`^".contains(c);
     let words: std::collections::HashSet<_> = texts
         .iter()

@@ -480,3 +480,53 @@ world app { import names; import greetings; export both: async func(id: u32) -> 
     assert!(text.contains("hello n1, m2"), "{text}");
     assert!(text.contains("1 passed, 1 failed"), "{text}");
 }
+
+#[test]
+fn programs_with_arguments_and_streams() {
+    let project = Project::empty();
+    project.write(
+        "greet.abel",
+        "(ns greet (:require [abel.cli :as cli]))
+         (defn ^:main greet [args]
+           (println \"Hello\" (nth args 0) (or-else (cli/env \"PLACE\") \"-\"))
+           (match (read-line)
+             (some line) (do (println line) (ok ()))
+             (none) (err \"no input\")))
+         (defn ^:export add [^s64 a ^s64 b] (+ a b))",
+    );
+    let output =
+        project.abel_with(&["run", "greet.abel", "--env", "PLACE=here", "--", "Ada"], "hi\n");
+    assert_eq!(stdout(output), "Hello Ada here\nhi\n");
+    stdout(project.abel(&["build", "greet.abel"]));
+    let output = project.abel(&["run", "greet.wasm", "--", "Ada", "--env"]);
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "Hello Ada -\n");
+    assert_eq!(stderr(output), "no input\n");
+    assert_eq!(stdout(project.abel(&["run", "greet.abel", "--invoke", "add(1, 2)"])), "3\n");
+
+    project.write(
+        "stop.abel",
+        "(ns stop (:require [abel.cli :as cli]))
+         (defn ^:main stop [] (println \"a\") (cli/exit 42))",
+    );
+    let output = project.abel(&["run", "stop.abel"]);
+    assert_eq!((output.status.code(), &*output.stdout), (Some(42), &b"a\n"[..]));
+}
+
+/// A project's main function can be in any of its namespaces.
+#[test]
+fn a_project_with_a_main_function() {
+    let project = Project::empty();
+    project.write("abel.edn", "{}");
+    project.write("src/app/main.abel", "(ns app.main)\n(defn ^:main run [] (println \"runs\"))");
+    project.write(
+        "test/app/main-test.abel",
+        "(ns app.main-test (:require [abel.test :refer [is]]))
+         (defn ^:test speaks [] (println \"in a test\") (is (= 1 1)))",
+    );
+    assert_eq!(stdout(project.abel(&["run"])), "runs\n");
+    let tests = stdout(project.abel(&["test"]));
+    assert!(tests.starts_with("in a test\nok     app.main-test/speaks"), "{tests}");
+    project.write("src/app/other.abel", "(ns app.other)\n(defn ^:main also [] ())");
+    let error = stderr(project.abel(&["build"]));
+    assert!(error.contains("`wasi:cli/run@0.3.0#run` is exported twice"), "{error}");
+}

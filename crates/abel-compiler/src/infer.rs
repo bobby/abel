@@ -191,6 +191,9 @@ struct Engine<'a> {
     /// What the current unification replaced, to undo it if it fails.
     trail: Vec<(Ty, Node)>,
     diagnostics: Vec<Diagnostic>,
+    /// The results of calls that can have any type, since they never return, with the inputs
+    /// that have the calls.
+    endless: Vec<(usize, Ty)>,
     inputs: &'a [Input],
     types: Vec<Types>,
     pending: Vec<Pending<'a>>,
@@ -285,6 +288,7 @@ fn solve<'a>(
         nodes: Vec::new(),
         trail: Vec::new(),
         diagnostics: Vec::new(),
+        endless: Vec::new(),
         inputs,
         types: Vec::new(),
         pending: Vec::new(),
@@ -808,7 +812,13 @@ impl<'a> Engine<'a> {
                 self.arguments(args, &signature.params, &vars, &params);
                 let ret = &signature.ret;
                 let text = format!("`{}` returns `{ret}`", def.name);
-                self.applied(ret, &vars, expr.span, text)
+                let ty = self.applied(ret, &vars, expr.span, text);
+                if let Type::Var(var) = ret
+                    && !signature.params.iter().any(|param| param.mentions(*var))
+                {
+                    self.endless.push((current, ty));
+                }
+                ty
             }
             ExprKind::CallLocal(index, args) => {
                 let function = &inputs[current].body.functions[*index];
@@ -1673,6 +1683,12 @@ impl<'a> Engine<'a> {
                 return;
             }
             let kept = &self.free(index)[..];
+            for (_, ty) in self.endless.clone().into_iter().filter(|(user, _)| *user == index) {
+                let (root, shape, _) = self.root(ty);
+                if *shape == Shape::Any && !kept.contains(&root) {
+                    self.nodes[root.0] = Node::Root(Shape::Scalar(Mask::of(Prim::Unit)), None);
+                }
+            }
             for i in 0..body.locals.len() {
                 let local = &body.locals[i];
                 let what = format!("the type of `{}`", local.name);
@@ -2612,6 +2628,7 @@ mod tests {
             nodes: Vec::new(),
             trail: Vec::new(),
             diagnostics: Vec::new(),
+            endless: Vec::new(),
             inputs: &[],
             types: Vec::new(),
             pending: Vec::new(),

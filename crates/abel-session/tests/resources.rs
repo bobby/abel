@@ -397,15 +397,16 @@ fn add_files(session: &mut Session) -> Arc<AtomicU32> {
     let count = dropped.clone();
     let mut files = session.host().linker.instance("demo:things/files@1.0.0").unwrap();
     let ty = ResourceType::host::<File>();
-    let drop = move |_: StoreContextMut<'_, ()>, _| {
+    let drop = move |_: StoreContextMut<'_, abel_session::wasi::Wasi>, _| {
         count.fetch_add(1, SeqCst);
         Ok(())
     };
     files.resource("file", ty, drop).unwrap();
     let make = |name: &str| Resource::<File>::new_own(name.len() as u32);
     files.func_wrap("[constructor]file", move |_, (name,): (String,)| Ok((make(&name),))).unwrap();
-    let size =
-        |_: StoreContextMut<'_, ()>, (file,): (Resource<File>,)| Ok((u64::from(file.rep()),));
+    let size = |_: StoreContextMut<'_, abel_session::wasi::Wasi>, (file,): (Resource<File>,)| {
+        Ok((u64::from(file.rep()),))
+    };
     files.func_wrap("[method]file.size", size).unwrap();
     files
         .func_wrap_concurrent("[method]file.read", |_, (file, n): (Resource<File>, u32)| {
@@ -423,9 +424,9 @@ fn add_files(session: &mut Session) -> Arc<AtomicU32> {
             })
         })
         .unwrap();
-    let same = |_: StoreContextMut<'_, ()>, (a, b): (Resource<File>, Resource<File>)| {
-        Ok((a.rep() == b.rep(),))
-    };
+    let same =
+        |_: StoreContextMut<'_, abel_session::wasi::Wasi>,
+         (a, b): (Resource<File>, Resource<File>)| { Ok((a.rep() == b.rep(),)) };
     files.func_wrap("same", same).unwrap();
     let count = dropped.clone();
     files

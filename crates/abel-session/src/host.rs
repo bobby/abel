@@ -5,6 +5,7 @@ use crate::caller::{self, Caller};
 use crate::calls::{self, Call, Stops};
 use crate::flow::{self, End, Flow, Lost, Source};
 use crate::join::join;
+use crate::wasi::{self, Grants, Wasi};
 use abel_compiler::wit::Import;
 use abel_wit::Packages;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -19,7 +20,9 @@ use wit_parser::Resolve;
 pub struct Host {
     pub(crate) engine: Engine,
     /// Functions that the host provides itself.
-    pub linker: Linker<()>,
+    pub linker: Linker<Wasi>,
+    /// What components get when they are started.
+    pub grants: Grants,
     /// Runs what the host provides while components wait for it.
     pub runtime: Runtime,
     components: Vec<(String, Vec<u8>)>,
@@ -56,7 +59,7 @@ struct Contents {
 /// An instance of all components. A trap in one makes Wasmtime disable them all, and then
 /// they must be started again.
 pub struct Running {
-    pub store: Store<()>,
+    pub store: Store<Wasi>,
     pub(crate) instance: Option<Instance>,
     found: HashMap<Import, (Func, Arc<Signature>)>,
     /// Async calls that haven't ended, by number.
@@ -106,7 +109,7 @@ const ROOT: &str = "$root";
 
 impl Host {
     pub fn new(engine: &Engine) -> Self {
-        let mut linker = Linker::new(engine);
+        let mut linker = wasi::linker(engine).expect("the names of its functions differ");
         let stops = Stops::default();
         let known = stops.clone();
         linker
@@ -120,10 +123,8 @@ impl Host {
         Self {
             engine: engine.clone(),
             linker,
-            runtime: Builder::new_current_thread()
-                .enable_time()
-                .build()
-                .expect("time is available"),
+            grants: Grants::default(),
+            runtime: Builder::new_current_thread().enable_all().build().expect("time is available"),
             components: Vec::new(),
             contents: Vec::new(),
             joined: None,
@@ -161,8 +162,8 @@ impl Host {
         Component::new(&self.engine, join(&self.components, Some(main))?)
     }
 
-    pub fn store(&self) -> Store<()> {
-        let mut store = Store::new(&self.engine, ());
+    pub fn store(&self) -> Store<Wasi> {
+        let mut store = Store::new(&self.engine, self.grants.wasi());
         store.set_epoch_deadline(1);
         // This limits how much data one call can copy, to protect hosts of many programs.
         store.set_hostcall_fuel(usize::MAX);
@@ -251,14 +252,14 @@ impl Host {
         self.last_id = running.last_id;
     }
 
-    pub fn instantiate(&self, store: &mut Store<()>, component: &Component) -> Result<Instance> {
+    pub fn instantiate(&self, store: &mut Store<Wasi>, component: &Component) -> Result<Instance> {
         self.runtime.block_on(self.linker.instantiate_async(store, component))
     }
 
     /// Calls a function and waits until it is done.
     pub fn call(
         &self,
-        store: &mut Store<()>,
+        store: &mut Store<Wasi>,
         func: Func,
         args: &[Val],
         results: &mut [Val],
@@ -308,7 +309,7 @@ impl Host {
     }
 
     /// Starts a component that uses functions of the host, or returns `None` if there are none.
-    fn of_host(&self, store: &mut Store<()>, component: &Component) -> Result<Option<Instance>> {
+    fn of_host(&self, store: &mut Store<Wasi>, component: &Component) -> Result<Option<Instance>> {
         match self.instantiate(store, component) {
             Ok(instance) => Ok(Some(instance)),
             Err(error) if error.downcast_ref() == Some(&wasmtime::Trap::Interrupt) => Err(error),

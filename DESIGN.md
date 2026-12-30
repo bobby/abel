@@ -1048,7 +1048,9 @@ It has the names of `clojure.string`, such as `split`, `join`, `trim`, `replace`
 
 `^:main` exports the function as `wasi:cli/run`. The parameter can be left out. Returning
 `unit` or an `ok` is success. An `err` is printed to standard error, and the exit status is
-1. `abel.cli` has `exit`, for any other status, and access to environment variables.
+1. `abel.cli` has `exit`, for any other status, `arguments` and `env`: `(env "HOME")` is an
+`Option`, and `(env)` a map. A function such as `exit`, whose result can have any type and
+therefore never comes, fits wherever something else is expected, or nothing.
 
 `print`, `println`, `prn`, `eprintln` and `read-line` are in `abel.core`. WASI only has
 asynchronous output, so each exists in two versions:
@@ -1057,11 +1059,21 @@ asynchronous output, so each exists in two versions:
   `atomic`. While it waits, every task of the program waits.
 - **The one that ends in `-async`,** such as `println-async`, suspends, so that other tasks go
   on.
-- An export that isn't `async` can't block in WASI. Output there is written if it is taken at
-  once, and otherwise dropped, because a message shouldn't end the program. `read-line` traps if
-  it would have to wait.
-- What different tasks print is never mixed within one call. If the output is closed, printing
-  does nothing. `read-line` returns `none` at the end.
+- An export that isn't `async` can't block in WASI, and can't withdraw a write either. If the
+  host doesn't take output at once, the write stays open, and what is printed until the host has
+  taken it is dropped: a message shouldn't end the program or fill its memory. `read-line` traps
+  if it would have to wait.
+- What different tasks print is never mixed within one call. A call that blocks also finishes
+  what a waiting task was printing. What a cancelled task was printing can still appear, with the
+  next output. If the output is closed, printing does nothing.
+- `read-line` returns `none` at the end. What isn't UTF-8 becomes U+FFFD.
+- Several values are separated by spaces, and written as `str` does. `prn` uses `pr-str`.
+- The value of a `def` in a file and macros can't print, since both run where nothing can be
+  imported.
+- A project whose world is named must import `wasi:cli/stdout` and `wasi:cli/stderr` itself, or
+  `wasi:cli/stdin`. Inferred worlds import what is used.
+- In a session these functions use the streams of `abel` directly, so the `-async` versions never
+  let other tasks go on. `abel.cli/exit` ends only the form.
 
 These are the only functions with two versions. Whatever else waits, such as `sleep`, HTTP and
 files, suspends.
@@ -1289,7 +1301,7 @@ can disagree with the real one, so every test runs through both (section 11).
 | Command | Purpose |
 |---|---|
 | `abel repl` | Start a session, loading the project if there is one |
-| `abel run <file or component>` | Build if needed, then run. `--invoke 'add(1, 2)'` calls one function |
+| `abel run <file or component>` | Build if needed, then run the function marked `^:main`, with the arguments after `--`. `--env NAME=value`, or only the name, lets it see an environment variable. `--invoke 'add(1, 2)'` calls another function |
 | `abel build` | Produce a component |
 | `abel check` | Type-check only |
 | `abel test` | Run the tests of a project or file in a session. `--filter` chooses them by name |

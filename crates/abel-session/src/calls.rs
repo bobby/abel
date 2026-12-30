@@ -6,6 +6,7 @@
 use crate::bridge::Signature;
 use crate::flow::Flow;
 use crate::host::{Host, Running};
+use crate::wasi::Wasi;
 use abel_compiler::wit::Import;
 use std::collections::HashMap;
 use std::future::{Future, poll_fn};
@@ -130,7 +131,7 @@ impl Host {
         let (done, result) = oneshot::channel();
         let (stop, stopped) = oneshot::channel();
         self.stops.lock().unwrap().insert(ticket, stopped);
-        running.store.spawn(async move |accessor: &Accessor<()>| {
+        running.store.spawn(async move |accessor: &Accessor<Wasi>| {
             let mut results = [Val::Bool(false)];
             let ended = func.call_concurrent(accessor, &args, &mut results).await;
             // If nobody waits for it, the session has given up.

@@ -3,7 +3,7 @@
 A small, statically typed Lisp that compiles to WebAssembly components. So far it has
 records, variants, strings, vectors, maps, sets, arrays, atoms, generic functions and
 types, protocols, macros, a core library, and calls to other components through WIT.
-[DESIGN.md](DESIGN.md) describes where it is going, including WASI 0.3.
+[DESIGN.md](DESIGN.md) describes where it is going.
 
 ## Use
 
@@ -21,6 +21,25 @@ abel check fact.abel                     # only reports errors
 abel test fact.abel                      # runs the tests in it
 abel repl                                # evaluates forms as you type them
 ```
+
+A program starts with the function that is marked `^:main`. It works wherever WASI 0.3 does:
+
+```clojure
+; greet.abel
+(defn ^:main greet [args]
+  (println "Hello" (nth args 0) "- what do you want?")
+  (match (read-line)
+    (some line) (do (println "Here you are:" line) (ok ()))
+    (none) (err "nothing at all?")))        ; goes to standard error, with exit status 1
+```
+
+```sh
+echo tea | abel run greet.abel -- Ada
+abel build greet.abel
+echo tea | wasmtime run -S p3=y -W component-model-async=y greet.wasm Ada
+```
+
+`abel.cli` has `exit` and `env`, for environment variables that `--env` lets the program see.
 
 Numbers have WIT's types, such as `u8`, `s64` and `f64`. Operations can mix them, and
 convert to a type that holds both: `(+ (u8 1) 2.5)` is `3.5`. Making a number narrower
@@ -210,8 +229,7 @@ last use. `share` lets several others use it:
   (map (fn [h] (accepts-all? @h)) both))
 ```
 
-So far a component can use WASI's resources and functions when `wasmtime` runs it, but `abel run` and
-the REPL have no WASI host yet.
+`abel run` and the REPL have all of WASI, but no directories or network yet.
 
 Tests are written as with `clojure.test`, and a project's are in its `test` directory.
 `abel test` runs them, shows what each failed check compared, and reports memory that a test

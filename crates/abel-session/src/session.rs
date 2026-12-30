@@ -5,6 +5,7 @@ use crate::flow::{self, Done, Lost};
 use crate::heap::{self, Heap};
 use crate::host::{Host, ImportFailed, Running};
 use crate::macros::MacroHost;
+use crate::standard::Streams;
 use crate::trap::explain;
 use crate::value::{Value, bits};
 use abel_compiler::emit::{
@@ -25,6 +26,7 @@ use wasmtime::{
     Memory, MemoryType, Module, Mutability, Ref, RefType, Store, StoreContextMut, Table, TableType,
     Val, ValType,
 };
+use wasmtime_wasi::I32Exit;
 
 /// An evaluation that failed. The session is as it was before.
 #[derive(Debug)]
@@ -33,6 +35,8 @@ pub enum Error {
     Compile(Vec<Diagnostic>),
     /// The code stopped while running.
     Trap(Diagnostic),
+    /// The program ended itself with this status.
+    Exit(i32),
 }
 
 impl Error {
@@ -42,6 +46,10 @@ impl Error {
                 all.iter().map(|d| d.render(sources, color)).collect::<Vec<_>>().join("\n")
             }
             Error::Trap(diagnostic) => diagnostic.render(sources, color),
+            Error::Exit(status) => {
+                Diagnostic::new(format!("the program ended with status {status}"))
+                    .render(sources, color)
+            }
         }
     }
 }
@@ -140,6 +148,7 @@ impl Interrupter {
 /// What imported functions need.
 struct Outside {
     packages: Packages,
+    streams: Streams,
     host: Host,
     /// The components, once an import has been called.
     running: Option<Running>,
@@ -317,6 +326,25 @@ fn cancel(
     })
 }
 
+/// What the standard streams need.
+fn standard(
+    mut caller: Caller<'_, Outside>,
+    name: &str,
+    params: &[Val],
+    results: &mut [Val],
+) -> wasmtime::Result<()> {
+    let outside = caller.data_mut();
+    let (memory, signal, count) =
+        (outside.memory.unwrap(), outside.signal.clone(), outside.signals);
+    let mut streams = std::mem::take(&mut outside.streams);
+    let is_interrupted = || signal.count() > count;
+    let store = caller.as_context_mut();
+    let result = streams.call(name, params, (memory, store), &is_interrupted);
+    caller.data_mut().streams = streams;
+    results.iter_mut().zip(result?).for_each(|(to, result)| *to = result);
+    Ok(())
+}
+
 /// The operations of streams and futures whose other end is in a component.
 fn channel(
     mut caller: Caller<'_, Outside>,
@@ -446,6 +474,11 @@ fn failed(import: &Import, error: wasmtime::Error) -> wasmtime::Error {
     if is_interrupt(&error) {
         return wasmtime::Trap::Interrupt.into();
     }
+    if let Some(I32Exit(status)) = error.downcast_ref() {
+        let message = format!("the program asked to end with status {status}");
+        let notes = vec!["a session goes on".to_owned()];
+        return ImportFailed { message, notes }.into();
+    }
     let message = format!("the import `{}` failed: {}", import.name, error.root_cause());
     let notes = vec![format!("it belongs to `{}`, which will be started again", import.module)];
     ImportFailed { message, notes }.into()
@@ -469,6 +502,7 @@ impl Session {
         let signal = Arc::new(Signal::default());
         let outside = Outside {
             packages,
+            streams: Streams::default(),
             host,
             running: None,
             memory: None,
@@ -513,6 +547,11 @@ impl Session {
 
     pub fn interrupter(&self) -> Interrupter {
         self.interrupter.clone()
+    }
+
+    /// What `println` and `read-line` use.
+    pub fn streams(&mut self) -> &mut Streams {
+        &mut self.store.data_mut().streams
     }
 
     /// The components and host functions that the session can import. Those that are
@@ -1054,8 +1093,10 @@ impl Session {
             return Ok(*func);
         }
         let is_channel = import.module == emit::CHANNEL;
+        let is_standard = import.module == emit::STANDARD;
         let is_builtin = import.module.ends_with("$root") && import.is_builtin();
-        if self.store.data().support.is_none() && !(is_builtin && self.is_starting) {
+        if self.store.data().support.is_none() && !is_standard && !(is_builtin && self.is_starting)
+        {
             self.is_starting = true;
             let module = Module::new(self.store.engine(), emit::support(self.options))?;
             let mut imports: Vec<Extern> = Vec::new();
@@ -1082,6 +1123,8 @@ impl Session {
         let func = Func::new(&mut self.store, ty.clone(), move |caller, params, results| {
             if is_builtin {
                 builtin(caller, &import.name, params, results)
+            } else if is_standard {
+                standard(caller, &import.name, params, results)
             } else if is_channel {
                 channel(caller, &import.name, params, results)
             } else if import.suspends {

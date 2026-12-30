@@ -1,0 +1,45 @@
+(ns abel.cli
+  "What command-line programs need, besides `println` and `read-line`. A program starts with
+  the function that is marked `^:main`. It can have a parameter for the arguments, an
+  `(Array string)`, and it returns `()` or a `Result`. An `err` is printed to standard error,
+  and makes the exit status 1."
+  (:require ["wasi:cli/environment@0.3.0" :as environment]
+            ["wasi:cli/exit@0.3.0" :as wasi]))
+
+(defprotocol MainResult
+  "What a function that is marked `^:main` can return."
+  (finish ^(Result unit unit) [result]))
+
+(extend MainResult unit
+  (finish [result] (ok ())))
+
+(extend MainResult (Result a b)
+  (finish [result]
+    (match result
+      (ok _) (ok ())
+      (err error) (do (eprintln error) (err ())))))
+
+(defn arguments
+  "The arguments of the program, without its own name."
+  ^(Array string) []
+  (let [all (environment/get-arguments)]
+    (array-slice all (min 1 (array-count all)) (array-count all))))
+
+(defn env
+  "The value of an environment variable, if there is one. Without a name, all of them.
+  Programs only see those that they are given: `abel run` has `--env` for that."
+  ^(Map string string) []
+  (let [all (environment/get-environment)]
+    (loop [i 0 found {}]
+      (if (= i (array-count all))
+        found
+        (match (array-nth all i)
+          (tuple name value) (recur (inc i) (assoc found name value)))))))
+
+(defn ^:private env*1 ^(Option string) [^string name] (get (env) name))
+
+(defn exit
+  "Ends the program with a status, where 0 means success. Nothing after it is done."
+  ^a [^u8 status]
+  (wasi/exit-with-code status)
+  (fail-no-task))

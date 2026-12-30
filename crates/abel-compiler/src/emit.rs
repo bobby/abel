@@ -119,6 +119,9 @@ const ARGUMENTS: u32 = suspend::ARGS;
 /// of what it makes. The others get the number of an end and, except for those that only
 /// drop it, where the items are and how many.
 pub const CHANNEL: &str = "channel";
+/// The same for what replaces the standard streams in a session, by the names of
+/// `Standard::name`.
+pub const STANDARD: &str = "standard";
 /// The one there that drops a resource, given its number.
 pub const DROP_RESOURCE: &str = "drop-resource";
 
@@ -1157,7 +1160,7 @@ impl<'a> Emitter<'a> {
             ExprKind::Op(op, args) => {
                 let on_data = args.first().is_none_or(|a| !matches!(a.ty, Type::Prim(_)));
                 let on_unit = args.first().is_some_and(|a| a.ty == Type::UNIT);
-                if on_data || on_unit || matches!(op, Op::Hash | Op::SameKey) {
+                if on_data || on_unit || matches!(op, Op::Hash | Op::SameKey | Op::Standard(_)) {
                     self.data_op(body, *op, args, expr);
                 } else {
                     self.scalar_op(body, *op, args, expr);

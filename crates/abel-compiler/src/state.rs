@@ -1,7 +1,7 @@
 use crate::DefId;
 use crate::infer::Input;
 use crate::ir::Code;
-use crate::library::always_visible;
+use crate::library::{CLI, always_visible};
 use crate::protocol::{Head, Implementation, Part};
 use crate::types::{Con, Generic, Named, Signature, Type, TypeId};
 use crate::wit::Import;
@@ -581,8 +581,11 @@ impl State {
         let scope @ Scope { ns, .. } = scope.into();
         let current = &self.namespaces[ns];
         let prefix = symbol.namespace.as_deref().unwrap();
+        // `^:main` makes code that uses this without requiring it.
+        let known = self.namespaces.get_key_value(CLI).filter(|(name, _)| *name == prefix);
+        let known = known.map(|(name, _)| name.as_str());
         if scope.expanded
-            && let Some(full) = self.reached_namespace(ns, prefix)
+            && let Some(full) = self.reached_namespace(ns, prefix).or(known)
         {
             return match current.aliases.get(prefix) {
                 Some(other) if other != full => {

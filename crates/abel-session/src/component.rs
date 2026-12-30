@@ -1,6 +1,7 @@
 use crate::host::Host;
 use crate::session::Error;
 use crate::trap::explain;
+use crate::wasi::Wasi;
 use abel_compiler::State;
 use abel_compiler::emit::Site;
 use abel_syntax::{Diagnostic, Sources};
@@ -8,9 +9,13 @@ use std::sync::Mutex;
 use wasmtime::component::types::ComponentFunc;
 use wasmtime::component::{Component, Func, Val};
 use wasmtime::{Config, Engine, Store};
+use wasmtime_wasi::I32Exit;
 
 /// What a component was compiled from, for explaining traps.
 pub type Source<'a> = (&'a State, &'a Sources, &'a [Site]);
+
+/// The interface that WASI starts programs with.
+const RUN: &str = "wasi:cli/run@0.3.0";
 
 /// A component that can be called from the command line and from tests.
 pub struct Program {
@@ -75,6 +80,21 @@ impl Program {
         result.map(|v| v.to_wave().map_err(|e| fail(format!("{e:#}")))).transpose()
     }
 
+    /// Whether it is a program that can be started without naming a function.
+    pub fn has_main(&self) -> bool {
+        self.component.get_export(None, RUN).is_some()
+    }
+
+    /// Starts the program with the arguments in `host.grants`. Returns its exit status.
+    pub fn main(&self, source: Option<Source>) -> Result<i32, Error> {
+        match self.run(&format!("{RUN}#run"), source, |_, _| Ok(Vec::new())) {
+            Ok(Some(Val::Result(Err(_)))) => Ok(1),
+            Ok(_) => Ok(0),
+            Err(Error::Exit(status)) => Ok(status),
+            Err(error) => Err(error),
+        }
+    }
+
     fn run(
         &self,
         path: &str,
@@ -83,6 +103,7 @@ impl Program {
     ) -> Result<Option<Val>, Error> {
         let fail = |message: String| Error::Trap(Diagnostic::new(message));
         let explained = |e: wasmtime::Error| match source {
+            _ if let Some(I32Exit(status)) = e.downcast_ref() => Error::Exit(*status),
             Some((state, sources, sites)) => {
                 Error::Trap(explain(&e, state, sources, |_| Some(sites)))
             }
@@ -120,7 +141,7 @@ impl Program {
 
     fn find(
         &self,
-        store: &mut Store<()>,
+        store: &mut Store<Wasi>,
         instance: &wasmtime::component::Instance,
         path: &str,
     ) -> Result<Func, String> {

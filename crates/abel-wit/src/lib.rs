@@ -38,6 +38,11 @@ struct WitFunction {
     signature: Result<WitSignature, String>,
 }
 
+/// A core name without what only the canonical ABI needs.
+pub(crate) fn plain(core_name: &str) -> &str {
+    core_name.strip_prefix(LIFT).unwrap_or(core_name)
+}
+
 impl WitFunction {
     fn path(&self) -> String {
         match &self.interface {
@@ -185,7 +190,7 @@ impl Packages {
             if let Some((_, first)) = exports.iter().find(|(n, _)| *n == name) {
                 let first = state.def(*first);
                 diagnostics.push(
-                    Diagnostic::at(def.span, format!("`{name}` is exported twice"), "")
+                    Diagnostic::at(def.span, format!("`{}` is exported twice", plain(&name)), "")
                         .label(first.span, "first exported here"),
                 );
                 continue;
@@ -245,7 +250,12 @@ impl Packages {
             let mut deps = state.dependencies(id);
             deps.any(|dep| state.import(dep) == Some(import))
         };
-        let diagnostic = match state.defs().find(|(id, _)| is_user(*id)) {
+        let prints = |id: DefId| {
+            !state.is_library(id)
+                && state.reachable(id).any(|id| state.standard_streams(id).contains(&&**module))
+        };
+        let user = state.defs().find(|(id, _)| is_user(*id));
+        let diagnostic = match user.or_else(|| state.defs().find(|(id, _)| prints(*id))) {
             Some((_, def)) => diagnostic.label(def.span, "used here"),
             None => diagnostic,
         };
@@ -270,7 +280,28 @@ impl Wit for Packages {
         arity: usize,
     ) -> Result<Option<ExportType>, Diagnostic> {
         if self.inner.world.is_none() {
-            return Ok(None);
+            // Exports to an interface have its types.
+            let Some((interface, function)) =
+                export.path.as_ref().and_then(|path| path.split_once('#'))
+            else {
+                return Ok(None);
+            };
+            let known = describe::interface(self.resolve(), interface);
+            let known = known.map_err(|error| {
+                error
+                    .notes
+                    .iter()
+                    .fold(Diagnostic::at(export.span, error.message, ""), |d, n| d.note(n))
+            })?;
+            let interface = &known.name;
+            let text = format!("package abel:program;\nworld program {{ export {interface}; }}\n");
+            let program = Self::add(self.resolve().clone(), &text, Some("program"))
+                .map_err(|e| Diagnostic::at(export.span, e, ""))?;
+            if !program.inner.exports.iter().any(|f| f.name == function) {
+                let message = format!("the interface `{interface}` has no function `{function}`");
+                return Err(Diagnostic::at(export.span, message, ""));
+            }
+            return program.export(name, export, arity);
         }
         let wanted = export.path.as_deref().unwrap_or(name);
         let found: Vec<_> = match &export.path {

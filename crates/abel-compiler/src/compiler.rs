@@ -19,7 +19,7 @@ use crate::state::{
 };
 use crate::types::{Con, Generic, Limits, Prim, Type, TypeId};
 use crate::wit::{NoWit, Wit};
-use abel_syntax::{Diagnostic, Form, Kind, Sources, Span, read_all};
+use abel_syntax::{Diagnostic, Form, Kind, Sources, Span, Symbol, read_all};
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
@@ -80,7 +80,7 @@ pub struct Compiler {
     /// Namespaces being loaded, with where each was required.
     loading: Vec<(String, Option<Span>)>,
     pub(crate) slots: u32,
-    globals: u32,
+    pub(crate) globals: u32,
     pub(crate) order: u32,
     /// Specialized functions that must be compiled.
     unfinished: Vec<DefId>,
@@ -251,6 +251,49 @@ fn test_mark(form: &Form) -> Option<Span> {
     form.list()?.get(1)?.meta.iter().find(is_mark).map(|meta| meta.span)
 }
 
+/// The mark of the function that a program starts with.
+fn main_mark(form: &Form) -> Option<Span> {
+    let is_mark = |meta: &&Form| matches!(&meta.kind, Kind::Keyword(k) if *k.name == *"main");
+    is_definition(form).then_some(())?;
+    form.list()?.get(1)?.meta.iter().find(is_mark).map(|meta| meta.span)
+}
+
+/// The definition that exports such a function as WASI's `run`.
+fn main_export(form: &Form, mark: Span) -> Option<Form> {
+    let syntax = def_syntax(form).ok()?;
+    let Content::Function(function) = &syntax.content else { return None };
+    let Kind::Vector(params) = &function.params.kind else { return None };
+    let make = |kind| Form::new(kind, mark);
+    let symbol = |name: &str| {
+        let (namespace, name) = match name.split_once('/') {
+            Some((namespace, name)) => (Some(namespace.into()), name),
+            None => (None, name),
+        };
+        make(Kind::Symbol(Symbol { namespace, name: name.into() }))
+    };
+    let list = |items: Vec<Form>| make(Kind::List(items));
+    // This can't be written in source, so it hides nothing.
+    let mut name = symbol(MAIN);
+    let key = make(Kind::Keyword(Symbol::plain("export")));
+    name.meta.push(make(Kind::Map(vec![key, make(Kind::String(RUN.into()))])));
+    let mut call = vec![symbol(syntax.name)];
+    match params.len() {
+        0 => {}
+        1 => call.push(list(vec![symbol("abel.cli/arguments")])),
+        _ => return None,
+    }
+    let unit = || symbol("unit");
+    let result = list(vec![symbol("Result"), unit(), unit()]);
+    let mut own = make(Kind::Vector(Vec::new()));
+    own.meta.push(list(vec![symbol("~>"), result]));
+    let body = list(vec![symbol("abel.cli/finish"), list(call)]);
+    Some(list(vec![symbol("defn"), name, own, body]))
+}
+
+/// The name of that definition, and what it is exported as.
+const MAIN: &str = "(main)";
+const RUN: &str = "wasi:cli/run@0.3.0#run";
+
 /// Checks a form that names a new definition.
 pub(crate) fn def_name(form: &Form) -> std::result::Result<&str, Diagnostic> {
     let Some(name) = form.name() else {
@@ -365,9 +408,19 @@ fn def_syntax(form: &Form) -> std::result::Result<DefSyntax<'_>, Diagnostic> {
 
 impl Compiler {
     pub fn new(loader: Box<dyn Loader>, wit: Box<dyn Wit>) -> Self {
-        let Library { sources, mut state, slots } = Library::compiled();
+        let Library { sources, mut state, slots, globals, order } = Library::compiled();
         state.namespaces.insert("user".into(), Namespace::default());
-        Self { sources, state, slots, namespace: "user".into(), loader, wit, ..Self::empty() }
+        Self {
+            sources,
+            state,
+            slots,
+            globals,
+            order,
+            namespace: "user".into(),
+            loader,
+            wit,
+            ..Self::empty()
+        }
     }
 
     /// A compiler without the library, for compiling that.
@@ -729,6 +782,29 @@ impl Compiler {
             }
             match self.expand_top(&ns, form) {
                 Ok(forms) => expanded_forms.extend(forms),
+                Err(errors) => diagnostics.extend(errors),
+            }
+        }
+        let mut mains: Vec<Span> = Vec::new();
+        for index in 0..expanded_forms.len() {
+            let form = &expanded_forms[index].0;
+            let Some(mark) = main_mark(form) else { continue };
+            let Some(main) = main_export(form, mark) else {
+                let message = "`^:main` marks a function with at most one parameter";
+                diagnostics.push(
+                    Diagnostic::at(mark, message, "")
+                        .note("such as `(defn ^:main greet [args] ...)`"),
+                );
+                continue;
+            };
+            if let Some(first) = mains.first() {
+                let message = "a program can only have one `^:main` function";
+                diagnostics.push(Diagnostic::at(mark, message, "").label(*first, "the first"));
+                continue;
+            }
+            mains.push(mark);
+            match self.require_from(crate::library::CLI, Some(mark)) {
+                Ok(()) => expanded_forms.push((main, true)),
                 Err(errors) => diagnostics.extend(errors),
             }
         }

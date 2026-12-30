@@ -136,7 +136,21 @@ impl Wit for NoWit {
     }
 }
 
+/// The interfaces of the standard streams.
+const OUTPUT: &[&str] = &["wasi:cli/stderr@0.3.0", "wasi:cli/stdout@0.3.0"];
+const INPUT: &[&str] = &["wasi:cli/stdin@0.3.0"];
+
 impl State {
+    /// The interfaces of the standard streams that a function of the library calls itself.
+    pub fn standard_streams(&self, id: DefId) -> &'static [&'static str] {
+        let is = |name: &str| self.core_def(name) == Some(id);
+        match () {
+            () if is("start-output") => OUTPUT,
+            () if is("start-input") => INPUT,
+            () => &[],
+        }
+    }
+
     /// The session globals that hold what is called instead of imports. They are zero
     /// while that is nothing.
     pub fn replacements(&self) -> impl Iterator<Item = &DefKind> {
@@ -428,7 +442,13 @@ impl Compiler {
                         self.unit.functions.push(import);
                     }
                 } else if is_ready(id) && self.state.installed.insert(id) {
-                    self.unit.functions.push(id);
+                    match self.state.def(id).class {
+                        // A value that a namespace of Abel has just defined is there already.
+                        Class::Value if self.unit.values.contains(&id) => {}
+                        // Others may need it.
+                        Class::Value => self.unit.values.insert(0, id),
+                        _ => self.unit.functions.push(id),
+                    }
                     open.push(id);
                 }
             }
@@ -474,19 +494,32 @@ impl Compiler {
         let mut next = 0;
         while next < reached.len() {
             let id = reached[next].0;
-            if let Some(import) = self.state.import(id) {
+            let import = self.state.import(id);
+            let streams = self.state.standard_streams(id);
+            if import.is_some() || !streams.is_empty() {
                 let (def, name) = (self.state.def(value), &self.state.def(id).name);
-                let message = format!("{what} `{}` can't use an import", def.name);
+                let use_what = match streams {
+                    [] => "use an import",
+                    streams if streams == INPUT => "read standard input",
+                    _ => "print",
+                };
+                let message = format!("{what} `{}` can't {use_what}", def.name);
                 let mut diagnostic = Diagnostic::at(def.span, message, "");
                 let mut at = reached[next].1;
                 while at != 0 {
                     let user = self.state.def(reached[at].0);
-                    diagnostic = diagnostic.label(user.span, format!("through `{}`", user.name));
                     at = reached[at].1;
+                    if self.state.is_library_file(user.span) {
+                        continue;
+                    }
+                    diagnostic = diagnostic.label(user.span, format!("through `{}`", user.name));
                 }
-                return Some(
-                    diagnostic.note(format!("`{name}` is imported from `{}`", import.module)),
-                );
+                return Some(match import {
+                    Some(import) => {
+                        diagnostic.note(format!("`{name}` is imported from `{}`", import.module))
+                    }
+                    None => diagnostic,
+                });
             }
             for dep in self.state.uses(id) {
                 if !reached.iter().any(|(known, _)| *known == dep) {
