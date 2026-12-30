@@ -1,8 +1,8 @@
 # Abel design
 
-Status: revised 2026-12-29 after the milestone 0 prototypes, whose results are in
-[FINDINGS.md](prototypes/m0/FINDINGS.md). Milestone 1 (scalars) is implemented; the
-rest is not yet.
+The initial prototype results are in [FINDINGS.md](prototypes/m0/FINDINGS.md).
+Work and milestones are tracked as git issues (`git issue ls`).
+
 ## 1. Purpose
 
 Abel is a small, statically typed, functional Lisp that compiles to WASI 0.3
@@ -794,7 +794,7 @@ Cancellation arrives only at suspension points. The task's live values are dropp
 which releases memory and handles; pending reads, writes and calls are cancelled
 first. `with-redefs` puts back what it replaced.
 
-A task can't run code of its own when it is cancelled (section 14).
+A task can't run code of its own when it is cancelled (section 13).
 
 ### 5.5 Streams and futures
 
@@ -1410,26 +1410,7 @@ checks need no import and work in any code.
   `par`, and work that continues after an export returns.
 - **Diagnostics.** Error messages have expected-output tests.
 
-## 12. Milestones
-
-Each milestone ends with something that runs. The work is tracked
-as git issues: run `git issue ls`, or `git issue ls -l M0` for one milestone.
-
-| Milestone | Result |
-|---|---|
-| **M0: Prototypes** | Hand-written modules prove the REPL bridge with a `stream<u8>` and a stream of records, a callback-ABI state machine, and startup from precompiled code |
-| **M1: Scalars** | Reader, inference, functions and WIT exports for scalar types; the REPL and `abel build` share one compiler |
-| **M2: Data** | Records, variants, `match`, strings, arrays, closures, naive reference counting, synchronous WIT imports |
-| **M3: Abstraction** | Automatic number conversion, generics, suspension inference, protocols, macros, atoms, persistent collections, core library |
-| **M4: Async** | Suspending functions, `par`, `spawn`, scopes, cancellation, streams and futures |
-| **M5: WASI** | Resources, CLI, filesystem, clocks, sockets and an HTTP service, in both the REPL and components |
-| **M6: Refinement** | Ownership optimization, in-place updates, size and startup targets, editor support |
-
-M0 comes first because a failure there would change sections 5 or 8. M3 starts with a
-small compiled program that suspends while it holds a string, because M0 tested
-suspension only in hand-written modules.
-
-## 13. Risks
+## 12. Risks
 
 | Risk | Response |
 |---|---|
@@ -1444,7 +1425,7 @@ suspension only in hand-written modules.
 | Cycles leak in long-lived services | Compiler warning, `Weak`, live-allocation reports |
 | WASI 0.3 and Wasmtime change | Pin versions; upgrade deliberately |
 
-## 14. Deferred
+## 13. Deferred
 
 - `defer`, or another way to run code when a task is cancelled. Memory, handles and pending
   calls are released without it, and cleanup that waits, such as flushing a stream, couldn't
