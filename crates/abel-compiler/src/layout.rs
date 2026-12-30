@@ -152,7 +152,10 @@ impl<'a> Layouts<'a> {
                     let cases = self.cases(&ty).unwrap().cases;
                     open.extend(cases.into_iter().flatten().map(|slot| slot.ty));
                 }
-                _ => open.extend(parts.iter().cloned()),
+                Con::Suspension(_) => {}
+                Con::Option | Con::Result | Con::Tuple | Con::Array | Con::String => {
+                    open.extend(parts.iter().cloned());
+                }
             }
         }
         false

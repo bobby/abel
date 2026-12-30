@@ -123,6 +123,8 @@ impl Builder<'_> {
     /// The names of a type's cases, and how many fields each has.
     fn cases(&self, ty: &Type) -> Vec<(String, usize)> {
         let Type::Con(con, _) = ty else { unreachable!("scalars have no cases") };
+        let is_hidden = matches!(con, Con::Named(named) if self.state.is_opaque(named));
+        assert!(!is_hidden, "the text of `{ty}` would show what is hidden");
         let cases = Layouts::new(self.state).cases(ty).expect("it has cases").cases;
         let named = cases.iter().enumerate();
         named.map(|(i, fields)| (self.state.case_name(con, i), fields.len())).collect()
@@ -179,7 +181,12 @@ impl Builder<'_> {
                 let out = self.call(WRITE, vec![out, held]);
                 self.write_text(out, ")")
             }
-            _ => self.write_cases(ty, value),
+            Type::Con(Con::Named(_) | Con::Option | Con::Result | Con::Tuple, _) => {
+                self.write_cases(ty, value)
+            }
+            Type::Con(Con::Array | Con::Suspension(_), _) | Type::Var(_) => {
+                unreachable!("`{ty}` is handled before, or has no values")
+            }
         }
     }
 
@@ -235,7 +242,12 @@ impl Builder<'_> {
             Type::Prim(prim) => self.read_scalar(*prim, given),
             Type::Con(Con::String, _) => self.call("read-text", vec![given]),
             Type::Con(Con::Fn | Con::Atom, _) => unreachable!("inference rejects it"),
-            _ => self.read_cases(ty, given),
+            Type::Con(Con::Named(_) | Con::Option | Con::Result | Con::Tuple, _) => {
+                self.read_cases(ty, given)
+            }
+            Type::Con(Con::Array | Con::Suspension(_), _) | Type::Var(_) => {
+                unreachable!("`{ty}` is handled before, or has no values")
+            }
         }
     }
 

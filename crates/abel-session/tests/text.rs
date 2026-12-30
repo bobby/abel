@@ -341,27 +341,43 @@ const TYPES: &str = "
 (defvariant Shape (dot) (circle [^Item item ^char label]) (group [^(Vec Shape) shapes]))
 (defvariant Tree (leaf) (node [^Tree left ^a value ^Tree right]))";
 
+/// Types without arguments that random values have.
+const SIMPLE: &[&str] = &[
+    "bool", "char", "s8", "s16", "s32", "s64", "u8", "u16", "u32", "u64", "f32", "f64", "string",
+    "unit", "Keyword", "Item", "Shape", "Syntax",
+];
+/// The same for those with arguments.
+const APPLIED: &[&str] =
+    &["Vec", "Array", "Set", "Map", "Option", "Result", "Tuple", "Pair", "Tree"];
+
+/// Every type that programs get from the library must be among the random ones, or be an
+/// ordinary record or variant like those. See section 3.9 of DESIGN.md.
+#[test]
+fn all_types_of_the_library_are_covered() {
+    let session = session();
+    let state = session.compiler.state();
+    let prims = abel_compiler::Prim::ALL.map(|prim| prim.name());
+    for name in prims {
+        assert!(SIMPLE.contains(&name), "`{name}` isn't among the random types");
+    }
+    for def in state.public_library().filter(|def| def.class == abel_compiler::Class::Type) {
+        const ORDINARY: &[&str] = &["Step", "ReadError"];
+        let is_covered =
+            [SIMPLE, APPLIED, ORDINARY].iter().any(|names| names.contains(&&*def.name));
+        assert!(is_covered, "`{}` isn't among the random types", def.name);
+    }
+}
+
 /// A random type.
 fn random_type(random: &mut Random, depth: usize) -> String {
-    let simple = [
-        "bool", "char", "s8", "s16", "s32", "s64", "u8", "u16", "u32", "u64", "f32", "f64",
-        "string", "unit", "Keyword", "Item", "Shape", "Syntax",
-    ];
     if depth == 0 || random.below(4) == 0 {
-        return (*random.pick(&simple)).to_owned();
+        return (*random.pick(SIMPLE)).to_owned();
     }
     let mut part = || random_type(random, depth - 1);
     let (a, b) = (part(), part());
-    match random.below(9) {
-        0 => format!("(Vec {a})"),
-        1 => format!("(Array {a})"),
-        2 => format!("(Set {a})"),
-        3 => format!("(Map {a} {b})"),
-        4 => format!("(Option {a})"),
-        5 => format!("(Result {a} {b})"),
-        6 => format!("(Tuple {a} {b})"),
-        7 => format!("(Pair {a} {b})"),
-        _ => format!("(Tree {a})"),
+    match *random.pick(APPLIED) {
+        name @ ("Map" | "Result" | "Tuple" | "Pair") => format!("({name} {a} {b})"),
+        name => format!("({name} {a})"),
     }
 }
 

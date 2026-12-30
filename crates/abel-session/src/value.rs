@@ -327,12 +327,18 @@ impl Reader<'_> {
                 let kept = &text[..text.floor_char_boundary(MAX_TEXT)];
                 Data::String(kept.to_owned(), text.len() - kept.len())
             }
-            _ => {
+            Con::Array => {
                 let mut items = Vec::new();
                 self.items(ty, a, b, depth, &mut items);
                 let hidden = b as usize - items.len();
                 Data::Call("array".into(), items, hidden)
             }
+            Con::Named(_)
+            | Con::Option
+            | Con::Result
+            | Con::Tuple
+            | Con::Atom
+            | Con::Suspension(_) => unreachable!("`{ty}` has cases, or no values"),
         }
     }
 }

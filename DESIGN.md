@@ -523,6 +523,52 @@ The few primitive forms (`fn`, `let`, `if`, `match`, `loop`/`recur`, `def`, `quo
 and the concurrency forms) are built in. Most others, including threading macros,
 are ordinary macros.
 
+### 3.9 Rules for every kind of value
+
+These hold for each type in the language, and for each one that is added to it: scalars,
+type constructors, types of the library, and whatever WIT or the runtime brings. A new
+kind of value isn't finished until it follows all of them.
+
+1. **It prints.** `pr-str`, `str` and the REPL accept every value, and no type is an
+   exception. Printing only looks at a value: it doesn't change or use it up, wait, suspend,
+   or call imports. So a stream is printed without its items, and a lazy value that isn't
+   computed yet without computing it.
+2. **It prints as source, if that can make an equal value.** The text is what a program would
+   write. Anything else prints as `#<what it is>`, which no reader accepts. The text shows
+   nothing of how a type is implemented.
+3. **It reads back, or is rejected when compiling.** If the text is source, `read-string`
+   makes a value from it that `=` finds equal, or the same key where a NaN is involved.
+   Otherwise the type is an error at `read-string`, wherever it is inside another type. It is
+   never an error only at run time.
+4. **The REPL and `pr-str` agree.** They differ only in what the REPL cuts short and in the
+   prefixes of constructors.
+5. **It compares and hashes, or does neither.** `hash` works for exactly those types that `=`
+   works for, and equal values have the same hash. Whatever has an identity, such as an atom,
+   is compared by that. A type that can't be compared is an error when compiling.
+6. **It has a type that can be written.** Messages and the REPL show that, and it can be
+   used in an annotation.
+7. **Its memory is accounted for.** Leak checks know what it refers to (section 11), and it
+   says which category of section 4.1 it belongs to.
+8. **It crosses WIT, or says why not.** Section 6.1 has its WIT type, or using it in an
+   export is an error that names what to use instead.
+
+| Values | Print as | Read | Compare and hash |
+|---|---|---|---|
+| Scalars, strings, keywords, `Syntax` | Source | Yes | By value |
+| Records, variants, `Option`, `Result`, tuples | Source | If their parts do | If their parts do |
+| `Vec`, `Map`, `Set`, `Array` | Source | If their parts do | If their parts do |
+| Atoms | `(atom 1)` | No, it would be another one | By identity |
+| Functions | `#<function>` | No | No |
+
+Atoms are the one exception to rule 2: their text is source, but makes another atom.
+Kinds of values that are planned, such as resources, streams, futures, tasks, buffers, weak
+references and `Dyn`, get a row here when they are designed.
+
+To keep these rules, the compiler's decisions about them name every type constructor and have
+no default, so adding one doesn't compile until each is made. Tests in
+`crates/abel-session/tests/text.rs` print and read random values of random types, and fail if
+a scalar or a type of the library isn't among them.
+
 ## 4. Memory and ownership
 
 ### 4.1 Categories of value

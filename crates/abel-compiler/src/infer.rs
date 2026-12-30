@@ -1329,7 +1329,13 @@ impl<'a> Engine<'a> {
                 Con::Fn => Some(false),
                 Con::Atom => Some(op != Op::Readable),
                 Con::Named(named) if self.lacks(named, op) => Some(false),
-                _ => {
+                Con::Named(_)
+                | Con::Option
+                | Con::Result
+                | Con::Tuple
+                | Con::Array
+                | Con::String
+                | Con::Suspension(_) => {
                     let parts: Vec<_> = parts.iter().map(|p| self.comparable(*p, op)).collect();
                     match parts.contains(&Some(false)) {
                         true => Some(false),

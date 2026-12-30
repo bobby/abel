@@ -259,6 +259,10 @@ pub enum Type {
 }
 
 /// What builds a type from others.
+///
+/// A new one must follow the rules for every kind of value in section 3.9 of DESIGN.md.
+/// The matches that decide about printing, reading and comparing name every constructor,
+/// so that none is forgotten.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Con {
     /// A function. The parts are its parameters, its result, and a `Suspension`.
