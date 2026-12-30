@@ -1,16 +1,27 @@
-//! Async exports, which return to the host to wait.
+//! Functions that may suspend, and the tasks that run them.
+//!
+//! Such a function takes the address of its caller's frame after its parameters, and
+//! returns zero once it is done, with its result in that frame. If it has to wait, it
+//! returns the frame of the import that it waits for instead, and its callers return the
+//! same, each after saving what it still needs in a frame of its own. A function allocates
+//! its frame when it first calls something that may suspend, and uses it for all such
+//! calls. A tail call passes the caller's frame on, so it needs none.
+//!
+//! To continue, a function is called again with its frame. It skips the code before the
+//! place where it left, loads what it saved, and goes on as if the call had just returned.
+//! All other code is therefore the same for the first call and the later ones.
 //!
 //! The canonical ABI calls an async export once to start it, and then its callback for
-//! each event. In between, everything the function still needs is in a counted block,
-//! the frame. Each call that may suspend has a frame of its own, with room for the
-//! call's arguments and result, because both must stay in place until it is done. The
-//! code after the call is a function that takes the frame.
+//! each event. The outermost frame belongs to the export and lasts as long as its task.
+//! When an import is done, the callback continues its caller, then that function's caller,
+//! and so on, until one waits again or the task is done.
 
 use super::data::{At, Slots, parameters};
-use super::{Body, Emitter, Fault, Key};
-use crate::ir::{Callee, Code, Expr, ExprKind};
-use crate::suspend::{LIFT, needs, next};
-use crate::types::{Con, Prim, Type};
+use super::wit::tuple;
+use super::{Body, Emitter, Fault, Key, Trap};
+use crate::ir::{Await, Callee, Expr, ExprKind, Function};
+use crate::suspend::{LIFT, first_point, points};
+use crate::types::Type;
 use crate::wit::Import;
 use crate::{DefId, LocalId};
 use std::sync::Arc;
@@ -21,34 +32,96 @@ const MAX_IMPORT_PARAMS: usize = 4;
 /// The same for an async export's parameters, and for its result.
 const MAX_FLAT: usize = 16;
 
-// Where a frame has what all frames have.
-/// Which call the function waits for.
-const POINT: u32 = 0;
+// The first words of a frame. What follows is room for the result of the call that the
+// function makes, and then what it saves.
+/// The functions in the table that continue and that cancel it.
+const RESUME: u32 = 0;
+const CANCEL: u32 = 4;
+/// The caller's frame.
+const PARENT: u32 = 8;
+/// Where to continue.
+const POINT: u32 = 12;
+const RESULT: u32 = 16;
+
+// For an import, the frame ends with its arguments, and has these instead.
+/// The function in the table that drops the arguments, or zero once that is done.
+const DROP_ARGS: u32 = 0;
+/// The function that drops the result, or zero if nothing has to be dropped.
+const DROP_RESULT: u32 = 4;
+const SUBTASK: u32 = 12;
+const ARGS: u32 = 16;
+
+// For a task, only the result has the same place.
+/// The frame of the import that it waits for.
+const LEAF: u32 = 0;
+/// The set of what it waits for, or zero.
 const SET: u32 = 4;
-const SUBTASK: u32 = 8;
 
 // What the callback can be told.
 const EVENT_SUBTASK: i32 = 1;
 const EVENT_CANCELLED: i32 = 6;
-/// The state of a subtask that has a result.
+// The states of a subtask. The first is the only one in which its arguments are in use.
+const STARTING: i32 = 0;
 const RETURNED: i32 = 2;
 // What the export and its callback return.
 const EXIT: i32 = 0;
 const WAIT: i32 = 2;
+/// What `deliver` returns when the task's result is ready. The host would yield.
+const DONE: i32 = 1;
 
 /// The module of the canonical ABI's own functions.
 const ROOT: &str = "$root";
 const EXPORT_ROOT: &str = "[export]$root";
 
-struct Frame {
-    ty: Type,
-    args: (u32, Type),
-    ret: (u32, Type),
-    live: Vec<(u32, LocalId, Type)>,
+const WORD: ValType = ValType::I32;
+
+/// What the code of a function that may suspend needs to know.
+#[derive(Clone)]
+pub(super) struct Waiting {
+    name: String,
+    /// Locals with the caller's frame, its own or zero, and where to continue or zero.
+    parent: u32,
+    frame: u32,
+    resume: u32,
+    /// `None` if the function has nothing to do after a call that may suspend.
+    layout: Option<Arc<Frame>>,
+    /// The functions in the table for `RESUME` and `CANCEL`.
+    slots: [I<'static>; 2],
 }
 
-fn word(offset: u32) -> MemArg {
-    MemArg { offset: offset.into(), align: 2, memory_index: 0 }
+struct Frame {
+    size: u32,
+    saved: Vec<(LocalId, Type, u32)>,
+}
+
+impl Frame {
+    fn find(&self, local: LocalId) -> &(LocalId, Type, u32) {
+        self.saved.iter().find(|(l, ..)| *l == local).unwrap()
+    }
+}
+
+fn load(offset: u32) -> I<'static> {
+    I::I32Load(MemArg { offset: offset.into(), align: 2, memory_index: 0 })
+}
+
+fn store(offset: u32) -> I<'static> {
+    I::I32Store(MemArg { offset: offset.into(), align: 2, memory_index: 0 })
+}
+
+/// Something to do before the rest of an expression.
+enum Step<'a> {
+    Let(LocalId, &'a Expr),
+    Effect(&'a Expr),
+    Drop(&'a [LocalId]),
+}
+
+impl Step<'_> {
+    fn first_point(&self) -> Option<u32> {
+        match self {
+            Step::Let(_, expr) | Step::Effect(expr) => first_point(expr),
+            Step::Drop(_) => None,
+        }
+    }
 }
 
 impl Emitter<'_> {
@@ -61,308 +134,673 @@ impl Emitter<'_> {
         params: &[ValType],
         returns: bool,
     ) {
-        let results = if returns { vec![ValType::I32] } else { Vec::new() };
+        let results = if returns { vec![WORD] } else { Vec::new() };
         let ty = self.type_index(params.to_vec(), results);
         let import = Import { module: module.into(), name: name.into(), suspends: false };
         let function = self.imported_function(&import, ty);
         body.push(I::Call(function));
     }
 
-    fn frame(&self, code: &Code, call: &Expr, local: LocalId, rest: &Expr) -> Frame {
-        let ExprKind::Call(_, args) = &call.kind else { unreachable!() };
-        let args = Type::new(Con::Tuple, args.iter().map(|arg| arg.ty.clone()));
-        let mut live = needs(rest);
-        live.remove(&local);
-        let live: Vec<_> =
-            live.into_iter().map(|l| (l, code.locals[l.0 as usize].clone())).collect();
-        let word = || Type::from(Prim::U32);
-        let fields = [word(), word(), word(), args.clone(), call.ty.clone()];
-        let ty = Type::new(Con::Tuple, fields.into_iter().chain(live.iter().map(|l| l.1.clone())));
-        let offsets = self.layouts().offsets(&self.layouts().cases(&ty).unwrap(), 0);
-        let live = live.into_iter().zip(&offsets[5..]).map(|((l, ty), at)| (*at, l, ty)).collect();
-        Frame { ty, args: (offsets[3], args), ret: (offsets[4], call.ty.clone()), live }
+    /// Whether a definition is called as a function that may suspend.
+    pub(super) fn suspends(&self, id: DefId) -> bool {
+        !self.direct && self.code(id).functions[0].suspends
     }
 
-    /// The parts of a function around one of the calls it waits for.
-    fn point<'c>(&self, code: &'c Code, point: usize) -> (LocalId, &'c Expr, &'c Expr, Frame) {
-        let mut rest = &code.functions[0].body;
-        let mut found = None;
-        for _ in 0..=point {
-            let (local, call, after) = next(self.state, rest).unwrap();
-            found = Some((local, call, after));
-            rest = after;
+    fn callee_suspends(&self, body: &Body, callee: Callee) -> bool {
+        match callee {
+            Callee::Def(id) => self.suspends(id),
+            Callee::Local(i) => !self.direct && self.owner_code(body.owner).functions[i].suspends,
         }
-        let (local, call, rest) = found.unwrap();
-        (local, call, rest, self.frame(code, call, local, rest))
     }
 
-    fn point_count(&self, code: &Code) -> usize {
-        let mut rest = &code.functions[0].body;
-        let mut count = 0;
-        while let Some((_, _, after)) = next(self.state, rest) {
-            rest = after;
-            count += 1;
+    /// Allocates a frame, leaving its address in a local.
+    fn new_frame(&mut self, body: &mut Body, size: u32, name: String, to: u32) {
+        let tag = self.tag_named(name);
+        body.extend([I::I32Const(size as i32), I::I32Const(tag)]);
+        self.runtime_call(body, "alloc");
+        body.push(I::LocalSet(to));
+    }
+
+    fn frame_layout(&self, id: DefId, index: usize) -> Option<Arc<Frame>> {
+        let code = self.code(id);
+        let mut all = Vec::new();
+        points(&code.functions[index].body, &mut all);
+        let result = all.iter().map(|wait| self.layouts().size_align(&wait.call.ty).0).max()?;
+        let mut size = RESULT + result;
+        let mut saved: Vec<(LocalId, Type, u32)> = Vec::new();
+        for local in all.iter().flat_map(|wait| &wait.kept) {
+            if saved.iter().any(|(known, ..)| known == local) {
+                continue;
+            }
+            let ty = &code.locals[local.0 as usize];
+            let (own, align) = self.layouts().size_align(ty);
+            size = size.next_multiple_of(align);
+            saved.push((*local, ty.clone(), size));
+            size += own;
         }
-        count
+        Some(Arc::new(Frame { size, saved }))
+    }
+
+    /// Compiles a function that may suspend. `first` is the parameter after its own.
+    pub(super) fn suspending_body(
+        &mut self,
+        body: &mut Body,
+        index: usize,
+        function: &Function,
+        first: u32,
+    ) {
+        let (parent, frame) = (first, first + 1);
+        if let ExprKind::Import(import) = &function.body.kind {
+            return self.async_import(body, import, function, parent);
+        }
+        let id = body.owner.expect("only definitions are compiled this way");
+        let layout = self.frame_layout(id, index);
+        let (mut resume, mut slots) = (0, [I::Nop, I::Nop]);
+        if layout.is_some() {
+            slots = [Key::Resume(id, index), Key::Cancel(id, index)].map(|k| self.table_slot(k));
+            resume = body.new_local(WORD);
+            body.extend([I::LocalGet(frame), I::If(BlockType::Empty)]);
+            body.extend([I::LocalGet(frame), load(POINT), I::LocalSet(resume), I::End]);
+        }
+        let name = self.function_name(&Key::Def(id, index));
+        body.waiting = Some(Waiting { name, parent, frame, resume, layout, slots });
+        self.expr(body, &function.body, true);
+        self.leave(body, &function.ret);
+    }
+
+    /// Hands the value on the stack to the caller, leaving what the function returns then.
+    pub(super) fn leave(&mut self, body: &mut Body, ty: &Type) {
+        let waiting = body.waiting.clone().unwrap();
+        self.store_popped(body, (waiting.parent, RESULT), ty);
+        self.free_frame(body, &waiting);
+        body.push(I::I32Const(0));
+    }
+
+    fn store_popped(&mut self, body: &mut Body, at: (u32, u32), ty: &Type) {
+        let slots = body.pop(&self.flat(ty));
+        self.store(body, at, &slots, ty);
+        body.free_slots(slots);
+    }
+
+    /// Frees a function's own frame if it has one.
+    fn free_frame(&mut self, body: &mut Body, waiting: &Waiting) {
+        if waiting.layout.is_some() {
+            body.extend([I::LocalGet(waiting.frame), I::If(BlockType::Empty)]);
+            self.free_area(body, waiting.frame);
+            body.push(I::End);
+        }
+    }
+
+    /// Calls something that may suspend.
+    pub(super) fn wait(&mut self, body: &mut Body, wait: &Await, tail: bool) {
+        // A method can be declared to suspend when an implementation doesn't.
+        let suspends = match &wait.call.kind {
+            ExprKind::Call(callee, _) => self.callee_suspends(body, *callee),
+            _ => !self.direct,
+        };
+        if !suspends {
+            return self.expr(body, &wait.call, tail);
+        }
+        let waiting = body.waiting.clone().expect("only such functions call others");
+        let Waiting { parent, frame, resume, .. } = waiting;
+        let ty = &wait.call.ty;
+        let Some(point) = wait.point else {
+            // The callee returns to this function's caller.
+            let call = self.push_args(body, &wait.call);
+            self.free_frame(body, &waiting);
+            body.push(I::LocalGet(parent));
+            return self.enter(body, call, true);
+        };
+        let layout = waiting.layout.clone().unwrap();
+        body.extend([I::LocalGet(resume), I::I32Eqz, I::If(BlockType::Empty)]);
+        let call = self.push_args(body, &wait.call);
+        body.extend([I::LocalGet(frame), I::I32Eqz, I::If(BlockType::Empty)]);
+        let name = format!("frame of {}", waiting.name);
+        self.new_frame(body, layout.size, name, frame);
+        for (offset, slot) in [RESUME, CANCEL].into_iter().zip(&waiting.slots) {
+            body.extend([I::LocalGet(frame), slot.clone(), store(offset)]);
+        }
+        body.extend([I::LocalGet(frame), I::LocalGet(parent), store(PARENT), I::End]);
+        body.push(I::LocalGet(frame));
+        if let Call::Function(callee) = call
+            && self.enters_library(body, *callee)
+        {
+            // As for other calls. The next instruction is the callee's own frame.
+            body.sites.push((body.instructions.len() + 1, Some(wait.call.span), Trap::Inside));
+        }
+        self.enter(body, call, false);
+        let leaf = body.temp(WORD);
+        body.extend([I::LocalTee(leaf), I::If(BlockType::Empty)]);
+        for local in &wait.kept {
+            let (_, ty, offset) = layout.find(*local);
+            let slots = body.names[local].clone();
+            self.store(body, (frame, *offset), &slots, ty);
+        }
+        body.extend([I::LocalGet(frame), I::I32Const(point as i32), store(POINT)]);
+        body.extend([I::LocalGet(leaf), I::Return, I::End, I::Else]);
+        body.free.push((WORD, leaf));
+        body.extend([I::I32Const(0), I::LocalSet(resume)]);
+        for local in &wait.kept {
+            let (_, ty, offset) = layout.find(*local);
+            self.load(body, &At::Memory(frame, *offset), ty);
+            for (get, _) in body.names[local].clone().iter().rev() {
+                let I::LocalGet(slot) = get else { unreachable!("each has its own locals") };
+                body.push(I::LocalSet(*slot));
+            }
+        }
+        body.push(I::End);
+        self.load(body, &At::Memory(frame, RESULT), ty);
+    }
+
+    /// Pushes the arguments of a call. For a function value, returns the types of the
+    /// parameters.
+    fn push_args<'c>(&mut self, body: &mut Body, call: &'c Expr) -> Call<'c> {
+        match &call.kind {
+            ExprKind::Call(callee, args) => {
+                self.args(body, args);
+                Call::Function(callee)
+            }
+            ExprKind::CallValue(parts) => {
+                // The index of the function comes last on the stack.
+                let params = self.value_args(body, parts);
+                let index = body.temp(WORD);
+                body.push(I::LocalSet(index));
+                Call::Value(params, index)
+            }
+            _ => unreachable!("only calls suspend"),
+        }
+    }
+
+    /// Calls a function that may suspend, with its arguments and a frame on the stack.
+    fn enter(&mut self, body: &mut Body, call: Call, tail: bool) {
+        match call {
+            Call::Function(callee) => {
+                body.push(I::I32Const(0));
+                let function = self.function(self.key(body, *callee));
+                body.push(if tail { I::ReturnCall(function) } else { I::Call(function) });
+            }
+            Call::Value(mut params, index) => {
+                params.push(WORD);
+                body.push(I::LocalGet(index));
+                self.call_indirect(body, params, vec![WORD], tail);
+                body.free.push((WORD, index));
+            }
+        }
+    }
+
+    /// Ends a function that is called as one that may suspend: calls another, whose
+    /// arguments are on the stack, with the frame in a local.
+    pub(super) fn call_waiting(
+        &mut self,
+        body: &mut Body,
+        callee: Callee,
+        parent: u32,
+        ret: &Type,
+    ) {
+        if self.callee_suspends(body, callee) {
+            body.push(I::LocalGet(parent));
+            return self.enter(body, Call::Function(&callee), true);
+        }
+        self.call_function(body, callee, false);
+        self.store_popped(body, (parent, RESULT), ret);
+        body.push(I::I32Const(0));
+    }
+
+    /// Emits an expression with places where the function can continue so that they are
+    /// reached then, without repeating what comes before. Returns whether it has any.
+    pub(super) fn expr_around_points(&mut self, body: &mut Body, expr: &Expr, tail: bool) -> bool {
+        let Waiting { resume, layout: Some(_), .. } = *body.waiting.as_ref().unwrap() else {
+            return false;
+        };
+        // On the way to a place, only what comes before it is skipped.
+        let before = |point: u32| [I::LocalGet(resume), I::I32Const(point as i32), I::I32LtU];
+        match &expr.kind {
+            ExprKind::Let(..) | ExprKind::Do(..) | ExprKind::Drop(..) => {
+                let (mut steps, mut rest) = (Vec::new(), expr);
+                loop {
+                    rest = match &rest.kind {
+                        ExprKind::Let(local, value, rest) => {
+                            steps.push(Step::Let(*local, value));
+                            rest
+                        }
+                        ExprKind::Do(first, rest) => {
+                            steps.extend(first.iter().map(Step::Effect));
+                            rest
+                        }
+                        ExprKind::Drop(locals, rest) => {
+                            steps.push(Step::Drop(locals));
+                            rest
+                        }
+                        _ => break,
+                    };
+                }
+                self.steps(body, &steps, first_point(rest));
+                self.expr(body, rest, tail);
+            }
+            ExprKind::If(condition, then, other) => {
+                let [in_then, in_other] = [then, other].map(|expr| first_point(expr));
+                let Some(first) = in_then.or(in_other) else { return false };
+                body.extend(before(first));
+                body.push(I::If(BlockType::Result(WORD)));
+                self.expr(body, condition, false);
+                body.push(I::Else);
+                match (in_then, in_other) {
+                    (Some(_), Some(other)) => body.extend(before(other)),
+                    (in_then, _) => body.push(I::I32Const(in_then.is_some() as i32)),
+                }
+                body.push(I::End);
+                let block = self.block_type(&expr.ty);
+                body.push(I::If(block));
+                self.expr(body, then, tail);
+                body.push(I::Else);
+                self.expr(body, other, tail);
+                body.push(I::End);
+            }
+            ExprKind::Loop(l) => {
+                let steps: Vec<_> =
+                    l.params.iter().zip(&l.values).map(|(l, v)| Step::Let(*l, v)).collect();
+                self.steps(body, &steps, first_point(&l.body));
+                let block = self.block_type(&expr.ty);
+                body.push(I::Loop(block));
+                body.loops.insert(l.id, body.depth);
+                self.expr(body, &l.body, tail);
+                body.push(I::End);
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// Does one thing after another, skipping what comes before the place to continue at.
+    /// `next` is the first place in what follows.
+    fn steps(&mut self, body: &mut Body, steps: &[Step], mut next: Option<u32>) {
+        let resume = body.waiting.as_ref().unwrap().resume;
+        let mut guards = Vec::new();
+        for step in steps.iter().rev() {
+            guards.push(next);
+            next = step.first_point().or(next);
+        }
+        // One check is enough for several steps.
+        let mut open = None;
+        for (step, guard) in steps.iter().zip(guards.into_iter().rev()) {
+            if open != guard {
+                if open.is_some() {
+                    body.push(I::End);
+                }
+                if let Some(point) = guard {
+                    body.extend([I::LocalGet(resume), I::I32Const(point as i32), I::I32LtU]);
+                    body.push(I::If(BlockType::Empty));
+                }
+                open = guard;
+            }
+            match step {
+                Step::Let(local, value) => {
+                    self.expr(body, value, false);
+                    self.bind(body, *local, &value.ty);
+                }
+                Step::Effect(expr) => self.effect(body, expr),
+                Step::Drop(locals) => self.drop_locals(body, locals),
+            }
+        }
+        if open.is_some() {
+            body.push(I::End);
+        }
+    }
+
+    /// Calls a function again that waited.
+    pub(super) fn resume(&mut self, id: DefId, index: usize) -> (u32, Body) {
+        let code = self.code(id).clone();
+        let (ty, mut body) = self.new_function(vec![WORD], vec![WORD]);
+        for local in &code.functions[index].params {
+            // It saved those that it needs.
+            let flat = self.flat(&code.locals[local.0 as usize]);
+            body.extend(flat.into_iter().map(super::data::zero));
+        }
+        body.extend([I::LocalGet(0), load(PARENT), I::LocalGet(0)]);
+        let function = self.function(Key::Def(id, index));
+        body.push(I::ReturnCall(function));
+        (ty, body)
+    }
+
+    /// Drops what a function saved when it waited.
+    pub(super) fn cancel(&mut self, id: DefId, index: usize) -> (u32, Body) {
+        let code = self.code(id).clone();
+        let layout = self.frame_layout(id, index).unwrap();
+        let (ty, mut body) = self.new_function(vec![WORD], Vec::new());
+        let mut all = Vec::new();
+        points(&code.functions[index].body, &mut all);
+        if self.options.fault == Some(Fault::Leak) {
+            all.clear();
+        }
+        for wait in all {
+            let saved: Vec<_> = (wait.kept.iter().map(|local| layout.find(*local)))
+                .filter(|(_, ty, _)| self.layouts().is_counted(ty))
+                .collect();
+            if saved.is_empty() {
+                continue;
+            }
+            body.extend([I::LocalGet(0), load(POINT), I::I32Const(wait.point.unwrap() as i32)]);
+            body.extend([I::I32Eq, I::If(BlockType::Empty)]);
+            for (_, ty, offset) in saved {
+                self.drop_at(&mut body, (0, *offset), ty);
+            }
+            body.push(I::End);
+        }
+        self.free_area(&mut body, 0);
+        (ty, body)
+    }
+
+    /// Drops a value in memory.
+    fn drop_at(&mut self, body: &mut Body, (base, offset): (u32, u32), ty: &Type) {
+        self.load(body, &At::Memory(base, offset), ty);
+        let slots: Slots = body.pop(&self.flat(ty));
+        self.drop(body, &slots, ty);
+        body.free_slots(slots);
+    }
+
+    pub(super) fn drop_args(&mut self, ty: &Type) -> (u32, Body) {
+        let (index, mut body) = self.new_function(vec![WORD], Vec::new());
+        self.drop_at(&mut body, (0, ARGS), ty);
+        (index, body)
+    }
+
+    pub(super) fn drop_result(&mut self, ty: &Type) -> (u32, Body) {
+        let (index, mut body) = self.new_function(vec![WORD], Vec::new());
+        let parent = body.new_local(WORD);
+        body.extend([I::LocalGet(0), load(PARENT), I::LocalSet(parent)]);
+        self.drop_at(&mut body, (parent, RESULT), ty);
+        (index, body)
+    }
+
+    /// The body of a function that stands for an async import. The import reads its
+    /// arguments when it starts, which can be later, and writes its result to the caller's
+    /// frame.
+    fn async_import(&mut self, body: &mut Body, import: &Import, function: &Function, parent: u32) {
+        let types: Vec<_> = function.params.iter().map(|l| body.types[l].clone()).collect();
+        let slots: Slots = function.params.iter().flat_map(|l| body.names[l].clone()).collect();
+        let args = Type::new(crate::types::Con::Tuple, types);
+        let is_counted = self.layouts().is_counted(&args);
+        let size = ARGS + self.layouts().size_align(&args).0;
+        let name = format!("call of {}", import.name);
+        let leaf = body.new_local(WORD);
+        let status = body.new_local(WORD);
+        let mut params = self.flat(&args);
+        let in_memory = params.len() > MAX_IMPORT_PARAMS;
+        if in_memory {
+            params = vec![WORD];
+            self.new_frame(body, size, name.clone(), leaf);
+            self.store(body, (leaf, ARGS), &slots, &args);
+            body.extend([I::LocalGet(leaf), I::I32Const(ARGS as i32), I::I32Add]);
+        } else {
+            body.push_slots(&slots, &params);
+        }
+        if !self.flat(&function.ret).is_empty() {
+            params.push(WORD);
+            body.extend([I::LocalGet(parent), I::I32Const(RESULT as i32), I::I32Add]);
+        }
+        let has_result = self.layouts().is_counted(&function.ret);
+        self.uses_realloc |= has_result;
+        let ty = self.type_index(params, vec![WORD]);
+        let index = self.imported_function(import, ty);
+        body.extend([I::Call(index), I::LocalTee(status), I::I32Const(15), I::I32And]);
+        let state = body.new_local(WORD);
+        body.push(I::LocalSet(state));
+        if is_counted {
+            body.extend([I::LocalGet(state), I::I32Const(STARTING), I::I32Ne]);
+            body.push(I::If(BlockType::Empty));
+            self.drop(body, &slots, &args);
+            body.push(I::End);
+        }
+        body.extend([I::LocalGet(state), I::I32Const(RETURNED), I::I32Eq]);
+        body.push(I::If(BlockType::Empty));
+        if in_memory {
+            self.free_area(body, leaf);
+        }
+        body.extend([I::I32Const(0), I::Return, I::End]);
+        if !in_memory {
+            let size = if is_counted { size } else { ARGS };
+            self.new_frame(body, size, name, leaf);
+            if is_counted {
+                self.store(body, (leaf, ARGS), &slots, &args);
+            }
+        }
+        body.push(I::LocalGet(leaf));
+        if is_counted {
+            let drop = self.table_slot(Key::DropArgs(args));
+            body.extend([drop, I::I32Const(0), I::LocalGet(state)]);
+            body.extend([I::I32Const(STARTING), I::I32Eq, I::Select]);
+        } else {
+            body.push(I::I32Const(0));
+        }
+        body.extend([store(DROP_ARGS), I::LocalGet(leaf)]);
+        body.push(match has_result {
+            true => self.table_slot(Key::DropResult(function.ret.clone())),
+            false => I::I32Const(0),
+        });
+        body.extend([store(DROP_RESULT), I::LocalGet(leaf), I::LocalGet(parent), store(PARENT)]);
+        body.extend([I::LocalGet(leaf), I::LocalGet(status), I::I32Const(4), I::I32ShrU]);
+        body.extend([store(SUBTASK), I::LocalGet(leaf)]);
     }
 
     pub(super) fn async_export(&mut self, name: &str, id: DefId) -> Vec<(String, u32)> {
         let signature = self.state.signature(id);
         self.uses_realloc |= signature.params.iter().any(|ty| self.layouts().is_counted(ty))
             || self.flat_params(signature).len() > MAX_FLAT;
+        self.lifted.insert(id, name.to_owned());
         vec![
             (name.to_owned(), self.function(Key::Start(id))),
             (format!("[callback]{name}"), self.function(Key::Callback(id))),
         ]
     }
 
+    fn new_task(&mut self, body: &mut Body, ret: &Type) -> u32 {
+        let task = body.new_local(WORD);
+        let size = RESULT + self.layouts().size_align(ret).0;
+        self.new_frame(body, size, "task".into(), task);
+        task
+    }
+
+    /// Starts an async export.
     pub(super) fn start(&mut self, id: DefId) -> (u32, Body) {
-        let code = self.code(id).clone();
-        let flat = self.flat_params(self.state.signature(id));
+        let signature = self.state.signature(id);
+        let flat = self.flat_params(signature);
         let has_many = flat.len() > MAX_FLAT;
-        let params = if has_many { vec![ValType::I32] } else { flat.clone() };
-        let (index, mut body) = self.new_function(params, vec![ValType::I32]);
-        body.task = Some(id);
+        let params = if has_many { vec![WORD] } else { flat.clone() };
+        let (index, mut body) = self.new_function(params, vec![WORD]);
         body.owner = Some(id);
-        let mut slots = parameters(&flat, 0);
+        let task = self.new_task(&mut body, &signature.ret);
         if has_many {
-            let ty = super::wit::tuple(self.state.signature(id));
-            self.load(&mut body, &At::Memory(0, 0), &ty);
-            slots = body.pop(&flat);
+            self.load(&mut body, &At::Memory(0, 0), &tuple(signature));
             self.free_area(&mut body, 0);
+        } else {
+            body.push_slots(&parameters(&flat, 0), &flat);
         }
-        for local in &code.functions[0].params {
-            let ty = &code.locals[local.0 as usize];
-            let rest = slots.split_off(self.flat(ty).len());
-            body.names.insert(*local, std::mem::replace(&mut slots, rest));
-            body.types.insert(*local, ty.clone());
+        if self.suspends(id) {
+            body.push(I::LocalGet(task));
+            self.enter(&mut body, Call::Function(&Callee::Def(id)), false);
+            let leaf = body.temp(WORD);
+            body.extend([I::LocalTee(leaf), I::If(BlockType::Empty), I::LocalGet(task)]);
+            self.builtin(&mut body, ROOT, "[waitable-set-new]", &[], true);
+            body.extend([store(SET), I::LocalGet(task)]);
+            self.builtin(&mut body, ROOT, "[context-set-0]", &[WORD], false);
+            self.wait_for(&mut body, task, leaf);
+            body.extend([I::Return, I::End]);
+        } else {
+            self.call_function(&mut body, Callee::Def(id), false);
+            self.store_popped(&mut body, (task, RESULT), &signature.ret);
         }
-        self.steps(&mut body, &code, &code.functions[0].body, 0);
+        self.finish_task(&mut body, id, task);
         (index, body)
     }
 
-    /// Emits code up to the next call that may suspend, or to the end.
-    fn steps(&mut self, body: &mut Body, code: &Arc<Code>, mut expr: &Expr, point: usize) {
-        while next(self.state, expr).is_some() {
-            expr = match &expr.kind {
-                ExprKind::Let(local, value, rest) => {
-                    if next(self.state, expr).is_some_and(|(l, ..)| l == *local) {
-                        return self.suspend(body, code, point);
-                    }
-                    self.expr(body, value, false);
-                    self.bind(body, *local, &value.ty);
-                    rest
-                }
-                ExprKind::Do(first, rest) => {
-                    first.iter().for_each(|expr| self.effect(body, expr));
-                    rest
-                }
-                ExprKind::Drop(locals, rest) => {
-                    self.drop_locals(body, locals);
-                    rest
-                }
-                _ => unreachable!("`next` looks no further"),
-            };
-        }
-        self.expr(body, expr, false);
-        self.finish_task(body, &expr.ty);
+    /// Leaves what tells the host to wait for an import that has been called.
+    fn wait_for(&mut self, body: &mut Body, task: u32, leaf: u32) {
+        body.extend([I::LocalGet(task), I::LocalGet(leaf), store(LEAF)]);
+        body.extend([I::LocalGet(leaf), load(SUBTASK), I::LocalGet(task), load(SET)]);
+        self.builtin(body, ROOT, "[waitable-join]", &[WORD; 2], false);
+        keep_waiting(body, task);
     }
 
-    /// Hands the value on the stack to the caller of an async export, leaving what the
+    /// Hands the result in a task's frame to the caller of the export, leaving what the
     /// export or its callback must return.
-    pub(super) fn finish_task(&mut self, body: &mut Body, ty: &Type) {
-        let flat = self.flat(ty);
-        let slots = body.pop(&flat);
-        let name = self.state.def(body.task.unwrap()).export_name.clone().unwrap();
-        let name = name.strip_prefix(LIFT).unwrap();
+    fn finish_task(&mut self, body: &mut Body, id: DefId, task: u32) {
+        let ret = &self.state.signature(id).ret;
+        let name = self.lifted[&id].strip_prefix(LIFT).unwrap();
         let (module, name) = match name.split_once('#') {
             Some((interface, name)) => (format!("[export]{interface}"), name),
             None => (EXPORT_ROOT.to_owned(), name),
         };
         let name = format!("[task-return]{name}");
+        let mut flat = self.flat(ret);
         if flat.len() > MAX_FLAT {
-            let area = self.area(body, ty);
-            self.store(body, (area, 0), &slots, ty);
-            body.push(I::LocalGet(area));
-            self.builtin(body, &module, &name, &[ValType::I32], false);
-            self.free_area(body, area);
+            flat = vec![WORD];
+            body.extend([I::LocalGet(task), I::I32Const(RESULT as i32), I::I32Add]);
         } else {
-            body.push_slots(&slots, &flat);
-            self.builtin(body, &module, &name, &flat, false);
+            self.load(body, &At::Memory(task, RESULT), ret);
         }
-        self.drop(body, &slots, ty);
+        self.builtin(body, &module, &name, &flat, false);
+        if self.layouts().is_counted(ret) {
+            self.drop_at(body, (task, RESULT), ret);
+        }
+        self.free_area(body, task);
         body.push(I::I32Const(EXIT));
     }
 
-    /// Starts a call. If it isn't done at once, arranges for the callback to be called.
-    fn suspend(&mut self, body: &mut Body, code: &Arc<Code>, point: usize) {
-        let (_, call, _, frame) = self.point(code, point);
-        let ExprKind::Call(Callee::Def(callee), args) = &call.kind else { unreachable!() };
-        let import = self.state.import(*callee).unwrap().clone();
-        self.args(body, args);
-        let flat = self.flat(&frame.args.1);
-        let slots = body.pop(&flat);
-        let address = self.area(body, &frame.ty);
-        body.extend([I::LocalGet(address), I::I32Const(point as i32), I::I32Store(word(POINT))]);
-        self.store(body, (address, frame.args.0), &slots, &frame.args.1);
-        for (offset, local, ty) in &frame.live {
-            let slots = body.names[local].clone();
-            self.store(body, (address, *offset), &slots, ty);
-        }
-
-        let mut params = flat;
-        if params.len() > MAX_IMPORT_PARAMS {
-            params = vec![ValType::I32];
-            body.extend([I::LocalGet(address), I::I32Const(frame.args.0 as i32), I::I32Add]);
-        } else {
-            body.push_slots(&slots, &params);
-        }
-        if !self.flat(&frame.ret.1).is_empty() {
-            params.push(ValType::I32);
-            body.extend([I::LocalGet(address), I::I32Const(frame.ret.0 as i32), I::I32Add]);
-        }
-        self.uses_realloc |= self.layouts().is_counted(&frame.ret.1);
-        let ty = self.type_index(params, vec![ValType::I32]);
-        let function = self.imported_function(&import, ty);
-        let status = body.temp(ValType::I32);
-        body.extend([I::Call(function), I::LocalTee(status)]);
-        body.extend([I::I32Const(15), I::I32And, I::I32Const(RETURNED), I::I32Eq]);
-        body.push(I::If(BlockType::Empty));
-        let resume = self.function(Key::Resume(body.task.unwrap(), point));
-        body.extend([I::LocalGet(address), I::ReturnCall(resume), I::End]);
-
-        body.extend([I::LocalGet(address), I::LocalGet(status), I::I32Const(4), I::I32ShrU]);
-        body.extend([I::I32Store(word(SUBTASK)), I::LocalGet(address)]);
-        self.builtin(body, ROOT, "[waitable-set-new]", &[], true);
-        body.push(I::I32Store(word(SET)));
-        body.extend([I::LocalGet(address), I::I32Load(word(SUBTASK))]);
-        body.extend([I::LocalGet(address), I::I32Load(word(SET))]);
-        self.builtin(body, ROOT, "[waitable-join]", &[ValType::I32; 2], false);
-        body.push(I::LocalGet(address));
-        self.builtin(body, ROOT, "[context-set-0]", &[ValType::I32], false);
-        wait(body, address);
-    }
-
-    /// Continues with what follows a call, given the frame with its result.
-    pub(super) fn resume(&mut self, id: DefId, point: usize) -> (u32, Body) {
-        let code = self.code(id).clone();
-        let (local, _, rest, frame) = self.point(&code, point);
-        let (index, mut body) = self.new_function(vec![ValType::I32], vec![ValType::I32]);
-        body.task = Some(id);
-        body.owner = Some(id);
-        self.drop_at(&mut body, frame.args.0, &frame.args.1);
-        self.load(&mut body, &At::Memory(0, frame.ret.0), &frame.ret.1);
-        self.bind(&mut body, local, &frame.ret.1);
-        for (offset, local, ty) in &frame.live {
-            self.load(&mut body, &At::Memory(0, *offset), ty);
-            self.bind(&mut body, *local, ty);
-        }
-        self.free_area(&mut body, 0);
-        self.steps(&mut body, &code, rest, point + 1);
-        (index, body)
-    }
-
-    /// Drops a value in the frame, which is the first parameter.
-    fn drop_at(&mut self, body: &mut Body, offset: u32, ty: &Type) {
-        if self.layouts().is_counted(ty) {
-            self.load(body, &At::Memory(0, offset), ty);
-            let slots: Slots = body.pop(&self.flat(ty));
-            self.drop(body, &slots, ty);
-            body.free_slots(slots);
-        }
-    }
-
-    /// The function that is told about events.
+    /// The function of an export that is told about events.
     pub(super) fn callback(&mut self, id: DefId) -> (u32, Body) {
-        let code = self.code(id).clone();
-        let count = self.point_count(&code);
-        let (index, mut body) = self.new_function(vec![ValType::I32; 3], vec![ValType::I32]);
-        let (event, state) = (0, 2);
-        if count == 0 {
+        let (index, mut body) = self.new_function(vec![WORD; 3], vec![WORD]);
+        if !self.suspends(id) {
             // It never waits.
             body.push(I::Unreachable);
             return (index, body);
         }
+        // Each task waits for one thing at a time, so it is known which one this is.
+        body.extend([I::LocalGet(0), I::LocalGet(2)]);
+        let deliver = self.function(Key::Deliver);
+        let code = body.new_local(WORD);
+        body.extend([I::Call(deliver), I::LocalTee(code), I::I32Const(DONE), I::I32Ne]);
+        body.extend([I::If(BlockType::Empty), I::LocalGet(code), I::Return, I::End]);
         self.builtin(&mut body, ROOT, "[context-get-0]", &[], true);
-        let frame = body.temp(ValType::I32);
-        body.push(I::LocalSet(frame));
-        body.extend([I::LocalGet(event), I::I32Const(EVENT_CANCELLED), I::I32Eq]);
-        body.push(I::If(BlockType::Empty));
-        self.dispatch(&mut body, frame, count, |point| Key::Cancel(id, point));
-        body.push(I::End);
-        // A call that has only started changes nothing.
-        body.extend([I::LocalGet(event), I::I32Const(EVENT_SUBTASK), I::I32Ne]);
-        body.extend([I::LocalGet(state), I::I32Const(RETURNED), I::I32Ne, I::I32Or]);
-        body.push(I::If(BlockType::Empty));
-        wait(&mut body, frame);
-        body.extend([I::Return, I::End]);
-        self.leave_set(&mut body, frame);
-        self.end_subtask(&mut body, frame);
-        self.dispatch(&mut body, frame, count, |point| Key::Resume(id, point));
+        body.push(I::LocalSet(code));
+        self.finish_task(&mut body, id, code);
         (index, body)
     }
 
-    /// Continues with the function for the call that a frame waits for.
-    fn dispatch(&mut self, body: &mut Body, frame: u32, count: usize, key: impl Fn(usize) -> Key) {
-        for point in 0..count {
-            let function = self.function(key(point));
-            if point + 1 < count {
-                body.extend([I::LocalGet(frame), I::I32Load(word(POINT))]);
-                body.extend([I::I32Const(point as i32), I::I32Eq, I::If(BlockType::Empty)]);
-            }
-            body.extend([I::LocalGet(frame), I::ReturnCall(function)]);
-            if point + 1 < count {
-                body.push(I::End);
-            }
-        }
+    /// Continues the current task after an event, given that and the subtask's state.
+    /// Returns what the callback must return, or `DONE` if the task's result is ready.
+    pub(super) fn deliver(&mut self) -> (u32, Body) {
+        let (index, mut body) = self.new_function(vec![WORD; 2], vec![WORD]);
+        let out = &mut body;
+        let (event, state) = (0, 1);
+        let [task, leaf, frame, parent] = [(); 4].map(|()| out.new_local(WORD));
+        self.builtin(out, ROOT, "[context-get-0]", &[], true);
+        out.extend([I::LocalTee(task), load(LEAF), I::LocalSet(leaf)]);
+
+        out.extend([I::LocalGet(event), I::I32Const(EVENT_CANCELLED), I::I32Eq]);
+        out.push(I::If(BlockType::Empty));
+        self.leave_set(out, leaf);
+        out.extend([I::LocalGet(leaf), load(SUBTASK)]);
+        self.builtin(out, ROOT, "[subtask-cancel]", &[WORD], true);
+        // It may have been done before it could be cancelled.
+        out.extend([I::I32Const(RETURNED), I::I32Eq, I::If(BlockType::Empty)]);
+        self.call_drop(out, leaf, DROP_RESULT);
+        out.push(I::End);
+        self.end_call(out, leaf, frame);
+        out.push(I::Loop(BlockType::Empty));
+        out.extend([I::LocalGet(frame), I::LocalGet(task), I::I32Ne, I::If(BlockType::Empty)]);
+        out.extend([I::LocalGet(frame), load(PARENT), I::LocalSet(parent)]);
+        out.extend([I::LocalGet(frame), I::LocalGet(frame), load(CANCEL)]);
+        self.call_indirect(out, vec![WORD], Vec::new(), false);
+        out.extend([I::LocalGet(parent), I::LocalSet(frame), I::Br(1), I::End, I::End]);
+        self.drop_set(out, task);
+        self.free_area(out, task);
+        self.builtin(out, EXPORT_ROOT, "[task-cancel]", &[], false);
+        out.extend([I::I32Const(EXIT), I::Return, I::End]);
+
+        // A call that has only started no longer needs its arguments.
+        out.extend([I::LocalGet(event), I::I32Const(EVENT_SUBTASK), I::I32Ne]);
+        out.push(I::If(BlockType::Empty));
+        keep_waiting(out, task);
+        out.extend([I::Return, I::End]);
+        self.call_drop(out, leaf, DROP_ARGS);
+        out.extend([I::LocalGet(leaf), I::I32Const(0), store(DROP_ARGS)]);
+        out.extend([I::LocalGet(state), I::I32Const(RETURNED), I::I32Ne]);
+        out.push(I::If(BlockType::Empty));
+        keep_waiting(out, task);
+        out.extend([I::Return, I::End]);
+
+        self.leave_set(out, leaf);
+        self.end_call(out, leaf, frame);
+        out.push(I::Loop(BlockType::Empty));
+        out.extend([I::LocalGet(frame), I::LocalGet(task), I::I32Ne, I::If(BlockType::Empty)]);
+        // It is freed when it is done.
+        out.extend([I::LocalGet(frame), load(PARENT), I::LocalSet(parent)]);
+        out.extend([I::LocalGet(frame), I::LocalGet(frame), load(RESUME)]);
+        self.call_indirect(out, vec![WORD], vec![WORD], false);
+        out.extend([I::LocalTee(leaf), I::If(BlockType::Empty)]);
+        self.wait_for(out, task, leaf);
+        out.extend([I::Return, I::End]);
+        out.extend([I::LocalGet(parent), I::LocalSet(frame), I::Br(1), I::End, I::End]);
+        self.drop_set(out, task);
+        out.push(I::I32Const(DONE));
+        (index, body)
     }
 
     /// Takes the subtask out of its set, without which it can't be cancelled or dropped.
-    fn leave_set(&mut self, body: &mut Body, frame: u32) {
-        body.extend([I::LocalGet(frame), I::I32Load(word(SUBTASK)), I::I32Const(0)]);
-        self.builtin(body, ROOT, "[waitable-join]", &[ValType::I32; 2], false);
+    fn leave_set(&mut self, body: &mut Body, leaf: u32) {
+        body.extend([I::LocalGet(leaf), load(SUBTASK), I::I32Const(0)]);
+        self.builtin(body, ROOT, "[waitable-join]", &[WORD; 2], false);
     }
 
-    fn end_subtask(&mut self, body: &mut Body, frame: u32) {
-        body.extend([I::LocalGet(frame), I::I32Load(word(SUBTASK))]);
-        self.builtin(body, ROOT, "[subtask-drop]", &[ValType::I32], false);
-        body.extend([I::LocalGet(frame), I::I32Load(word(SET))]);
-        self.builtin(body, ROOT, "[waitable-set-drop]", &[ValType::I32], false);
+    fn drop_set(&mut self, body: &mut Body, task: u32) {
+        body.extend([I::LocalGet(task), load(SET)]);
+        self.builtin(body, ROOT, "[waitable-set-drop]", &[WORD], false);
     }
 
-    /// Cancels the call that a frame waits for and drops everything in it.
-    pub(super) fn cancel(&mut self, id: DefId, point: usize) -> (u32, Body) {
-        let code = self.code(id).clone();
-        let (.., frame) = self.point(&code, point);
-        let (index, mut body) = self.new_function(vec![ValType::I32], vec![ValType::I32]);
-        self.leave_set(&mut body, 0);
-        body.extend([I::LocalGet(0), I::I32Load(word(SUBTASK))]);
-        self.builtin(&mut body, ROOT, "[subtask-cancel]", &[ValType::I32], true);
-        let state = body.temp(ValType::I32);
-        body.push(I::LocalSet(state));
-        self.end_subtask(&mut body, 0);
-        if self.layouts().is_counted(&frame.ret.1) {
-            // The call was done before it could be cancelled.
-            body.extend([I::LocalGet(state), I::I32Const(RETURNED), I::I32Eq]);
-            body.push(I::If(BlockType::Empty));
-            self.drop_at(&mut body, frame.ret.0, &frame.ret.1);
-            body.push(I::End);
-        }
-        self.drop_at(&mut body, frame.args.0, &frame.args.1);
-        if self.options.fault != Some(Fault::Leak) {
-            for (offset, _, ty) in &frame.live {
-                self.drop_at(&mut body, *offset, ty);
-            }
-        }
-        self.free_area(&mut body, 0);
-        self.builtin(&mut body, EXPORT_ROOT, "[task-cancel]", &[], false);
-        body.push(I::I32Const(EXIT));
+    /// Calls the function in the table that a word of an import's frame has, if any.
+    fn call_drop(&mut self, body: &mut Body, leaf: u32, offset: u32) {
+        body.extend([I::LocalGet(leaf), load(offset), I::If(BlockType::Empty)]);
+        body.extend([I::LocalGet(leaf), I::LocalGet(leaf), load(offset)]);
+        self.call_indirect(body, vec![WORD], Vec::new(), false);
+        body.push(I::End);
+    }
+
+    /// Frees all that belongs to a call that is over, leaving its caller's frame in a
+    /// local.
+    fn end_call(&mut self, body: &mut Body, leaf: u32, frame: u32) {
+        body.extend([I::LocalGet(leaf), load(SUBTASK)]);
+        self.builtin(body, ROOT, "[subtask-drop]", &[WORD], false);
+        self.call_drop(body, leaf, DROP_ARGS);
+        body.extend([I::LocalGet(leaf), load(PARENT), I::LocalSet(frame)]);
+        self.free_area(body, leaf);
+    }
+
+    /// Calls a function that may suspend but doesn't.
+    pub(super) fn run(&mut self, id: DefId) -> (u32, Body) {
+        let signature = self.state.signature(id);
+        let (params, results) = (self.flat_params(signature), self.flat(&signature.ret));
+        let (index, mut body) = self.new_function(params.clone(), results);
+        body.owner = Some(id);
+        let task = self.new_task(&mut body, &signature.ret);
+        body.push_slots(&parameters(&params, 0), &params);
+        body.push(I::LocalGet(task));
+        self.enter(&mut body, Call::Function(&Callee::Def(id)), false);
+        body.trap_if(self.state.def(id).span, Trap::Suspends(id));
+        self.load(&mut body, &At::Memory(task, RESULT), &signature.ret);
+        self.free_area(&mut body, task);
         (index, body)
     }
 }
 
-/// Pushes the code that asks for the next event of a frame's set.
-fn wait(body: &mut Body, frame: u32) {
-    body.extend([I::LocalGet(frame), I::I32Load(word(SET)), I::I32Const(4), I::I32Shl]);
+/// How to call what the arguments on the stack are for.
+enum Call<'a> {
+    Function(&'a Callee),
+    /// The types of the parameters, and a local with the index of the function.
+    Value(Vec<ValType>, u32),
+}
+
+/// Pushes what asks for the next event of a task.
+fn keep_waiting(body: &mut Body, task: u32) {
+    body.extend([I::LocalGet(task), load(SET), I::I32Const(4), I::I32Shl]);
     body.extend([I::I32Const(WAIT), I::I32Or]);
 }

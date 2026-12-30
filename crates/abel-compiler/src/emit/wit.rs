@@ -6,6 +6,7 @@
 use super::data::{At, Slots, parameters};
 use super::{Body, Emitter, Key};
 use crate::DefId;
+use crate::suspend::LIFT;
 use crate::types::{Con, Signature, Type};
 use crate::wit::Import;
 use wasm_encoder::{Instruction as I, ValType};
@@ -20,7 +21,7 @@ impl Emitter<'_> {
 
     /// Adds the functions that export a definition.
     pub(super) fn export(&mut self, name: &str, id: DefId) -> Vec<(String, u32)> {
-        if self.state.is_async_export(id) {
+        if name.starts_with(LIFT) {
             return self.async_export(name, id);
         }
         let signature = self.state.signature(id);

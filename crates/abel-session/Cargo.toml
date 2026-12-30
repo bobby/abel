@@ -10,6 +10,7 @@ publish.workspace = true
 abel-compiler.workspace = true
 abel-syntax.workspace = true
 abel-wit.workspace = true
+futures.workspace = true
 wasmtime = { workspace = true, features = ["wave"] }
 
 [dev-dependencies]

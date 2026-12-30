@@ -1,201 +1,173 @@
-//! Prepares functions that wait for other components.
+//! Finds out what functions that wait must save.
 //!
-//! So far this is an experiment: an async export can call async imports, one after the
-//! other. Such a function is split where it waits. `linearize` puts each call that may
-//! suspend directly in a `let` of its own, on the path that every call of the function
-//! takes. `own` can then treat the call like any other: when it starts, exactly the
-//! locals that the rest of the function mentions still have a value, so those are what
-//! must be saved. `emit::suspend` generates the parts.
+//! A function that may suspend leaves in the middle and is entered again later, when its
+//! WebAssembly locals are gone. `infer` marks each call that may suspend with `Await`,
+//! and `own` makes sure that nothing else is on the stack there. `plan` then numbers these
+//! places and finds the locals to save at each. `emit::suspend` generates the code.
 
-use crate::ir::{Callee, Code, Expr, ExprKind, Use};
+use crate::ir::{Code, Expr, ExprKind, LoopId};
 use crate::own::locals_in;
 use crate::state::State;
-use crate::types::Type;
 use crate::{DefId, LocalId};
-use abel_syntax::{Diagnostic, Span};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 /// How the core name of an async export starts.
 pub const LIFT: &str = "[async-lift]";
 
+type Live = BTreeSet<LocalId>;
+
 impl State {
-    /// Whether calling a definition may suspend.
-    pub(crate) fn suspends(&self, id: DefId) -> bool {
-        self.is_async_export(id) || self.import(id).is_some_and(|import| import.suspends)
-    }
-
-    pub(crate) fn is_async_export(&self, id: DefId) -> bool {
-        // A function that is being specialized now isn't among the definitions yet.
-        let def = self.defs.get(id.0 as usize);
-        def.and_then(|def| def.export_name.as_ref()).is_some_and(|name| name.starts_with(LIFT))
+    pub(crate) fn is_async_import(&self, id: DefId) -> bool {
+        self.import(id).is_some_and(|import| import.suspends)
     }
 }
 
-/// The definition that an expression calls or refers to, if that may suspend.
-fn suspending(state: &State, expr: &Expr) -> Option<DefId> {
-    match expr.kind {
-        ExprKind::Call(Callee::Def(id), _) | ExprKind::Closure(Callee::Def(id), _) => {
-            state.suspends(id).then_some(id)
+/// Plans the functions of a definition whose ownership is decided.
+pub(crate) fn plan(code: &mut Code) {
+    for function in code.functions.iter_mut().filter(|f| f.suspends) {
+        number(&mut function.body, true, &mut 0);
+        save(&mut function.body, &mut Live::new(), &mut HashMap::new());
+    }
+}
+
+/// Numbers the calls after which the function goes on, in the order of the code.
+fn number(expr: &mut Expr, tail: bool, last: &mut u32) {
+    match &mut expr.kind {
+        ExprKind::Await(wait) => {
+            if !tail {
+                *last += 1;
+                wait.point = Some(*last);
+            }
         }
-        _ => None,
+        ExprKind::Let(_, value, body) => {
+            number(value, false, last);
+            number(body, tail, last);
+        }
+        ExprKind::Do(first, body) => {
+            first.iter_mut().for_each(|expr| number(expr, false, last));
+            number(body, tail, last);
+        }
+        ExprKind::If(condition, then, other) => {
+            number(condition, false, last);
+            number(then, tail, last);
+            number(other, tail, last);
+        }
+        ExprKind::Loop(l) => {
+            l.values.iter_mut().for_each(|expr| number(expr, false, last));
+            number(&mut l.body, tail, last);
+        }
+        ExprKind::Drop(_, body) => number(body, tail, last),
+        ExprKind::Return(value) => number(value, true, last),
+        // `own` moved those in the operands of other expressions to a `let`.
+        _ => debug_assert!(first_point(expr).is_none()),
     }
 }
 
-fn find(state: &State, expr: &Expr) -> Option<(DefId, Span)> {
-    let mut found = suspending(state, expr).map(|id| (id, expr.span));
-    expr.parts(&mut |part| found = found.or_else(|| find(state, part)));
+/// The first place in an expression where the function can continue.
+pub(crate) fn first_point(expr: &Expr) -> Option<u32> {
+    if let ExprKind::Await(wait) = &expr.kind {
+        return wait.point;
+    }
+    let mut found = None;
+    expr.parts(&mut |part| found = found.or_else(|| first_point(part)));
     found
 }
 
-/// Whether code waits for something.
-pub(crate) fn waits(state: &State, code: &Code) -> bool {
-    code.functions.iter().any(|f| find(state, &f.body).is_some())
-}
-
-/// The next call that may suspend, from the start of a function's body or from what
-/// follows another such call. Returns the local for its result, the call and what
-/// follows it.
-pub(crate) fn next<'a>(state: &State, mut expr: &'a Expr) -> Option<(LocalId, &'a Expr, &'a Expr)> {
-    loop {
-        expr = match &expr.kind {
-            ExprKind::Let(local, value, rest) if suspending(state, value).is_some() => {
-                return Some((*local, value, rest));
-            }
-            ExprKind::Let(_, _, rest) | ExprKind::Do(_, rest) | ExprKind::Drop(_, rest) => rest,
-            _ => return None,
+/// Visits the places in an expression where the function can continue.
+pub(crate) fn points<'a>(expr: &'a Expr, all: &mut Vec<&'a crate::ir::Await>) {
+    match &expr.kind {
+        ExprKind::Await(wait) if wait.point.is_some() => all.push(wait),
+        ExprKind::Let(_, value, body) => {
+            points(value, all);
+            points(body, all);
         }
-    }
-}
-
-/// The locals that an expression needs from outside.
-pub(crate) fn needs(expr: &Expr) -> BTreeSet<LocalId> {
-    let (mut used, mut bound) = (BTreeSet::new(), BTreeSet::new());
-    locals_in(expr, &mut used, &mut bound);
-    used.difference(&bound).copied().collect()
-}
-
-pub(crate) fn linearize(
-    state: &State,
-    id: Option<DefId>,
-    code: &mut Code,
-) -> Result<(), Diagnostic> {
-    let (main, others) = code.functions.split_first_mut().unwrap();
-    let is_export = id.is_some_and(|id| state.is_async_export(id));
-    let mut outside = others.iter().find_map(|f| find(state, &f.body));
-    if !is_export {
-        outside = outside.or_else(|| find(state, &main.body));
-    }
-    if let Some((callee, span)) = outside {
-        let message =
-            format!("`{}` may suspend, which isn't supported here yet", name(state, callee));
-        return Err(Diagnostic::at(span, message, "").note(
-            "for now, only the body of a function that implements an async export can call it",
-        ));
-    }
-    if find(state, &main.body).is_none() {
-        return Ok(());
-    }
-    let mut pass = Pass { state, locals: &mut code.locals, bindings: Vec::new() };
-    let unit = Expr::new(Type::UNIT, main.body.span, ExprKind::Unit);
-    let mut body = pass.expr(std::mem::replace(&mut main.body, unit))?;
-    for (local, value) in pass.bindings.into_iter().rev() {
-        let (ty, span) = (body.ty.clone(), body.span);
-        body = Expr::new(ty, span, ExprKind::Let(local, Box::new(value), Box::new(body)));
-    }
-    main.body = body;
-    Ok(())
-}
-
-fn name(state: &State, id: DefId) -> &str {
-    &state.def(id).name
-}
-
-struct Pass<'a> {
-    state: &'a State,
-    locals: &'a mut Vec<Type>,
-    /// What to evaluate first, in order.
-    bindings: Vec<(LocalId, Expr)>,
-}
-
-impl Pass<'_> {
-    /// Gives a value a local, returning an expression that reads it.
-    fn bind(&mut self, value: Expr) -> Expr {
-        if value.is_settled() {
-            return value;
+        ExprKind::Do(first, body) => {
+            first.iter().for_each(|expr| points(expr, all));
+            points(body, all);
         }
-        self.locals.push(value.ty.clone());
-        let local = LocalId(self.locals.len() as u32 - 1);
-        let read = Expr::new(value.ty.clone(), value.span, ExprKind::Local(local, Use::Copy));
-        self.bindings.push((local, value));
-        read
+        ExprKind::If(condition, then, other) => {
+            [condition, then, other].into_iter().for_each(|expr| points(expr, all));
+        }
+        ExprKind::Loop(l) => {
+            l.values.iter().for_each(|expr| points(expr, all));
+            points(&l.body, all);
+        }
+        ExprKind::Drop(_, body) | ExprKind::Return(body) => points(body, all),
+        _ => {}
     }
+}
 
-    /// Moves everything up to the last call that may suspend to `bindings`, returning
-    /// what remains.
-    fn expr(&mut self, mut expr: Expr) -> Result<Expr, Diagnostic> {
-        let Some((callee, span)) = find(self.state, &expr) else { return Ok(expr) };
-        let is_call = suspending(self.state, &expr).is_some();
-        match &mut expr.kind {
-            ExprKind::Closure(Callee::Def(id), _) if self.state.suspends(*id) => {
-                let message =
-                    format!("`{}` may suspend, so it can't be a value yet", name(self.state, *id));
-                Err(Diagnostic::at(expr.span, message, ""))
-            }
-            ExprKind::Call(Callee::Def(id), _) if self.state.is_async_export(*id) => {
-                let message =
-                    format!("the async export `{}` can't be called yet", name(self.state, *id));
-                Err(Diagnostic::at(expr.span, message, ""))
-            }
-            ExprKind::Op(_, all)
-            | ExprKind::Call(_, all)
-            | ExprKind::CallValue(all)
-            | ExprKind::Closure(_, all)
-            | ExprKind::Make(_, all)
-            | ExprKind::Array(all) => {
-                let last = all.iter().rposition(|e| find(self.state, e).is_some());
-                // Nothing may be left to do between the call's arguments and the call.
-                let count = if is_call { all.len() } else { last.unwrap() + 1 };
-                for operand in &mut all[..count] {
-                    let unit = Expr::new(Type::UNIT, operand.span, ExprKind::Unit);
-                    let value = self.expr(std::mem::replace(operand, unit))?;
-                    *operand = self.bind(value);
-                }
-                Ok(if is_call { self.bind(expr) } else { expr })
-            }
-            ExprKind::Let(..) => {
-                let ExprKind::Let(local, value, body) = expr.kind else { unreachable!() };
-                let value = self.expr(*value)?;
-                self.bindings.push((local, value));
-                self.expr(*body)
-            }
-            ExprKind::Do(..) => {
-                let ExprKind::Do(first, last) = expr.kind else { unreachable!() };
-                for value in first {
-                    let value = self.expr(value)?;
-                    self.bind(value);
-                }
-                self.expr(*last)
-            }
-            ExprKind::If(condition, then, other)
-                if find(self.state, then).is_none() && find(self.state, other).is_none() =>
-            {
-                let unit = Expr::new(Type::UNIT, condition.span, ExprKind::Unit);
-                **condition = self.expr(std::mem::replace(condition, unit))?;
-                Ok(expr)
-            }
-            ExprKind::Return(value) => {
-                let unit = Expr::new(Type::UNIT, value.span, ExprKind::Unit);
-                **value = self.expr(std::mem::replace(value, unit))?;
-                Ok(expr)
-            }
-            _ => {
-                let message = format!(
-                    "`{}` may suspend, which isn't supported here yet",
-                    name(self.state, callee)
-                );
-                Err(Diagnostic::at(span, message, "")
-                    .note("for now, it can't be called in a branch or a loop"))
+/// Takes the locals that are needed after `expr` and leaves those needed before it, as
+/// `own` does, but for locals of all types. A counted local that is needed still has its
+/// value, and all others were moved or dropped.
+fn save(expr: &mut Expr, live: &mut Live, loops: &mut HashMap<LoopId, Live>) {
+    let all = |exprs: &mut [Expr], live: &mut Live, loops: &mut HashMap<LoopId, Live>| {
+        exprs.iter_mut().rev().for_each(|expr| save(expr, live, loops));
+    };
+    match &mut expr.kind {
+        ExprKind::Local(local, _) => {
+            live.insert(*local);
+        }
+        ExprKind::Project(place) | ExprKind::Matches(place, _) => {
+            live.insert(place.local);
+        }
+        ExprKind::Op(_, args)
+        | ExprKind::Call(_, args)
+        | ExprKind::CallValue(args)
+        | ExprKind::Closure(_, args)
+        | ExprKind::Make(_, args)
+        | ExprKind::Array(args) => all(args, live, loops),
+        ExprKind::Await(wait) => {
+            wait.kept = live.iter().copied().collect();
+            save(&mut wait.call, live, loops);
+        }
+        ExprKind::Let(local, value, body) => {
+            save(body, live, loops);
+            live.remove(local);
+            save(value, live, loops);
+        }
+        ExprKind::Do(first, last) => {
+            save(last, live, loops);
+            all(first, live, loops);
+        }
+        ExprKind::Drop(locals, body) => {
+            save(body, live, loops);
+            live.extend(locals.iter());
+        }
+        ExprKind::If(condition, then, other) => {
+            let mut other_live = live.clone();
+            save(then, live, loops);
+            save(other, &mut other_live, loops);
+            live.append(&mut other_live);
+            save(condition, live, loops);
+        }
+        ExprKind::Loop(l) => {
+            let (mut used, mut bound) = (Live::new(), Live::new());
+            locals_in(&l.body, &mut used, &mut bound);
+            bound.extend(&l.params);
+            loops.insert(l.id, live.union(&(&used - &bound)).copied().collect());
+            save(&mut l.body, live, loops);
+            live.extend(&l.params);
+            for (param, value) in l.params.iter().zip(&mut l.values).rev() {
+                live.remove(param);
+                save(value, live, loops);
             }
         }
+        ExprKind::Recur(id, _, args) => {
+            *live = loops[id].clone();
+            all(args, live, loops);
+        }
+        ExprKind::Return(value) => {
+            live.clear();
+            save(value, live, loops);
+        }
+        ExprKind::Unit
+        | ExprKind::Bool(_)
+        | ExprKind::Char(_)
+        | ExprKind::Int(_)
+        | ExprKind::Float(_)
+        | ExprKind::String(_)
+        | ExprKind::Value(_)
+        | ExprKind::Import(_) => {}
     }
 }

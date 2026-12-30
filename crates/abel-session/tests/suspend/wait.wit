@@ -11,6 +11,18 @@ interface jobs {
   many: async func(names: list<string>, n: s64) -> result<list<string>, string>;
   nested: async func(a: string) -> string;
   quick: async func(name: string) -> string;
+  branches: async func(names: list<string>, n: s64) -> string;
+  matches: async func(names: list<string>, n: s64) -> string;
+  loops: async func(names: list<string>, n: s64) -> string;
+  starts: async func(names: list<string>, n: s64) -> string;
+  calls: async func(names: list<string>, n: s64) -> string;
+  recursive: async func(names: list<string>, n: s64) -> string;
+  tails: async func(names: list<string>, n: s64) -> string;
+  closures: async func(names: list<string>, n: s64) -> string;
+  higher: async func(names: list<string>, n: s64) -> string;
+  methods: async func(names: list<string>, n: s64) -> string;
+  returns: async func(names: list<string>, n: s64) -> string;
+  numbers: async func(names: list<string>, n: s64) -> string;
   /// Too wide to pass without memory.
   wide: async func(all: names) -> names;
   type names = tuple<string, string, string, string, string, string, string, string, string>;

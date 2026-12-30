@@ -26,6 +26,8 @@ pub struct Function {
     pub captures: usize,
     pub params: Vec<LocalId>,
     pub ret: Type,
+    /// Whether it is compiled so that it can wait. See `suspend`.
+    pub suspends: bool,
     pub body: Expr,
 }
 
@@ -65,6 +67,8 @@ pub enum ExprKind {
     Call(Callee, Vec<Expr>),
     /// Calls a function value, which comes first.
     CallValue(Vec<Expr>),
+    /// A call of something that may suspend.
+    Await(Box<Await>),
     /// A function value. The expressions are what it captures.
     Closure(Callee, Vec<Expr>),
     /// A record or tuple, or the given case of a variant.
@@ -98,6 +102,17 @@ pub struct Loop {
     /// Initial values, which are left out for a function's parameters.
     pub values: Vec<Expr>,
     pub body: Box<Expr>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Await {
+    /// A `Call` or a `CallValue`.
+    pub call: Expr,
+    /// Identifies this place in the function, starting from 1. A tail call has none,
+    /// since nothing follows it.
+    pub point: Option<u32>,
+    /// The locals that still have a value and are needed later.
+    pub kept: Vec<LocalId>,
 }
 
 /// A path into a local's value.
@@ -175,6 +190,7 @@ impl Expr {
                 l.values.iter().for_each(&mut *visit);
                 visit(&l.body);
             }
+            ExprKind::Await(wait) => visit(&wait.call),
             ExprKind::Return(value) | ExprKind::Drop(_, value) => visit(value),
             ExprKind::Unit
             | ExprKind::Bool(_)

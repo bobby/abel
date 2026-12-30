@@ -17,7 +17,6 @@ use crate::layout::Layouts;
 use crate::op::Op;
 use crate::runtime::{self, Runtime};
 use crate::state::{DefKind, State};
-use crate::suspend::waits;
 use crate::types::{Prim, Signature, Type};
 use crate::wit::Import;
 use crate::{DefId, LocalId, Unit};
@@ -162,6 +161,7 @@ pub fn allocator() -> Vec<u8> {
 pub fn macro_module(state: &State, id: DefId) -> Output {
     let mut emitter = Emitter::new(state, false, Options::default());
     emitter.uses_realloc = true;
+    emitter.direct = true;
     let function = emitter.function(Key::Def(id, 0));
     emitter.finish(vec![(MACRO.to_owned(), function)], &[], &[])
 }
@@ -173,7 +173,8 @@ pub fn module(state: &State, exports: &[(String, DefId)], options: Options) -> O
     emitter.find_replacements(exports);
     let mut all = Vec::new();
     for (name, id) in exports {
-        all.push((name.clone(), emitter.function(Key::Def(*id, 0))));
+        let key = if emitter.suspends(*id) { Key::Run(*id) } else { Key::Def(*id, 0) };
+        all.push((name.clone(), emitter.function(key)));
         let ret = &state.signature(*id).ret;
         if emitter.layouts().is_counted(ret) {
             let release = emitter.function(Key::Release(ret.clone()));
@@ -261,18 +262,26 @@ enum Key {
     /// Adds a value to a hash.
     Hash(Type),
     /// A function that can be called through a value: a local function of a definition
-    /// or of the entry, or a definition itself.
-    Wrapper(Option<DefId>, Option<usize>),
+    /// or of the entry, or a definition itself. Whether it is called as one that may suspend.
+    Wrapper(Option<DefId>, Option<usize>, bool),
     /// A definition as the canonical ABI calls it.
     Export(DefId),
     /// Starts an async export.
     Start(DefId),
     /// Tells an async export about an event.
     Callback(DefId),
-    /// What an async export does after one of the calls it waits for.
+    /// What all async exports do about an event.
+    Deliver,
+    /// Calls a function that may suspend from code that can't.
+    Run(DefId),
+    /// Enters a function again that waited, given its frame.
     Resume(DefId, usize),
-    /// Gives up while waiting for one of them.
+    /// Drops what such a frame holds, and the frame.
     Cancel(DefId, usize),
+    /// Drops the arguments of a call of an import, given its frame.
+    DropArgs(Type),
+    /// Drops the result of such a call, which nobody will read.
+    DropResult(Type),
     /// Drops a result of this type that was returned in memory.
     PostReturn(Type),
     /// Returns the address of a string, by index. Whether it is made only once.
@@ -295,6 +304,8 @@ fn own_count(key: &Key) -> u32 {
 struct Emitter<'a> {
     state: &'a State,
     session: bool,
+    /// Whether functions are called as if nothing suspended, and async imports trap.
+    direct: bool,
     name: String,
     entry: Option<Arc<Code>>,
     types: Vec<(Vec<ValType>, Vec<ValType>)>,
@@ -327,14 +338,16 @@ struct Emitter<'a> {
     replaced: Vec<(u32, Type)>,
     /// The values that hold replacements of imports and can be something else than `none`.
     replacements: BTreeSet<DefId>,
+    /// The names of the async exports.
+    lifted: HashMap<DefId, String>,
 }
 
 /// A function body under construction.
 struct Body {
     /// Definition the code came from, or `None` for the entry.
     owner: Option<DefId>,
-    /// The async export whose result this code passes on instead of returning it.
-    task: Option<DefId>,
+    /// Set for a function that may suspend.
+    waiting: Option<suspend::Waiting>,
     params: u32,
     locals: Vec<ValType>,
     free: Vec<(ValType, u32)>,
@@ -354,6 +367,7 @@ impl<'a> Emitter<'a> {
         Self {
             state,
             session,
+            direct: session,
             name: String::new(),
             entry: None,
             types: Vec::new(),
@@ -376,6 +390,7 @@ impl<'a> Emitter<'a> {
             data: Vec::new(),
             replaced: Vec::new(),
             replacements: BTreeSet::new(),
+            lifted: HashMap::new(),
         }
     }
 
@@ -832,14 +847,17 @@ impl<'a> Emitter<'a> {
             Key::Equal(ty, _) => helper("equal", ty),
             Key::EqualEntries(ty, _) => helper("equal-entries", ty),
             Key::Hash(ty) => helper("hash", ty),
-            Key::Wrapper(owner, local) => match (owner, local) {
+            Key::Wrapper(owner, local, _) => match (owner, local) {
                 (Some(id), None) => self.state.def(*id).name.clone(),
                 (owner, local) => code(&self.owner_code(*owner), local.unwrap()),
             },
             Key::Export(id) => format!("export {}", self.state.def(*id).name),
-            Key::Start(id) | Key::Callback(id) | Key::Resume(id, _) | Key::Cancel(id, _) => {
-                self.state.def(*id).name.clone()
-            }
+            Key::Start(id) | Key::Callback(id) | Key::Run(id) => self.state.def(*id).name.clone(),
+            Key::Resume(id, i) => format!("resume {}", code(self.code(*id), *i)),
+            Key::Cancel(id, i) => format!("cancel {}", code(self.code(*id), *i)),
+            Key::Deliver => "deliver".into(),
+            Key::DropArgs(ty) => helper("drop-args", ty),
+            Key::DropResult(ty) => helper("drop-result", ty),
             Key::PostReturn(ty) => helper("post-return", ty),
             Key::Literal(..) => "literal".into(),
         }
@@ -856,15 +874,20 @@ impl<'a> Emitter<'a> {
             Key::Export(id) => return self.export_wrapper(id),
             Key::Start(id) => return self.start(id),
             Key::Callback(id) => return self.callback(id),
-            Key::Resume(id, point) => return self.resume(id, point),
-            Key::Cancel(id, point) => return self.cancel(id, point),
+            Key::Deliver => return self.deliver(),
+            Key::Run(id) => return self.run(id),
+            Key::Resume(id, index) => return self.resume(id, index),
+            Key::Cancel(id, index) => return self.cancel(id, index),
+            Key::DropArgs(ty) => return self.drop_args(&ty),
+            Key::DropResult(ty) => return self.drop_result(&ty),
             Key::PostReturn(ty) => return self.post_return(&ty),
             Key::Init => unreachable!("built by `finish`"),
             helper => return self.helper(&helper),
         };
         let code = self.owner_code(owner);
         if let Some(id) = owner
-            && (self.state.import(id).is_some_and(|i| i.suspends) || waits(self.state, &code))
+            && self.direct
+            && self.state.is_async_import(id)
         {
             return self.stub(id, Trap::Suspends(id));
         }
@@ -879,14 +902,25 @@ impl<'a> Emitter<'a> {
             names.push((*local, slots, ty.clone()));
             params.extend(flat);
         }
-        let results = self.flat(&function.ret);
+        let suspends = function.suspends && !self.direct;
+        let results = match suspends {
+            true => vec![ValType::I32],
+            false => self.flat(&function.ret),
+        };
+        let first = params.len() as u32;
+        if suspends {
+            params.extend([ValType::I32; 2]);
+        }
         let (ty, mut body) = self.new_function(params, results);
         body.owner = owner;
         for (local, slots, ty) in names {
             body.names.insert(local, slots);
             body.types.insert(local, ty);
         }
-        self.expr(&mut body, &function.body, true);
+        match suspends {
+            true => self.suspending_body(&mut body, index, function, first),
+            false => self.expr(&mut body, &function.body, true),
+        }
         (ty, body)
     }
 
@@ -923,6 +957,9 @@ impl<'a> Emitter<'a> {
 
     /// Emits code that leaves the expression's value on the stack.
     fn expr(&mut self, body: &mut Body, expr: &Expr, tail: bool) {
+        if body.waiting.is_some() && self.expr_around_points(body, expr, tail) {
+            return;
+        }
         match &expr.kind {
             ExprKind::Unit => {}
             ExprKind::Bool(value) => body.push(I::I32Const(*value as i32)),
@@ -956,18 +993,23 @@ impl<'a> Emitter<'a> {
             }
             ExprKind::Call(callee, args) => {
                 self.args(body, args);
-                let is_library = |id| self.state.is_library(self.state.origin(id));
-                let enters = matches!(callee, Callee::Def(id) if is_library(*id))
-                    && !body.owner.is_some_and(is_library);
+                let enters = self.enters_library(body, *callee);
                 if enters {
                     // The caller stays on the stack, to be blamed for a trap in the library.
                     let at = body.instructions.len() + usize::from(self.session);
                     body.sites.push((at, Some(expr.span), Trap::Inside));
                 }
-                self.call_function(body, *callee, tail && !enters);
+                // A function that may suspend doesn't return its value directly.
+                self.call_function(body, *callee, tail && !enters && body.waiting.is_none());
             }
-            ExprKind::CallValue(parts) => self.call_value(body, parts, &expr.ty, tail),
-            ExprKind::Closure(callee, captures) => self.closure(body, *callee, captures),
+            ExprKind::CallValue(parts) => {
+                self.call_value(body, parts, &expr.ty, tail && body.waiting.is_none());
+            }
+            ExprKind::Await(wait) => self.wait(body, wait, tail),
+            ExprKind::Closure(callee, captures) => {
+                let suspends = expr.ty.suspends() && !self.direct;
+                self.closure(body, (*callee, suspends), captures);
+            }
             ExprKind::Make(case, args) => self.make(body, &expr.ty, *case, args),
             ExprKind::Array(items) => self.array(body, &expr.ty, items),
             ExprKind::Project(place) => self.project(body, place, &expr.ty),
@@ -1024,9 +1066,9 @@ impl<'a> Emitter<'a> {
                 self.import_body(body, import, &params, &expr.ty);
             }
             ExprKind::Return(value) => {
-                self.expr(body, value, body.task.is_none());
-                if body.task.is_some() {
-                    self.finish_task(body, &value.ty);
+                self.expr(body, value, true);
+                if body.waiting.is_some() {
+                    self.leave(body, &value.ty);
                 }
                 body.push(I::Return);
             }
@@ -1081,6 +1123,21 @@ impl<'a> Emitter<'a> {
         }
     }
 
+    /// Whether a call leads from the user's code to the library.
+    fn enters_library(&self, body: &Body, callee: Callee) -> bool {
+        let is_library = |id| self.state.is_library(self.state.origin(id));
+        matches!(callee, Callee::Def(id) if is_library(id)) && !body.owner.is_some_and(is_library)
+    }
+
+    /// The function that code in a body refers to.
+    fn key(&self, body: &Body, callee: Callee) -> Key {
+        match (callee, body.owner) {
+            (Callee::Def(id), _) => Key::Def(id, 0),
+            (Callee::Local(index), Some(owner)) => Key::Def(owner, index),
+            (Callee::Local(index), None) => Key::Entry(index),
+        }
+    }
+
     /// Calls a function whose arguments are on the stack.
     fn call_function(&mut self, body: &mut Body, callee: Callee, tail: bool) {
         let key = match (callee, body.owner) {
@@ -1096,9 +1153,7 @@ impl<'a> Emitter<'a> {
                     false => I::CallIndirect { type_index, table_index: 0 },
                 });
             }
-            (Callee::Def(id), _) => Key::Def(id, 0),
-            (Callee::Local(index), Some(owner)) => Key::Def(owner, index),
-            (Callee::Local(index), None) => Key::Entry(index),
+            _ => self.key(body, callee),
         };
         let index = self.function(key);
         body.push(if tail { I::ReturnCall(index) } else { I::Call(index) });
@@ -1133,7 +1188,7 @@ impl Body {
     fn new(owner: Option<DefId>) -> Self {
         Self {
             owner,
-            task: None,
+            waiting: None,
             params: 0,
             locals: Vec::new(),
             free: Vec::new(),

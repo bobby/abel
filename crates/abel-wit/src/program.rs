@@ -193,7 +193,8 @@ pub fn describe(resolve: &Resolve, compiler: &Compiler) -> Result<String, Vec<Di
                 &Type::UNIT => String::new(),
                 ty => format!(" -> {}", types.show(ty)?),
             };
-            Ok(format!("  export %{name}: func({}){ret};\n", params.join(", ")))
+            let func = if signature.suspends() { "async func" } else { "func" };
+            Ok(format!("  export %{name}: {func}({}){ret};\n", params.join(", ")))
         };
         match write() {
             Ok(text) => functions.push_str(&text),

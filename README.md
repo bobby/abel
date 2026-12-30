@@ -94,8 +94,8 @@ Any value can be written as text and read again. The expected type decides what 
 At the REPL, `*1` is the last value.
 
 Whether a function may suspend is inferred too, starting from async functions in WIT. The
-result type `^(~> s64)` says that it may, and `^s64` promises that it doesn't. So far, only
-the body of an exported async function can call one.
+result type `^(~> s64)` says that it may, and `^s64` promises that it doesn't. A
+function that suspends can be used like any other, in a component. The REPL can't wait yet.
 
 Protocols are implemented for types, and calls are resolved when compiling:
 
