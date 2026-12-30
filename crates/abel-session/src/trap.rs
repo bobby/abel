@@ -25,6 +25,7 @@ pub fn explain<'a>(
     if let Some(site) = site {
         let message = match site.trap {
             Trap::Index => "the index is out of range".to_owned(),
+            Trap::NoItems => "the collection is empty".to_owned(),
             Trap::InsideCharacter => "the position is inside a character".to_owned(),
             Trap::Atom => {
                 "the atom is being changed by `swap!`, or a trap interrupted that".to_owned()

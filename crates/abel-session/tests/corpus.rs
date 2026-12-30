@@ -191,6 +191,7 @@ fn component_results(cases: &[Case], program: &str, results: &mut [String]) {
                 "contains itself",
                 "no `unit` values",
                 "is empty",
+                "use an `Array`",
             ];
             assert!(reasons.iter().any(|reason| message.contains(reason)), "{message}");
             let name = message.split('`').nth(1).unwrap();

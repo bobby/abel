@@ -103,5 +103,5 @@
 ;=> error: expected a function to call
 nope
 ;=> error: unknown name `nope`
-[1 2]
-;=> error: collections aren't supported yet
+{1 2}
+;=> error: maps and sets aren't supported yet

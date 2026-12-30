@@ -313,8 +313,8 @@ impl Compiler {
                 ..Def::new(&ns, name, span, form.clone(), Class::Function)
             };
             match reused {
-                Some(id) => self.state.defs[id.0 as usize] = def,
-                None => self.state.defs.push(def),
+                Some(id) => *self.state.def_mut(id) = def,
+                None => self.state.defs.push(def.into()),
             }
             self.state.namespaces.get_mut(&ns).unwrap().defs.insert(name.to_owned(), id);
             methods.insert(name.to_owned(), id);
@@ -324,9 +324,9 @@ impl Compiler {
                 namespace.defs.retain(|_, known| known != id);
                 namespace.refers.retain(|_, known| known != id);
             }
-            self.state.defs[id.0 as usize].deps.clear();
+            self.state.def_mut(*id).deps.clear();
         }
-        self.state.defs[protocol.0 as usize].kind = Some(DefKind::Protocol { methods });
+        self.state.def_mut(protocol).kind = Some(DefKind::Protocol { methods });
         Ok(())
     }
 
@@ -339,14 +339,14 @@ impl Compiler {
             for id in methods.values() {
                 match self.method_type(*protocol, *id, &mut all_deps) {
                     Ok(generic) => {
-                        let kind = &mut self.state.defs[id.0 as usize].kind;
+                        let kind = &mut self.state.def_mut(*id).kind;
                         changed |= !matches!(kind, Some(DefKind::Method { generic: old, .. }) if *old == generic);
                         *kind = Some(DefKind::Method { generic, protocol: *protocol });
                     }
                     Err(diagnostic) => diagnostics.push(diagnostic),
                 }
             }
-            self.state.defs[protocol.0 as usize].deps = all_deps;
+            self.state.def_mut(*protocol).deps = all_deps;
         }
         if diagnostics.is_empty() { Ok(changed) } else { Err(diagnostics) }
     }
@@ -505,8 +505,8 @@ impl Compiler {
                 ..Def::new(ns, &title, name_form.span, form.clone(), Class::Function)
             };
             match reused {
-                Some(id) => self.state.defs[id.0 as usize] = def,
-                None => self.state.defs.push(def),
+                Some(id) => *self.state.def_mut(id) = def,
+                None => self.state.defs.push(def.into()),
             }
             methods.insert(name.to_owned(), id);
         }
@@ -520,7 +520,7 @@ impl Compiler {
         }
         for id in old.values().filter(|id| !methods.values().any(|new| new == *id)) {
             // Nothing can call it anymore.
-            self.state.defs[id.0 as usize].deps.clear();
+            self.state.def_mut(*id).deps.clear();
         }
         let ids = methods.values().copied().collect();
         let params = vars.len();
@@ -688,8 +688,7 @@ impl Compiler {
     ) -> Vec<(Vec<DefId>, Diagnostic)> {
         let mut open: HashMap<DefId, Vec<Need>> = HashMap::new();
         for id in ids {
-            if let Some(DefKind::Generic { generic, .. }) = &mut self.state.defs[id.0 as usize].kind
-            {
+            if let Some(DefKind::Generic { generic, .. }) = &mut self.state.def_mut(*id).kind {
                 open.insert(*id, std::mem::take(&mut generic.needs));
             }
         }
@@ -713,8 +712,7 @@ impl Compiler {
                     _ => unreachable!("only variables are left"),
                 };
                 reduced.needs.sort_by_key(var);
-                let Some(DefKind::Generic { generic, .. }) =
-                    &mut self.state.defs[id.0 as usize].kind
+                let Some(DefKind::Generic { generic, .. }) = &mut self.state.def_mut(*id).kind
                 else {
                     unreachable!()
                 };

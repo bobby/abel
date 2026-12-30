@@ -71,6 +71,9 @@ impl Types<'_> {
                     _ => format!("result<{ok}, {err}>"),
                 }
             }
+            Con::Named(named) if self.state.is_opaque(named) => {
+                return Err(format!("`{ty}` can't be passed between components; use an `Array`"));
+            }
             Con::Named(named) => {
                 let def = self.state.type_def(named.id).def;
                 match self.known.get(ty) {

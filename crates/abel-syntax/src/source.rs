@@ -33,9 +33,9 @@ struct File {
 }
 
 /// Every piece of source text that spans can refer to.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Sources {
-    files: Vec<File>,
+    files: Vec<Arc<File>>,
 }
 
 impl Sources {
@@ -43,7 +43,7 @@ impl Sources {
         let text = text.into();
         let line_starts =
             std::iter::once(0).chain(text.match_indices('\n').map(|(i, _)| i as u32 + 1)).collect();
-        self.files.push(File { name: name.into(), text, line_starts });
+        self.files.push(Arc::new(File { name: name.into(), text, line_starts }));
         FileId(self.files.len() as u32 - 1)
     }
 

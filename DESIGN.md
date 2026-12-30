@@ -283,16 +283,41 @@ All are immutable values. An update copies only what is shared, and happens in p
 when the value has a single owner (section 4.2). Updating a shared `Array` copies all
 of it.
 
-Values are stored inline, so copying a node of a tree costs more the wider its elements
-are, and every counted part of them gains a reference. In M2, copying a shared array of
-32 records took about 0.17 µs with one string in each, and 2.3 µs with 16. Trees may
-therefore hold wide elements through a pointer. M3.8 measures where that pays off.
-`Array` always keeps WIT's layout.
+Trees and arrays store their items inline, whatever their size. Copying a node costs more
+the wider its items are, and every counted part of them gains a reference, so M3.8 measured
+the alternative, a pointer to each item, with nodes of 32 records of an `s64` and 1 to 16
+strings:
 
-Reading past the end of an array with `nth` traps, and `get` returns an `Option`.
-`conj`, `assoc`, `concat` and `slice` make new arrays. Strings are joined with `str`,
-which takes only strings, and cut with `subs`, whose positions are in bytes and must be
-between characters. `chars` and `bytes` turn a string into an array;
+| | 16 bytes, inline / pointer | 40 bytes | 136 bytes |
+|---|---|---|---|
+| Update an item of a shared node | 0.21 / 0.27 µs | 0.60 / 0.30 µs | 2.23 / 0.40 µs |
+| Update an item in place | 9 / 28 ns | 21 / 48 ns | 84 / 133 ns |
+| Read an item | 4 / 11 ns | 16 / 24 ns | 64 / 84 ns |
+| Build a node with `conj` | 0.5 / 1.1 µs | 1.0 / 1.7 µs | 3.5 / 5.5 µs |
+
+A pointer only helps updates of shared nodes with wide items, where it saves 2 µs at most.
+It makes everything else slower, and needs at least 12 more bytes for each item. A leaf is
+therefore an ordinary `Array`, which conversions can share, and `Array` keeps WIT's layout.
+
+A vector is a tree of arrays of 32 items. Its last items are in a separate array, the tail,
+which is only empty if the vector is. The shape depends on nothing but the number of
+items, so equality compares arrays, and skips those that both vectors share unless they
+hold floats. It is written in Abel, in `abel.core`: `array-take` moves a node out of its
+parent, so that each node that nothing else refers to is changed in place. Converting a
+vector to an array copies whole leaves, and an array of up to 32 items becomes a vector's
+tail without a copy.
+
+`count`, `nth`, `get`, `contains?`, `conj`, `assoc`, `concat`, `slice`, `pop` and `empty`
+work on every type of collection that has them. Inference records which types a parameter
+can still have, together with the types of its keys, values and items, so a function that
+uses `nth` takes a `Vec` or an `Array`, and is compiled for each. If nothing decides, the
+type is a `Vec`. Outside of `abel.core`, what a vector consists of is hidden, and vectors
+can't be passed to other components, whose lists are arrays.
+
+`nth`, `assoc` and `slice` trap on positions that a collection doesn't have, and `pop` on
+an empty one. `get` returns an `Option`, or a third argument instead of `none`. Strings are
+joined with `str`, which takes only strings, and cut with `subs`, whose positions are in
+bytes and must be between characters. `chars` and `bytes` turn a string into an array;
 `(bytes->string b)` returns an `Option`, because not all bytes are valid text.
 
 Maps are homogeneous: every value has the same type. Data with a fixed set of
@@ -373,8 +398,7 @@ They also carry metadata, so macros can read, keep and add types and `^:export`.
 #### Syntax values
 
 `'form` and `` `form `` are values of the type `Syntax`. It is an ordinary record in the
-namespace `abel.syntax`, which comes with the compiler and is loaded when a program first
-mentions it:
+namespace `abel.syntax`, which comes with the compiler:
 
 ```clojure
 (defrecord Syntax [^Kind kind ^Span span ^(Array Syntax) meta])
@@ -685,7 +709,9 @@ start from those Suss has proven together: Wasmtime 52.0.1 and the 0.258 `wasm-t
 crates, with WASI 0.3.1.
 
 The runtime itself (allocator, counts, task scheduler) is small. The standard library
-is written in Abel.
+is written in Abel, in the namespaces `abel.core` and `abel.syntax`. A process checks it
+once, in a few milliseconds, and every session and build starts from the result. Its
+functions are compiled when something first uses them.
 
 ## 8. REPL
 

@@ -5,6 +5,7 @@
 //! types that must be equal are merged. Mutually recursive definitions are inferred
 //! together.
 
+mod collections;
 mod convert;
 mod suspend;
 
@@ -17,7 +18,9 @@ use crate::resolve::{
     Annotation, Body, Expr, ExprKind, Pattern, PatternKind, arity_error, count, unknown_field,
 };
 use crate::state::{DefKind, Field, State, TypeKind};
-use crate::types::{Con, Generic, Limits, Mask, Named, Need, Prim, ProtocolName, Signature, Type};
+use crate::types::{
+    Collections, Con, Generic, Limits, Mask, Named, Need, Prim, ProtocolName, Signature, Type,
+};
 use crate::{DefId, LocalId};
 use crate::{matching, own};
 use abel_syntax::{Diagnostic, Span};
@@ -42,9 +45,14 @@ enum Shape {
     Any,
     Scalar(Mask),
     Con(Con, Vec<Ty>),
+    /// One of some types of collections, whose parts have these types.
+    Items(Collections, Parts),
     /// Whether a function may suspend, if that isn't known.
     Suspension,
 }
+
+/// The types of a collection's keys, values and items.
+type Parts = [Ty; 3];
 
 impl Shape {
     /// The scalars it could be, or `None` if it isn't limited to scalars.
@@ -57,7 +65,7 @@ impl Shape {
 
     fn is_decided(&self) -> bool {
         match self {
-            Shape::Any | Shape::Suspension => false,
+            Shape::Any | Shape::Suspension | Shape::Items(..) => false,
             Shape::Scalar(mask) => mask.single().is_some(),
             Shape::Con(..) => true,
         }
@@ -76,6 +84,14 @@ struct FieldTy {
     /// The type as declared, with variables for the value's type arguments.
     declared: Type,
     span: Option<Span>,
+}
+
+/// The types that the parts of an operation's type stand for.
+#[derive(Default)]
+struct Vars {
+    any: Option<Ty>,
+    collection: Option<Ty>,
+    parts: Option<Parts>,
 }
 
 /// Why two types can't be the same.
@@ -203,9 +219,9 @@ pub fn infer(state: &State, inputs: &[Input]) -> Result<Solved, Vec<Diagnostic>>
     // Mistakes that only show when code is generated must be found without waiting for a
     // use, so try one combination of types.
     for index in 0..inputs.len() {
-        for var in engine.types[index].params.clone() {
-            engine.try_type(var);
-        }
+        let params = engine.types[index].params.clone();
+        params.iter().for_each(|var| engine.choose_collection(*var));
+        params.iter().for_each(|var| engine.try_type(*var));
     }
     engine.solve_suspension();
     let mut all = Vec::new();
@@ -464,13 +480,17 @@ impl<'a> Engine<'a> {
             Shape::Any | Shape::Suspension => "a value".into(),
             Shape::Scalar(mask) => mask.to_string(),
             Shape::Con(..) => format!("`{}`", self.show(shape)),
+            Shape::Items(kinds, [.., item]) => match &self.show(self.shape(*item))[..] {
+                "_" => kinds.to_string(),
+                item => format!("{kinds} of `{item}`"),
+            },
         }
     }
 
     /// Writes a type as in source, with `_` or a kind of number for what isn't known.
     fn show(&self, shape: &Shape) -> String {
         match shape {
-            Shape::Any | Shape::Suspension => "_".into(),
+            Shape::Any | Shape::Suspension | Shape::Items(..) => "_".into(),
             Shape::Scalar(mask) => match (*mask, mask.single()) {
                 (_, Some(prim)) => prim.to_string(),
                 (Mask::FLOAT, _) => "decimal".into(),
@@ -515,8 +535,8 @@ impl<'a> Engine<'a> {
     }
 
     fn merge(&mut self, found: Ty, expected: Ty) -> Result<(), Clash> {
-        let (found, found_shape, found_reason) = self.root(found);
-        let (expected, expected_shape, expected_reason) = self.root(expected);
+        let (found, found_shape, _) = self.root(found);
+        let (expected, expected_shape, _) = self.root(expected);
         if found == expected {
             return Ok(());
         }
@@ -527,6 +547,15 @@ impl<'a> Engine<'a> {
                     return Err(Clash::Infinite);
                 }
                 other.clone()
+            }
+            (Shape::Items(..), _) | (_, Shape::Items(..)) => {
+                let (a, b) = (found_shape.clone(), expected_shape.clone());
+                if self.contains(&a, expected) || self.contains(&b, found) {
+                    return Err(Clash::Infinite);
+                }
+                let (shape, pairs) = self.merge_items(&a, &b).ok_or(Clash::Different)?;
+                parts = Some(pairs.into_iter().unzip());
+                shape
             }
             (
                 Shape::Suspension,
@@ -544,6 +573,8 @@ impl<'a> Engine<'a> {
             }
             _ => return Err(Clash::Different),
         };
+        let (_, _, found_reason) = self.root(found);
+        let (_, expected_shape, expected_reason) = self.root(expected);
         // Keep the reason that explains the narrower type.
         let reason = match shape == *expected_shape && expected_reason.is_some() {
             true => expected_reason.clone(),
@@ -559,7 +590,11 @@ impl<'a> Engine<'a> {
 
     /// Whether `root` is part of a type.
     fn contains(&self, shape: &Shape, root: Ty) -> bool {
-        let Shape::Con(_, parts) = shape else { return false };
+        let parts = match shape {
+            Shape::Con(_, parts) => &parts[..],
+            Shape::Items(_, parts) => parts,
+            _ => return false,
+        };
         parts.iter().any(|part| {
             let (part, shape, _) = self.root(*part);
             part == root || self.contains(shape, root)
@@ -572,7 +607,7 @@ impl<'a> Engine<'a> {
         let met = match shape {
             Shape::Any => Some(allowed),
             Shape::Scalar(mask) => mask.meet(allowed),
-            Shape::Con(..) | Shape::Suspension => None,
+            Shape::Con(..) | Shape::Items(..) | Shape::Suspension => None,
         };
         match met {
             Some(met) if shape.mask() == Some(met) => {}
@@ -767,7 +802,7 @@ impl<'a> Engine<'a> {
                 self.arguments(args, &declared, &vars, &tys);
                 ty
             }
-            ExprKind::Array(items) => {
+            ExprKind::Array(items) | ExprKind::Vector(items) => {
                 let item = self.any();
                 for (i, expr) in items.iter().enumerate() {
                     let ty = self.expr(expr);
@@ -776,7 +811,11 @@ impl<'a> Engine<'a> {
                     }
                     self.unify(ty, item, result_span(expr));
                 }
-                self.new_type(Shape::Con(Con::Array, vec![item]), None)
+                let con = match &expr.kind {
+                    ExprKind::Vector(_) => self.state.core_con("Vec"),
+                    _ => Con::Array,
+                };
+                self.new_type(Shape::Con(con, vec![item]), None)
             }
             ExprKind::Field(record, name, span) => {
                 let ty = self.expr(record);
@@ -1086,7 +1125,7 @@ impl<'a> Engine<'a> {
                     return false;
                 }
                 let found = match &shape {
-                    Shape::Con(Con::Named(named), args) => {
+                    Shape::Con(Con::Named(named), args) if !self.is_hidden(named) => {
                         let def = self.state.type_def(named.id);
                         match &def.kind {
                             TypeKind::Record(fields) => Some((named.clone(), fields, args.clone())),
@@ -1216,7 +1255,14 @@ impl<'a> Engine<'a> {
                     }
                 }
             },
-            Shape::Con(..) => Some(false),
+            Shape::Items(_, parts) if op.is_equality() => {
+                let parts = parts.map(|part| self.comparable(part, op));
+                match parts.contains(&Some(false)) {
+                    true => Some(false),
+                    false => (!parts.contains(&None)).then_some(true),
+                }
+            }
+            Shape::Con(..) | Shape::Items(..) => Some(false),
         }
     }
 
@@ -1277,11 +1323,11 @@ impl<'a> Engine<'a> {
     }
 
     /// An operation whose operands or result have parts.
-    fn heap_op(&mut self, op: Op, name: &str, head: Span, args: &'a [Expr]) -> Ty {
+    fn heap_op(&mut self, op: Op, name: &'a str, head: Span, args: &'a [Expr]) -> Ty {
         let (params, result) = op.scheme().unwrap();
-        let mut var = None;
+        let mut var = Vars::default();
         if let Scheme::Integer = params[0] {
-            var = Some(self.operands(args, Mask::INT, name, head));
+            var.any = Some(self.operands(args, Mask::INT, name, head));
         } else {
             for (i, arg) in args.iter().enumerate() {
                 let param = &params[i.min(params.len() - 1)];
@@ -1289,14 +1335,39 @@ impl<'a> Engine<'a> {
                 self.expect(arg, param);
             }
         }
+        if let (true, Some(ty)) = (op.finds(), var.parts.map(|[key, ..]| key)) {
+            let span = result_span(args.get(1).unwrap_or(&args[0]));
+            self.require(Pending::Compare { ty, op: Op::Eq, name, head, span });
+        }
         self.instantiate(&result, &mut var, name, head)
     }
 
-    fn instantiate(&mut self, scheme: &Scheme, var: &mut Option<Ty>, name: &str, head: Span) -> Ty {
+    fn instantiate(&mut self, scheme: &Scheme, var: &mut Vars, name: &str, head: Span) -> Ty {
         let (con, inner) = match scheme {
-            Scheme::Any => return *var.get_or_insert_with(|| self.any()),
+            Scheme::Any => return *var.any.get_or_insert_with(|| self.any()),
+            Scheme::Collection(kinds) => {
+                let parts = *var.parts.get_or_insert_with(|| [(); 3].map(|()| self.any()));
+                return *var.collection.get_or_insert_with(|| {
+                    let reason = Reason { span: head, text: format!("`{name}` needs {kinds}") };
+                    let shape = self.any_collection(*kinds, parts, reason.clone());
+                    self.new_type(shape, Some(reason))
+                });
+            }
+            Scheme::Key | Scheme::Value | Scheme::Item => {
+                let index = match scheme {
+                    Scheme::Key => 0,
+                    Scheme::Value => 1,
+                    _ => 2,
+                };
+                return var.parts.expect("the collection comes first")[index];
+            }
+            Scheme::Library(con, inner) => (self.state.core_con(con), inner),
+            Scheme::Pair(first, second) => {
+                let parts = [first, second].map(|part| self.instantiate(part, var, name, head));
+                return self.new_type(Shape::Con(Con::Tuple, parts.into()), None);
+            }
             Scheme::Integer => {
-                return *var.get_or_insert_with(|| {
+                return *var.any.get_or_insert_with(|| {
                     let text = format!("`{name}` needs an integer");
                     let reason = Some(Reason { span: head, text });
                     self.new_type(Shape::Scalar(Mask::INT), reason)
@@ -1443,6 +1514,12 @@ impl<'a> Engine<'a> {
 
     fn collect(&self, ty: Ty, all: &mut Vec<Ty>) {
         match self.root(ty) {
+            (root, Shape::Items(_, parts), _) => {
+                if !all.contains(&root) {
+                    all.push(root);
+                    parts.iter().for_each(|part| self.collect(*part, all));
+                }
+            }
             (_, Shape::Con(_, parts), _) => {
                 parts.iter().for_each(|part| self.collect(*part, all));
             }
@@ -1491,6 +1568,7 @@ impl<'a> Engine<'a> {
                         suspension: is_suspension.then(|| {
                             self.lower_bounds(*ty, &free).into_iter().map(position).collect()
                         }),
+                        items: self.general_items(*ty, &free),
                         ..limits.get(&ty.0).cloned().unwrap_or_default()
                     }
                 })
@@ -1612,6 +1690,7 @@ impl<'a> Engine<'a> {
                 self.new_type(Shape::Scalar(mask), reason)
             })
             .collect();
+        self.instantiate_items(generic, &vars, span, name);
         for (ty, limits) in vars.iter().zip(&generic.vars) {
             for (needed, op) in [(limits.equality, Op::Eq), (limits.order, Op::Lt)] {
                 if needed {
@@ -1670,6 +1749,11 @@ impl<'a> Engine<'a> {
                 return ir::Callee::Def(id);
             }
         }
+        self.instance(id, args)
+    }
+
+    /// A version of a generic function.
+    fn instance(&mut self, id: DefId, args: Vec<Type>) -> ir::Callee {
         let args: Arc<[Type]> = args.into();
         if let Some(id) = self.state.instances.get(&(id, args.clone())) {
             return ir::Callee::Def(*id);
@@ -1722,6 +1806,9 @@ impl<'a> Engine<'a> {
     }
 
     fn default(&mut self, ty: Ty, kept: &[Ty], span: Span, what: &str) {
+        if !kept.contains(&self.root(ty).0) {
+            self.choose_collection(ty);
+        }
         let (root, shape, _) = self.root(ty);
         if let Shape::Con(_, parts) = shape {
             for part in parts.clone() {
@@ -1750,7 +1837,7 @@ impl<'a> Engine<'a> {
     /// The final type, once everything is decided.
     fn complete(&self, ty: Ty) -> Type {
         match self.shape(ty) {
-            Shape::Any => unreachable!("`settle` decides every type"),
+            Shape::Any | Shape::Items(..) => unreachable!("`settle` decides every type"),
             Shape::Suspension => Type::suspension(false),
             Shape::Scalar(mask) => mask.single().unwrap().into(),
             Shape::Con(con, parts) => {
@@ -1859,7 +1946,17 @@ impl<'a> Engine<'a> {
                 let inner = ir::Expr::new(inner, span, ir::ExprKind::Make(1, value));
                 ir::ExprKind::Make(0, vec![inner])
             }
+            ExprKind::Op(op, _, _, args) if op.collection().is_some() => {
+                return self.lower_collection(*op, args, ty, span);
+            }
             ExprKind::Op(op, _, _, args) => ir::ExprKind::Op(*op, self.lower_all(args)),
+            ExprKind::Vector(items) => {
+                let Type::Con(_, parts) = &ty else { unreachable!() };
+                let array_ty = Type::new(Con::Array, parts.iter().cloned());
+                let array = ir::ExprKind::Array(self.lower_all(items));
+                let array = ir::Expr::new(array_ty, span, array);
+                return self.library_call("vec-of", vec![array], ty, span);
+            }
             ExprKind::CallDef(id, args) => {
                 let callee = self.callee(expr, *id);
                 ir::ExprKind::Call(callee, self.lower_all(args))
@@ -1888,7 +1985,8 @@ impl<'a> Engine<'a> {
                 let record = &this.locals[local.0 as usize];
                 let fields = this.state.record(record).unwrap();
                 let index = fields.iter().position(|f| f.name == *name).unwrap();
-                let place = ir::Place { local, path: vec![(0, index)], last: false };
+                let place =
+                    ir::Place { local, path: vec![(0, index)], last: false, borrowed: false };
                 ir::Expr::new(ty.clone(), span, ir::ExprKind::Project(place))
             }),
             ExprKind::Update(record, updates) => self.with_local(record, |this, local| {
@@ -1906,7 +2004,12 @@ impl<'a> Engine<'a> {
                 let values = (values.into_iter().enumerate())
                     .map(|(i, value)| {
                         value.unwrap_or_else(|| {
-                            let place = ir::Place { local, path: vec![(0, i)], last: false };
+                            let place = ir::Place {
+                                local,
+                                path: vec![(0, i)],
+                                last: false,
+                                borrowed: false,
+                            };
                             let kind = ir::ExprKind::Project(place);
                             ir::Expr::new(fields[i].ty.clone(), span, kind)
                         })
@@ -1923,7 +2026,8 @@ impl<'a> Engine<'a> {
                 let Type::Con(con, parts) = &value_ty else { unreachable!() };
                 let is_option = *con == Con::Option;
                 let project = |case: usize, part: &Type| {
-                    let place = ir::Place { local, path: vec![(case, 0)], last: false };
+                    let place =
+                        ir::Place { local, path: vec![(case, 0)], last: false, borrowed: false };
                     ir::Expr::new(part.clone(), span, ir::ExprKind::Project(place))
                 };
                 let failure = match convert {
@@ -1938,7 +2042,7 @@ impl<'a> Engine<'a> {
                 let failure = ir::ExprKind::Make(!is_option as usize, failure);
                 let failure = ir::Expr::new(this.complete(returns), span, failure);
                 let success = is_option as usize;
-                let place = ir::Place { local, path: Vec::new(), last: false };
+                let place = ir::Place { local, path: Vec::new(), last: false, borrowed: false };
                 let test = ir::ExprKind::Matches(place, ir::Pattern::Case(success, Vec::new()));
                 let kind = ir::ExprKind::If(
                     Box::new(ir::Expr::new(Prim::Bool.into(), span, test)),
@@ -2005,7 +2109,7 @@ impl<'a> Engine<'a> {
         self.diagnostics.extend(matching::check(layouts, &value_ty, &patterns, span));
         let mut result = lowered.pop().unwrap().2;
         while let Some((pattern, pattern_span, body)) = lowered.pop() {
-            let place = ir::Place { local, path: Vec::new(), last: false };
+            let place = ir::Place { local, path: Vec::new(), last: false, borrowed: false };
             let test = ir::ExprKind::Matches(place, pattern);
             let test = ir::Expr::new(Prim::Bool.into(), pattern_span, test);
             let kind = ir::ExprKind::If(Box::new(test), Box::new(body), Box::new(result));
@@ -2030,7 +2134,8 @@ impl<'a> Engine<'a> {
                 let value = match path.is_empty() {
                     true => self.read(local, pattern.span),
                     false => {
-                        let place = ir::Place { local, path: path.clone(), last: false };
+                        let place =
+                            ir::Place { local, path: path.clone(), last: false, borrowed: false };
                         ir::Expr::new(ty.clone(), pattern.span, ir::ExprKind::Project(place))
                     }
                 };

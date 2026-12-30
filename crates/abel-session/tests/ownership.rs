@@ -29,11 +29,12 @@ enum Ty {
     Maybe,
     Texts,
     Items,
+    Vector,
     Cell,
     Function,
 }
 
-const ALL: [Ty; 10] = [
+const ALL: [Ty; 11] = [
     Ty::Int,
     Ty::Bool,
     Ty::Text,
@@ -42,6 +43,7 @@ const ALL: [Ty; 10] = [
     Ty::Maybe,
     Ty::Texts,
     Ty::Items,
+    Ty::Vector,
     Ty::Cell,
     Ty::Function,
 ];
@@ -92,6 +94,7 @@ impl Generator {
                 Ty::Maybe => ["(no-text)", "(some \"s\")"][self.below(2)].into(),
                 Ty::Texts => "(array \"x\" \"y\")".into(),
                 Ty::Items => "(array shared shared)".into(),
+                Ty::Vector => "[shared shared]".into(),
                 Ty::Cell => "(new-cell)".into(),
                 Ty::Function => "same-text".into(),
             };
@@ -162,7 +165,7 @@ impl Generator {
         let which = self.below(6);
         match (ty, which) {
             (Ty::Int, 0..3) => format!("(byte-count {})", self.expr(Ty::Text, d)),
-            (Ty::Int, 3) => format!("(count {})", self.expr(Ty::Items, d)),
+            (Ty::Int, 3) => format!("(count {})", self.expr(Ty::Vector, d)),
             (Ty::Int, _) => format!("(:cents {})", self.expr(Ty::Item, d)),
             (Ty::Bool, 0) => {
                 let (cell, new) = (self.expr(Ty::Cell, d), self.expr(Ty::List, d));
@@ -181,7 +184,8 @@ impl Generator {
             (Ty::Text, _) => {
                 format!("(trim (str {} {}))", self.expr(Ty::Text, d), self.expr(Ty::Text, d))
             }
-            (Ty::Item, 0..2) => format!("(nth {} 1)", self.expr(Ty::Items, d)),
+            (Ty::Item, 0) => format!("(nth {} 1)", self.expr(Ty::Items, d)),
+            (Ty::Item, 1) => format!("(nth {} 1)", self.expr(Ty::Vector, d)),
             (Ty::Item, 2 | 3) => {
                 let (item, name) = (self.expr(Ty::Item, d), self.expr(Ty::Text, d));
                 format!("(assoc {item} :name {name} :cents {})", self.expr(Ty::Int, d))
@@ -237,6 +241,22 @@ impl Generator {
             }
             (Ty::Items, _) => {
                 format!("(array {} {})", self.expr(Ty::Item, d), self.expr(Ty::Item, d))
+            }
+            (Ty::Vector, 0) => {
+                format!("(conj {} {})", self.expr(Ty::Vector, d), self.expr(Ty::Item, d))
+            }
+            (Ty::Vector, 1) => {
+                format!("(assoc {} 1 {})", self.expr(Ty::Vector, d), self.expr(Ty::Item, d))
+            }
+            (Ty::Vector, 2) => {
+                format!("(concat {} {})", self.expr(Ty::Vector, d), self.expr(Ty::Vector, d))
+            }
+            (Ty::Vector, 3) => {
+                format!("(pop (conj {} {}))", self.expr(Ty::Vector, d), self.expr(Ty::Item, d))
+            }
+            (Ty::Vector, 4) => format!("(vec {})", self.expr(Ty::Items, d)),
+            (Ty::Vector, _) => {
+                format!("[{} {}]", self.expr(Ty::Item, d), self.expr(Ty::Item, d))
             }
             (Ty::Cell, _) => format!("(atom {})", self.expr(Ty::List, d)),
             (Ty::Function, _) => {

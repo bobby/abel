@@ -4,6 +4,8 @@ use abel_compiler::Loader;
 use abel_session::{Error, Evaluated, Session};
 use abel_syntax::read_all;
 use abel_wit::Packages;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 struct Files(&'static [(&'static str, &'static str)]);
@@ -126,13 +128,19 @@ fn a_session_survives_traps_and_interrupts() {
     assert!(fail(s, "(quot x 0)").contains("division by zero"));
     assert!(fail(s, "(deep 1)").contains("stack overflow"));
     let interrupter = s.interrupter();
+    let stopped = Arc::new(AtomicBool::new(false));
+    let is_stopped = stopped.clone();
     let thread = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(50));
-        interrupter.interrupt();
+        // The first may come before the evaluation has started.
+        while !is_stopped.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(50));
+            interrupter.interrupt();
+        }
     });
     assert!(
         fail(s, "(loop [i 0] (if (< i 0) i (recur (wrapping-add i 0))))").contains("interrupted")
     );
+    stopped.store(true, Ordering::Relaxed);
     thread.join().unwrap();
     assert_eq!(eval(s, "(+ x 1)"), "8 : s64");
 }
@@ -390,7 +398,10 @@ fn generic_functions_across_forms() {
     let s = &mut session(&[]);
     assert_eq!(eval(s, "(defn add [a b] (+ a b))"), "add : (Fn [a a] a), where a is a number");
     let ty = eval(s, "(defn index-of [xs x] (loop [i 0] (if (= (nth xs i) x) i (recur (inc i)))))");
-    assert_eq!(ty, "index-of : (Fn [(Array a) a] s64), where a works with `=`");
+    assert_eq!(
+        ty,
+        "index-of : (Fn [a b] s64), where a is a `Vec` or `Array` of b and b works with `=`"
+    );
     assert_eq!(eval(s, "(defrecord Pair [^a x ^b y])"), "Pair : type");
     assert_eq!(eval(s, "(defn pair [x y] (->Pair x y))"), "pair : (Fn [a b] (Pair a b))");
     assert_eq!(eval(s, "(def p (pair (add 1 2) \"three\"))"), "p : (Pair s64 string)");

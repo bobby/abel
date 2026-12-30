@@ -5,8 +5,8 @@ use crate::expand::{
 use crate::infer::{Inferred, Input, Output, Request, Solved, infer, specialize};
 use crate::ir::Code;
 use crate::layout::Layouts;
+use crate::library::{Library, always_visible};
 use crate::protocol::{Extended, Part, check_methods, method_names};
-use crate::quote::bundled;
 use crate::resolve::{
     FnSyntax, Resolver, SPECIAL, Vars, annotation_form, fn_syntax, is_type_variable, parse_part,
     qualified_name, type_variables,
@@ -16,7 +16,7 @@ use crate::state::{
     TypeKind,
 };
 use crate::types::{Con, Generic, Prim, Type, TypeId};
-use crate::wit::Wit;
+use crate::wit::{NoWit, Wit};
 use abel_syntax::{Diagnostic, Form, Kind, Sources, Span, read_all};
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -73,11 +73,9 @@ pub struct Compiler {
     pub(crate) unit: Unit,
     /// Namespaces being loaded, with where each was required.
     loading: Vec<(String, Option<Span>)>,
-    slots: u32,
+    pub(crate) slots: u32,
     globals: u32,
     pub(crate) order: u32,
-    /// What the expression being evaluated uses.
-    entry_deps: BTreeSet<DefId>,
     /// Specialized functions that must be compiled.
     unfinished: Vec<DefId>,
     /// Whether everything that uses what changed is being compiled again.
@@ -223,6 +221,13 @@ pub(crate) fn export_mark(name: &Form) -> std::result::Result<Option<Export>, Di
     Ok(None)
 }
 
+/// Whether `^:private` marks the name of a definition.
+fn is_private(form: &Form) -> bool {
+    let name = form.list().and_then(|items| items.get(1));
+    let is_mark = |meta: &Form| matches!(&meta.kind, Kind::Keyword(k) if *k.name == *"private");
+    name.is_some_and(|name| name.meta.iter().any(is_mark))
+}
+
 /// Checks a form that names a new definition.
 pub(crate) fn def_name(form: &Form) -> std::result::Result<&str, Diagnostic> {
     let Some(name) = form.name() else {
@@ -330,20 +335,27 @@ fn def_syntax(form: &Form) -> std::result::Result<DefSyntax<'_>, Diagnostic> {
 
 impl Compiler {
     pub fn new(loader: Box<dyn Loader>, wit: Box<dyn Wit>) -> Self {
+        let Library { sources, mut state, slots } = Library::compiled();
+        state.namespaces.insert("user".into(), Namespace::default());
+        Self { sources, state, slots, namespace: "user".into(), loader, wit, ..Self::empty() }
+    }
+
+    /// A compiler without the library, for compiling that.
+    pub(crate) fn empty() -> Self {
         let mut state = State::default();
         state.namespaces.insert("user".into(), Namespace::default());
         Self {
             sources: Sources::default(),
             state,
             namespace: "user".into(),
-            loader,
-            wit,
+            loader: Box::new(NoLoader),
+            wit: Box::new(NoWit),
             unit: Unit::default(),
             loading: Vec::new(),
-            slots: 0,
+            // An index of zero means that a function has nothing to drop.
+            slots: 1,
             globals: 0,
             order: 0,
-            entry_deps: BTreeSet::new(),
             unfinished: Vec::new(),
             rechecking: false,
             previous: HashMap::new(),
@@ -398,14 +410,12 @@ impl Compiler {
             _ => None,
         };
         self.previous = self.state.defs().filter_map(current).collect();
-        self.entry_deps.clear();
         self.unfinished.clear();
         self.expansions.clear();
         self.stale.clear();
         match change(self) {
             Ok(()) => {
-                let deps = std::mem::take(&mut self.entry_deps);
-                self.install_imports(&deps);
+                self.install_used();
                 Ok(std::mem::take(&mut self.unit))
             }
             Err(mut diagnostics) => {
@@ -435,7 +445,6 @@ impl Compiler {
     pub fn eval(&mut self, form: &Form) -> Result<Unit> {
         self.change(|c| {
             let ns = c.namespace.clone();
-            c.require_syntax(&ns, std::slice::from_ref(form))?;
             if head(form) == Some("ns") {
                 c.namespace = c.ns_form(form, None)?;
                 return Ok(());
@@ -514,7 +523,6 @@ impl Compiler {
                 let resolver = Resolver::new(&c.state, scope, c.expander());
                 let mut body = resolver.value("result", None, form)?;
                 c.expansions.append(&mut body.expansions);
-                c.entry_deps = body.deps.clone();
                 let input = Input {
                     id: None,
                     name: "result".into(),
@@ -557,8 +565,7 @@ impl Compiler {
                 None => diagnostic,
             })
         };
-        let bundled = bundled(namespace).map(Some).map(Ok);
-        let (name, text) = match bundled.unwrap_or_else(|| self.loader.load(namespace)) {
+        let (name, text) = match self.loader.load(namespace) {
             Ok(Some(found)) => found,
             Ok(None) => return Err(message(format!("can't find the namespace `{namespace}`"))),
             Err(error) => return Err(message(error)),
@@ -586,7 +593,6 @@ impl Compiler {
                 None => ("user".to_owned(), &forms[..]),
             },
         };
-        self.require_syntax(&ns, forms)?;
         let mut diagnostics = Vec::new();
         let mut ids = Vec::new();
         let mut undeclared = Vec::new();
@@ -702,6 +708,10 @@ impl Compiler {
                 message,
                 "the file's path decides its name",
             )));
+        }
+        if always_visible(name).is_some() && self.state.library > 0 {
+            let message = format!("the namespace `{name}` belongs to Abel");
+            return Err(one(Diagnostic::at(items[1].span, message, "choose another name")));
         }
         if self.loading.is_empty() {
             self.loading.push((name.to_owned(), None));
@@ -863,11 +873,12 @@ impl Compiler {
             kind: old.and_then(|old| self.state.def(old).kind.clone()),
             macro_params,
             expanded: scope.expanded,
+            is_private: is_private(form),
             ..Def::new(ns, syntax.name, syntax.span, form.clone(), class)
         };
         match old {
-            Some(old) => self.state.defs[old.0 as usize] = def,
-            None => self.state.defs.push(def),
+            Some(old) => *self.state.def_mut(old) = def,
+            None => self.state.defs.push(def.into()),
         }
         if let Content::Type(content) = &syntax.content {
             self.declare_type(id, content, syntax.params.len()).map_err(one)?;
@@ -965,7 +976,7 @@ impl Compiler {
         }
         let type_id = TypeId(self.state.types.len() as u32);
         self.state.types.push(Arc::new(TypeDef { name, def: id, params, kind }));
-        self.state.defs[id.0 as usize].kind = Some(DefKind::Type(type_id));
+        self.state.def_mut(id).kind = Some(DefKind::Type(type_id));
         Ok(())
     }
 
@@ -1074,7 +1085,7 @@ impl Compiler {
         if !diagnostics.is_empty() {
             return Err(diagnostics);
         }
-        let def = &mut self.state.defs[id.0 as usize];
+        let def = self.state.def_mut(id);
         def.deps = deps;
         let Some(DefKind::Type(type_id)) = def.kind else { unreachable!() };
         let name = def.name.clone();
@@ -1137,7 +1148,7 @@ impl Compiler {
             let name = self.state.def(id).name.clone();
             self.state.types[old_id.0 as usize] = Arc::new(TypeDef { name, def: id, params, kind });
             self.state.types.pop();
-            self.state.defs[id.0 as usize].kind = Some(DefKind::Type(old_id));
+            self.state.def_mut(id).kind = Some(DefKind::Type(old_id));
         }
         same
     }
@@ -1198,7 +1209,7 @@ impl Compiler {
             match self.resolve(*id) {
                 Ok((mut input, core_name)) => {
                     self.expansions.append(&mut input.body.expansions);
-                    let def = &mut self.state.defs[id.0 as usize];
+                    let def = self.state.def_mut(*id);
                     def.deps = input.body.deps.clone();
                     def.export_name = core_name;
                     inputs.insert(*id, input);
@@ -1244,7 +1255,7 @@ impl Compiler {
                         let is_new = match output {
                             Inferred::Code(output) => self.install(*id, output),
                             Inferred::Generic(generic, suspension) => {
-                                let def = &mut self.state.defs[id.0 as usize];
+                                let def = self.state.def_mut(*id);
                                 def.suspension = suspension.into();
                                 self.install_generic(*id, generic, members.clone(), index)
                             }
@@ -1300,7 +1311,7 @@ impl Compiler {
             let mut def = def.clone();
             (def.kind, def.export, def.broken) = (None, None, None);
             def.instance = Some(Instance { generic, args: args.clone(), parent });
-            self.state.defs.push(def);
+            self.state.defs.push(def.into());
             self.state.instances.insert((generic, args), id);
             self.unfinished.push(id);
         }
@@ -1322,13 +1333,13 @@ impl Compiler {
                 Some(_) => Ok((Output::broken(generic.specialize(&args)), Vec::new())),
                 None => specialize(&self.state, group, *index, &args),
             };
-            let def = &mut self.state.defs[id.0 as usize];
+            let def = self.state.def_mut(id);
             (def.deps, def.form, def.span) = (deps, form, span);
             match result {
                 Ok((output, requests)) => {
                     self.add_instances(requests, Some(id))?;
                     self.install(id, output);
-                    self.state.defs[id.0 as usize].broken = broken;
+                    self.state.def_mut(id).broken = broken;
                 }
                 Err(errors) if recheck => {
                     if self.state.def(id).kind.is_none() {
@@ -1360,7 +1371,7 @@ impl Compiler {
         index: usize,
     ) -> bool {
         self.unit.broken.retain(|broken| *broken != id);
-        let def = &mut self.state.defs[id.0 as usize];
+        let def = self.state.def_mut(id);
         let old = def.kind.take();
         def.broken = None;
         let is_implementation = matches!(def.part, Some(Part::Implementation(..)));
@@ -1409,7 +1420,7 @@ impl Compiler {
         for id in ids {
             self.retype_broken(*id);
             let broken = Broken { diagnostics: diagnostics.clone() };
-            self.state.defs[id.0 as usize].broken = Some(broken);
+            self.state.def_mut(*id).broken = Some(broken);
             self.unit.broken.push(*id);
             self.unit.functions.push(*id);
             for instance in self.instances(*id) {
@@ -1419,7 +1430,7 @@ impl Compiler {
     }
 
     fn mark_instance_broken(&mut self, id: DefId, diagnostics: Arc<Vec<Diagnostic>>) {
-        self.state.defs[id.0 as usize].broken = Some(Broken { diagnostics });
+        self.state.def_mut(id).broken = Some(Broken { diagnostics });
         self.unit.functions.push(id);
     }
 
@@ -1427,7 +1438,7 @@ impl Compiler {
     pub(crate) fn install(&mut self, id: DefId, output: Output) -> bool {
         let code = Arc::new(output.code);
         self.unit.broken.retain(|broken| *broken != id);
-        let def = &mut self.state.defs[id.0 as usize];
+        let def = self.state.def_mut(id);
         let old = def.kind.take();
         let existed = old.is_some();
         if let Some(DefKind::Value { ty, global, .. }) = &old {

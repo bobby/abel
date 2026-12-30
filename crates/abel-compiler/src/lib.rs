@@ -12,6 +12,7 @@ mod expand;
 mod infer;
 pub mod ir;
 pub mod layout;
+mod library;
 mod matching;
 mod op;
 mod order;
@@ -28,7 +29,7 @@ pub mod wit;
 pub use compiler::{Compiler, Loader, NoLoader, Saved, Unit};
 pub use expand::{Failure, Macros, NoMacros};
 pub use state::{Broken, Case, Class, Def, DefKind, Export, Field, State, TypeDef, TypeKind};
-pub use types::{Con, Generic, Named, Prim, Signature, Type, TypeId};
+pub use types::{Collection, Collections, Con, Generic, Named, Prim, Signature, Type, TypeId};
 pub use wit::{NoWit, Wit};
 
 /// A top-level definition. Redefining a name keeps its identity.

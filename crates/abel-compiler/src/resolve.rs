@@ -3,8 +3,9 @@
 
 use crate::expand::{Expander, Expansion, endless, explain_expansion};
 use crate::ir::LoopId;
-use crate::op::{Builtin, Maker, Op, builtin};
-use crate::quote::{CORE, core_name};
+use crate::library::CORE;
+use crate::op::{Builtin, Maker, Op, builtin, internal};
+use crate::quote::core_name;
 use crate::state::{Class, Field, Scope, State, TypeKind};
 use crate::types::{Con, Prim, Type};
 use crate::{DefId, LocalId};
@@ -132,6 +133,7 @@ pub enum ExprKind {
     /// Constructs a value, with a constructor that was written with the given name.
     Make(Maker, String, Vec<Expr>),
     Array(Vec<Expr>),
+    Vector(Vec<Expr>),
     /// The value of a record's field.
     Field(Box<Expr>, String, Span),
     /// A record with some fields replaced.
@@ -310,10 +312,7 @@ pub fn parse_part(
         return Ok(Type::Var(index as u32));
     }
     if let Some(symbol) = form.symbol() {
-        let is_core = symbol.namespace.as_deref() == Some(CORE);
-        let defined = if is_core { None } else { state.lookup(scope, symbol, form.span)? };
-        let visible = || state.visible_syntax_type(form.name()?);
-        if let Some(id) = defined.or_else(visible) {
+        if let Some(id) = state.lookup_visible(scope, symbol, form.span)? {
             if state.def(id).class == Class::Type {
                 deps.insert(id);
                 let ty = state.type_of_def(id);
@@ -352,8 +351,7 @@ pub fn parse_part(
     if let Some([head, args @ ..]) = form.list() {
         let mut defined = None;
         if let Some(symbol) = head.symbol()
-            && symbol.namespace.as_deref() != Some(CORE)
-            && let Some(id) = state.lookup(scope, symbol, head.span)?
+            && let Some(id) = state.lookup_visible(scope, symbol, head.span)?
             && state.def(id).class == Class::Type
         {
             deps.insert(id);
@@ -400,7 +398,7 @@ fn unknown_type(form: &Form, head: &Form) -> Diagnostic {
     match head.name() {
         Some("~>") => Diagnostic::at(form.span, "`~>` marks the result of a function", "")
             .note("such as `(defn f ^(~> s64) [x] ...)` or `(Fn [s64] (~> s64))`"),
-        Some("Vec" | "Map" | "Set" | "Dyn") => {
+        Some("Map" | "Set" | "Dyn") => {
             Diagnostic::at(form.span, format!("the type `{form}` isn't supported yet"), "")
         }
         Some(SELF) => diagnostic.note("`Self` is only for the methods of a protocol"),
@@ -409,7 +407,7 @@ fn unknown_type(form: &Form, head: &Form) -> Diagnostic {
         }
         Some("double" | "float") => diagnostic.note("Abel's decimal types are `f64` and `f32`"),
         Some("String" | "str") => diagnostic.note("did you mean `string`?"),
-        Some(name @ ("Option" | "Result" | "Array" | "Atom" | "Tuple" | "Fn")) => {
+        Some(name @ ("Option" | "Result" | "Vec" | "Array" | "Atom" | "Tuple" | "Fn")) => {
             diagnostic.note(format!("`{name}` is applied to types, as in `({name} ...)`"))
         }
         _ => diagnostic,
@@ -752,9 +750,11 @@ impl<'a> Resolver<'a> {
                 Diagnostic::at(form.span, "a keyword isn't a value", "")
                     .note("keywords name the fields of records, as in `(:name item)`"),
             ),
-            Kind::Vector(_) | Kind::Map(_) | Kind::Set(_) => {
-                self.report(unsupported("collections"))
+            Kind::Vector(items) => {
+                self.uses_collections();
+                ExprKind::Vector(self.args(items))
             }
+            Kind::Map(_) | Kind::Set(_) => self.report(unsupported("maps and sets")),
             Kind::Symbol(_) => match self.lookup(form) {
                 Ok(Found::Local(local)) => {
                     self.capture(local);
@@ -869,12 +869,17 @@ impl<'a> Resolver<'a> {
                 ));
             }
         }
-        if symbol.namespace.as_deref() == Some(CORE) {
-            return match builtin(&symbol.name) {
-                Some(Builtin::Make(maker)) => Ok(Found::Make(maker)),
-                Some(builtin) => Ok(Found::Builtin(builtin)),
-                None => Err(Diagnostic::at(form.span, format!("unknown name `{symbol}`"), "")),
-            };
+        let own = |name: &str| internal(name).filter(|_| self.ns == CORE);
+        let built_in = |name: &str| {
+            builtin(name).or_else(|| own(name)).map(|builtin| match builtin {
+                Builtin::Make(maker) => Found::Make(maker),
+                builtin => Found::Builtin(builtin),
+            })
+        };
+        if symbol.namespace.as_deref() == Some(CORE)
+            && let Some(found) = built_in(&symbol.name)
+        {
+            return Ok(found);
         }
         if let Some(id) = self.state.lookup(self.names(), symbol, form.span)? {
             return Ok(Found::Def(id));
@@ -891,11 +896,13 @@ impl<'a> Resolver<'a> {
                 return Ok(Found::Make(Maker::Case(id, 0)));
             }
         }
-        if let (None, Some(builtin)) = (&symbol.namespace, builtin(name)) {
-            return Ok(match builtin {
-                Builtin::Make(maker) => Found::Make(maker),
-                builtin => Found::Builtin(builtin),
-            });
+        if symbol.namespace.is_none() {
+            if let Some(found) = built_in(name) {
+                return Ok(found);
+            }
+            if let Some(id) = self.state.library_def(name) {
+                return Ok(Found::Def(id));
+            }
         }
         if let Some(reason) = self.state.lookup_unsupported(self.names(), symbol, form.span) {
             let message = format!("`{symbol}` can't be used: {reason}");
@@ -1537,15 +1544,55 @@ impl<'a> Resolver<'a> {
             let message = format!("`{name}` needs {arity}, found {}", args.len());
             Diagnostic::at(form.span, message, "")
         };
-        let op = |op, args| ExprKind::Op(op, name.clone(), head.span, args);
+        let op = |op: Op, args| ExprKind::Op(op, name.clone(), head.span, args);
+        if let Builtin::Exact(op, _) | Builtin::Fold(op) = builtin
+            && op.collection().is_some()
+        {
+            self.uses_collections();
+        }
         match (builtin, args.len()) {
             (Builtin::Exact(o, arity), n) if n == arity => op(o, args),
             (Builtin::Exact(_, arity), _) => self.report(wrong(&count(arity, "argument"))),
-            (Builtin::Assoc, 3) => op(Op::ArrayAssoc, args),
+            (Builtin::Assoc, n) if n >= 3 && n % 2 == 1 => {
+                self.uses_collections();
+                let mut args = args.into_iter();
+                let mut result = args.next().unwrap();
+                while let (Some(key), Some(value)) = (args.next(), args.next()) {
+                    let kind = op(Op::Assoc, vec![result, key, value]);
+                    result = self.new_expr(form.span, kind);
+                }
+                result.kind
+            }
             (Builtin::Assoc, _) => self.report(
-                wrong("3 arguments")
-                    .note("as in `(assoc item :name value)` or `(assoc array 0 value)`"),
+                wrong("a collection with keys and values")
+                    .note("as in `(assoc item :name value)` or `(assoc items 0 value)`"),
             ),
+            (Builtin::Get, 2 | 3) => {
+                self.uses_collections();
+                let mut args = args.into_iter();
+                let found = op(Op::Get, args.by_ref().take(2).collect());
+                let Some(other) = args.next() else { return found };
+                // Everything is evaluated before the choice, as for any function.
+                let [local, value] = [(); 2].map(|()| self.new_local("", form.span, None));
+                let absent = self.new_local("", other.span, None);
+                let absent_value = self.new_expr(other.span, ExprKind::Local(absent));
+                let found = self.new_expr(form.span, found);
+                let bindings = vec![(local, found), (absent, other)];
+                let found = self.new_expr(form.span, ExprKind::Local(local));
+                let present = self.new_expr(form.span, ExprKind::Local(value));
+                self.exprs += 3;
+                let pattern = |id, kind| Pattern { id, span: form.span, kind };
+                let bind = pattern(self.exprs - 1, PatternKind::Bind(value));
+                let some =
+                    PatternKind::Case("some".into(), head.span, Some(Maker::Some), vec![bind]);
+                let arms = vec![
+                    (pattern(self.exprs - 2, some), present),
+                    (pattern(self.exprs - 3, PatternKind::Any), absent_value),
+                ];
+                let choice = self.new_expr(form.span, ExprKind::Match(Box::new(found), arms));
+                ExprKind::Let(bindings, Box::new(choice))
+            }
+            (Builtin::Get, _) => self.report(wrong("2 or 3 arguments")),
             (Builtin::Array, _) => ExprKind::Array(args),
             (Builtin::Str, _) => op(Op::Str, args),
             (Builtin::Make(_) | Builtin::Swap, _) => unreachable!("handled before"),
@@ -1603,6 +1650,15 @@ impl<'a> Resolver<'a> {
             (Builtin::With(..) | Builtin::Zero(_) | Builtin::Not, _) => {
                 self.report(wrong("1 argument"))
             }
+        }
+    }
+
+    /// The library must compile the functions that implement collections before those that
+    /// use them.
+    fn uses_collections(&mut self) {
+        if self.ns == CORE && self.state.library == 0 {
+            let implementations = self.state.implementations_of_collections();
+            self.deps.extend(implementations);
         }
     }
 

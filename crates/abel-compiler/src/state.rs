@@ -1,8 +1,8 @@
 use crate::DefId;
 use crate::infer::Input;
 use crate::ir::Code;
+use crate::library::always_visible;
 use crate::protocol::{Head, Implementation, Part};
-use crate::quote::always_visible;
 use crate::types::{Con, Generic, Named, Signature, Type, TypeId};
 use abel_syntax::{Diagnostic, Form, Span, Symbol};
 use std::borrow::Cow;
@@ -13,10 +13,12 @@ use std::sync::Arc;
 #[derive(Clone, Default)]
 pub struct State {
     pub(crate) namespaces: BTreeMap<String, Namespace>,
-    pub(crate) defs: Vec<Def>,
+    pub(crate) defs: Vec<Arc<Def>>,
     pub(crate) types: Vec<Arc<TypeDef>>,
-    /// Imports that a session has code for already.
+    /// Imports and library functions that a session has code for already.
     pub(crate) installed: BTreeSet<DefId>,
+    /// How many of the definitions belong to the library. They come first.
+    pub(crate) library: u32,
     /// Generic functions compiled for concrete types. Each is a definition of its own,
     /// which no namespace contains.
     pub(crate) instances: HashMap<(DefId, Arc<[Type]>), DefId>,
@@ -112,6 +114,8 @@ pub struct Def {
     pub(crate) macro_params: Option<MacroParams>,
     /// Whether a macro made the definition.
     pub(crate) expanded: bool,
+    /// Whether only its own namespace can name it. The library uses this.
+    pub(crate) is_private: bool,
 }
 
 /// How many arguments a macro takes.
@@ -166,6 +170,7 @@ impl Def {
             part: None,
             macro_params: None,
             expanded: false,
+            is_private: false,
         }
     }
 
@@ -232,8 +237,12 @@ impl State {
         &self.defs[id.0 as usize]
     }
 
+    pub(crate) fn def_mut(&mut self, id: DefId) -> &mut Def {
+        Arc::make_mut(&mut self.defs[id.0 as usize])
+    }
+
     pub fn defs(&self) -> impl Iterator<Item = (DefId, &Def)> {
-        self.defs.iter().enumerate().map(|(i, def)| (DefId(i as u32), def))
+        self.defs.iter().enumerate().map(|(i, def)| (DefId(i as u32), &**def))
     }
 
     pub fn is_function(&self, id: DefId) -> bool {
@@ -552,7 +561,8 @@ impl State {
         match prefix {
             None => {
                 let names = current.defs.keys().chain(current.refers.keys());
-                names.chain(current.cases.keys()).cloned().collect()
+                let names = names.chain(current.cases.keys()).cloned();
+                names.chain(self.library_names()).collect()
             }
             Some(prefix) => {
                 let full = current.aliases.get(prefix).map_or(prefix, |s| s.as_str());

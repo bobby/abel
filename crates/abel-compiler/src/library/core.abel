@@ -1,0 +1,234 @@
+(ns abel.core
+  "What every program can use without requiring it.")
+
+;;; Vectors
+;;;
+;;; A tree whose leaves are arrays of 32 items, and whose last leaf, the tail, is kept
+;;; outside of it. The tail has fewer items while the vector grows, and is only empty if
+;;; the vector is. Vectors with the same number of items have trees of the same shape, so
+;;; comparing them compares the trees.
+;;;
+;;; Items are stored in the leaves themselves, whatever their size (see DESIGN 3.5).
+;;; `array-take` moves a node out of its parent for a change, so that nodes which nothing
+;;; else refers to are changed in place.
+
+(defvariant Node
+  "A part of a vector's tree."
+  (leaf [^(Array a) items])
+  (branch [^(Array (Node a)) nodes]))
+
+(defrecord Vec
+  "An immutable sequence. Adding or removing at the end, and finding or replacing any
+  item, take nearly the same time for all sizes."
+  ;; A child of the root holds 2^shift items.
+  [^u32 size ^u32 shift ^(Array (Node a)) root ^(Array a) tail])
+
+(defn ^:private vec-count ^s64 [^(Vec a) v]
+  (s64 (:size v)))
+
+(defn ^:private vec-empty ^(Vec a) [^(Vec a) v]
+  (->Vec 0 5 (array) (array)))
+
+(defn ^:private position
+  "Where the item at `at` is in a node whose children hold 2^shift items."
+  ^s64 [^s64 at ^s64 shift]
+  (bit-and (bit-shift-right at shift) 31))
+
+(defn ^:private node-leaf ^(Array a) [^(Array (Node a)) nodes ^s64 shift ^s64 at]
+  (match (array-nth nodes (position at shift))
+    (leaf items) items
+    (branch nodes) (recur nodes (- shift 5) at)))
+
+(defn ^:private vec-leaf
+  "The leaf with the item at `at`."
+  ^(Array a) [^(Vec a) v ^s64 at]
+  (if (>= at (- (s64 (:size v)) (array-count (:tail v))))
+    (:tail v)
+    (node-leaf (:root v) (s64 (:shift v)) at)))
+
+(defn ^:private vec-nth ^a [^(Vec a) v ^s64 at]
+  (array-nth (vec-leaf v at) (bit-and at 31)))
+
+(defn ^:private vec-contains ^bool [^(Vec a) v ^s64 at]
+  (and (>= at 0) (< at (s64 (:size v)))))
+
+(defn ^:private vec-get ^(Option a) [^(Vec a) v ^s64 at]
+  (if (vec-contains v at) (some (vec-nth v at)) (none)))
+
+(defn ^:private new-path
+  "A node that holds 2^shift items at most, with one leaf."
+  ^(Node a) [^s64 shift ^(Array a) items]
+  (if (= shift 0)
+    (leaf items)
+    (branch (array (new-path (- shift 5) items)))))
+
+(defn ^:private nodes-push
+  "Adds a leaf whose first item is at `at`, for which there is room."
+  ^(Array (Node a)) [^(Array (Node a)) nodes ^s64 shift ^s64 at ^(Array a) items]
+  (let [i (position at shift)]
+    (if (= i (array-count nodes))
+      (array-conj nodes (new-path (- shift 5) items))
+      (match (array-take nodes i (branch (array)))
+        (tuple nodes (branch inner))
+        (array-assoc nodes i (branch (nodes-push inner (- shift 5) at items)))
+        ;; There is always room for a leaf below a branch.
+        (tuple nodes (leaf full))
+        (array-assoc nodes i (leaf full))))))
+
+(defn ^:private vec-push
+  "Adds a leaf of 32 items to a vector whose tail is empty until the caller adds one."
+  ^(Vec a) [^u32 size ^u32 shift ^(Array (Node a)) root ^(Array a) items]
+  (let [at (- (s64 size) 32)
+        wide (s64 shift)]
+    (if (= (bit-shift-right at wide) 32)
+      (->Vec size (+ shift 5) (array (branch root) (new-path wide items)) (array))
+      (->Vec size shift (nodes-push root wide at items) (array)))))
+
+(defn ^:private vec-conj ^(Vec a) [^(Vec a) v ^a item]
+  (match v
+    {:size size :shift shift :root root :tail tail}
+    (if (< (array-count tail) 32)
+      (->Vec (+ size 1) shift root (array-conj tail item))
+      (match (vec-push size shift root tail)
+        {:size size :shift shift :root root}
+        (->Vec (+ size 1) shift root (array item))))))
+
+(defn ^:private nodes-assoc
+  ^(Array (Node a)) [^(Array (Node a)) nodes ^s64 shift ^s64 at ^a item]
+  (let [i (position at shift)]
+    (match (array-take nodes i (branch (array)))
+      (tuple nodes (leaf items))
+      (array-assoc nodes i (leaf (array-assoc items (bit-and at 31) item)))
+      (tuple nodes (branch inner))
+      (array-assoc nodes i (branch (nodes-assoc inner (- shift 5) at item))))))
+
+(defn ^:private vec-assoc ^(Vec a) [^(Vec a) v ^s64 at ^a item]
+  (match v
+    {:size size :shift shift :root root :tail tail}
+    (if (>= at (- (s64 size) (array-count tail)))
+      (->Vec size shift root (array-assoc tail (bit-and at 31) item))
+      (->Vec size shift (nodes-assoc root (s64 shift) at item) tail))))
+
+(defn ^:private nodes-pop
+  "Takes out the last leaf."
+  ^(Tuple (Array (Node a)) (Array a)) [^(Array (Node a)) nodes]
+  (let [i (- (array-count nodes) 1)]
+    (match (array-take nodes i (branch (array)))
+      (tuple nodes (leaf items)) (tuple (array-pop nodes) items)
+      (tuple nodes (branch inner))
+      (match (nodes-pop inner)
+        (tuple inner items)
+        (if (= (array-count inner) 0)
+          (tuple (array-pop nodes) items)
+          (tuple (array-assoc nodes i (branch inner)) items))))))
+
+(defn ^:private vec-pop ^(Vec a) [^(Vec a) v]
+  (match v
+    {:size size :shift shift :root root :tail tail}
+    (if (or (> (array-count tail) 1) (= size 1))
+      (->Vec (- size 1) shift root (array-pop tail))
+      (match (nodes-pop root)
+        (tuple root tail)
+        (if (and (> shift 5) (= (array-count root) 1))
+          (match (array-nth root 0)
+            (branch root) (->Vec (- size 1) (- shift 5) root tail)
+            (leaf _) (->Vec (- size 1) shift root tail))
+          (->Vec (- size 1) shift root tail))))))
+
+(defn ^:private vec-append
+  "Adds the items of an array. A leaf of its own can share the array."
+  ^(Vec a) [^(Vec a) v ^(Array a) items]
+  (loop [v v
+         from 0]
+    (let [left (- (array-count items) from)]
+      (if (= left 0)
+        v
+        (match v
+          {:size size :shift shift :root root :tail tail}
+          (let [used (array-count tail)]
+            (cond
+              (= used 32) (recur (vec-push size shift root tail) from)
+              (and (= used 0) (= from 0) (<= left 32))
+              (->Vec (+ size (u32 left)) shift root items)
+              :else
+              (let [part (min left (- 32 used))
+                    tail (array-concat tail (array-slice items from (+ from part)))]
+                (recur (->Vec (+ size (u32 part)) shift root tail) (+ from part))))))))))
+
+(defn ^:private vec-of ^(Vec a) [^(Array a) items]
+  (vec-append (->Vec 0 5 (array) (array)) items))
+
+(defn ^:private vec-slice ^(Vec a) [^(Vec a) v ^s64 start ^s64 end]
+  (loop [result (vec-empty v)
+         at start]
+    (if (= at end)
+      result
+      (let [leaf (vec-leaf v at)
+            first (bit-and at 31)
+            next (min end (+ (- at first) 32))
+            part (if (= (- next at) (array-count leaf))
+                   leaf
+                   (array-slice leaf first (+ first (- next at))))]
+        (recur (vec-append result part) next)))))
+
+(defn ^:private vec-concat ^(Vec a) [^(Vec a) a ^(Vec a) b]
+  (let [size (vec-count b)]
+    (loop [all a
+           at 0]
+      (if (>= at size)
+        all
+        (recur (vec-append all (vec-leaf b at)) (+ at 32))))))
+
+;;; Arrays
+
+(defn ^:private array-contains ^bool [^(Array a) items ^s64 at]
+  (and (>= at 0) (< at (array-count items))))
+
+(defn ^:private array-empty ^(Array a) [^(Array a) items]
+  (array))
+
+;;; Traversal
+
+(defvariant Chunks
+  "What is left of a traversal."
+  (finished)
+  (one-array [^(Array a) items])
+  (vec-leaves [^(Vec a) items ^s64 next]))
+
+(defn ^:private array-chunks ^(Chunks a) [^(Array a) items]
+  (if (= (array-count items) 0) (finished) (one-array items)))
+
+(defn ^:private leaves-from ^(Chunks a) [^(Vec a) v ^s64 next]
+  (if (< next (vec-count v)) (vec-leaves v next) (finished)))
+
+(defn ^:private vec-chunks ^(Chunks a) [^(Vec a) v]
+  (leaves-from v 0))
+
+(defn ^:private next-chunk
+  "The next items, of which there is at least one, and what follows them."
+  ^(Option (Tuple (Array a) (Chunks a))) [^(Chunks a) chunks]
+  (match chunks
+    (finished) (none)
+    (one-array items) (some (tuple items (finished)))
+    (vec-leaves v next)
+    (some (tuple (vec-leaf v next) (leaves-from v (+ next 32))))))
+
+;;; Conversion
+
+(defn vec
+  "A vector of the items of a collection."
+  [items]
+  (loop [all (vec-of (array))
+         chunks (chunks items)]
+    (match (next-chunk chunks)
+      (none) all
+      (some (tuple items rest)) (recur (vec-append all items) rest))))
+
+(defn into-array
+  "An array of the items of a collection."
+  [items]
+  (loop [all (array)
+         chunks (chunks items)]
+    (match (next-chunk chunks)
+      (none) all
+      (some (tuple items rest)) (recur (array-concat all items) rest))))

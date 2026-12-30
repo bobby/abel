@@ -1,5 +1,5 @@
 use crate::DefId;
-use crate::types::{Mask, Prim};
+use crate::types::{Collections, Mask, Prim};
 
 /// Operations that compile to WebAssembly instructions. Operands are evaluated in
 /// order, and all of them have one type unless noted.
@@ -63,6 +63,31 @@ pub enum Op {
     BytesString,
     CharsString,
     Substring,
+    /// These work on every type of collection that has them. Lowering replaces them by
+    /// operations on arrays and calls of the library.
+    Count,
+    /// Traps if the index is out of range.
+    Nth,
+    /// `none` if there is nothing at the key.
+    Get,
+    Contains,
+    Conj,
+    Assoc,
+    Concat,
+    Slice,
+    /// Removes the last item. Traps if there is none.
+    Pop,
+    /// The same collection without its items.
+    Empty,
+    /// The items as arrays, one after another.
+    Chunks,
+    /// Returns the first operand, or traps unless it is an index below the second.
+    CheckIndex,
+    /// Returns the first operand, or traps unless it is at most the second, and that is at
+    /// most the third.
+    CheckRange,
+    /// Traps if the operand, which it returns, is zero.
+    CheckItems,
     ArrayCount,
     /// Traps if the index is out of range.
     ArrayNth,
@@ -72,6 +97,9 @@ pub enum Op {
     ArrayAssoc,
     ArrayConcat,
     ArraySlice,
+    ArrayPop,
+    /// Moves an item out, leaving another in its place.
+    ArrayTake,
     /// Makes an atom. Lowering replaces it by constructors.
     Atom,
     /// The value of an atom. This and the others trap while the value is taken out.
@@ -98,6 +126,14 @@ pub enum Scheme {
     Array(&'static Scheme),
     Option(&'static Scheme),
     Atom(&'static Scheme),
+    Pair(&'static Scheme, &'static Scheme),
+    /// A type of the library that is applied to one type.
+    Library(&'static str, &'static Scheme),
+    /// One of these collections, the same everywhere, and its parts.
+    Collection(Collections),
+    Key,
+    Value,
+    Item,
 }
 
 /// What a constructor makes.
@@ -131,8 +167,10 @@ pub enum Builtin {
     /// Any number of strings.
     Str,
     Array,
-    /// Replaces fields of a record or an element of an array.
+    /// Replaces fields of a record or an item of a collection.
     Assoc,
+    /// Finds a part of a collection, possibly with a value for when there is none.
+    Get,
     Swap,
     Make(Maker),
 }
@@ -214,13 +252,16 @@ pub const BUILTINS: &[(&str, Builtin)] = {
         ("chars->string", Exact(Op::CharsString, 1)),
         ("subs", Exact(Op::Substring, 3)),
         ("array", Array),
-        ("count", Exact(Op::ArrayCount, 1)),
-        ("nth", Exact(Op::ArrayNth, 2)),
-        ("get", Exact(Op::ArrayGet, 2)),
-        ("conj", Exact(Op::ArrayConj, 2)),
+        ("count", Exact(Op::Count, 1)),
+        ("nth", Exact(Op::Nth, 2)),
+        ("get", Get),
+        ("contains?", Exact(Op::Contains, 2)),
+        ("conj", Fold(Op::Conj)),
         ("assoc", Assoc),
-        ("concat", Exact(Op::ArrayConcat, 2)),
-        ("slice", Exact(Op::ArraySlice, 3)),
+        ("concat", Fold(Op::Concat)),
+        ("slice", Exact(Op::Slice, 3)),
+        ("pop", Exact(Op::Pop, 1)),
+        ("empty", Exact(Op::Empty, 1)),
         ("atom", Exact(Op::Atom, 1)),
         ("deref", Exact(Op::AtomGet, 1)),
         ("reset!", Exact(Op::AtomReset, 2)),
@@ -228,6 +269,23 @@ pub const BUILTINS: &[(&str, Builtin)] = {
         ("compare-and-set!", Exact(Op::AtomCompare, 3)),
     ]
 };
+
+/// Operations that only the library can name.
+const INTERNAL: &[(&str, Builtin)] = &[
+    ("chunks", Builtin::Exact(Op::Chunks, 1)),
+    ("array-count", Builtin::Exact(Op::ArrayCount, 1)),
+    ("array-nth", Builtin::Exact(Op::ArrayNth, 2)),
+    ("array-conj", Builtin::Exact(Op::ArrayConj, 2)),
+    ("array-assoc", Builtin::Exact(Op::ArrayAssoc, 3)),
+    ("array-concat", Builtin::Exact(Op::ArrayConcat, 2)),
+    ("array-slice", Builtin::Exact(Op::ArraySlice, 3)),
+    ("array-pop", Builtin::Exact(Op::ArrayPop, 1)),
+    ("array-take", Builtin::Exact(Op::ArrayTake, 3)),
+];
+
+pub(crate) fn internal(name: &str) -> Option<Builtin> {
+    INTERNAL.iter().find(|(n, _)| *n == name).map(|(_, b)| *b)
+}
 
 pub fn builtin(name: &str) -> Option<Builtin> {
     BUILTINS.iter().find(|(n, _)| *n == name).map(|(_, b)| *b)
@@ -240,6 +298,7 @@ impl Builtin {
             Builtin::Exact(_, arity) => Some(arity),
             Builtin::Fold(_) | Builtin::Chain(_) | Builtin::Minus | Builtin::Str => Some(2),
             Builtin::With(..) | Builtin::Zero(_) | Builtin::Not => Some(1),
+            Builtin::Get => Some(2),
             Builtin::Array | Builtin::Assoc | Builtin::Swap | Builtin::Make(_) => None,
         }
     }
@@ -260,6 +319,10 @@ impl Op {
         if let Op::AtomGet | Op::AtomTake | Op::AtomPut | Op::AtomReset | Op::AtomCompare = self {
             return operand == 0 || (self == Op::AtomCompare && operand == 1);
         }
+        if self == Op::ArrayConcat {
+            // The first grows in place if nothing else refers to it.
+            return operand == 1;
+        }
         self.is_comparison()
             || matches!(
                 self,
@@ -271,9 +334,32 @@ impl Op {
                     | Op::ArrayCount
                     | Op::ArrayNth
                     | Op::ArrayGet
-                    | Op::ArrayConcat
                     | Op::ArraySlice
             )
+    }
+
+    /// For an operation on any collection, the end of the names of the functions that
+    /// implement it in the library, and the operation that does it for arrays.
+    pub fn collection(self) -> Option<(&'static str, Option<Op>)> {
+        Some(match self {
+            Op::Count => ("count", Some(Op::ArrayCount)),
+            Op::Nth => ("nth", Some(Op::ArrayNth)),
+            Op::Get => ("get", Some(Op::ArrayGet)),
+            Op::Contains => ("contains", None),
+            Op::Conj => ("conj", Some(Op::ArrayConj)),
+            Op::Assoc => ("assoc", Some(Op::ArrayAssoc)),
+            Op::Concat => ("concat", Some(Op::ArrayConcat)),
+            Op::Slice => ("slice", Some(Op::ArraySlice)),
+            Op::Pop => ("pop", Some(Op::ArrayPop)),
+            Op::Empty => ("empty", None),
+            Op::Chunks => ("chunks", None),
+            _ => return None,
+        })
+    }
+
+    /// Whether an operation on any collection looks for a key.
+    pub fn finds(self) -> bool {
+        matches!(self, Op::Get | Op::Contains | Op::Conj | Op::Assoc)
     }
 
     /// The types of operands and result, for operations that involve values with parts.
@@ -285,6 +371,8 @@ impl Op {
         const BYTES: Scheme = Array(&Prim(crate::types::Prim::U8));
         const ARRAY: Scheme = Array(&Any);
         const ATOM: Scheme = Atom(&Any);
+        const ORDERED: Scheme = Collection(Collections::ORDERED);
+        const KEYED: Scheme = Collection(Collections::KEYED);
         Some(match self {
             Op::CheckedAdd | Op::CheckedSub | Op::CheckedMul => {
                 (&[Integer, Integer], Option(&Integer))
@@ -303,6 +391,19 @@ impl Op {
             Op::ArrayAssoc => (&[ARRAY, INDEX, Any], ARRAY),
             Op::ArrayConcat => (&[ARRAY, ARRAY], ARRAY),
             Op::ArraySlice => (&[ARRAY, INDEX, INDEX], ARRAY),
+            Op::ArrayPop => (&[ARRAY], ARRAY),
+            Op::ArrayTake => (&[ARRAY, INDEX, Any], Pair(&ARRAY, &Any)),
+            Op::Count => (&[Collection(Collections::ANY)], INDEX),
+            Op::Nth => (&[ORDERED, INDEX], Item),
+            Op::Get => (&[Collection(Collections::ANY), Key], Option(&Value)),
+            Op::Contains => (&[Collection(Collections::ANY), Key], Prim(crate::types::Prim::Bool)),
+            Op::Conj => (&[Collection(Collections::ANY), Item], Collection(Collections::ANY)),
+            Op::Assoc => (&[KEYED, Key, Value], KEYED),
+            Op::Concat => (&[ORDERED, ORDERED], ORDERED),
+            Op::Slice => (&[ORDERED, INDEX, INDEX], ORDERED),
+            Op::Pop => (&[ORDERED], ORDERED),
+            Op::Empty => (&[Collection(Collections::ANY)], Collection(Collections::ANY)),
+            Op::Chunks => (&[Collection(Collections::ANY)], Library("Chunks", &Item)),
             Op::Atom => (&[Any], ATOM),
             Op::AtomGet | Op::AtomTake => (&[ATOM], Any),
             Op::AtomPut | Op::AtomReset => (&[ATOM, Any], Any),

@@ -40,6 +40,8 @@ pub enum Trap {
     ShiftAmount,
     /// A position that an array or string doesn't have.
     Index,
+    /// The last item of a collection that has none.
+    NoItems,
     /// A position between the bytes of a character.
     InsideCharacter,
     OutOfMemory,
@@ -237,6 +239,8 @@ enum Key {
     RetainItems(Type),
     /// Adds an item to an array.
     Conj(Type),
+    /// Adds the items of an array to another.
+    Append(Type),
     /// Returns an array with the same items that nothing else refers to.
     Unique(Type),
     Equal(Type),
@@ -796,6 +800,7 @@ impl<'a> Emitter<'a> {
             Key::DropEnv | Key::DropCaptures(_) => "drop-function".into(),
             Key::RetainItems(ty) => helper("retain-items", ty),
             Key::Conj(ty) => helper("conj", ty),
+            Key::Append(ty) => helper("append", ty),
             Key::Unique(ty) => helper("unique", ty),
             Key::Equal(ty) => helper("equal", ty),
             Key::Wrapper(owner, local) => match (owner, local) {

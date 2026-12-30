@@ -438,7 +438,7 @@ impl Emitter<'_> {
         }
         debug_assert_eq!(current, *ty);
         self.load(body, &at, ty);
-        if self.layouts().is_counted(ty) && (owner.is_some() || !place.last) {
+        if self.layouts().is_counted(ty) && !place.borrowed && (owner.is_some() || !place.last) {
             let types = self.flat(ty);
             let value = body.pop(&types);
             self.retain(body, &value, ty);
@@ -706,7 +706,8 @@ impl Emitter<'_> {
         self.expr(body, arg, false);
         let slots = body.pop(&self.flat(&arg.ty));
         body.owned_temps.extend(slots.iter().cloned());
-        (slots, counted)
+        let borrowed = matches!(&arg.kind, ExprKind::Project(place) if place.borrowed);
+        (slots, counted && !borrowed)
     }
 
     /// Pushes whether two values are equal, or calls the function that decides it.
@@ -922,7 +923,7 @@ impl Emitter<'_> {
                 body.push_slots(slots[1], &self.flat(&args[1].ty));
                 self.call(body, Key::Conj(args[0].ty.clone()));
             }
-            Op::ArrayAssoc => {
+            Op::ArrayAssoc | Op::ArrayTake => {
                 let item = item.as_ref().unwrap();
                 let index = slots[1][0].0.clone();
                 body.push(index.clone());
@@ -935,42 +936,53 @@ impl Emitter<'_> {
                 body.extend([I::LocalTee(array), index, I::I32WrapI64]);
                 body.extend([I::I32Const(item_size as i32), I::I32Mul, I::I32Add]);
                 body.push(I::LocalSet(address));
-                if self.layouts().is_counted(item) {
+                let is_counted = self.layouts().is_counted(item);
+                let old = (is_counted || op == Op::ArrayTake).then(|| {
                     self.load(body, &At::Memory(address, 0), item);
-                    let old = body.pop(&self.flat(item));
-                    self.store(body, (address, 0), slots[2], item);
-                    self.drop(body, &old, item);
-                    body.free_slots(old);
-                } else {
-                    self.store(body, (address, 0), slots[2], item);
+                    body.pop(&self.flat(item))
+                });
+                self.store(body, (address, 0), slots[2], item);
+                if let Some(old) = old.as_ref().filter(|_| op == Op::ArrayAssoc) {
+                    self.drop(body, old, item);
                 }
                 body.push(I::LocalGet(array));
                 word(body, &slots[0][1]);
+                if let Some(old) = old {
+                    if op == Op::ArrayTake {
+                        body.push_slots(&old, &self.flat(item));
+                    }
+                    body.free_slots(old);
+                }
                 body.free_word(array);
                 body.free_word(address);
             }
             Op::ArrayConcat => {
-                let count = body.temp(ValType::I32);
+                slots[0].iter().chain(slots[1]).for_each(|slot| word(body, slot));
+                self.call(body, Key::Append(args[0].ty.clone()));
+            }
+            Op::ArrayPop => {
+                let item = item.as_ref().unwrap();
                 word(body, &slots[0][1]);
-                word(body, &slots[1][1]);
-                self.runtime_call(body, "add_sizes");
-                body.push(I::LocalSet(count));
-                let address = self.new_items(body, &expr.ty, count, item_size);
-                body.push(I::LocalGet(address));
-                word(body, &slots[0][0]);
-                let size = I::I32Const(item_size as i32);
+                body.push(I::I32Eqz);
+                body.trap_if(span, Trap::NoItems);
+                slots[0].iter().for_each(|slot| word(body, slot));
+                self.call(body, Key::Unique(args[0].ty.clone()));
+                let (array, count) = (body.temp(ValType::I32), body.temp(ValType::I32));
+                body.push(I::LocalSet(array));
                 word(body, &slots[0][1]);
-                body.extend([size.clone(), I::I32Mul]);
-                body.push(I::MemoryCopy { src_mem: 0, dst_mem: 0 });
-                body.push(I::LocalGet(address));
-                word(body, &slots[0][1]);
-                body.extend([size.clone(), I::I32Mul, I::I32Add]);
-                word(body, &slots[1][0]);
-                word(body, &slots[1][1]);
-                body.extend([size, I::I32Mul, I::MemoryCopy { src_mem: 0, dst_mem: 0 }]);
-                self.retain_items(body, item.as_ref(), address, count);
-                body.extend([I::LocalGet(address), I::LocalGet(count)]);
-                body.free_word(address);
+                body.extend([I::I32Const(1), I::I32Sub, I::LocalSet(count)]);
+                if self.layouts().is_counted(item) {
+                    let address = body.temp(ValType::I32);
+                    body.item_address(array, count, item_size);
+                    body.push(I::LocalSet(address));
+                    self.load(body, &At::Memory(address, 0), item);
+                    let old = body.pop(&self.flat(item));
+                    self.drop(body, &old, item);
+                    body.free_slots(old);
+                    body.free_word(address);
+                }
+                body.extend([I::LocalGet(array), I::LocalGet(count)]);
+                body.free_word(array);
                 body.free_word(count);
             }
             Op::AtomGet | Op::AtomTake | Op::AtomPut | Op::AtomReset | Op::AtomCompare => {
@@ -1275,6 +1287,41 @@ impl Emitter<'_> {
                 body.extend([I::LocalGet(0), I::LocalGet(needed)]);
                 (index, body)
             }
+            Key::Append(ty) => {
+                let item = is_array(ty).unwrap();
+                let (index, mut body) = self.new_function(vec![word; 4], vec![word; 2]);
+                let size = self.layouts().size_align(item).0;
+                let (count, new) = (body.new_local(word), body.new_local(word));
+                let byte_size = [I::I32Const(size as i32), I::I32Mul];
+                body.extend([I::LocalGet(1), I::LocalGet(3)]);
+                self.runtime_call(&mut body, "add_sizes");
+                body.push(I::LocalSet(count));
+                // As for `Conj`.
+                body.extend([I::LocalGet(0), I::I32Const(4), I::I32Sub, load_word(0)]);
+                body.extend([I::I32Const(1), I::I32Eq, I::If(BlockType::Result(word))]);
+                body.push(I::LocalGet(0));
+                self.runtime_call(&mut body, "capacity");
+                body.push(I::I64ExtendI32U);
+                body.extend([I::LocalGet(count), I::I64ExtendI32U]);
+                body.extend([I::I64Const(size.into()), I::I64Mul]);
+                body.extend([I::I64GeU, I::Else, I::I32Const(0), I::End, I::I32Eqz]);
+                body.push(I::If(BlockType::Empty));
+                let tag = self.tag(ty);
+                body.extend([I::LocalGet(count), I::I32Const(size as i32), I::I32Const(tag)]);
+                self.runtime_call(&mut body, "alloc_items");
+                body.extend([I::LocalTee(new), I::LocalGet(0), I::LocalGet(1)]);
+                body.extend(byte_size.clone());
+                body.push(I::MemoryCopy { src_mem: 0, dst_mem: 0 });
+                self.replace_array(&mut body, item, new);
+                body.push(I::End);
+                body.item_address(0, 1, size);
+                body.extend([I::LocalTee(new), I::LocalGet(2), I::LocalGet(3)]);
+                body.extend(byte_size);
+                body.push(I::MemoryCopy { src_mem: 0, dst_mem: 0 });
+                self.retain_items(&mut body, Some(item), new, 3);
+                body.extend([I::LocalGet(0), I::LocalGet(count)]);
+                (index, body)
+            }
             Key::Unique(ty) => {
                 let item = is_array(ty).unwrap();
                 let (index, mut body) = self.new_function(vec![word; 2], vec![word]);
@@ -1439,6 +1486,11 @@ impl Emitter<'_> {
         let size = self.layouts().size_align(item).0;
         body.extend([I::LocalGet(1), I::LocalGet(3), I::I32Ne, I::If(BlockType::Empty)]);
         body.extend([I::I32Const(0), I::Return, I::End]);
+        if ![Prim::F32, Prim::F64].into_iter().any(|float| self.reaches(item, &float.into())) {
+            // Trees share most of their nodes.
+            body.extend([I::LocalGet(0), I::LocalGet(2), I::I32Eq, I::If(BlockType::Empty)]);
+            body.extend([I::I32Const(1), I::Return, I::End]);
+        }
         if matches!(item, Type::Prim(prim) if !prim.is_float()) {
             // Equal values have equal bytes.
             for local in [0, 1, 2, 3] {
