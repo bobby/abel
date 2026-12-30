@@ -1103,7 +1103,12 @@ that is off by default. Both were tried with components written by hand.
   `none` if `b` is before `a`.
 - `(time/format instant)` gives text such as `2026-12-30T17:00:00Z`. Calendars and time zones
   are left to other libraries.
+  A part of a second has 3, 6 or 9 digits.
+- `ms`, `seconds` and `minutes` take a `u64`, so other numbers must be converted: `(u64 n)`
+  fails for a negative one.
+- A timeout is a `select` with a `sleep`.
 - `abel.random` has `rand`, `rand-int`, `rand-nth` and `shuffle`, from WASI's secure source.
+  Every result of `rand-int` has exactly the same probability.
 
 #### HTTP: `abel.http`
 

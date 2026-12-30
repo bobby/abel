@@ -209,6 +209,17 @@ components: `(:require ["demo:shop/stock" :as stock])` imports a WIT interface, 
 `:components` in `abel.edn` lists what implements it in `abel repl`, `abel run` and
 `abel test`. They can import from each other, and their functions can be async.
 
+Clocks and random values are there too:
+
+```clojure
+(ns user (:require [abel.time :as time] [abel.random :as random]))
+(time/format (time/plus (time/now) (time/minutes 5)))   ; "2026-12-30T17:05:00.120Z"
+(select
+  [page (fetch url)]              page                  ; a function of yours that waits
+  [_ (time/sleep (time/seconds 2))] "too slow")
+(random/rand-nth ["red" "green"])
+```
+
 Functions for text have the names of `clojure.string`:
 
 ```clojure

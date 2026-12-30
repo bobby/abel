@@ -312,7 +312,12 @@ impl Compiler {
             }
             let id = reused.unwrap_or(DefId(self.state.defs.len() as u32));
             let Kind::Vector(params) = &params.kind else { unreachable!() };
+            let docs = match form.list().and_then(|items| items.get(2)).map(|docs| &docs.kind) {
+                Some(Kind::String(text)) => Some((&**text).into()),
+                _ => None,
+            };
             let def = Def {
+                docs,
                 param_spans: params.iter().map(|param| param.span).collect(),
                 deps: [protocol].into(),
                 kind: reused.and_then(|id| self.state.def(id).kind.clone()),

@@ -414,6 +414,7 @@ fn sessions_print_and_read() {
         eval("(ns user (:require [abel.cli :as cli]))\n(cli/env \"A\")").1,
         "(some \"b\") : (Option string)"
     );
+    assert_eq!(eval("(cli/finish ())").1, "(ok ()) : (Result unit unit)");
     let ended = eval("(cli/exit 3)").1;
     assert!(ended.contains("the program asked to end with status 3"), "{ended}");
     assert_eq!(eval("(eprintln \"e\") 1"), both("", "1 : s64"));

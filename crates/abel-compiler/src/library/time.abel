@@ -1,0 +1,113 @@
+(ns abel.time
+  "Reading the clocks, calculating with time, and sleeping. Calendars and time zones are left
+  to other libraries."
+  (:require ["wasi:clocks/monotonic-clock@0.3.0" :as monotonic]
+            ["wasi:clocks/system-clock@0.3.0" :as system]))
+
+(defrecord Duration
+  "How long something takes, which can't be negative. `ms`, `seconds` and `minutes` make one."
+  [^u64 nanoseconds])
+
+(defrecord Instant
+  "A point in time: the seconds since 1970 began in UTC, and the nanoseconds after those. The
+  seconds are negative before 1970, but the nanoseconds never are."
+  [^s64 seconds ^u32 nanoseconds])
+
+(defrecord Mark
+  "A reading of a clock that never goes back, whatever happens to the wall clock. It only says
+  something compared to other marks of the same run."
+  [^u64 nanoseconds])
+
+(defn ^:private billion ^u64 [] 1000000000)
+
+(defn ms "A number of milliseconds." ^Duration [^u64 count] (->Duration (* count 1000000)))
+(defn seconds "A number of seconds." ^Duration [^u64 count] (->Duration (* count (billion))))
+(defn minutes "A number of minutes." ^Duration [^u64 count] (seconds (* count 60)))
+
+(defn sleep
+  "Waits for a `Duration`, while other tasks go on."
+  ^(~> unit) [^Duration duration]
+  (monotonic/wait-for (:nanoseconds duration)))
+
+(defn now
+  "The time of the wall clock. It can jump, also back, when somebody sets the clock: `mark` is
+  better for measuring."
+  ^Instant []
+  (let [found (system/now)]
+    (->Instant (:seconds found) (:nanoseconds found))))
+
+(defn mark "Starts to measure: `since` tells how long ago this was." ^Mark []
+  (->Mark (monotonic/now)))
+
+(defn since "The `Duration` since a `mark`." ^Duration [^Mark start]
+  (->Duration (- (monotonic/now) (:nanoseconds start))))
+
+(defn plus "The instant that is a `Duration` later." ^Instant [^Instant start ^Duration duration]
+  (let [all (+ (u64 (:nanoseconds start)) (rem (:nanoseconds duration) (billion)))
+        whole (+ (quot (:nanoseconds duration) (billion)) (quot all (billion)))]
+    (->Instant (+ (:seconds start) (s64 whole)) (u32 (rem all (billion))))))
+
+(defn minus "The instant that is a `Duration` earlier." ^Instant [^Instant end ^Duration duration]
+  (let [part (rem (:nanoseconds duration) (billion))
+        whole (s64 (quot (:nanoseconds duration) (billion)))
+        own (u64 (:nanoseconds end))]
+    (if (>= own part)
+      (->Instant (- (:seconds end) whole) (u32 (- own part)))
+      (->Instant (- (- (:seconds end) whole) 1) (u32 (- (+ own (billion)) part))))))
+
+(defn before? "Whether an instant is earlier than another." ^bool [^Instant a ^Instant b]
+  (or (< (:seconds a) (:seconds b))
+      (and (= (:seconds a) (:seconds b)) (< (:nanoseconds a) (:nanoseconds b)))))
+
+(defn after? "Whether an instant is later than another." ^bool [^Instant a ^Instant b]
+  (before? b a))
+
+(defn between
+  "The `Duration` from one instant to another, or `none` if the second is the earlier one."
+  ^(Option Duration) [^Instant start ^Instant end]
+  (if (before? end start)
+    (none)
+    (some (->Duration (- (+ (* (u64 (- (:seconds end) (:seconds start))) (billion))
+                            (u64 (:nanoseconds end)))
+                         (u64 (:nanoseconds start)))))))
+
+;;; Text
+
+(defn ^:private digits ^string [^s64 number ^s64 size]
+  (loop [text (str number)]
+    (if (< (byte-count text) size) (recur (str "0" text)) text)))
+
+(defn ^:private date
+  "The date of a day, counted from 1970-01-01."
+  ^string [^s64 day]
+  ;; Years start in March here, so that a leap day is the last of its year.
+  (let [day (+ day 719468)
+        era (if (>= day 0) (quot day 146097) (quot (- day 146096) 146097))
+        day (- day (* era 146097))
+        year (quot (- (+ (- day (quot day 1460)) (quot day 36524)) (quot day 146096)) 365)
+        day (- day (- (+ (* 365 year) (quot year 4)) (quot year 100)))
+        month (quot (+ (* 5 day) 2) 153)
+        day (+ (- day (quot (+ (* 153 month) 2) 5)) 1)
+        year (+ (+ year (* era 400)) (if (>= month 10) 1 0))
+        month (if (< month 10) (+ month 3) (- month 9))]
+    (str (cond (< year 0) (str "-" (digits (- year) 4))
+               (> year 9999) (str "+" year)
+               :else (digits year 4))
+         "-" (digits month 2) "-" (digits day 2))))
+
+(defn format
+  "An instant in UTC as in ISO 8601, such as `2026-12-30T17:00:00Z`. A part of a second is
+  written with 3, 6 or 9 digits."
+  ^string [^Instant instant]
+  (let [all (:seconds instant)
+        second (mod all 86400)
+        part (s64 (:nanoseconds instant))]
+    (str (date (quot (- all second) 86400))
+         "T" (digits (quot second 3600) 2)
+         ":" (digits (rem (quot second 60) 60) 2)
+         ":" (digits (rem second 60) 2)
+         (cond (= part 0) ""
+               (= (rem part 1000000) 0) (str "." (digits (quot part 1000000) 3))
+               (= (rem part 1000) 0) (str "." (digits (quot part 1000) 6))
+               :else (str "." (digits part 9)))
+         "Z")))

@@ -8,7 +8,8 @@
 
 (defprotocol MainResult
   "What a function that is marked `^:main` can return."
-  (finish ^(Result unit unit) [result]))
+  (finish ^(Result unit unit) [result]
+    "What the program ends with, after telling the user what went wrong."))
 
 (extend MainResult unit
   (finish [result] (ok ())))

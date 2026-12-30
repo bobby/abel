@@ -6,6 +6,7 @@
 
 use crate::DefId;
 use crate::compiler::Compiler;
+use crate::protocol::Part;
 use crate::state::{Class, Def, Scope, State};
 use crate::types::{Collection, Con, Named, Signature, Type};
 use crate::wit::Import;
@@ -39,6 +40,8 @@ const FILES: &[(&str, &str)] = &[
 pub(crate) const BUNDLED: &[(&str, &str, &str)] = &[
     (TEST, "abel/test.abel", include_str!("library/test.abel")),
     (CLI, "abel/cli.abel", include_str!("library/cli.abel")),
+    ("abel.time", "abel/time.abel", include_str!("library/time.abel")),
+    ("abel.random", "abel/random.abel", include_str!("library/random.abel")),
     (
         "abel.string",
         "abel/string.abel",
@@ -323,7 +326,10 @@ impl State {
     pub fn public_library(&self, namespace: &str) -> impl Iterator<Item = &Def> {
         let all = self.defs().map(|(_, def)| def);
         all.filter(move |def| {
-            def.namespace == namespace && !def.is_private && def.instance.is_none()
+            def.namespace == namespace
+                && !def.is_private
+                && def.instance.is_none()
+                && !matches!(def.part, Some(Part::Implementation(..)))
         })
     }
 

@@ -6,7 +6,7 @@
 //! type, `error: ...` or `trap: ...`. Forms without one are definitions that must work.
 
 use abel_compiler::emit::{self, Options};
-use abel_compiler::{Compiler, NoLoader, NoWit, State, Type, TypeKind, runtime};
+use abel_compiler::{Compiler, NoLoader, State, Type, TypeKind, runtime};
 use abel_session::{Error, MacroHost, Program, Session, Value, explain, heap};
 use abel_syntax::{Form, read_one};
 use abel_wit::Packages;
@@ -92,7 +92,7 @@ fn session_results(cases: &[Case]) -> Vec<String> {
 }
 
 fn compile(text: &str) -> Result<Compiler, Error> {
-    let mut compiler = Compiler::new(Box::new(NoLoader), Box::new(NoWit));
+    let mut compiler = Compiler::new(Box::new(NoLoader), Box::new(Packages::wasi()));
     compiler.macros = Box::new(MacroHost::new().unwrap());
     compiler.load_file("corpus", text).map_err(Error::Compile)?;
     Ok(compiler)
@@ -402,12 +402,14 @@ fn the_harness_detects_failures() {
 /// in a test.
 #[test]
 fn the_library_is_documented_and_tested() {
-    let compiler = compile("(ns user (:require [abel.string]))").unwrap_or_else(|_| panic!());
+    let compiler =
+        compile("(ns user (:require [abel.string] [abel.cli] [abel.time] [abel.random]))")
+            .unwrap_or_else(|_| panic!());
     let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus");
     let files = std::fs::read_dir(directory).unwrap();
     let mut texts: Vec<_> =
         files.map(|file| std::fs::read_to_string(file.unwrap().path()).unwrap()).collect();
-    texts.push(include_str!("programs.rs").to_owned());
+    texts.extend([include_str!("programs.rs"), include_str!("time.rs")].map(str::to_owned));
     let is_part = |c: char| !c.is_whitespace() && !"()[]{};\"`^".contains(c);
     let words: std::collections::HashSet<_> = texts
         .iter()
@@ -418,12 +420,18 @@ fn the_library_is_documented_and_tested() {
         .flatten()
         .collect();
     let state = compiler.state();
-    let mut count = 0;
-    for def in ["abel.core", "abel.string"].iter().flat_map(|ns| state.public_library(ns)) {
+    let (mut count, mut missing) = (0, Vec::new());
+    let namespaces = ["abel.core", "abel.string", "abel.cli", "abel.time", "abel.random"];
+    for def in namespaces.iter().flat_map(|ns| state.public_library(ns)) {
         count += 1;
-        assert!(def.docs.is_some(), "`{}` has no documentation", def.name);
-        assert!(words.contains(&*def.name), "`{}` has no test", def.name);
+        if def.docs.is_none() {
+            missing.push(format!("`{}` has no documentation", def.name));
+        }
+        if !words.contains(&*def.name) {
+            missing.push(format!("`{}` has no test", def.name));
+        }
     }
+    assert!(missing.is_empty(), "{missing:#?}");
     // It found them at all.
     assert!(count > 80, "{count}");
 }
