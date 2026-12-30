@@ -67,8 +67,9 @@
                   _ ())))
             (recur))))))
 
-;; What `join` does with a task.
-(defn ^:private join*1 ^(~> a) [^(Task a) task]
+(defn join
+  "Waits until a task is done and returns its result. Traps if the task was cancelled."
+  ^(~> a) [^(Task a) task]
   (match (try-join task)
     (some value) value
     (none) (fail-cancelled)))
@@ -196,4 +197,4 @@
   [f items]
   (with-scope
     (let [tasks (map (fn [item] (spawn (f item))) items)]
-      (map join*1 tasks))))
+      (map join tasks))))

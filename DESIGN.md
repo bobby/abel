@@ -757,8 +757,9 @@ Calls run in order unless the program asks otherwise.
   as a call that may suspend. It is an error in `atomic`, in `swap!` and in exports that
   aren't async.
 - **`(join task)`** waits for the result. A handle is an ordinary shared value: it can be in
-  a collection and be joined more than once. Only a task whose result is an owned value has
-  an owned handle.
+  a collection and be joined more than once, and `(map join tasks)` waits for several. Only a
+  task whose result is an owned value has an owned handle. The function that joins strings is
+  `join-str`.
 - **`(cancel task)`** cancels it. `join` then traps, and `try-join` returns `none`. Since an
   import may take time to stop, `cancel` counts as a call that may suspend. A task that
   cancels itself goes on until it next has to wait.

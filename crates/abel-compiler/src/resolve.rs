@@ -1911,7 +1911,7 @@ impl<'a> Resolver<'a> {
             let mut steps = vec![this.library_call(span, "par-wait", args)];
             let result = |this: &mut Self, (task, can_fail, span): (LocalId, bool, Span)| {
                 let args = vec![read(this, task)];
-                let value = this.library_call(span, "join*1", args);
+                let value = this.library_call(span, "join", args);
                 match can_fail {
                     true => this.new_expr(span, ExprKind::Left(Box::new(value))),
                     false => value,
