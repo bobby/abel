@@ -347,9 +347,40 @@ They also carry metadata, so macros can read, keep and add types and `^:export`.
 - Macros are expanded before type checking.
 - They are compiled like any other code and run in a separate Wasmtime store with no
   WASI capabilities, so builds stay reproducible.
-- Syntax quote qualifies symbols and supports `name#` gensyms, as in Clojure.
 - A macro and its helpers must be in a module compiled before its use. The REPL
   compiles each form in turn, so a macro is usable in the next form.
+
+#### Syntax values
+
+`'form` and `` `form `` are values of the type `Syntax`. It is an ordinary record in the
+namespace `abel.syntax`, which comes with the compiler and is loaded when a program first
+mentions it:
+
+```clojure
+(defrecord Syntax [^Kind kind ^Span span ^(Array Syntax) meta])
+
+(match (:kind form)
+  (abel.syntax/list items) (count items)
+  _ 0)
+```
+
+- `Kind` has a case for each kind of form, such as `(symbol namespace name)`. A decimal
+  number keeps its text, because its type isn't known yet.
+- `Syntax` and `MacroError` can be named anywhere. The rest of `abel.syntax` needs its
+  prefix, but not `:require`.
+- `=` ignores spans, so `(= form ':else)` works.
+- The REPL prints syntax as quoted source.
+
+Syntax quote works as in Clojure:
+
+- `~x` puts in a form and `~@xs` an `(Array Syntax)`. Both keep the metadata of what they
+  put in, and `^t ~x` adds to it. Unlike in Clojure, `x` must be syntax already.
+- Symbols are qualified in the namespace that contains the syntax quote, also in types.
+  Names that are built in belong to `abel.core`, so `+` in a macro means the same where
+  the user has defined another `+`. Special forms, `&`, `_` and type variables stay as
+  they are.
+- `name#` is a new name, the same one throughout a syntax quote.
+- `~'name` gives a symbol that isn't qualified, such as the name of a record's field.
 
 The few primitive forms (`fn`, `let`, `if`, `match`, `loop`/`recur`, `def`, `quote`
 and the concurrency forms) are built in. Most others, including threading macros,

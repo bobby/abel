@@ -2,6 +2,7 @@ use crate::DefId;
 use crate::infer::Input;
 use crate::ir::Code;
 use crate::protocol::{Head, Implementation, Part};
+use crate::quote::always_visible;
 use crate::types::{Con, Generic, Named, Signature, Type, TypeId};
 use abel_syntax::{Diagnostic, Form, Span, Symbol};
 use std::borrow::Cow;
@@ -430,12 +431,28 @@ impl State {
 
     /// The namespace that a qualified symbol names.
     fn required(&self, ns: &str, symbol: &Symbol, span: Span) -> Result<&Namespace, Diagnostic> {
+        let name = self.full_namespace(ns, symbol, span)?;
+        // What is built in has no definitions.
+        let unknown = || Diagnostic::at(span, format!("unknown name `{symbol}`"), "");
+        self.namespaces.get(name).ok_or_else(unknown)
+    }
+
+    /// The whole name of the namespace that a qualified symbol names.
+    pub(crate) fn full_namespace<'a>(
+        &'a self,
+        ns: &str,
+        symbol: &Symbol,
+        span: Span,
+    ) -> Result<&'a str, Diagnostic> {
+        if let Some(bundled) = symbol.namespace.as_deref().and_then(always_visible) {
+            return Ok(bundled);
+        }
         let current = &self.namespaces[ns];
         let prefix = symbol.namespace.as_deref().unwrap();
         let full = current.aliases.get(prefix).map_or(prefix, |s| s.as_str());
         let required = full == ns || current.aliases.values().any(|v| v == full);
-        match self.namespaces.get(full).filter(|_| required) {
-            Some(namespace) => Ok(namespace),
+        match self.namespaces.get_key_value(full).filter(|_| required) {
+            Some((name, _)) => Ok(name),
             None => {
                 let message = format!("unknown namespace `{prefix}`");
                 let mut diagnostic = Diagnostic::at(span, message, "");

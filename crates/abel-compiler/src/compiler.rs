@@ -3,6 +3,7 @@ use crate::infer::{Inferred, Input, Output, Request, Solved, infer, specialize};
 use crate::ir::Code;
 use crate::layout::Layouts;
 use crate::protocol::{Extended, Part, check_methods, method_names};
+use crate::quote::bundled;
 use crate::resolve::{
     FnSyntax, Resolver, SPECIAL, Vars, annotation_form, fn_syntax, is_type_variable, parse_part,
     type_variables,
@@ -412,6 +413,7 @@ impl Compiler {
     pub fn eval(&mut self, form: &Form) -> Result<Unit> {
         self.change(|c| {
             let ns = c.namespace.clone();
+            c.require_syntax(&ns, std::slice::from_ref(form))?;
             match head(form) {
                 Some("ns") => c.namespace = c.ns_form(form, None)?,
                 Some("extend") => {
@@ -475,7 +477,7 @@ impl Compiler {
         })
     }
 
-    fn require_from(&mut self, namespace: &str, span: Option<Span>) -> Result<()> {
+    pub(crate) fn require_from(&mut self, namespace: &str, span: Option<Span>) -> Result<()> {
         if let Some(start) = self.loading.iter().position(|(n, _)| n == namespace) {
             let mut diagnostic = Diagnostic::new("namespaces require each other in a cycle");
             for (_, span) in self.loading[start + 1..].iter().chain([&(String::new(), span)]) {
@@ -495,7 +497,8 @@ impl Compiler {
                 None => diagnostic,
             })
         };
-        let (name, text) = match self.loader.load(namespace) {
+        let bundled = bundled(namespace).map(Some).map(Ok);
+        let (name, text) = match bundled.unwrap_or_else(|| self.loader.load(namespace)) {
             Ok(Some(found)) => found,
             Ok(None) => return Err(message(format!("can't find the namespace `{namespace}`"))),
             Err(error) => return Err(message(error)),
@@ -523,6 +526,7 @@ impl Compiler {
                 None => ("user".to_owned(), &forms[..]),
             },
         };
+        self.require_syntax(&ns, forms)?;
         let mut diagnostics = Vec::new();
         let mut ids = Vec::new();
         let mut undeclared = Vec::new();

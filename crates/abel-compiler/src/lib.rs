@@ -16,6 +16,7 @@ mod op;
 mod order;
 mod own;
 mod protocol;
+mod quote;
 mod resolve;
 pub mod runtime;
 mod state;

@@ -1,0 +1,69 @@
+(ns abel.syntax
+  "Source as data. Macros receive it and return it.")
+
+(defrecord Span
+  "The bytes of a source file that a form was read from."
+  [^u32 file ^u32 start ^u32 end])
+
+(defvariant Kind
+  "What a form is."
+  (bool [^bool value])
+  (int [^s64 value])
+  ;; An integer that is too large for `s64`.
+  (unsigned [^u64 value])
+  ;; A decimal number as it was written, since its type isn't known yet.
+  (float [^string text])
+  (char [^char value])
+  (string [^string value])
+  (symbol [^(Option string) namespace ^string name])
+  ;; The name is without its colon.
+  (keyword [^(Option string) namespace ^string name])
+  (list [^(Array Syntax) items])
+  (vector [^(Array Syntax) items])
+  ;; Keys and values alternate.
+  (map [^(Array Syntax) entries])
+  (set [^(Array Syntax) items]))
+
+(defrecord Syntax
+  "A form, with where it was read and the metadata written before it. Forms that are
+  written the same are equal, wherever they were read."
+  [^Kind kind ^Span span ^(Array Syntax) meta])
+
+(defrecord MacroError
+  "Why a macro can't be expanded, and the source to blame."
+  [^string message ^Span span])
+
+(defn no-span
+  "The span of a form that wasn't read from source."
+  ^Span []
+  (->Span 0xffffffff 0 0))
+
+(defn make
+  "Makes a form that wasn't read from source."
+  ^Syntax [^Kind kind]
+  (->Syntax kind (no-span) (array)))
+
+(defn named
+  "Makes a symbol without a namespace. No syntax quote qualifies it."
+  ^Syntax [^string name]
+  (make (symbol (none) name)))
+
+(defn error
+  "Makes an error that points to a form."
+  ^MacroError [^Syntax form ^string message]
+  (->MacroError message (:span form)))
+
+(defn items
+  "The parts of a list, vector, map or set."
+  ^(Option (Array Syntax)) [^Syntax form]
+  (match (:kind form)
+    (list items) (some items)
+    (vector items) (some items)
+    (map entries) (some entries)
+    (set items) (some items)
+    _ (none)))
+
+(defn add-meta
+  "Puts metadata before a form's own."
+  ^Syntax [^Syntax form ^(Array Syntax) meta]
+  (assoc form :meta (concat meta (:meta form))))

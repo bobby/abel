@@ -6,6 +6,7 @@ pub mod heap;
 mod host;
 mod project;
 mod session;
+mod syntax;
 mod trap;
 mod value;
 
