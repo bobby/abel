@@ -1,6 +1,7 @@
 //! Checks and repairs reference counts from outside, by finding all references.
 
 use crate::value::number;
+use abel_compiler::emit::Holder;
 use abel_compiler::layout::Layouts;
 use abel_compiler::runtime::{self, Block};
 use abel_compiler::{Con, State, Type};
@@ -14,10 +15,63 @@ enum Contents {
     Environment,
 }
 
+/// A task, as `runtime.wat` describes it.
+pub struct Fiber {
+    pub address: u32,
+    /// What it waits for, or zero if it was running.
+    pub leaf: u32,
+    /// The scopes that it opened.
+    scopes: Vec<u32>,
+    /// What it must do at its end, innermost first.
+    guards: Vec<u32>,
+}
+
+/// The tasks that a root has.
+pub fn fibers(memory: &[u8], root: u32) -> Vec<Fiber> {
+    let word = |at: u32| number(memory, at, 4) as u32;
+    let list = |mut at: u32, next: &dyn Fn(u32) -> u32, end: u32| {
+        let mut all = Vec::new();
+        while at != end {
+            all.push(at);
+            at = next(at);
+        }
+        all
+    };
+    let (mut open, mut all) = (vec![root], Vec::new());
+    while let Some(scope) = open.pop() {
+        for address in list(word(scope), &|fiber| word(fiber + 16), 0) {
+            let scopes = list(word(address + 8), &|scope| word(scope + 4), word(address + 12));
+            let outer = |guard: u32| word(guard + word(guard + 12) + 24);
+            let guards = list(word(address + 36), &outer, 0);
+            open.extend(&scopes);
+            all.push(Fiber { address, leaf: word(address), scopes, guards });
+        }
+    }
+    all
+}
+
+/// The frames of a task that waits, except for what it waits for.
+fn frames(memory: &[u8], fiber: &Fiber) -> Vec<u32> {
+    let (mut all, end) = (Vec::new(), fiber.address + 32);
+    let mut frame = number(memory, fiber.leaf + 8, 4) as u32;
+    while frame != end {
+        all.push(frame);
+        frame = number(memory, frame + 8, 4) as u32;
+    }
+    all
+}
+
+/// The functions that some task that waits will call at its end.
+pub fn guards(memory: &[u8], fibers: &[Fiber]) -> Vec<u32> {
+    let word = |at: u32| number(memory, at, 4) as u32;
+    let guards = fibers.iter().filter(|fiber| fiber.leaf != 0).flat_map(|fiber| &fiber.guards);
+    guards.map(|guard| word(guard + word(guard + 12) + 16)).collect()
+}
+
 pub struct Heap<'a> {
     pub state: &'a State,
-    /// What each function that drops an environment expects in it, by table index.
-    pub captures: &'a HashMap<u32, Vec<Type>>,
+    /// What each function that drops a block expects in it, by table index.
+    pub holders: &'a HashMap<u32, Holder>,
     pub tags: &'a BTreeMap<u32, String>,
 }
 
@@ -77,6 +131,45 @@ impl Heap<'_> {
         });
     }
 
+    /// Finds what the tasks of a root hold, including the blocks that describe them. Those
+    /// that were running when a trap came hold only what they must still do.
+    fn in_tasks(&self, memory: &[u8], root: u32, found: &mut Vec<(u32, Contents)>) {
+        let word = |at: u32| number(memory, at, 4) as u32;
+        found.push((root, Contents::Nothing));
+        if word(runtime::WAITS) != 0 {
+            found.push((word(runtime::WAITS), Contents::Nothing));
+        }
+        for fiber in fibers(memory, root) {
+            found.push((fiber.address, Contents::Nothing));
+            found.extend(fiber.scopes.iter().map(|scope| (*scope, Contents::Nothing)));
+            let finally = |guard: u32| {
+                let end = guard + word(guard + 12);
+                [(guard, Contents::Nothing), (word(end + 20), Contents::Environment)]
+            };
+            if fiber.leaf == 0 {
+                found.extend(fiber.guards.iter().flat_map(|guard| finally(*guard)));
+                continue;
+            }
+            for frame in frames(memory, &fiber) {
+                match self.holders.get(&word(frame + 4)) {
+                    Some(Holder::Finally) => found.extend(finally(frame)),
+                    Some(Holder::Frame(points)) => {
+                        found.push((frame, Contents::Nothing));
+                        let here = points.iter().find(|(point, _)| *point == word(frame + 12));
+                        for (offset, ty) in here.iter().flat_map(|(_, saved)| saved) {
+                            self.in_memory(memory, ty, frame + offset, found);
+                        }
+                    }
+                    _ => unreachable!("other functions have no frames"),
+                }
+            }
+            found.push((fiber.leaf, Contents::Nothing));
+            if let Some(Holder::Arguments(ty)) = self.holders.get(&word(fiber.leaf)) {
+                self.in_memory(memory, ty, fiber.leaf + 16, found);
+            }
+        }
+    }
+
     /// Counts the references to each block that can be reached from some flat values.
     /// What is in a block that has been freed means nothing.
     fn references(
@@ -84,12 +177,16 @@ impl Heap<'_> {
         memory: &[u8],
         blocks: &[Block],
         roots: &[(Type, Vec<u64>)],
+        tasks: Option<u32>,
+        mut open: Vec<(u32, Contents)>,
     ) -> HashMap<u32, u32> {
         let freed: HashSet<u32> =
             blocks.iter().filter(|b| b.is_free()).map(|b| b.address).collect();
-        let mut open = Vec::new();
         for (ty, bits) in roots {
             self.in_flat(ty, bits, &mut open);
+        }
+        if let Some(root) = tasks {
+            self.in_tasks(memory, root, &mut open);
         }
         let mut counts = HashMap::new();
         while let Some((address, contents)) = open.pop() {
@@ -114,7 +211,10 @@ impl Heap<'_> {
                     let drop = number(memory, address, 4) as u32;
                     if address != runtime::EMPTY && drop != 0 {
                         let all = [abel_compiler::Prim::U32.into()].into_iter();
-                        let all = all.chain(self.captures[&drop].iter().cloned());
+                        let Holder::Environment(types) = &self.holders[&drop] else {
+                            unreachable!("an environment has its own function")
+                        };
+                        let all = all.chain(types.iter().cloned());
                         let ty = Type::new(Con::Tuple, all);
                         self.in_memory(memory, &ty, address, &mut open);
                     }
@@ -125,9 +225,14 @@ impl Heap<'_> {
     }
 
     /// Compares every block's count with the references to it.
-    pub fn check(&self, memory: &[u8], roots: &[(Type, Vec<u64>)]) -> Result<(), String> {
+    pub fn check(
+        &self,
+        memory: &[u8],
+        roots: &[(Type, Vec<u64>)],
+        tasks: Option<u32>,
+    ) -> Result<(), String> {
         let blocks = runtime::blocks(memory, runtime::START)?;
-        let expected = self.references(memory, &blocks, roots);
+        let expected = self.references(memory, &blocks, roots, tasks, Vec::new());
         let mut problems: BTreeMap<String, usize> = BTreeMap::new();
         for block in blocks {
             let found = expected.get(&block.address).copied().unwrap_or(0);
@@ -152,9 +257,22 @@ impl Heap<'_> {
 
     /// Makes every count right and frees what nothing refers to. Code that stopped
     /// before its end leaves such blocks.
-    pub fn repair(&self, memory: &mut [u8], roots: &[(Type, Vec<u64>)]) {
+    ///
+    /// `result` is a task that is done, with the type of its result.
+    pub fn repair(
+        &self,
+        memory: &mut [u8],
+        roots: &[(Type, Vec<u64>)],
+        tasks: Option<u32>,
+        result: Option<(u32, &Type)>,
+    ) {
         let blocks = runtime::blocks(memory, runtime::START).expect("traps leave memory valid");
-        let expected = self.references(memory, &blocks, roots);
+        let mut found = Vec::new();
+        if let Some((address, ty)) = result {
+            found.push((address, Contents::Nothing));
+            self.in_memory(memory, ty, address + 48, &mut found);
+        }
+        let expected = self.references(memory, &blocks, roots, tasks, found);
         let mut write = |at: u32, word: u32| {
             memory[at as usize..][..4].copy_from_slice(&word.to_le_bytes());
         };

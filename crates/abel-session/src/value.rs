@@ -34,6 +34,7 @@ pub(crate) enum Data {
     Entries(Vec<Vec<Data>>, usize),
     Keyword(String),
     Function,
+    Task,
     /// An atom whose value is lost.
     Interrupted,
     /// A quoted form.
@@ -323,6 +324,9 @@ impl Reader<'_> {
 
     fn call(&self, ty: &Type, case: usize, args: Vec<Data>) -> Data {
         let Type::Con(con, _) = ty else { unreachable!() };
+        if self.state.is_task(ty) {
+            return Data::Task;
+        }
         if let (Con::Atom, [Data::Call(_, held, _)]) = (con, &args[..]) {
             return match held.is_empty() {
                 true => Data::Interrupted,
@@ -428,6 +432,7 @@ impl fmt::Display for Data {
             }
             Data::Keyword(name) => write!(f, ":{name}"),
             Data::Function => f.write_str("#<function>"),
+            Data::Task => f.write_str("#<task>"),
             Data::Interrupted => f.write_str("#<interrupted atom>"),
             Data::Syntax(form) => write!(f, "'{form}"),
             Data::Hidden => f.write_str("..."),

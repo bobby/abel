@@ -1,0 +1,90 @@
+; Tasks that never wait for anything outside. Tests in Rust cover those that do.
+(join (spawn (+ 1 2)))
+;=> 3 : s64
+(let [t (spawn (str "a" 1))] (str (join t) (join t)))
+;=> "a1a1" : string
+(try-join (spawn [1 2]))
+;=> (some [1 2]) : (Option (Vec s64))
+
+; A task runs at once until it waits, here for another one.
+(let [log (atom [])
+      say (fn [text] (swap! log conj text) ())
+      other (atom (none))]
+  (let [a (spawn (say "a") 1)
+        b (spawn (say "b") (+ (join a) 1))]
+    (say "c")
+    (reset! other (some b))
+    (tuple (join b) @log)))
+;=> (tuple 2 ["a" "b" "c"]) : (Tuple s64 (Vec string))
+
+; `?` ends only the task.
+(defn half ^(Result s64 string) [^s64 n] (if (even? n) (ok (quot n 2)) (err (str n " is odd"))))
+(defn halves [a b]
+  (let [x (spawn (let [n (? (half a))] (half n)))
+        y (spawn (let [n (? (half b))] (half n)))]
+    (tuple (join x) (join y))))
+(halves 12 6)
+;=> (tuple (ok 3) (err "3 is odd")) : (Tuple (Result s64 string) (Result s64 string))
+(do (spawn (half 3)) 1)
+;=> error: this ignores a task that can fail
+(let [_ (spawn (half 3))] 1)
+;=> 1 : s64
+(do (spawn 5) 1)
+;=> 1 : s64
+
+; A task that waits for its starter goes on once that is done.
+(defn itself [] (let [me (atom (none))
+                      t (spawn (match @me (some t) (join t) (none) 0))]
+                  (reset! me (some t))
+                  (join t)))
+(itself)
+;=> 0 : s64
+
+; Scopes
+(with-scope 5)
+;=> 5 : s64
+(with-scope (let [t (spawn (str "in" 1))] (str (join t) "!")))
+;=> "in1!" : string
+(defn first-half [a]
+  (let [kept (str "k" a)
+        n (with-scope (with-scope (let [t (spawn (half a))] (+ 1 (? (join t))))))]
+    (ok (str kept n))))
+(first-half 10)
+;=> (ok "k106") : (Result string string)
+(first-half 3)
+;=> (err "3 is odd") : (Result string string)
+(defn first-of ^(~> (Option string)) [items] (with-scope (some (str (? (get items 0)) (? (get items 1))))))
+[(first-of ["a" "b"]) (first-of ["a"])]
+;=> [(some "ab") (none)] : (Vec (Option string))
+
+; A cancelled task
+(let [t (spawn 1)] (cancel t) (join t))
+;=> 1 : s64
+(defn waits-for-nothing []
+  (with-scope
+    (let [never (atom (none))
+          a (spawn (match @never (some t) (join t) (none) (str "x" 1)))
+          t (spawn (join a))]
+      (cancel t)
+      (try-join t))))
+(waits-for-nothing)
+;=> (some "x1") : (Option string)
+
+; Printing, comparing and hashing
+(spawn 1)
+;=> #<task> : (Task s64)
+(pr-str [(spawn "a")])
+;=> "[#<task>]" : string
+(let [a (spawn 1) b (spawn 1)] [(= a a) (= a b) (= (hash a) (hash a))])
+;=> [true false true] : (Vec bool)
+(defn count-tasks [^(Vec (Task string)) all] (count all))
+(count-tasks [(spawn "a") (spawn "b")])
+;=> 2 : s64
+(defn read-task ^(Result (Task s64) ReadError) [] (read-string "1"))
+;=> error: `(Task s64)` can't be made from text, because it contains a function, an atom or a task
+
+; Where it can't wait, it can't start a task
+(atomic (spawn 1))
+;=> error: `atomic` can't suspend, but it calls `spawn`, which may
+(defn plain ^s64 [] (join (spawn 1)))
+;=> error: `plain` can't suspend, but it calls `join`, which may

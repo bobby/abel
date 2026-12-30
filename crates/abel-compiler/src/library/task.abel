@@ -1,0 +1,82 @@
+
+;;; Tasks
+
+;; What a task does. While it runs, it has a number, which is zero until its code is
+;; reached, and so do the tasks that wait for it.
+(defvariant ^:private TaskState
+  (task-running [^u32 number ^(Array u32) waiting])
+  (task-finished [^a value])
+  (task-cancelled))
+
+(defrecord Task
+  "What `spawn` returns: a task that runs or is done. `(Task a)` has a result of type `a`."
+  [^(Atom (TaskState a)) state])
+
+(defn ^:private wake-all ^unit [^(Array u32) waiting]
+  (loop [i 0]
+    (when (< i (count waiting))
+      (task-wake (nth waiting i))
+      (recur (inc i)))))
+
+(defn ^:private end-task ^unit [^(Atom (TaskState a)) state ^(TaskState a) end]
+  (match (deref state)
+    (task-running _ waiting) (do (reset! state end) (wake-all waiting))
+    _ ()))
+
+(defn ^:private without ^(Array u32) [^(Array u32) all ^u32 number]
+  (loop [i 0]
+    (cond
+      (= i (count all)) all
+      (= (nth all i) number) (array-remove all i)
+      :else (recur (inc i)))))
+
+;; What `spawn` stands for.
+(defn ^:private spawn* ^(~> (Task a)) [^(Fn [] (~> a)) body]
+  (let [state (atom (task-running 0 (array)))]
+    (task-start
+      (fn []
+        (reset! state (task-running (task-current) (array)))
+        (finally
+          (fn [] (end-task state (task-finished (body))))
+          (fn [] (end-task state (task-cancelled))))))
+    (->Task state)))
+
+;; What `with-scope` stands for.
+(defn ^:private with-scope* ^(~> a) [^(Fn [] (~> a)) body]
+  (let [scope (scope-open)]
+    (finally body (fn [] (scope-close scope)))))
+
+(defn try-join
+  "Waits until a task is done and returns its result, or `none` if it was cancelled."
+  ^(~> (Option a)) [^(Task a) task]
+  (let [state (:state task)]
+    (loop []
+      (match (deref state)
+        (task-finished value) (some value)
+        (task-cancelled) (none)
+        (task-running number waiting)
+          (let [me (task-current)]
+            (when (= number me) ^unit (fail-joins-itself))
+            (reset! state (task-running number (conj waiting me)))
+            (finally
+              (fn [] (task-wait))
+              (fn []
+                (match (deref state)
+                  (task-running number waiting)
+                    (do (reset! state (task-running number (without waiting me))) ())
+                  _ ())))
+            (recur))))))
+
+;; What `join` does with a task.
+(defn ^:private join*1 ^(~> a) [^(Task a) task]
+  (match (try-join task)
+    (some value) value
+    (none) (fail-cancelled)))
+
+(defn cancel
+  "Cancels a task unless it is done. One that is running, such as the one that calls this,
+  goes on until it has to wait."
+  ^(~> unit) [^(Task a) task]
+  (match (deref (:state task))
+    (task-running number _) (task-stop number)
+    _ ()))

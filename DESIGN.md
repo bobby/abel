@@ -406,8 +406,8 @@ A trap in the library is reported at the call that led to it.
 Text has no types: a `(Vec u8)` is written `[1]`. That is no loss to `read-string`, which
 knows the type. At the REPL, `*1` is the last value with its exact type.
 
-Functions are written `#<function>`, and atoms with their value. Neither can be read: a
-function would be code, and an atom would be a new one. A type with either is an error at
+Functions are written `#<function>`, tasks `#<task>`, and atoms with their value. None can be
+read: a function would be code, and an atom would be a new one. A type with one is an error at
 `read-string`, and types of functions say so: `a works with read-string`.
 
 A `Syntax` is written with a quote before it, and can be read from any form. The reader is
@@ -562,10 +562,11 @@ kind of value isn't finished until it follows all of them.
 | Records, variants, `Option`, `Result`, tuples | Source | If their parts do | If their parts do |
 | `Vec`, `Map`, `Set`, `Array` | Source | If their parts do | If their parts do |
 | Atoms | `(atom 1)` | No, it would be another one | By identity |
+| Tasks | `#<task>` | No | By identity |
 | Functions | `#<function>` | No | No |
 
 Atoms are the one exception to rule 2: their text is source, but makes another atom.
-Kinds of values that are planned, such as resources, streams, futures, tasks, buffers, weak
+Kinds of values that are planned, such as resources, streams, futures, buffers, weak
 references and `Dyn`, get a row here when they are designed.
 
 To keep these rules, the compiler's decisions about them name every type constructor and have
@@ -705,7 +706,11 @@ Calls run in order unless the program asks otherwise.
 - **`(join task)`** waits for the result. A handle is an ordinary shared value: it can be in
   a collection and be joined more than once. Only a task whose result is an owned value has
   an owned handle.
-- **`(cancel task)`** cancels it. `join` then traps, and `try-join` returns `none`.
+- **`(cancel task)`** cancels it. `join` then traps, and `try-join` returns `none`. Since an
+  import may take time to stop, `cancel` counts as a call that may suspend. A task that
+  cancels itself goes on until it next has to wait.
+- **A task that joins itself traps.** Tasks that wait for each other in a circle wait forever,
+  which the REPL reports.
 - **`?` in a body ends only that task**, whose result is then the failure. Ignoring the
   handle of a task that returns a `Result` is an error, so that no failure goes unnoticed.
 - **`(with-scope body...)`** creates a scope. Leaving it cancels any tasks not yet joined.
@@ -761,9 +766,8 @@ saving what it still needs in a frame of its own:
   memory, whether they wait or not.
 - An import has a frame while it is pending, or if it takes its arguments in memory. The
   frame holds them until the import has started, which is when it reads them.
-- A task has one frame, for its result, and one waitable set, made when it first waits.
-- Several tasks can be active in one instance, each with its own frames. They share only
-  top-level values, such as atoms.
+- Several tasks can be active in one instance, each with its own frames. They share
+  top-level values, such as atoms, and what they capture.
 - When everything is done at once, nothing is saved, and no waitable set is made.
 
 To continue, the innermost function is called again with its frame. It skips what comes
@@ -780,6 +784,22 @@ gets a local first, so that nothing is on the stack.
 
 A function value is called in one of the two ways, according to its type. A function that
 can't suspend, used where one may, gets a small wrapper.
+
+**Tasks.** Each call of an async export, and each `spawn`, is a *fiber*: a block that ends the
+chain of frames and gets the result. The scheduler is in `runtime.wat`, which describes all of
+its blocks:
+
+- A fiber belongs to a scope, which lists its fibers. The outermost scope is part of a *root*,
+  of which there is one for each call of an async export, and one for a session. A root has one
+  waitable set for all its fibers, made when one first waits, and a queue of those that can go on.
+- A table says which fiber waits for the call with a given handle. Handles are small numbers.
+- What must happen even if a task is cancelled, such as closing a scope, is a *guard*: a frame
+  with a function to call at the end. The library is written with one internal function for
+  that, `finally`.
+- The `Task` that a program sees is an ordinary record of the library with an atom, which has
+  the result or the fibers that wait for it. Joining a task of another export wakes a fiber in
+  another root. The component model has no direct way to do that, so the root gets a future
+  without a value, which is then written.
 
 In a world derived from a program, the exports that may suspend are `async func`s.
 
@@ -985,6 +1005,10 @@ can disagree with the real one, so every test runs through both (section 11).
   function that was defined with it.
 - Suspending calls work at the prompt. The session runs the event loop until the form
   completes; spawned tasks continue in a session-wide root scope.
+- A trap ends only the task that it happens in, and the form only if that is its own code or a
+  task that the form is just starting. Nothing else is lost unless an imported component
+  fails, which ends all tasks that wait for imports.
+- If the input isn't a terminal, the session ends once its tasks do.
 - Spawned tasks also go on while the prompt is idle. If one fails, that is shown before the
   next prompt. Ctrl-C at an idle prompt leaves them alone, and `:repl/cancel` cancels them
   all. `abel test` cancels those that a test leaves behind.

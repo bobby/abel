@@ -67,3 +67,14 @@ world race {
   /// call, or 1000 plus the length of the greeting if that came first.
   export race: async func(ms: u32) -> u32;
 }
+
+interface log {
+  note: func(text: string);
+}
+
+world tasks {
+  import source;
+  import log;
+  /// One of several programs.
+  export run: async func(n: s64) -> string;
+}

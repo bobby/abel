@@ -29,6 +29,7 @@ pub mod wit;
 
 pub use compiler::{Compiler, Loader, NoLoader, Saved, Unit};
 pub use expand::{Failure, Macros, NoMacros};
+pub use op::Unable;
 pub use state::{Broken, Case, Class, Def, DefKind, Export, Field, State, TypeDef, TypeKind};
 pub use types::{Collection, Collections, Con, Generic, Named, Prim, Signature, Type, TypeId};
 pub use wit::{NoWit, Wit};

@@ -21,7 +21,11 @@ const FILES: &[(&str, &str)] = &[
     ("abel/syntax.abel", include_str!("library/syntax.abel")),
     (
         "abel/core.abel",
-        concat!(include_str!("library/core.abel"), include_str!("library/text.abel")),
+        concat!(
+            include_str!("library/core.abel"),
+            include_str!("library/text.abel"),
+            include_str!("library/task.abel")
+        ),
     ),
 ];
 
@@ -121,10 +125,16 @@ impl State {
         }
     }
 
+    /// Whether a type is that of tasks.
+    pub fn is_task(&self, ty: &Type) -> bool {
+        let named = |named: &Named| self.core_def("Task") == Some(self.type_def(named.id).def);
+        ty.named().is_some_and(named)
+    }
+
     /// Whether what a type consists of is hidden outside of the library.
     pub fn is_opaque(&self, named: &Named) -> bool {
         let def = self.type_def(named.id).def;
-        let hidden = ["Vec", "Map", "Set", "MapNode", "Keyword"];
+        let hidden = ["Vec", "Map", "Set", "MapNode", "Keyword", "Task"];
         hidden.into_iter().any(|name| self.core_def(name) == Some(def))
     }
 

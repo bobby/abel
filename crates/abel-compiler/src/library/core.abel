@@ -1097,7 +1097,8 @@
 ;;; Text
 
 (defn join
-  "The given strings after each other, with a separator between them."
+  "The given strings after each other, with a separator between them. `(join task)` waits
+  until a task is done and returns its result, and traps if the task was cancelled."
   [^string separator items]
   (let [separator (bytes separator)
         all (reduce (fn [all item]

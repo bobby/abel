@@ -132,9 +132,40 @@ pub enum Op {
     AtomCompare,
     /// Traps if the operand is false.
     Assert,
+    /// Traps for a reason that the library finds.
+    Fail(Unable),
+    /// Starts a task that calls a function. Like the next ones, it needs a task that runs.
+    /// They name tasks by number, which `runtime.wat` calls fibers.
+    TaskStart,
+    TaskCurrent,
+    /// Continues a task that waits in `TaskWait`.
+    TaskWake,
+    TaskStop,
+    /// Whether the current task was started, maybe through others, by one.
+    TaskWithin,
+    ScopeOpen,
+    ScopeClose,
+    /// Waits until another task wakes this one.
+    TaskWait,
+    /// The same if the function that it is given, and doesn't call, may suspend. Otherwise
+    /// this traps, since no other task can run.
+    TaskWaitFor,
+    /// Calls a function, and then another one, even if the first is cancelled.
+    Finally,
     /// Changes what is called instead of an import, given the value that holds it, and
     /// returns what was before.
     Replace(DefId),
+}
+
+/// Why the library can't go on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unable {
+    /// `join` of a task that was cancelled.
+    Cancelled,
+    /// A task that waits for itself.
+    JoinsItself,
+    /// The initializer of a lazy value needs that value.
+    NeedsItself,
 }
 
 /// The type of an operand or result, for operations on values with parts.
@@ -150,6 +181,8 @@ pub enum Scheme {
     Option(&'static Scheme),
     Atom(&'static Scheme),
     Pair(&'static Scheme, &'static Scheme),
+    /// A function without parameters that may suspend, that can't, or either.
+    Thunk(&'static Scheme, Option<bool>),
     /// A type of the library that is applied to one type.
     Library(&'static str, &'static Scheme),
     /// One of these collections, the same everywhere, and its parts.
@@ -201,6 +234,10 @@ pub enum Builtin {
     WithRedefs,
     /// Checks that its body can't suspend.
     Atomic,
+    /// Starts a task.
+    Spawn,
+    /// Cancels the tasks that its body leaves.
+    WithScope,
     Make(Maker),
 }
 
@@ -300,6 +337,8 @@ pub const BUILTINS: &[(&str, Builtin)] = {
         ("assert", Assert),
         ("with-redefs", WithRedefs),
         ("atomic", Atomic),
+        ("spawn", Spawn),
+        ("with-scope", WithScope),
     ]
 };
 
@@ -326,6 +365,19 @@ const INTERNAL: &[(&str, Builtin)] = &[
     ("bits-f32", Builtin::Exact(Op::BitsFloat(Prim::F32), 1)),
     ("bits-f64", Builtin::Exact(Op::BitsFloat(Prim::F64), 1)),
     ("set-nodes", Builtin::Exact(Op::SetNodes, 1)),
+    ("fail-cancelled", Builtin::Exact(Op::Fail(Unable::Cancelled), 0)),
+    ("fail-joins-itself", Builtin::Exact(Op::Fail(Unable::JoinsItself), 0)),
+    ("fail-needs-itself", Builtin::Exact(Op::Fail(Unable::NeedsItself), 0)),
+    ("task-start", Builtin::Exact(Op::TaskStart, 1)),
+    ("task-current", Builtin::Exact(Op::TaskCurrent, 0)),
+    ("task-wake", Builtin::Exact(Op::TaskWake, 1)),
+    ("task-stop", Builtin::Exact(Op::TaskStop, 1)),
+    ("task-within?", Builtin::Exact(Op::TaskWithin, 1)),
+    ("task-wait", Builtin::Exact(Op::TaskWait, 0)),
+    ("task-wait-for", Builtin::Exact(Op::TaskWaitFor, 1)),
+    ("scope-open", Builtin::Exact(Op::ScopeOpen, 0)),
+    ("scope-close", Builtin::Exact(Op::ScopeClose, 1)),
+    ("finally", Builtin::Exact(Op::Finally, 2)),
 ];
 
 pub(crate) fn internal(name: &str) -> Option<Builtin> {
@@ -350,6 +402,8 @@ impl Builtin {
             | Builtin::Assert
             | Builtin::WithRedefs
             | Builtin::Atomic
+            | Builtin::Spawn
+            | Builtin::WithScope
             | Builtin::Make(_) => None,
         }
     }
@@ -363,6 +417,27 @@ impl Op {
 
     pub fn is_comparison(self) -> bool {
         self.is_equality() || matches!(self, Op::Lt | Op::Le | Op::Gt | Op::Ge)
+    }
+
+    /// Whether it waits, if what it is given may suspend.
+    pub fn waits(self) -> bool {
+        matches!(self, Op::TaskWait | Op::TaskWaitFor | Op::Finally)
+    }
+
+    /// The function of the runtime that does it, for operations on tasks.
+    pub fn of_tasks(self) -> Option<&'static str> {
+        Some(match self {
+            Op::TaskStart => "fiber_spawn",
+            Op::TaskCurrent => "fiber_current",
+            Op::TaskWake => "fiber_wake",
+            Op::TaskStop => "fiber_stop",
+            Op::TaskWithin => "fiber_within",
+            Op::TaskWait | Op::TaskWaitFor => "fiber_park",
+            Op::ScopeOpen => "fiber_open_scope",
+            Op::ScopeClose => "fiber_close_scope",
+            Op::Finally => "fiber_guard",
+            _ => return None,
+        })
     }
 
     /// Whether it only looks at an operand, so that whoever owns that keeps it.
@@ -424,6 +499,8 @@ impl Op {
         const BYTES: Scheme = Array(&Prim(crate::types::Prim::U8));
         const ARRAY: Scheme = Array(&Any);
         const ATOM: Scheme = Atom(&Any);
+        const UNIT: Scheme = Prim(crate::types::Prim::Unit);
+        const TASK: Scheme = Prim(crate::types::Prim::U32);
         const ORDERED: Scheme = Collection(Collections::ORDERED);
         const KEYED: Scheme = Collection(Collections::KEYED);
         Some(match self {
@@ -479,7 +556,15 @@ impl Op {
             Op::AtomGet | Op::AtomTake => (&[ATOM], Any),
             Op::AtomPut | Op::AtomReset => (&[ATOM, Any], Any),
             Op::AtomCompare => (&[ATOM, Any, Any], Prim(crate::types::Prim::Bool)),
-            Op::Assert => (&[Prim(crate::types::Prim::Bool)], Prim(crate::types::Prim::Unit)),
+            Op::Assert => (&[Prim(crate::types::Prim::Bool)], UNIT),
+            Op::Fail(_) => (&[], Any),
+            Op::TaskStart => (&[Thunk(&UNIT, Some(true))], UNIT),
+            Op::TaskCurrent | Op::ScopeOpen => (&[], TASK),
+            Op::TaskWake | Op::TaskStop | Op::ScopeClose => (&[TASK], UNIT),
+            Op::TaskWithin => (&[TASK], Prim(crate::types::Prim::Bool)),
+            Op::TaskWait => (&[], UNIT),
+            Op::TaskWaitFor => (&[Thunk(&Any, None)], UNIT),
+            Op::Finally => (&[Thunk(&Any, None), Thunk(&UNIT, Some(false))], Any),
             _ => return None,
         })
     }

@@ -71,6 +71,9 @@ impl Types<'_> {
                     _ => format!("result<{ok}, {err}>"),
                 }
             }
+            Con::Named(_) if self.state.is_task(ty) => {
+                return Err("tasks can't be passed between components; pass the result".into());
+            }
             Con::Named(named) if self.state.is_opaque(named) => {
                 return Err(format!("`{ty}` can't be passed between components; use an `Array`"));
             }

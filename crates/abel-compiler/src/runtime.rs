@@ -18,6 +18,15 @@ pub const START: u32 = 256;
 /// The address that stands for every empty string, array and environment.
 pub const EMPTY: u32 = 24;
 
+/// Names for the tags of the blocks that only the runtime makes.
+pub const TAGS: [(u32, &str); 6] =
+    [(2, "task"), (3, "scope"), (4, "tasks"), (5, "waiting tasks"), (6, "wait"), (7, "cleanup")];
+
+/// The address of the block with the tasks that wait for calls, by the call's number.
+pub const WAITS: u32 = 248;
+/// The address of the task that a session's form was, once it is done.
+pub const FINISHED: u32 = 12;
+
 /// A function of the runtime, by index.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Runtime(u32);
@@ -30,6 +39,9 @@ pub struct Source {
 }
 
 struct Parsed {
+    types: Vec<(Vec<ValType>, Vec<ValType>)>,
+    /// The functions of the canonical ABI, which come before the others.
+    imports: Vec<(&'static str, &'static str, u32)>,
     functions: Vec<Source>,
     exports: Vec<(&'static str, u32)>,
 }
@@ -38,14 +50,31 @@ static PARSED: LazyLock<Parsed> =
     LazyLock::new(|| parse().expect("the runtime was assembled when the compiler was built"));
 
 fn parse() -> Result<Parsed, Error> {
-    let (mut types, mut indices) = (Vec::new(), Vec::new());
-    let mut parsed = Parsed { functions: Vec::new(), exports: Vec::new() };
-    let convert = &mut Linker(|_| unreachable!("types don't call functions"));
+    let mut indices = Vec::new();
+    let mut parsed = Parsed {
+        types: Vec::new(),
+        imports: Vec::new(),
+        functions: Vec::new(),
+        exports: Vec::new(),
+    };
+    let convert = &mut wasm_encoder::reencode::RoundtripReencoder;
     for payload in Parser::new(0).parse_all(WASM) {
         match payload? {
             Payload::TypeSection(section) => {
                 for ty in section.into_iter_err_on_gc_types() {
-                    types.push(ty?);
+                    let ty = ty?;
+                    let mut all = |types: &[wasmparser::ValType]| {
+                        types.iter().map(|ty| convert.val_type(*ty)).collect::<Result<Vec<_>, _>>()
+                    };
+                    parsed.types.push((all(ty.params())?, all(ty.results())?));
+                }
+            }
+            Payload::ImportSection(section) => {
+                for import in section.into_imports() {
+                    let import = import?;
+                    if let wasmparser::TypeRef::Func(ty) = import.ty {
+                        parsed.imports.push((import.module, import.name, ty));
+                    }
                 }
             }
             Payload::FunctionSection(section) => {
@@ -57,21 +86,18 @@ fn parse() -> Result<Parsed, Error> {
                 for export in section {
                     let export = export?;
                     if export.kind == wasmparser::ExternalKind::Func {
-                        parsed.exports.push((export.name, export.index));
+                        let index = export.index - parsed.imports.len() as u32;
+                        parsed.exports.push((export.name, index));
                     }
                 }
             }
             Payload::CodeSectionEntry(body) => {
-                let ty = &types[indices[parsed.functions.len()]];
+                let (params, results) = parsed.types[indices[parsed.functions.len()]].clone();
                 let mut locals = Vec::new();
                 for group in body.get_locals_reader()? {
                     let (count, ty) = group?;
                     locals.extend(vec![convert.val_type(ty)?; count as usize]);
                 }
-                let mut all = |types: &[wasmparser::ValType]| {
-                    types.iter().map(|ty| convert.val_type(*ty)).collect::<Result<Vec<_>, _>>()
-                };
-                let (params, results) = (all(ty.params())?, all(ty.results())?);
                 parsed.functions.push(Source { params, results, locals, body });
             }
             _ => {}
@@ -80,14 +106,33 @@ fn parse() -> Result<Parsed, Error> {
     Ok(parsed)
 }
 
-/// Gives called functions their index in the new module.
-struct Linker<F>(F);
+/// Where functions are copied to. Each method returns an index there.
+pub trait Link {
+    fn function(&mut self, function: Runtime) -> u32;
+    /// A function of the canonical ABI, given its module, name and type.
+    fn import(&mut self, module: &str, name: &str, ty: u32) -> u32;
+    fn type_index(&mut self, params: &[ValType], results: &[ValType]) -> u32;
+}
 
-impl<F: FnMut(Runtime) -> u32> Reencode for Linker<F> {
+struct Linker<'a, L>(&'a mut L);
+
+impl<L: Link> Reencode for Linker<'_, L> {
     type Error = Infallible;
 
     fn function_index(&mut self, index: u32) -> Result<u32, Error> {
-        Ok((self.0)(Runtime(index)))
+        Ok(match PARSED.imports.get(index as usize) {
+            Some((module, name, ty)) => {
+                let (params, results) = &PARSED.types[*ty as usize];
+                let ty = self.0.type_index(params, results);
+                self.0.import(module, name, ty)
+            }
+            None => self.0.function(Runtime(index - PARSED.imports.len() as u32)),
+        })
+    }
+
+    fn type_index(&mut self, index: u32) -> Result<u32, Error> {
+        let (params, results) = &PARSED.types[index as usize];
+        Ok(self.0.type_index(params, results))
     }
 }
 
@@ -110,11 +155,7 @@ impl Runtime {
 
 impl Source {
     /// Passes on the function's instructions, except for the final `end`.
-    pub fn copy(
-        &self,
-        link: impl FnMut(Runtime) -> u32,
-        mut push: impl FnMut(Instruction<'static>),
-    ) {
+    pub fn copy(&self, link: &mut impl Link, mut push: impl FnMut(Instruction<'static>)) {
         let mut linker = Linker(link);
         let mut operators = self.body.get_operators_reader().unwrap();
         while !operators.eof() {

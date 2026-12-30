@@ -62,11 +62,11 @@
 
 ; Functions and atoms can't be made of text.
 (let [^(Result (Vec (Fn [] s64)) ReadError) v (read-string "[]")] v)
-;=> error: `(Vec (Fn [] s64))` can't be made from text, because it contains a function or an atom
+;=> error: `(Vec (Fn [] s64))` can't be made from text, because it contains a function, an atom or a task
 (defrecord Counter [^(Atom s64) count])
 (let [^(Result Counter ReadError) v (read-string "")] v)
-;=> error: `Counter` can't be made from text, because it contains a function or an atom
+;=> error: `Counter` can't be made from text, because it contains a function, an atom or a task
 (copy (atom 1))
-;=> error: `(Atom number)` can't be made from text, because it contains a function or an atom
+;=> error: `(Atom number)` can't be made from text, because it contains a function, an atom or a task
 (let [v (read-string "1")] 1)
 ;=> error: can't infer the type of `v`

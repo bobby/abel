@@ -1,6 +1,6 @@
 use crate::host::ImportFailed;
-use abel_compiler::State;
 use abel_compiler::emit::{Site, Trap};
+use abel_compiler::{State, Unable};
 use abel_syntax::{Diagnostic, Kind, Sources, Span, read_one};
 use wasmtime::WasmBacktrace;
 
@@ -27,12 +27,17 @@ pub fn explain<'a>(
     if let Some(ImportFailed { message, notes }) = error.downcast_ref() {
         return notes.iter().fold(Diagnostic::new(message), |d, note| d.note(note));
     }
+    let is_unreachable =
+        matches!(error.downcast_ref(), Some(wasmtime::Trap::UnreachableCodeReached));
     let frames = error.downcast_ref::<WasmBacktrace>().map_or(&[][..], |b| b.frames());
     let mut sites = frames.iter().map(|frame| {
         let sites = find(frame.module().name())?;
         let offset = frame.func_offset()? as u32;
-        sites.iter().find(|s| {
-            s.function == frame.func_index() && (s.offsets.0..=s.offsets.1).contains(&offset)
+        let mut own = sites.iter().filter(|s| s.function == frame.func_index());
+        own.clone().find(|s| (s.offsets.0..=s.offsets.1).contains(&offset)).or_else(|| {
+            // Wasmtime traps at the branch that leads to code that does nothing else.
+            own.find(|s| matches!(s.trap, Trap::Unable(_)) && s.offsets.0 > offset)
+                .filter(|_| is_unreachable)
         })
     });
     let site = sites.next().flatten().map(|site| {
@@ -40,7 +45,10 @@ pub fn explain<'a>(
         let is_library = |site: &&Site| site.span.is_some_and(|span| state.is_library_file(span));
         let caller =
             is_library(&site).then(|| sites.flatten().find(|site| !is_library(site))).flatten();
-        (site, caller.unwrap_or(site).span)
+        // After waiting, the caller isn't on the stack. The library's text helps nobody then.
+        let is_shown =
+            |span: &Span| !matches!(site.trap, Trap::Unable(_)) || !state.is_library_file(*span);
+        (site, caller.unwrap_or(site).span.filter(is_shown))
     });
     if let Some((site, span)) = site {
         let message = match site.trap {
@@ -61,6 +69,11 @@ pub fn explain<'a>(
             Trap::DivideByZero => "division by zero".to_owned(),
             Trap::Conversion(to) => format!("the value doesn't fit in `{to}`"),
             Trap::ShiftAmount => "the shift amount is out of range".to_owned(),
+            Trap::Unable(Unable::Cancelled) => "the task that this joins was cancelled".to_owned(),
+            Trap::Unable(Unable::JoinsItself) => "a task can't join itself".to_owned(),
+            Trap::Unable(Unable::NeedsItself) => {
+                "the initializer of a lazy value needs that value".to_owned()
+            }
             Trap::Inside => unreachable!("a call doesn't trap itself"),
             Trap::Suspends(id) => {
                 let name = &state.def(id).name;

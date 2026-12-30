@@ -50,8 +50,11 @@ impl Signal {
 /// What `stop` waits for, by the number of the call.
 pub type Stops = Arc<Mutex<HashMap<u32, oneshot::Receiver<()>>>>;
 
-/// A call that has started. The session knows it by its number.
+/// A call that has started. The session knows it by a small number, which another can have
+/// once this has ended.
 pub struct Call {
+    /// The number that no other call has, for `stop`.
+    ticket: u32,
     pub import: Import,
     pub signature: Arc<Signature>,
     /// Where the session wants the result.
@@ -104,9 +107,11 @@ impl Host {
             Ok(())
         })?;
         let import = import.clone();
-        let call = Call { import, signature, to, set: 0, result, stop: Some(stop) };
-        running.calls.insert(ticket, call);
-        Ok(ticket)
+        let call = Call { ticket, import, signature, to, set: 0, result, stop: Some(stop) };
+        let is_free = |id: &u32| !running.calls.contains_key(id);
+        let id = (1..).find(is_free).unwrap();
+        running.calls.insert(id, call);
+        Ok(id)
     }
 
     /// Runs the components until one of the calls that `is_wanted` accepts has ended.
@@ -122,20 +127,20 @@ impl Host {
         let next = store.run_concurrent(async |_| {
             let mut stopped = pin!(signal.after(count));
             poll_fn(|cx| {
-                for (ticket, call) in calls.iter_mut().filter(|(id, call)| is_wanted(**id, call)) {
+                for (id, call) in calls.iter_mut().filter(|(id, call)| is_wanted(**id, call)) {
                     if let Poll::Ready(result) = Pin::new(&mut call.result).poll(cx) {
                         let result = result.unwrap_or_else(|_| Err(format_err!("it was lost")));
-                        return Poll::Ready(Some((*ticket, result)));
+                        return Poll::Ready(Some((*id, result)));
                     }
                 }
                 stopped.as_mut().poll(cx).map(|()| None)
             })
             .await
         });
-        let Some((ticket, result)) = self.runtime.block_on(next)? else { return Ok(None) };
+        let Some((id, result)) = self.runtime.block_on(next)? else { return Ok(None) };
         // A call that returned at once never asked for this.
-        self.stops.lock().unwrap().remove(&ticket);
-        let has_result = calls[&ticket].signature.has_result();
+        self.stops.lock().unwrap().remove(&calls[&id].ticket);
+        let has_result = calls[&id].signature.has_result();
         let result = result.map(|mut values| match values.pop() {
             // A function without a result returns an item that means nothing.
             Some(Val::List(mut items)) => match (items.pop(), has_result) {
@@ -145,20 +150,20 @@ impl Host {
             },
             _ => unreachable!("callers return lists"),
         });
-        Ok(Some((ticket, result)))
+        Ok(Some((id, result)))
     }
 
     /// Cancels a call and waits until it has ended. It may have returned before that.
     pub fn cancel(
         &self,
         running: &mut Running,
-        ticket: u32,
+        id: u32,
         (signal, count): (&Signal, u64),
     ) -> Result<Option<Val>> {
-        if let Some(stop) = running.calls.get_mut(&ticket).and_then(|call| call.stop.take()) {
+        if let Some(stop) = running.calls.get_mut(&id).and_then(|call| call.stop.take()) {
             let _ = stop.send(());
         }
-        match self.next_ended(running, |id, _| id == ticket, (signal, count))? {
+        match self.next_ended(running, |other, _| other == id, (signal, count))? {
             Some((_, result)) => result,
             None => Err(Trap::Interrupt.into()),
         }
@@ -268,14 +273,14 @@ mod tests {
         begin(host, running, import("source", "fetch"), vec![text("a")]);
         assert_eq!(next(host, running), (1, Some(text("A"))));
         begin(host, running, import("jobs", "greet"), vec![text("al")]);
-        assert_eq!(next(host, running), (2, Some(text("hello al, KEY-AL and al"))));
+        assert_eq!(next(host, running), (1, Some(text("hello al, KEY-AL and al"))));
         begin(host, running, import("source", "pause"), vec![Val::U32(1)]);
-        assert_eq!(next(host, running), (3, Some(Val::Tuple(Vec::new()))));
+        assert_eq!(next(host, running), (1, Some(Val::Tuple(Vec::new()))));
         let names = Val::List(vec![text("a"), text("b")]);
         let args = vec![text("x"), names.clone(), Val::S64(2)];
         begin(host, running, import("source", "pick"), args);
         let found = Val::Result(Ok(Some(Box::new(names))));
-        assert_eq!(next(host, running), (4, Some(found)));
+        assert_eq!(next(host, running), (1, Some(found)));
 
         for (module, name) in [("source", "fetch"), ("jobs", "greet"), ("jobs", "nested")] {
             let slow = begin(host, running, import(module, name), vec![text("slow")]);

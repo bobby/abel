@@ -11,7 +11,9 @@ use abel_session::{Error, MacroHost, Program, Session, Value, explain, heap};
 use abel_syntax::{Form, read_one};
 use abel_wit::Packages;
 use std::path::Path;
-use wasmtime::{Engine, Instance, Module, Store, Val, component};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI32, Ordering::SeqCst};
+use wasmtime::{Engine, Instance, Linker, Module, Store, Val, component};
 
 const CHECKED: Options = Options { checked: true, fault: None };
 
@@ -131,8 +133,19 @@ fn module_results(cases: &[Case], compiler: &Compiler, results: &mut [String]) {
     let engine = Engine::default();
     let module = Module::new(&engine, &output.wasm).unwrap();
     let mut store = Store::new(&engine, ());
+    // Tasks need these even if nothing waits for the host.
+    let mut linker = Linker::new(&engine);
+    let context = Arc::new(AtomicI32::new(0));
+    let known = context.clone();
+    linker.func_wrap("$root", "[context-get-0]", move || known.load(SeqCst)).unwrap();
+    let known = context.clone();
+    linker.func_wrap("$root", "[context-set-0]", move |to| known.store(to, SeqCst)).unwrap();
+    linker.func_wrap("$root", "[waitable-set-new]", || 1).unwrap();
+    linker.func_wrap("$root", "[waitable-set-drop]", |_: i32| ()).unwrap();
+    linker.define_unknown_imports_as_traps(&module).unwrap();
     let start = |store: &mut Store<()>| {
-        let instance = Instance::new(&mut *store, &module, &[]).unwrap();
+        context.store(0, SeqCst);
+        let instance = linker.instantiate(&mut *store, &module).unwrap();
         if let Some(initialize) = instance.get_func(&mut *store, "_initialize") {
             initialize.call(&mut *store, &[], &mut []).unwrap();
         }
@@ -189,6 +202,7 @@ fn component_results(cases: &[Case], program: &str, results: &mut [String]) {
             let reasons = [
                 "functions can't be",
                 "atoms can't be",
+                "tasks can't be",
                 "contains itself",
                 "no `unit` values",
                 "is empty",

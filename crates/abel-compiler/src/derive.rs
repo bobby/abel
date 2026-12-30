@@ -159,6 +159,9 @@ impl Builder<'_> {
         if self.state.is_syntax(ty) {
             return self.call("write-syntax", vec![out, given]);
         }
+        if self.state.is_task(ty) {
+            return self.write_text(out, "#<task>");
+        }
         match ty {
             Type::Prim(prim) => match prim {
                 Prim::Unit => self.write_text(out, "()"),

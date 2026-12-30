@@ -12,14 +12,16 @@
 //! All other code is therefore the same for the first call and the later ones.
 //!
 //! The canonical ABI calls an async export once to start it, and then its callback for
-//! each event. The outermost frame belongs to the export and lasts as long as its task.
-//! When an import is done, the callback continues its caller, then that function's caller,
-//! and so on, until one waits again or the task is done.
+//! each event. When an import is done, the callback continues its caller, then that
+//! function's caller, and so on, until one waits again or the task is done. This part is
+//! the same for all programs and is in `runtime.wat`, as are the tasks of `spawn`.
 
 use super::data::{At, Slots, parameters};
 use super::wit::tuple;
 use super::{Body, Emitter, Fault, Key, Trap};
 use crate::ir::{Await, Callee, Expr, ExprKind, Function};
+use crate::op::Op;
+use crate::runtime::{FINISHED, Runtime};
 use crate::state::DefKind;
 use crate::suspend::{LIFT, first_point, points};
 use crate::types::Type;
@@ -52,26 +54,15 @@ const DROP_RESULT: u32 = 4;
 const SUBTASK: u32 = 12;
 const ARGS: u32 = 16;
 
-// For a task, only the result has the same place.
-/// The frame of the import that it waits for.
-const LEAF: u32 = 0;
-/// The set of what it waits for, or zero.
-const SET: u32 = 4;
+/// Where the frame that a fiber's code returns to is in the fiber's block. `runtime.wat`
+/// describes fibers.
+const FIBER_FRAME: u32 = 32;
 
-// What the callback can be told.
-const EVENT_SUBTASK: i32 = 1;
-const EVENT_CANCELLED: i32 = 6;
 // The states of a subtask. The first is the only one in which its arguments are in use.
 const STARTING: i32 = 0;
 const RETURNED: i32 = 2;
-// What the export and its callback return.
-const EXIT: i32 = 0;
-const WAIT: i32 = 2;
-/// What `deliver` returns when the task's result is ready. The host would yield.
-const DONE: i32 = 1;
 
-/// The module of the canonical ABI's own functions.
-const ROOT: &str = "$root";
+/// The module of the functions of the canonical ABI for exports outside of interfaces.
 const EXPORT_ROOT: &str = "[export]$root";
 
 const WORD: ValType = ValType::I32;
@@ -127,16 +118,8 @@ impl Step<'_> {
 
 impl Emitter<'_> {
     /// Calls a function of the canonical ABI itself.
-    fn builtin(
-        &mut self,
-        body: &mut Body,
-        module: &str,
-        name: &str,
-        params: &[ValType],
-        returns: bool,
-    ) {
-        let results = if returns { vec![WORD] } else { Vec::new() };
-        let ty = self.type_index(params.to_vec(), results);
+    fn builtin(&mut self, body: &mut Body, module: &str, name: &str, params: &[ValType]) {
+        let ty = self.type_index(params.to_vec(), Vec::new());
         let import = Import { module: module.into(), name: name.into(), suspends: false };
         let function = self.imported_function(&import, ty);
         body.push(I::Call(function));
@@ -317,6 +300,10 @@ impl Emitter<'_> {
                 body.push(I::LocalSet(index));
                 Call::Value(params, index)
             }
+            ExprKind::Op(op, args) => {
+                self.args(body, args);
+                Call::Op(*op, &call.ty)
+            }
             _ => unreachable!("only calls suspend"),
         }
     }
@@ -341,6 +328,19 @@ impl Emitter<'_> {
                 body.push(I::LocalGet(index));
                 self.call_indirect(body, params, vec![WORD], tail);
                 body.free.push((WORD, index));
+            }
+            Call::Op(op, ty) => {
+                if op == Op::Finally {
+                    let size = self.layouts().size_align(ty).0;
+                    let slots = ["fiber_guard_resume", "fiber_guard_cancel"]
+                        .map(|name| self.table_slot(Key::Runtime(Runtime::named(name))));
+                    body.push(I::I32Const(size as i32));
+                    body.extend(slots);
+                }
+                self.runtime_call(body, op.of_tasks().expect("it waits"));
+                if tail {
+                    body.push(I::Return);
+                }
             }
         }
     }
@@ -479,6 +479,21 @@ impl Emitter<'_> {
         let function = self.function(self.key(&body, Callee::Local(index)));
         body.push(I::ReturnCall(function));
         (ty, body)
+    }
+
+    /// What a function's frame holds at each place where it can wait.
+    pub(super) fn saved(&self, owner: Option<DefId>, index: usize) -> Vec<(u32, Vec<(u32, Type)>)> {
+        let code = self.owner_code(owner);
+        let layout = self.frame_layout(owner, index).expect("it has a frame");
+        let mut all = Vec::new();
+        points(&code.functions[index].body, &mut all);
+        let saved = |local: &LocalId| {
+            let (_, ty, offset) = layout.find(*local);
+            self.layouts().is_counted(ty).then(|| (*offset, ty.clone()))
+        };
+        all.iter()
+            .map(|wait| (wait.point.unwrap(), wait.kept.iter().filter_map(saved).collect()))
+            .collect()
     }
 
     /// Drops what a function saved when it waited.
@@ -632,15 +647,20 @@ impl Emitter<'_> {
         self.lifted.insert(id, name.to_owned());
         vec![
             (name.to_owned(), self.function(Key::Start(id))),
-            (format!("[callback]{name}"), self.function(Key::Callback(id))),
+            (format!("[callback]{name}"), self.runtime_function("fiber_deliver")),
         ]
     }
 
-    fn new_task(&mut self, body: &mut Body, ret: &Type) -> u32 {
-        let task = body.new_local(WORD);
-        let size = RESULT + self.layouts().size_align(ret).0;
-        self.new_frame(body, size, "task".into(), task);
-        task
+    /// Starts a fiber for a call of an async export, or for a form of a session, returning a
+    /// local with its address and one with the frame that its code returns to.
+    fn new_fiber(&mut self, body: &mut Body, ret: &Type, done: I<'static>) -> (u32, u32) {
+        let [fiber, base] = [(); 2].map(|()| body.new_local(WORD));
+        let size = self.layouts().size_align(ret).0;
+        body.extend([I::I32Const(size as i32), done, I::I32Const(self.session as i32)]);
+        self.runtime_call(body, "fiber_start");
+        body.extend([I::LocalTee(fiber), I::I32Const(FIBER_FRAME as i32), I::I32Add]);
+        body.push(I::LocalSet(base));
+        (fiber, base)
     }
 
     /// The type of a value or of the expression being evaluated.
@@ -653,17 +673,11 @@ impl Emitter<'_> {
         let (index, mut body) = self.new_function(Vec::new(), vec![WORD]);
         body.owner = owner;
         let ret = self.type_of_one(owner);
-        let task = self.new_task(&mut body, &ret);
-        body.push(I::LocalGet(task));
-        self.builtin(&mut body, ROOT, "[context-set-0]", &[WORD], false);
+        // Its result stays in the fiber until `finish_one`.
+        let (fiber, base) = self.new_fiber(&mut body, &ret, I::I32Const(0));
         let function = self.function(self.key(&body, Callee::Local(0)));
-        body.extend([I::LocalGet(task), I::I32Const(0), I::Call(function)]);
-        let leaf = body.temp(WORD);
-        body.extend([I::LocalTee(leaf), I::If(BlockType::Empty), I::LocalGet(task)]);
-        self.builtin(&mut body, ROOT, "[waitable-set-new]", &[], true);
-        body.push(store(SET));
-        self.wait_for(&mut body, task, leaf);
-        body.extend([I::Return, I::End, I::I32Const(DONE)]);
+        body.extend([I::LocalGet(fiber), I::LocalGet(base), I::I32Const(0), I::Call(function)]);
+        self.runtime_call(&mut body, "fiber_started");
         (index, body)
     }
 
@@ -672,15 +686,20 @@ impl Emitter<'_> {
         let ret = self.type_of_one(owner);
         let results = if owner.is_none() { self.flat(&ret) } else { Vec::new() };
         let (index, mut body) = self.new_function(Vec::new(), results);
-        let task = body.new_local(WORD);
-        self.builtin(&mut body, ROOT, "[context-get-0]", &[], true);
-        body.push(I::LocalSet(task));
-        self.load(&mut body, &At::Memory(task, RESULT), &ret);
+        let fiber = body.new_local(WORD);
+        self.finished(&mut body, fiber, &ret);
         if let Some(id) = owner {
             self.set_global(&mut body, id);
         }
-        self.free_area(&mut body, task);
         (index, body)
+    }
+
+    /// Takes the result of the fiber that `fiber_started` left.
+    fn finished(&mut self, body: &mut Body, fiber: u32, ret: &Type) {
+        body.extend([I::I32Const(0), load(FINISHED), I::LocalSet(fiber)]);
+        body.extend([I::I32Const(0), I::I32Const(0), store(FINISHED)]);
+        self.load(body, &At::Memory(fiber, FIBER_FRAME + RESULT), ret);
+        self.free_area(body, fiber);
     }
 
     /// Drops the values that are given to it.
@@ -704,7 +723,9 @@ impl Emitter<'_> {
         let params = if has_many { vec![WORD] } else { flat.clone() };
         let (index, mut body) = self.new_function(params, vec![WORD]);
         body.owner = Some(id);
-        let task = self.new_task(&mut body, &signature.ret);
+        let done = self.table_slot(Key::Done(id));
+        let (fiber, base) = self.new_fiber(&mut body, &signature.ret, done);
+        body.push(I::LocalGet(fiber));
         if has_many {
             self.load(&mut body, &At::Memory(0, 0), &tuple(signature));
             self.free_area(&mut body, 0);
@@ -712,34 +733,20 @@ impl Emitter<'_> {
             body.push_slots(&parameters(&flat, 0), &flat);
         }
         if self.suspends(id) {
-            body.push(I::LocalGet(task));
+            body.push(I::LocalGet(base));
             self.enter(&mut body, Call::Function(&Callee::Def(id)), false);
-            let leaf = body.temp(WORD);
-            body.extend([I::LocalTee(leaf), I::If(BlockType::Empty), I::LocalGet(task)]);
-            self.builtin(&mut body, ROOT, "[waitable-set-new]", &[], true);
-            body.extend([store(SET), I::LocalGet(task)]);
-            self.builtin(&mut body, ROOT, "[context-set-0]", &[WORD], false);
-            self.wait_for(&mut body, task, leaf);
-            body.extend([I::Return, I::End]);
         } else {
             self.call_function(&mut body, Callee::Def(id), false);
-            self.store_popped(&mut body, (task, RESULT), &signature.ret);
+            self.store_popped(&mut body, (base, RESULT), &signature.ret);
+            body.push(I::I32Const(0));
         }
-        self.finish_task(&mut body, id, task);
+        self.runtime_call(&mut body, "fiber_started");
         (index, body)
     }
 
-    /// Leaves what tells the host to wait for an import that has been called.
-    fn wait_for(&mut self, body: &mut Body, task: u32, leaf: u32) {
-        body.extend([I::LocalGet(task), I::LocalGet(leaf), store(LEAF)]);
-        body.extend([I::LocalGet(leaf), load(SUBTASK), I::LocalGet(task), load(SET)]);
-        self.builtin(body, ROOT, "[waitable-join]", &[WORD; 2], false);
-        keep_waiting(body, task);
-    }
-
-    /// Hands the result in a task's frame to the caller of the export, leaving what the
-    /// export or its callback must return.
-    fn finish_task(&mut self, body: &mut Body, id: DefId, task: u32) {
+    /// Hands the result in a fiber to the caller of the export.
+    pub(super) fn done(&mut self, id: DefId) -> (u32, Body) {
+        let (index, mut body) = self.new_function(vec![WORD], Vec::new());
         let ret = &self.state.signature(id).ret;
         let name = self.lifted[&id].strip_prefix(LIFT).unwrap();
         let (module, name) = match name.split_once('#') {
@@ -750,125 +757,16 @@ impl Emitter<'_> {
         let mut flat = self.flat(ret);
         if flat.len() > MAX_FLAT {
             flat = vec![WORD];
-            body.extend([I::LocalGet(task), I::I32Const(RESULT as i32), I::I32Add]);
+            let offset = (FIBER_FRAME + RESULT) as i32;
+            body.extend([I::LocalGet(0), I::I32Const(offset), I::I32Add]);
         } else {
-            self.load(body, &At::Memory(task, RESULT), ret);
+            self.load(&mut body, &At::Memory(0, FIBER_FRAME + RESULT), ret);
         }
-        self.builtin(body, &module, &name, &flat, false);
+        self.builtin(&mut body, &module, &name, &flat);
         if self.layouts().is_counted(ret) {
-            self.drop_at(body, (task, RESULT), ret);
+            self.drop_at(&mut body, (0, FIBER_FRAME + RESULT), ret);
         }
-        self.free_area(body, task);
-        body.push(I::I32Const(EXIT));
-    }
-
-    /// The function of an export that is told about events.
-    pub(super) fn callback(&mut self, id: DefId) -> (u32, Body) {
-        let (index, mut body) = self.new_function(vec![WORD; 3], vec![WORD]);
-        if !self.suspends(id) {
-            // It never waits.
-            body.push(I::Unreachable);
-            return (index, body);
-        }
-        // Each task waits for one thing at a time, so it is known which one this is.
-        body.extend([I::LocalGet(0), I::LocalGet(2)]);
-        let deliver = self.function(Key::Deliver);
-        let code = body.new_local(WORD);
-        body.extend([I::Call(deliver), I::LocalTee(code), I::I32Const(DONE), I::I32Ne]);
-        body.extend([I::If(BlockType::Empty), I::LocalGet(code), I::Return, I::End]);
-        self.builtin(&mut body, ROOT, "[context-get-0]", &[], true);
-        body.push(I::LocalSet(code));
-        self.finish_task(&mut body, id, code);
         (index, body)
-    }
-
-    /// Continues the current task after an event, given that and the subtask's state.
-    /// Returns what the callback must return, or `DONE` if the task's result is ready.
-    pub(super) fn deliver(&mut self) -> (u32, Body) {
-        let (index, mut body) = self.new_function(vec![WORD; 2], vec![WORD]);
-        let out = &mut body;
-        let (event, state) = (0, 1);
-        let [task, leaf, frame, parent] = [(); 4].map(|()| out.new_local(WORD));
-        self.builtin(out, ROOT, "[context-get-0]", &[], true);
-        out.extend([I::LocalTee(task), load(LEAF), I::LocalSet(leaf)]);
-
-        out.extend([I::LocalGet(event), I::I32Const(EVENT_CANCELLED), I::I32Eq]);
-        out.push(I::If(BlockType::Empty));
-        self.leave_set(out, leaf);
-        out.extend([I::LocalGet(leaf), load(SUBTASK)]);
-        self.builtin(out, ROOT, "[subtask-cancel]", &[WORD], true);
-        // It may have been done before it could be cancelled.
-        out.extend([I::I32Const(RETURNED), I::I32Eq, I::If(BlockType::Empty)]);
-        self.call_drop(out, leaf, DROP_RESULT);
-        out.push(I::End);
-        self.end_call(out, leaf, frame);
-        out.push(I::Loop(BlockType::Empty));
-        out.extend([I::LocalGet(frame), I::LocalGet(task), I::I32Ne, I::If(BlockType::Empty)]);
-        out.extend([I::LocalGet(frame), load(PARENT), I::LocalSet(parent)]);
-        out.extend([I::LocalGet(frame), I::LocalGet(frame), load(CANCEL)]);
-        self.call_indirect(out, vec![WORD], Vec::new(), false);
-        out.extend([I::LocalGet(parent), I::LocalSet(frame), I::Br(1), I::End, I::End]);
-        self.drop_set(out, task);
-        self.free_area(out, task);
-        self.builtin(out, EXPORT_ROOT, "[task-cancel]", &[], false);
-        out.extend([I::I32Const(EXIT), I::Return, I::End]);
-
-        // A call that has only started no longer needs its arguments.
-        out.extend([I::LocalGet(event), I::I32Const(EVENT_SUBTASK), I::I32Ne]);
-        out.push(I::If(BlockType::Empty));
-        keep_waiting(out, task);
-        out.extend([I::Return, I::End]);
-        self.call_drop(out, leaf, DROP_ARGS);
-        out.extend([I::LocalGet(leaf), I::I32Const(0), store(DROP_ARGS)]);
-        out.extend([I::LocalGet(state), I::I32Const(RETURNED), I::I32Ne]);
-        out.push(I::If(BlockType::Empty));
-        keep_waiting(out, task);
-        out.extend([I::Return, I::End]);
-
-        self.leave_set(out, leaf);
-        self.end_call(out, leaf, frame);
-        out.push(I::Loop(BlockType::Empty));
-        out.extend([I::LocalGet(frame), I::LocalGet(task), I::I32Ne, I::If(BlockType::Empty)]);
-        // It is freed when it is done.
-        out.extend([I::LocalGet(frame), load(PARENT), I::LocalSet(parent)]);
-        out.extend([I::LocalGet(frame), I::LocalGet(frame), load(RESUME)]);
-        self.call_indirect(out, vec![WORD], vec![WORD], false);
-        out.extend([I::LocalTee(leaf), I::If(BlockType::Empty)]);
-        self.wait_for(out, task, leaf);
-        out.extend([I::Return, I::End]);
-        out.extend([I::LocalGet(parent), I::LocalSet(frame), I::Br(1), I::End, I::End]);
-        self.drop_set(out, task);
-        out.push(I::I32Const(DONE));
-        (index, body)
-    }
-
-    /// Takes the subtask out of its set, without which it can't be cancelled or dropped.
-    fn leave_set(&mut self, body: &mut Body, leaf: u32) {
-        body.extend([I::LocalGet(leaf), load(SUBTASK), I::I32Const(0)]);
-        self.builtin(body, ROOT, "[waitable-join]", &[WORD; 2], false);
-    }
-
-    fn drop_set(&mut self, body: &mut Body, task: u32) {
-        body.extend([I::LocalGet(task), load(SET)]);
-        self.builtin(body, ROOT, "[waitable-set-drop]", &[WORD], false);
-    }
-
-    /// Calls the function in the table that a word of an import's frame has, if any.
-    fn call_drop(&mut self, body: &mut Body, leaf: u32, offset: u32) {
-        body.extend([I::LocalGet(leaf), load(offset), I::If(BlockType::Empty)]);
-        body.extend([I::LocalGet(leaf), I::LocalGet(leaf), load(offset)]);
-        self.call_indirect(body, vec![WORD], Vec::new(), false);
-        body.push(I::End);
-    }
-
-    /// Frees all that belongs to a call that is over, leaving its caller's frame in a
-    /// local.
-    fn end_call(&mut self, body: &mut Body, leaf: u32, frame: u32) {
-        body.extend([I::LocalGet(leaf), load(SUBTASK)]);
-        self.builtin(body, ROOT, "[subtask-drop]", &[WORD], false);
-        self.call_drop(body, leaf, DROP_ARGS);
-        body.extend([I::LocalGet(leaf), load(PARENT), I::LocalSet(frame)]);
-        self.free_area(body, leaf);
     }
 
     /// Calls a function that may suspend but doesn't.
@@ -877,13 +775,14 @@ impl Emitter<'_> {
         let (params, results) = (self.flat_params(signature), self.flat(&signature.ret));
         let (index, mut body) = self.new_function(params.clone(), results);
         body.owner = Some(id);
-        let task = self.new_task(&mut body, &signature.ret);
+        let (fiber, base) = self.new_fiber(&mut body, &signature.ret, I::I32Const(0));
+        body.push(I::LocalGet(fiber));
         body.push_slots(&parameters(&params, 0), &params);
-        body.push(I::LocalGet(task));
+        body.push(I::LocalGet(base));
         self.enter(&mut body, Call::Function(&Callee::Def(id)), false);
+        self.runtime_call(&mut body, "fiber_started");
         body.trap_if(self.state.def(id).span, Trap::Suspends(id));
-        self.load(&mut body, &At::Memory(task, RESULT), &signature.ret);
-        self.free_area(&mut body, task);
+        self.finished(&mut body, fiber, &signature.ret);
         (index, body)
     }
 }
@@ -893,10 +792,6 @@ enum Call<'a> {
     Function(&'a Callee),
     /// The types of the parameters, and a local with the index of the function.
     Value(Vec<ValType>, u32),
-}
-
-/// Pushes what asks for the next event of a task.
-fn keep_waiting(body: &mut Body, task: u32) {
-    body.extend([I::LocalGet(task), load(SET), I::I32Const(4), I::I32Shl]);
-    body.extend([I::I32Const(WAIT), I::I32Or]);
+    /// An operation that waits, with the type of its result.
+    Op(Op, &'a Type),
 }

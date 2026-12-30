@@ -12,15 +12,18 @@ use rustyline::{Completer, Editor, Helper, Highlighter, Hinter};
 use std::io::{IsTerminal, Read};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const HELP: &str = "\
 Type an expression or a definition to evaluate it.
 
   (ns user (:require [shop.pricing :as p]))   use a namespace of the project
+  :repl/cancel                                cancel all tasks that `spawn` started
   :repl/help                                  show this
   :repl/quit                                  leave, as Ctrl-D does
 
-Ctrl-C clears the line, or stops a running evaluation.";
+Ctrl-C clears the line, or stops a running evaluation. Tasks go on while you type, and
+are cancelled when you leave.";
 
 /// Keeps reading lines while a form is unfinished.
 #[derive(Completer, Helper, Highlighter, Hinter)]
@@ -73,7 +76,11 @@ pub fn run() -> Result<ExitCode> {
     if !interactive {
         let mut text = String::new();
         std::io::stdin().read_to_string(&mut text).map_err(plain)?;
-        let ok = evaluate(&mut session, "stdin", &text, color) != Some(false);
+        let mut ok = evaluate(&mut session, "stdin", &text, color) != Some(false);
+        // As in a component, tasks can take longer than the code that starts them.
+        session.run_tasks(&AtomicBool::new(false));
+        session.cancel_tasks();
+        ok &= !show_failures(&mut session, color);
         return Ok(if ok { ExitCode::SUCCESS } else { ExitCode::FAILURE });
     }
 
@@ -87,7 +94,8 @@ pub fn run() -> Result<ExitCode> {
     }
     loop {
         let prompt = format!("{}=> ", session.compiler.namespace());
-        match editor.readline(&prompt) {
+        show_failures(&mut session, color);
+        match read_line(&mut session, &mut editor, &prompt) {
             Ok(text) if text.trim().is_empty() => {}
             Ok(text) => {
                 let _ = editor.add_history_entry(&text);
@@ -108,6 +116,38 @@ pub fn run() -> Result<ExitCode> {
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// Reads a line, while tasks go on.
+fn read_line(
+    session: &mut Session,
+    editor: &mut Editor<Unfinished, DefaultHistory>,
+    prompt: &str,
+) -> rustyline::Result<String> {
+    if !session.has_tasks() {
+        return editor.readline(prompt);
+    }
+    let (is_read, interrupter) = (AtomicBool::new(false), session.interrupter());
+    std::thread::scope(|scope| {
+        let line = scope.spawn(|| {
+            let line = editor.readline(prompt);
+            is_read.store(true, Ordering::SeqCst);
+            interrupter.wake();
+            line
+        });
+        session.run_tasks(&is_read);
+        line.join().unwrap()
+    })
+}
+
+/// Shows the problems that no form reports. Returns whether there are any.
+fn show_failures(session: &mut Session, color: bool) -> bool {
+    let mut failures = session.take_failures();
+    failures.extend(session.take_task_failures());
+    for failure in &failures {
+        println!("{}", failure.render(&session.compiler.sources, color));
+    }
+    !failures.is_empty()
 }
 
 fn history_file() -> Option<PathBuf> {
@@ -141,15 +181,17 @@ fn evaluate(session: &mut Session, name: &str, text: &str, color: bool) -> Optio
             match &*keyword.name {
                 "quit" => return None,
                 "help" => println!("{HELP}"),
+                "cancel" if session.has_tasks() => {
+                    session.cancel_tasks();
+                    println!("All tasks are cancelled.");
+                }
+                "cancel" => println!("There are no tasks."),
                 _ => println!("{}", plain(format!("unknown command `{form}`"))),
             }
             continue;
         }
         let result = session.eval(&form);
-        for failure in session.take_failures() {
-            ok = false;
-            println!("{}", failure.render(&session.compiler.sources, color));
-        }
+        ok &= !show_failures(session, color);
         match result {
             Ok(evaluated) => print(session, &evaluated, color),
             Err(error) => {

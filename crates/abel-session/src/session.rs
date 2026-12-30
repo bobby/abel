@@ -1,22 +1,23 @@
 use crate::bridge::{self, core_value};
-use crate::calls::{Call, Signal};
-use crate::heap::Heap;
+use crate::calls::Signal;
+use crate::heap::{self, Heap};
 use crate::host::{Host, ImportFailed, Running};
 use crate::macros::MacroHost;
 use crate::trap::explain;
 use crate::value::{Value, bits};
 use abel_compiler::emit::{
-    self, DELIVER, EVAL, FINISH, INIT, INIT_ONE, KEEP_ONE, MEMORY, Options, REALLOC, RELEASE,
-    RESET, SESSION, Site, TABLE, global_name,
+    self, EVAL, FINISH, INIT, INIT_ONE, KEEP_ONE, MEMORY, Options, REALLOC, RELEASE, RESET,
+    SESSION, Site, TABLE, global_name,
 };
 use abel_compiler::layout::Layouts;
 use abel_compiler::wit::Import;
 use abel_compiler::{Compiler, DefId, DefKind, Loader, Type, Unit, runtime};
 use abel_syntax::{Diagnostic, Form, Sources};
 use abel_wit::Packages;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use wasmtime::{
     AsContextMut, Caller, Config, Engine, Extern, Func, FuncType, Global, GlobalType, Instance,
     Memory, MemoryType, Module, Mutability, Ref, RefType, Store, StoreContextMut, Table, TableType,
@@ -83,14 +84,35 @@ pub struct Session {
     /// Globals of modules that must be zero again after a trap.
     resets: Vec<Global>,
     tags: BTreeMap<u32, String>,
-    captures: HashMap<u32, Vec<Type>>,
+    /// What blocks hold, by the function in the table that drops them.
+    holders: HashMap<u32, emit::Holder>,
+    /// The functions in the table that put back what `with-redefs` replaced.
+    restores: HashSet<u32>,
+    /// What the form that is running, or the value, will return if it can wait.
+    result: Option<Type>,
+    /// Traps in tasks that no form waited for.
+    failures: Vec<Diagnostic>,
     /// The functions that stand for imports.
     imports: HashMap<Import, Func>,
     options: Options,
     /// Where each module can trap, by module number.
     sites: Vec<Vec<Site>>,
     interrupter: Interrupter,
+    /// Whether the functions for the host are being loaded.
+    is_starting: bool,
 }
+
+/// What a form waits for can't come.
+#[derive(Debug)]
+struct Deadlock;
+
+impl fmt::Display for Deadlock {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "this waits forever, because all tasks wait for each other")
+    }
+}
+
+impl std::error::Error for Deadlock {}
 
 /// Stops an evaluation from another thread.
 #[derive(Clone)]
@@ -106,6 +128,11 @@ impl Interrupter {
         self.engines.iter().for_each(Engine::increment_epoch);
         self.signal.send();
     }
+
+    /// Only ends waiting for tasks in `Session::run_tasks`.
+    pub fn wake(&self) {
+        self.signal.send();
+    }
 }
 
 /// What imported functions need.
@@ -115,15 +142,27 @@ struct Outside {
     /// The components, once an import has been called.
     running: Option<Running>,
     memory: Option<Memory>,
-    /// The session's `cabi_realloc`, once there are imports.
-    allocate: Option<Func>,
+    /// Functions for the host, once there are imports.
+    support: Option<Support>,
     signal: Arc<Signal>,
     /// How often that had been sent when the evaluation started.
     signals: u64,
-    /// What the current task keeps.
+    /// The address of the root of the session's tasks, or zero if there are none.
     context: i32,
     /// The last set of calls that was made.
     last_set: i32,
+}
+
+/// Functions of a module of the session that is always there. All but the first are for tasks,
+/// and `runtime.wat` describes them.
+#[derive(Clone, Copy)]
+struct Support {
+    allocate: Func,
+    deliver: Func,
+    proceed: Func,
+    interrupt: Func,
+    lost: Func,
+    bury: Func,
 }
 
 /// Session memory while the host writes the results of imports.
@@ -136,7 +175,7 @@ struct Guest<'a> {
 impl<'a> Guest<'a> {
     fn new(store: StoreContextMut<'a, Outside>) -> Self {
         let outside = store.data();
-        let (memory, allocate) = (outside.memory.unwrap(), outside.allocate.unwrap());
+        let (memory, allocate) = (outside.memory.unwrap(), outside.support.unwrap().allocate);
         Self { store, memory, allocate }
     }
 }
@@ -239,7 +278,8 @@ fn write_result(
     signature.store(&mut Guest::new(store), to, value)
 }
 
-/// The canonical ABI's own functions, for a session that has one task.
+/// The canonical ABI's own functions, for the one root that a session has. A call that isn't
+/// known was lost with the components.
 fn builtin(
     mut caller: Caller<'_, Outside>,
     name: &str,
@@ -259,14 +299,18 @@ fn builtin(
             *last
         }
         "[waitable-join]" => {
-            let set = word(1) as u32;
-            return caller.data_mut().with(|_, running, _| {
-                running.calls.get_mut(&(word(0) as u32)).expect("the call is known").set = set;
-                Ok(())
-            });
+            let running = caller.data_mut().running.as_mut();
+            if let Some(call) = running.and_then(|r| r.calls.get_mut(&(word(0) as u32))) {
+                call.set = word(1) as u32;
+            }
+            return Ok(());
         }
         "[subtask-cancel]" => {
             let call = word(0) as u32;
+            if caller.data().running.as_ref().is_none_or(|r| !r.calls.contains_key(&call)) {
+                results[0] = Val::I32(CANCELLED);
+                return Ok(());
+            }
             let signal = caller.data().signal.clone();
             let count = caller.data().signals;
             let value = caller.data_mut().with(|host, running, _| {
@@ -283,12 +327,12 @@ fn builtin(
             }
         }
         "[subtask-drop]" => {
-            return caller.data_mut().with(|_, running, _| {
+            if let Some(running) = &mut caller.data_mut().running {
                 running.calls.remove(&(word(0) as u32));
-                Ok(())
-            });
+            }
+            return Ok(());
         }
-        // The set of a session's only task needs no other upkeep.
+        // Sets need no other upkeep.
         "[waitable-set-drop]" | "[task-cancel]" => return Ok(()),
         _ => unreachable!("Abel uses no other functions"),
     };
@@ -327,7 +371,7 @@ impl Session {
             host,
             running: None,
             memory: None,
-            allocate: None,
+            support: None,
             signal: signal.clone(),
             signals: 0,
             context: 0,
@@ -353,11 +397,15 @@ impl Session {
             globals: HashMap::new(),
             resets: Vec::new(),
             tags: BTreeMap::new(),
-            captures: HashMap::new(),
+            holders: HashMap::new(),
+            restores: HashSet::new(),
+            result: None,
+            failures: Vec::new(),
             imports: HashMap::new(),
             options,
             sites: Vec::new(),
             interrupter,
+            is_starting: false,
         })
     }
 
@@ -368,9 +416,10 @@ impl Session {
     /// The components and host functions that the session can import. Those that are
     /// running are stopped.
     pub fn host(&mut self) -> &mut Host {
-        let outside = self.store.data_mut();
-        outside.running = None;
-        &mut outside.host
+        if self.store.data_mut().running.take().is_some() {
+            self.clean_up();
+        }
+        &mut self.store.data_mut().host
     }
 
     /// Loads a file, and makes its namespace the current one.
@@ -438,9 +487,8 @@ impl Session {
     /// Checks that memory holds exactly what the session's definitions refer to.
     pub fn check_memory(&mut self) -> Result<(), String> {
         let roots = self.roots();
-        let heap =
-            Heap { state: self.compiler.state(), captures: &self.captures, tags: &self.tags };
-        heap.check(self.memory.data(&self.store), &roots)
+        let heap = Heap { state: self.compiler.state(), holders: &self.holders, tags: &self.tags };
+        heap.check(self.memory.data(&self.store), &roots, self.root())
     }
 
     /// Bytes of memory that are set aside for values, whether in use or not.
@@ -453,24 +501,166 @@ impl Session {
         self.memory.data(&self.store).windows(bytes.len()).any(|window| window == bytes)
     }
 
-    /// Frees what code that trapped was working on, and stops replacing imports.
-    pub(crate) fn repair_memory(&mut self) {
+    /// The root of the session's tasks, if there are any.
+    fn root(&self) -> Option<u32> {
+        Some(self.store.data().context as u32).filter(|root| *root != 0)
+    }
+
+    fn word(&self, at: u32) -> u32 {
+        crate::value::number(self.memory.data(&self.store), at, 4) as u32
+    }
+
+    fn set_word(&mut self, at: u32, word: u32) {
+        let memory = self.memory.data_mut(&mut self.store);
+        memory[at as usize..][..4].copy_from_slice(&word.to_le_bytes());
+    }
+
+    fn fibers(&self) -> Vec<heap::Fiber> {
+        let memory = self.memory.data(&self.store);
+        self.root().map_or_else(Vec::new, |root| heap::fibers(memory, root))
+    }
+
+    /// Whether the form that runs is a task that isn't done.
+    fn has_form(&self) -> bool {
+        self.root().is_some_and(|root| self.word(root + 24) != 0)
+    }
+
+    /// Whether tasks go on although no form runs.
+    pub fn has_tasks(&self) -> bool {
+        self.root().is_some()
+    }
+
+    /// Makes the session usable after a trap, or after the components were lost. Ends the
+    /// tasks that this interrupted, and frees what they were working on.
+    pub(crate) fn clean_up(&mut self) {
         for global in &self.resets {
             global.set(&mut self.store, Val::I32(0)).unwrap();
         }
+        self.set_word(0, 0);
+        self.set_word(4, 0);
+        if self.fibers().iter().any(|fiber| fiber.leaf == 0) {
+            // Their code needs valid memory.
+            self.repair_memory();
+        }
+        // They still do what they must at their end. That could also trap, but then there is
+        // less to do the next time.
+        while let Some(fiber) = self.fibers().iter().find(|fiber| fiber.leaf == 0) {
+            let args = [Val::I32(fiber.address as i32)];
+            let support = self.store.data().support.unwrap();
+            self.store.set_epoch_deadline(1);
+            if support.bury.call(&mut self.store, &args, &mut []).is_err() {
+                self.repair_memory();
+            }
+        }
+        if let Some(root) = self.root() {
+            let mut waiting = Vec::new();
+            for fiber in self.fibers() {
+                let call = self.word(fiber.leaf + 12);
+                if call != 0 {
+                    waiting.push((fiber.address, call));
+                }
+            }
+            match &mut self.store.data_mut().running {
+                Some(running) => {
+                    running.calls.retain(|id, _| waiting.iter().any(|(_, call)| call == id));
+                }
+                None if !waiting.is_empty() => {
+                    let args = [waiting[0].0, root].map(|word| Val::I32(word as i32));
+                    let support = self.store.data().support.unwrap();
+                    self.store.set_epoch_deadline(1);
+                    let _ = support.lost.call(&mut self.store, &args, &mut []);
+                    // Stopping one can stop others.
+                    return self.clean_up();
+                }
+                None => {}
+            }
+        } else if let Some(running) = &mut self.store.data_mut().running {
+            running.calls.clear();
+        }
+        self.repair_memory();
+    }
+
+    /// Frees what code that trapped was working on, and stops replacing imports, unless a
+    /// task that waits will do that.
+    fn repair_memory(&mut self) {
+        let guards = heap::guards(self.memory.data(&self.store), &self.fibers());
         let state = self.compiler.state();
-        for kind in state.replacements() {
-            let DefKind::Value { ty, global, .. } = kind else { unreachable!() };
-            for part in 0..Layouts::new(state).flat(ty).len() {
-                if let Some(global) = self.globals.get(&global_name(*global, part)) {
-                    global.set(&mut self.store, Val::I32(0)).unwrap();
+        if !guards.iter().any(|function| self.restores.contains(function)) {
+            for kind in state.replacements() {
+                let DefKind::Value { ty, global, .. } = kind else { unreachable!() };
+                for part in 0..Layouts::new(state).flat(ty).len() {
+                    if let Some(global) = self.globals.get(&global_name(*global, part)) {
+                        global.set(&mut self.store, Val::I32(0)).unwrap();
+                    }
                 }
             }
         }
         let roots = self.roots();
-        let heap =
-            Heap { state: self.compiler.state(), captures: &self.captures, tags: &self.tags };
-        heap.repair(self.memory.data_mut(&mut self.store), &roots);
+        let finished = self.word(runtime::FINISHED);
+        let result = self.result.as_ref().filter(|_| finished != 0).map(|ty| (finished, ty));
+        let tasks = self.root();
+        let heap = Heap { state: self.compiler.state(), holders: &self.holders, tags: &self.tags };
+        heap.repair(self.memory.data_mut(&mut self.store), &roots, tasks, result);
+    }
+
+    fn explain(&self, error: &wasmtime::Error) -> Diagnostic {
+        let find = |name: Option<&str>| Some(&self.sites.get(name?.parse::<usize>().ok()?)?[..]);
+        explain(error, self.compiler.state(), &self.compiler.sources, find)
+    }
+
+    /// Cleans up after an error. Returns it if it ended the form, and otherwise remembers it.
+    fn recover(&mut self, error: wasmtime::Error) -> Option<wasmtime::Error> {
+        let had_form = self.has_form();
+        let diagnostic = self.explain(&error);
+        self.clean_up();
+        if had_form && !self.has_form() {
+            return Some(error);
+        }
+        self.failures.push(diagnostic.note("this ended a task that `spawn` started"));
+        None
+    }
+
+    /// The traps in tasks that no form waited for, since the last time.
+    pub fn take_task_failures(&mut self) -> Vec<Diagnostic> {
+        std::mem::take(&mut self.failures)
+    }
+
+    /// Cancels all tasks.
+    pub fn cancel_tasks(&mut self) {
+        self.listen();
+        if self.has_tasks() {
+            let deliver = self.store.data().support.unwrap().deliver;
+            // What goes wrong is remembered.
+            let _ = self.step(deliver, &[EVENT_CANCELLED, 0, 0]);
+        }
+        // One may have started others at its end.
+        debug_assert!(!self.has_tasks());
+    }
+
+    /// Lets tasks go on until none of them can, or until `is_enough`. Whoever sets that must
+    /// call `Interrupter::wake` afterwards.
+    pub fn run_tasks(&mut self, is_enough: &AtomicBool) {
+        loop {
+            self.listen();
+            let Some(root) = self.root().filter(|_| !is_enough.load(Ordering::SeqCst)) else {
+                return;
+            };
+            let support = self.store.data().support.unwrap();
+            self.step(support.proceed, &[root as i32]).expect("no form runs");
+            let set = self.root().map_or(0, |root| self.word(root + 12));
+            if !self.can_go_on(set) {
+                return;
+            }
+            let outside = self.store.data();
+            let (signal, count) = (outside.signal.clone(), outside.signals);
+            self.next(set, &signal, count).expect("no form runs");
+        }
+    }
+
+    /// Whether something can still come for the tasks that wait.
+    fn can_go_on(&self, set: u32) -> bool {
+        let mut calls = self.store.data().running.iter().flat_map(|r| r.calls.values());
+        calls.any(|call| call.set == set)
     }
 
     /// Compiles a change and runs its code. If either fails, the change is undone.
@@ -490,16 +680,11 @@ impl Session {
         match result {
             Ok(value) => Ok((unit, value)),
             Err(error) => {
-                let find =
-                    |name: Option<&str>| Some(&self.sites.get(name?.parse::<usize>().ok()?)?[..]);
-                let diagnostic =
-                    explain(&error, self.compiler.state(), &self.compiler.sources, find);
+                let diagnostic = self.explain(&error);
                 let undo = self.compiler.restore(saved, &unit);
                 self.execute(&undo).expect("replacing functions runs no code");
-                // Nobody waits any more for calls that are left. Usually there are none.
-                let outside = self.store.data_mut();
-                outside.running.take_if(|running| !running.calls.is_empty());
-                self.repair_memory();
+                self.set_word(runtime::FINISHED, 0);
+                self.clean_up();
                 Err(Error::Trap(diagnostic))
             }
         }
@@ -526,7 +711,8 @@ impl Session {
         self.compiler.reserve_slots(output.slots);
         self.sites.push(output.sites);
         self.tags.extend(output.tags);
-        self.captures.extend(output.captures);
+        self.holders.extend(output.holders);
+        self.restores.extend(output.restores);
         let missing = u64::from(self.compiler.slots()).saturating_sub(self.table.size(&self.store));
         if missing > 0 {
             // Grow geometrically, since most evaluations add a slot.
@@ -562,7 +748,7 @@ impl Session {
         for export in module.exports().filter(|e| e.name().starts_with(RESET)) {
             self.resets.extend(instance.get_global(&mut self.store, export.name()));
         }
-        if let Err(error) = self.initialize(&instance, &output.old) {
+        if let Err(error) = self.initialize(&instance, &output.old, &output.steps) {
             for (global, value) in saved {
                 global.set(&mut self.store, value)?;
             }
@@ -577,7 +763,7 @@ impl Session {
         let last = finish.unwrap_or(eval);
         let mut results = vec![Val::I32(0); last.ty(&self.store).results().len()];
         if finish.is_some() {
-            self.start(&instance, eval)?;
+            self.start(eval, ty)?;
         }
         last.call(&mut self.store, &[], &mut results)?;
         let memory = self.memory.data(&self.store);
@@ -590,15 +776,20 @@ impl Session {
     }
 
     /// Computes the values that a module defines. `old` names the globals with those that
-    /// it replaces, if it does this in steps.
-    fn initialize(&mut self, instance: &Instance, old: &[String]) -> wasmtime::Result<()> {
+    /// it replaces, if it does this in steps, and `steps` has the types.
+    fn initialize(
+        &mut self,
+        instance: &Instance,
+        old: &[String],
+        steps: &[Type],
+    ) -> wasmtime::Result<()> {
         let old: Vec<_> = old.iter().map(|name| self.globals[name]).collect();
         let old: Vec<_> = old.iter().map(|global| global.get(&mut self.store)).collect();
         let mut step = 0;
         while let Some(first) = instance.get_func(&mut self.store, &format!("{INIT_ONE}{step}")) {
             match instance.get_func(&mut self.store, &format!("{KEEP_ONE}{step}")) {
                 Some(keep) => {
-                    self.start(instance, first)?;
+                    self.start(first, &steps[step])?;
                     keep.call(&mut self.store, &[], &mut [])?;
                 }
                 None => first.call(&mut self.store, &[], &mut [])?,
@@ -611,42 +802,92 @@ impl Session {
         }
     }
 
-    /// Runs code that can wait until its result is ready.
-    fn start(&mut self, instance: &Instance, start: Func) -> wasmtime::Result<()> {
-        let mut code = [Val::I32(0)];
-        start.call(&mut self.store, &[], &mut code)?;
-        while let [Val::I32(waits)] = code
+    /// Runs code that can wait until its result, which has the given type, is ready. Other
+    /// tasks go on meanwhile.
+    fn start(&mut self, start: Func, ty: &Type) -> wasmtime::Result<()> {
+        self.result = Some(ty.clone());
+        let mut code = self.step(start, &[]);
+        while let Ok(waits) = code
             && waits != DONE
         {
-            let deliver = instance.get_func(&mut self.store, DELIVER).unwrap();
-            let set = waits as u32 >> 4;
-            let outside = self.store.data_mut();
+            let outside = self.store.data();
             let (signal, count) = (outside.signal.clone(), outside.signals);
-            let is_wanted = |_, call: &Call| call.set == set;
-            let next = outside.with(|host, running, _| {
-                let mut wanted = running.calls.values().filter(|call| is_wanted(0, call));
-                let import = wanted.next().expect("it waits for a call").import.clone();
-                match host.next_ended(running, is_wanted, (&signal, count)) {
-                    Ok(Some((call, result))) => {
-                        Ok(Some((call, result.map_err(|e| failed(&import, e))?)))
-                    }
-                    Ok(None) => Ok(None),
-                    Err(e) => Err(failed(&import, e)),
+            code = match self.next(waits as u32 >> 4, &signal, count) {
+                Ok(Some(code)) => Ok(code),
+                Err(error) => Err(error),
+                Ok(None) => {
+                    // Let the form clean up. Another signal stops that too.
+                    self.listen();
+                    let interrupt = self.store.data().support.unwrap().interrupt;
+                    let ended = self.step(interrupt, &[]);
+                    ended.and(Err(wasmtime::Trap::Interrupt.into()))
                 }
-            })?;
-            let Some((call, value)) = next else {
-                // Let the code clean up. Another signal stops that too.
-                self.listen();
-                self.store.set_epoch_deadline(1);
-                deliver.call(&mut self.store, &[EVENT_CANCELLED, 0].map(Val::I32), &mut code)?;
-                return Err(wasmtime::Trap::Interrupt.into());
             };
-            let value = value.expect("only the session cancels calls");
-            write_result(self.store.as_context_mut(), call, &value)?;
-            let event = [EVENT_SUBTASK, RETURNED].map(Val::I32);
-            deliver.call(&mut self.store, &event, &mut code)?;
         }
-        Ok(())
+        self.result = None;
+        code.map(|_| ())
+    }
+
+    /// Runs some of the session's code, and what can go on after that. A trap ends only the
+    /// tasks that it interrupts. If that is the form, this fails.
+    fn step(&mut self, func: Func, args: &[i32]) -> wasmtime::Result<i32> {
+        let (mut func, mut args) = (func, args.to_vec());
+        let mut failure = None;
+        loop {
+            let mut code = [Val::I32(DONE)];
+            let words: Vec<_> = args.iter().map(|word| Val::I32(*word)).collect();
+            self.store.set_epoch_deadline(1);
+            if let Err(error) = func.call(&mut self.store, &words, &mut code) {
+                failure = self.recover(error).or(failure);
+                // Others can be waiting for those that it ended.
+                if let Some(root) = self.root() {
+                    (func, args) = (self.store.data().support.unwrap().proceed, vec![root as i32]);
+                    continue;
+                }
+            }
+            return failure.map_or(Ok(code[0].unwrap_i32()), Err);
+        }
+    }
+
+    /// Waits for a call in a set, and continues the task that made it.
+    /// Returns `None` if `signal` is sent before that.
+    fn next(&mut self, set: u32, signal: &Signal, count: u64) -> wasmtime::Result<Option<i32>> {
+        if !self.can_go_on(set) {
+            let interrupt = self.store.data().support.unwrap().interrupt;
+            self.step(interrupt, &[])?;
+            return Err(Deadlock.into());
+        }
+        let next = self.store.data_mut().with(|host, running, _| {
+            // If the components fail, it isn't known because of which call.
+            let first = running.calls.values().find(|call| call.set == set);
+            let first = first.expect("there is one").import.clone();
+            let next = host.next_ended(running, |_, call| call.set == set, (signal, count));
+            let Some((call, result)) = next.map_err(|e| failed(&first, e))? else {
+                return Ok(None);
+            };
+            let import = &running.calls[&call].import;
+            Ok(Some((call, result.map_err(|e| failed(import, e))?)))
+        });
+        let (call, value) = match next {
+            Ok(Some(next)) => next,
+            Ok(None) => return Ok(None),
+            Err(error) => {
+                if let Some(error) = self.recover(error) {
+                    return Err(error);
+                }
+                return match self.root() {
+                    Some(root) => {
+                        let proceed = self.store.data().support.unwrap().proceed;
+                        self.step(proceed, &[root as i32]).map(Some)
+                    }
+                    None => Ok(Some(DONE)),
+                };
+            }
+        };
+        let value = value.expect("only the session cancels calls");
+        write_result(self.store.as_context_mut(), call, &value)?;
+        let deliver = self.store.data().support.unwrap().deliver;
+        self.step(deliver, &[EVENT_SUBTASK, call as i32, RETURNED]).map(Some)
     }
 
     /// Reads a value from the globals that hold it.
@@ -665,21 +906,33 @@ impl Session {
         if let Some(func) = self.imports.get(&import) {
             return Ok(*func);
         }
-        if self.store.data().allocate.is_none() {
-            let module = Module::new(self.store.engine(), emit::allocator())?;
-            let imports: Vec<Extern> = module
-                .imports()
-                .map(|import| match import.name() {
-                    TABLE => self.table.into(),
-                    _ => self.memory.into(),
-                })
-                .collect();
+        let is_builtin = import.module.ends_with("$root") && import.name.starts_with('[');
+        if self.store.data().support.is_none() && !(is_builtin && self.is_starting) {
+            self.is_starting = true;
+            let module = Module::new(self.store.engine(), emit::support(self.options))?;
+            let mut imports: Vec<Extern> = Vec::new();
+            for import in module.imports() {
+                imports.push(match (import.module(), import.name()) {
+                    (SESSION, TABLE) => self.table.into(),
+                    (SESSION, _) => self.memory.into(),
+                    (module, name) => {
+                        let name = name.strip_prefix("[async-lower]").unwrap_or(name);
+                        let (module, name) = (module.to_owned(), name.to_owned());
+                        let ty = import.ty().unwrap_func().clone();
+                        self.import(Import { module, name, suspends: false }, ty)?.into()
+                    }
+                });
+            }
             let instance = Instance::new(&mut self.store, &module, &imports)?;
-            self.store.data_mut().allocate = instance.get_func(&mut self.store, REALLOC);
+            let mut find = |name| instance.get_func(&mut self.store, name).unwrap();
+            let [deliver, proceed, interrupt, lost, bury] = emit::TASKS.map(&mut find);
+            let allocate = find(REALLOC);
+            let support = Support { allocate, deliver, proceed, interrupt, lost, bury };
+            self.store.data_mut().support = Some(support);
         }
         let name = import.clone();
         let func = Func::new(&mut self.store, ty.clone(), move |caller, params, results| {
-            if import.module.ends_with("$root") && import.name.starts_with('[') {
+            if is_builtin {
                 builtin(caller, &import.name, params, results)
             } else if import.suspends {
                 results[0] = Val::I32(begin_import(caller, &import, params)?);

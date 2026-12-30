@@ -280,6 +280,10 @@ fn linker(engine: &Engine) -> Result<Linker<Model>> {
         c.data_mut().done = true;
         Ok(state)
     })?;
+    // One call at a time never wakes another.
+    for name in ["[future-drop-readable-unit]", "[future-drop-writable-unit]"] {
+        linker.func_wrap(root, name, |_: i32| -> () { unreachable!() })?;
+    }
     linker.func_wrap("[export]$root", "[task-cancel]", |mut c: Context| {
         c.data_mut().cancelled = true
     })?;
@@ -459,13 +463,13 @@ fn explore(name: &str, args: &[&[&str]], n: Option<i64>, expected: &[&str]) -> R
 #[test]
 fn a_string_survives_waiting() -> Result<()> {
     assert_eq!(explore("greet", &[&["bob"]], None, &["hello bob, KEY-BOB and bob"])?, 7);
-    // The task, the frames of the function and of the call, the name, the greeting and,
+    // What there is for all tasks (the call's root, its fiber and who waits), the frames of the function and of the call, the name, the greeting and,
     // until the call has started, the key.
     for (plan, waits) in [
         (Plan::AtOnce, &[][..]),
-        (Plan::Later, &[6, 5]),
-        (Plan::Started, &[5]),
-        (Plan::CancelWaiting, &[6]),
+        (Plan::Later, &[8, 7]),
+        (Plan::Started, &[7]),
+        (Plan::CancelWaiting, &[8]),
     ] {
         let run = run(&CHECKED_APP, "greet", &[&["bob"]], None, &[plan])?;
         assert_eq!(run.waits, waits, "{plan:?}");
@@ -528,8 +532,8 @@ fn tail_calls_keep_no_frames() -> Result<()> {
     assert_eq!((run.left, run.calls, run.waits.len()), (0, 100_000, 0));
     let run = run_all("tails", 2_000, &[Plan::Later; 1_000])?;
     assert_eq!((run.left, run.calls), (0, 1_000));
-    // The task, one frame, the call and, until it has started, what it is given.
-    assert!(run.waits.chunks(2).all(|waits| waits == [4, 3]), "{:?}", &run.waits[..4]);
+    // Three blocks for tasks, one frame, the call and, until it has started, what it is given.
+    assert!(run.waits.chunks(2).all(|waits| waits == [6, 5]), "{:?}", &run.waits[..4]);
     Ok(())
 }
 

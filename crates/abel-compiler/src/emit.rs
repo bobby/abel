@@ -14,7 +14,7 @@ mod wit;
 
 use crate::ir::{Callee, Code, Expr, ExprKind, LoopId, Use};
 use crate::layout::Layouts;
-use crate::op::Op;
+use crate::op::{Op, Unable};
 use crate::runtime::{self, Runtime};
 use crate::state::{DefKind, State};
 use crate::types::{Prim, Signature, Type};
@@ -51,6 +51,7 @@ pub enum Trap {
     Atom,
     /// `assert` found something false.
     Assert,
+    Unable(Unable),
     /// Something that this call of a library function does.
     Inside,
     /// A checked build used memory after freeing it.
@@ -82,17 +83,37 @@ pub struct Output {
     pub heap_start: u32,
     /// Names for the type tags in the headers of allocated blocks.
     pub tags: BTreeMap<u32, String>,
-    /// For each function in the table that drops an environment, what it finds there.
-    pub captures: Vec<(u32, Vec<Type>)>,
+    /// What blocks hold that refer to a function in the table which drops them.
+    pub holders: Vec<(u32, Holder)>,
+    /// The functions in the table that put back what `with-redefs` replaced.
+    pub restores: Vec<u32>,
     /// Slots of a session's table that the module fills, in addition to those of
     /// functions.
     pub slots: u32,
     /// The imported functions, in order.
     pub imports: Vec<Import>,
+    /// The types of the values that are initialized in turn.
+    pub steps: Vec<Type>,
     /// The session globals whose values `init` must be given to drop, if values are
     /// initialized in turn.
     pub old: Vec<String>,
 }
+
+/// What a function in the table that drops a block finds there.
+#[derive(Clone, Debug)]
+pub enum Holder {
+    /// The environment of a function, with what follows its first word.
+    Environment(Vec<Type>),
+    /// The arguments of a call that hasn't started.
+    Arguments(Type),
+    /// The frame of a function that waits: for each place, where values are.
+    Frame(Vec<(u32, Vec<(u32, Type)>)>),
+    /// The frame of `Op::Finally`.
+    Finally,
+}
+
+/// The function that puts back what `with-redefs` replaced.
+pub const RESTORE: &str = "with-redefs-end";
 
 /// Choices for testing.
 #[derive(Clone, Copy, Debug, Default)]
@@ -133,8 +154,9 @@ pub const EVAL: &str = "eval";
 pub const RELEASE: &str = "release";
 /// The export of a session module that hands over the result of `eval` if that can wait.
 pub const FINISH: &str = "finish";
-/// The export of a session module that continues what waits, given an event.
-pub const DELIVER: &str = "deliver";
+/// The functions that the host of a session uses to run tasks. See `runtime.wat`.
+pub const TASKS: [&str; 5] =
+    ["fiber_deliver", "fiber_proceed", "fiber_interrupt", "fiber_lost", "fiber_bury"];
 /// How the exports start that initialize each value in turn, if one of them can wait. Such
 /// a value also has an export to keep it once it is there.
 pub const INIT_ONE: &str = "init-";
@@ -160,12 +182,14 @@ pub fn component(state: &State, exports: &[(String, DefId)], options: Options) -
     emitter.finish(exports, &[], &[])
 }
 
-/// Emits a session's module that exports `cabi_realloc`, for the host to make values.
-pub fn allocator() -> Vec<u8> {
+/// Emits a session's module that exports `cabi_realloc`, for the host to make values, and
+/// the functions for running tasks.
+pub fn support(options: Options) -> Vec<u8> {
     let state = State::default();
-    let mut emitter = Emitter::new(&state, true, Options::default());
-    let function = emitter.runtime_function(REALLOC);
-    emitter.finish(vec![(REALLOC.to_owned(), function)], &[], &[]).wasm
+    let mut emitter = Emitter::new(&state, true, options);
+    let names = [REALLOC].into_iter().chain(TASKS);
+    let exports = names.map(|name| (name.to_owned(), emitter.runtime_function(name))).collect();
+    emitter.finish(exports, &[], &[]).wasm
 }
 
 /// Emits a module that exports a macro as `MACRO`, and an allocator for its arguments.
@@ -219,7 +243,6 @@ pub fn session(state: &State, unit: &Unit, name: &str, free_slot: u32, options: 
         if code.functions[0].suspends {
             exports.push((EVAL.to_owned(), emitter.function(Key::StartOne(None))));
             exports.push((FINISH.to_owned(), emitter.function(Key::FinishOne(None))));
-            exports.push((DELIVER.to_owned(), emitter.function(Key::Deliver)));
         } else {
             exports.push((EVAL.to_owned(), emitter.function(Key::Entry(0))));
         }
@@ -293,10 +316,8 @@ enum Key {
     Export(DefId),
     /// Starts an async export.
     Start(DefId),
-    /// Tells an async export about an event.
-    Callback(DefId),
-    /// What all async exports do about an event.
-    Deliver,
+    /// Returns the result of an async export.
+    Done(DefId),
     /// Calls a function that may suspend from code that can't.
     Run(DefId),
     /// Enters a function again that waited, given its frame.
@@ -367,6 +388,7 @@ struct Emitter<'a> {
     /// The names of the async exports.
     lifted: HashMap<DefId, String>,
     old: Vec<String>,
+    steps: Vec<Type>,
 }
 
 /// A function body under construction.
@@ -407,7 +429,7 @@ impl<'a> Emitter<'a> {
             old_globals: Vec::new(),
             own_globals: Vec::new(),
             options,
-            tags: BTreeMap::new(),
+            tags: runtime::TAGS.map(|(tag, name)| (tag, name.to_owned())).into(),
             table: Vec::new(),
             uses_table: session,
             free_slot: 1,
@@ -419,6 +441,7 @@ impl<'a> Emitter<'a> {
             replacements: BTreeSet::new(),
             lifted: HashMap::new(),
             old: Vec::new(),
+            steps: Vec::new(),
         }
     }
 
@@ -598,6 +621,7 @@ impl<'a> Emitter<'a> {
         if init.iter().any(|id| self.suspends(*id)) {
             // The host runs the steps, since it has to wait between some of them.
             for (step, id) in init.iter().enumerate() {
+                self.steps.push(self.type_of(*id).clone());
                 let first = match self.suspends(*id) {
                     true => {
                         let keep = self.function(Key::FinishOne(Some(*id)));
@@ -608,7 +632,6 @@ impl<'a> Emitter<'a> {
                 };
                 exports.push((format!("{INIT_ONE}{step}"), self.function(first)));
             }
-            exports.push((DELIVER.to_owned(), self.function(Key::Deliver)));
             for (global, ty) in &replaced {
                 let parts = 0..self.flat(ty).len();
                 self.old.extend(parts.map(|part| global_name(*global, part)));
@@ -859,25 +882,41 @@ impl<'a> Emitter<'a> {
         debug_assert!(
             wasmparser::validate(&wasm).map_err(|e| eprintln!("invalid module: {e}")).is_ok()
         );
-        let captures = (self.table.iter().zip(self.free_slot..))
-            .filter_map(|(key, slot)| match key {
-                Key::DropCaptures(types) => Some((slot, types.clone())),
-                _ => None,
-            })
-            .collect();
+        let mut holders = Vec::new();
+        let mut restores = Vec::new();
+        for (key, slot) in self.table.iter().zip(self.free_slot..) {
+            let holder = match key {
+                Key::DropCaptures(types) => Holder::Environment(types.clone()),
+                Key::DropArgs(ty) => Holder::Arguments(ty.clone()),
+                Key::Cancel(owner, index) => Holder::Frame(self.saved(*owner, *index)),
+                Key::Runtime(function) if function.name() == "fiber_guard_cancel" => {
+                    Holder::Finally
+                }
+                Key::Wrapper(owner, Some(index), _)
+                    if self.owner_code(*owner).functions[*index].name.ends_with(RESTORE) =>
+                {
+                    restores.push(slot);
+                    continue;
+                }
+                _ => continue,
+            };
+            holders.push((slot, holder));
+        }
         let heap_start = runtime::heap_start(self.data.len() as u32);
         Output {
             wasm,
             sites,
             heap_start,
             tags: self.tags,
-            captures,
+            holders,
+            restores,
             slots: self.table.len() as u32,
             imports: (self.imports.into_iter())
                 .map(|(import, _)| import)
                 .filter(|import| !import.name.starts_with('['))
                 .collect(),
             old: self.old,
+            steps: self.steps,
         }
     }
 
@@ -917,10 +956,9 @@ impl<'a> Emitter<'a> {
                 (owner, local) => code(&self.owner_code(*owner), local.unwrap()),
             },
             Key::Export(id) => format!("export {}", self.state.def(*id).name),
-            Key::Start(id) | Key::Callback(id) | Key::Run(id) => self.state.def(*id).name.clone(),
+            Key::Start(id) | Key::Done(id) | Key::Run(id) => self.state.def(*id).name.clone(),
             Key::Resume(id, i) => format!("resume {}", code(&self.owner_code(*id), *i)),
             Key::Cancel(id, i) => format!("cancel {}", code(&self.owner_code(*id), *i)),
-            Key::Deliver => "deliver".into(),
             Key::DropArgs(ty) => helper("drop-args", ty),
             Key::DropResult(ty) => helper("drop-result", ty),
             Key::PostReturn(ty) => helper("post-return", ty),
@@ -938,8 +976,7 @@ impl<'a> Emitter<'a> {
             Key::Runtime(function) => return self.runtime(function),
             Key::Export(id) => return self.export_wrapper(id),
             Key::Start(id) => return self.start(id),
-            Key::Callback(id) => return self.callback(id),
-            Key::Deliver => return self.deliver(),
+            Key::Done(id) => return self.done(id),
             Key::Run(id) => return self.run(id),
             Key::Resume(id, index) => return self.resume(id, index),
             Key::Cancel(id, index) => return self.cancel(id, index),
@@ -1017,7 +1054,14 @@ impl<'a> Emitter<'a> {
         let mut body = Body::new(None);
         body.params = source.params.len() as u32;
         body.locals = source.locals.clone();
-        source.copy(|callee| self.function(Key::Runtime(callee)), |i| body.push(i));
+        let mut uses_table = false;
+        let is_task = function.name().starts_with("fiber");
+        let checked = is_task && self.options.checked;
+        source.copy(&mut Copy { emitter: self, checked }, |i| {
+            uses_table |= matches!(i, I::CallIndirect { .. });
+            body.push(i);
+        });
+        self.uses_table |= uses_table;
         let trap = match function.name() {
             "check" => Trap::UseAfterFree,
             _ => Trap::OutOfMemory,
@@ -1058,6 +1102,15 @@ impl<'a> Emitter<'a> {
                 let slots = self.global(*id);
                 self.retain(body, &slots, &expr.ty);
                 body.push_slots(&slots, &self.flat(&expr.ty));
+            }
+            ExprKind::Op(Op::Fail(why), _) => body.trap(expr.span, Trap::Unable(*why)),
+            ExprKind::Op(op, args) if let Some(function) = op.of_tasks() => {
+                if self.direct {
+                    // Macros have no tasks.
+                    return body.trap(expr.span, Trap::Suspends(body.owner.unwrap()));
+                }
+                self.args(body, args);
+                self.runtime_call(body, function);
             }
             ExprKind::Op(op, args) => {
                 let on_data = args.first().is_none_or(|a| !matches!(a.ty, Type::Prim(_)));
@@ -1239,6 +1292,32 @@ impl<'a> Emitter<'a> {
         };
         let index = self.function(key);
         body.push(if tail { I::ReturnCall(index) } else { I::Call(index) });
+    }
+}
+
+/// Copies functions of the runtime to a module.
+struct Copy<'e, 'a> {
+    emitter: &'e mut Emitter<'a>,
+    /// Whether to call versions that overwrite what they free.
+    checked: bool,
+}
+
+impl runtime::Link for Copy<'_, '_> {
+    fn function(&mut self, function: Runtime) -> u32 {
+        let function = match function.name() {
+            "free" if self.checked => Runtime::named("checked_free"),
+            _ => function,
+        };
+        self.emitter.function(Key::Runtime(function))
+    }
+
+    fn import(&mut self, module: &str, name: &str, ty: u32) -> u32 {
+        let import = Import { module: module.into(), name: name.into(), suspends: false };
+        self.emitter.imported_function(&import, ty)
+    }
+
+    fn type_index(&mut self, params: &[ValType], results: &[ValType]) -> u32 {
+        self.emitter.type_index(params.to_vec(), results.to_vec())
     }
 }
 

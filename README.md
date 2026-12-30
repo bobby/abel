@@ -105,6 +105,19 @@ its body doesn't wait:
 (atomic (reset! from 0) (swap! to + amount))  ; an error if anything here may suspend
 ```
 
+`spawn` starts a task that goes on while the program does something else, and `join` waits for
+its result. A task belongs to a scope, and leaving `with-scope` cancels what is still running:
+
+```clojure
+(defn first-page [a b]
+  (with-scope
+    (let [x (spawn (fetch a))
+          y (spawn (fetch b))]     ; both are fetched at the same time
+      (str (join x) (join y)))))
+```
+
+At the REPL, tasks go on while you type, and `:repl/cancel` stops them.
+
 Protocols are implemented for types, and calls are resolved when compiling:
 
 ```clojure

@@ -10,7 +10,7 @@ use crate::state::{Class, Field, Scope, State, TypeKind};
 use crate::types::{Con, Prim, Type};
 use crate::{DefId, LocalId};
 use abel_syntax::{Diagnostic, Form, Kind, Span, Symbol};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 /// How deeply expressions can be nested. The reader allows less, so only macros can
@@ -48,7 +48,7 @@ pub const SPECIAL: &[&str] = &[
 ];
 
 /// Forms in the design that aren't implemented yet.
-const PLANNED: &[&str] = &["deflazy", "atomic", "par", "spawn", "with-scope", "defer", "select"];
+const PLANNED: &[&str] = &["deflazy", "par", "pmap", "defer", "select"];
 
 #[derive(Clone, Debug)]
 pub struct Annotation {
@@ -81,6 +81,9 @@ pub struct Lambda {
     pub ret: Option<Annotation>,
     pub body: Expr,
     pub captures: BTreeSet<LocalId>,
+    /// For the body of a form that `?` can leave, the function that contains the form. The
+    /// result is then a `Result`: the body's value, or what that function returns.
+    pub leaves: Option<usize>,
     /// The span of the parameter vector.
     pub span: Span,
     calls: BTreeSet<usize>,
@@ -90,7 +93,8 @@ impl Lambda {
     /// A definition without local functions.
     pub(crate) fn outermost(name: &str, params: Vec<LocalId>, body: Expr, span: Span) -> Self {
         let (captures, calls) = (BTreeSet::new(), BTreeSet::new());
-        Self { name: name.to_owned(), params, ret: None, body, captures, span, calls }
+        let name = name.to_owned();
+        Self { name, params, ret: None, body, captures, leaves: None, span, calls }
     }
 }
 
@@ -159,6 +163,9 @@ pub enum ExprKind {
     Ascribe(Annotation, Box<Expr>),
     /// An expression that must finish without suspending, because of what is at the span.
     Steady(Box<Expr>, Span, &'static str),
+    /// The value of the body of a form that `?` left or didn't, given the result of the
+    /// function for that body. If it did, the function around the form returns too.
+    Left(Box<Expr>),
     /// Changes what is called instead of an import, which this value holds, and returns
     /// what was before.
     Replace(DefId, Box<Expr>),
@@ -226,6 +233,8 @@ pub struct Resolver<'a> {
     /// The local functions around the current expression, innermost last.
     active: Vec<usize>,
     captures: Vec<(BTreeSet<LocalId>, BTreeSet<usize>)>,
+    /// The local functions that are bodies of forms, and whether `?` leaves them.
+    inner: HashMap<usize, bool>,
     exprs: usize,
     loops: u32,
     used_loops: BTreeSet<LoopId>,
@@ -463,6 +472,7 @@ impl<'a> Resolver<'a> {
             functions: Vec::new(),
             active: Vec::new(),
             captures: Vec::new(),
+            inner: HashMap::new(),
             exprs: 0,
             loops: 0,
             used_loops: BTreeSet::new(),
@@ -518,6 +528,7 @@ impl<'a> Resolver<'a> {
             ret,
             body,
             captures: BTreeSet::new(),
+            leaves: None,
             span: form.span,
             calls: BTreeSet::new(),
         });
@@ -682,10 +693,57 @@ impl<'a> Resolver<'a> {
             ret,
             body,
             captures: BTreeSet::new(),
+            leaves: None,
             span: syntax.params.span,
             calls: BTreeSet::new(),
         });
         index
+    }
+
+    /// Resolves the body of a form as a function without parameters, returning its index and
+    /// whether `?` leaves it, and the form.
+    fn inner(
+        &mut self,
+        name: &str,
+        span: Span,
+        body: impl FnOnce(&mut Self) -> Expr,
+    ) -> (usize, bool) {
+        let index = self.functions.len();
+        let around = *self.active.last().unwrap();
+        self.functions.push(None);
+        self.captures.push(Default::default());
+        self.inner.insert(index, false);
+        self.active.push(index);
+        let body = body(self);
+        self.active.pop();
+        let is_left = self.inner[&index];
+        self.functions[index] = Some(Lambda {
+            name: name.to_owned(),
+            params: Vec::new(),
+            ret: None,
+            body,
+            captures: BTreeSet::new(),
+            leaves: is_left.then_some(around),
+            span,
+            calls: BTreeSet::new(),
+        });
+        self.captures[around].1.insert(index);
+        (index, is_left)
+    }
+
+    /// Calls a function of the library that a form stands for.
+    fn library_call(&mut self, span: Span, name: &str, args: Vec<Expr>) -> Expr {
+        let id = self.state.core_def(name).unwrap_or_else(|| panic!("the library has `{name}`"));
+        self.deps.insert(id);
+        self.new_expr(span, ExprKind::CallDef(id, args))
+    }
+
+    /// Calls such a function with a body, which `?` can leave.
+    fn call_with_body(&mut self, form: &Form, name: &str, body: &[Form]) -> ExprKind {
+        let (index, is_left) = self.inner(name, form.span, |this| this.body(body, form.span, None));
+        let body = self.new_expr(form.span, ExprKind::LocalFunction(index));
+        let call = self.library_call(form.span, name, vec![body]);
+        if is_left { ExprKind::Left(Box::new(call)) } else { call.kind }
     }
 
     /// A sequence of expressions whose last one is the result.
@@ -1388,7 +1446,10 @@ impl<'a> Resolver<'a> {
                         return self.report(Diagnostic::at(form.span, message, ""));
                     }
                 };
-                if self.is_value && self.active.len() == 1 {
+                // It returns from the function around the forms that it is in.
+                let forms = self.active.iter().rev().take_while(|f| self.inner.contains_key(f));
+                let forms: Vec<_> = forms.copied().collect();
+                if self.is_value && self.active.len() == 1 + forms.len() {
                     self.expr(value, None);
                     return self.report(Diagnostic::at(
                         form.span,
@@ -1396,6 +1457,7 @@ impl<'a> Resolver<'a> {
                         "there is nothing to return from",
                     ));
                 }
+                self.inner.extend(forms.into_iter().map(|form| (form, true)));
                 let value = self.expr(value, None);
                 let convert = convert.map(|convert| {
                     let scope = self.scope.len();
@@ -1589,6 +1651,17 @@ impl<'a> Resolver<'a> {
         if let Builtin::WithRedefs = builtin {
             return self.with_redefs(form, args);
         }
+        if let Builtin::Spawn = builtin {
+            // Here `?` ends only the task.
+            let params = Form::new(Kind::Vector(Vec::new()), form.span);
+            let index = self.lambda("spawn", None, &FnSyntax { params: &params, body: args });
+            self.captures[*self.active.last().unwrap()].1.insert(index);
+            let body = self.new_expr(form.span, ExprKind::LocalFunction(index));
+            return self.library_call(form.span, "spawn*", vec![body]).kind;
+        }
+        if let Builtin::WithScope = builtin {
+            return self.call_with_body(form, "with-scope*", args);
+        }
         if let Builtin::Assert = builtin {
             // The message is only for whoever reads the source or the explanation of a trap.
             if let Some(message) = args.get(1).filter(|a| !matches!(a.kind, Kind::String(_))) {
@@ -1663,7 +1736,9 @@ impl<'a> Resolver<'a> {
                 | Builtin::Swap
                 | Builtin::Assert
                 | Builtin::WithRedefs
-                | Builtin::Atomic,
+                | Builtin::Atomic
+                | Builtin::Spawn
+                | Builtin::WithScope,
                 _,
             ) => unreachable!("handled before"),
             (Builtin::Minus, 1) => op(Op::Neg, args),
