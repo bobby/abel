@@ -236,7 +236,9 @@ fn component_results(cases: &[Case], program: &str, results: &mut [String]) {
     }
     let component = built.unwrap_or_else(|e| panic!("{}", render(&compiler, e)));
     let state = compiler.state();
-    let running = Program::new(&component.bytes).unwrap();
+    let mut running = Program::new(&component.bytes).unwrap();
+    // Sessions have the same key for hashes, and so the same order in maps.
+    running.host.grants.change = Some(Box::new(|builder| _ = builder.insecure_random_seed(0)));
     let source = Some((state, &compiler.sources, &component.sites[..]));
     for (i, _) in cases.iter().enumerate().filter(|(_, case)| runs(case)) {
         let name = format!("case-{i}");

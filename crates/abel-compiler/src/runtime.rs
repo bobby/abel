@@ -14,7 +14,9 @@ static WASM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/runtime.wasm"));
 /// Where the end of the used memory is stored.
 pub const END: u32 = 8;
 /// The first address that isn't reserved for the allocator's state.
-pub const START: u32 = 256;
+pub const START: u32 = 272;
+/// Where the two words of the key for hashes are. It is zero unless the host gives one.
+pub const HASH_KEY: u32 = 256;
 /// The address that stands for every empty string, array and environment.
 pub const EMPTY: u32 = 24;
 

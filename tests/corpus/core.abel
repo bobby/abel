@@ -47,7 +47,7 @@
 (into [] (comp (remove even?) (map (fn [x] (* x x))) (take 3)) (range 1000))
 ;=> [1 9 25] : (Vec s64)
 (into #{} (keep (fn [x] (if (> x 1) (some (rem x 3)) (none)))) [1 2 3 5])
-;=> #{0 2} : (Set s64)
+;=> #{2 0} : (Set s64)
 (into [] (comp (mapcat (fn [n] (range n))) (drop 1) (take 3)) [2 3 4])
 ;=> [1 0 1] : (Vec s64)
 (into [] (comp (map-indexed (fn [i x] (+ (* i 10) x))) (take-while (fn [x] (< x 30))) (drop-while zero?) (distinct)) [0 1 1 1])
@@ -90,7 +90,7 @@
 
 ; Maps.
 [(update {:a 1} :a (fn [x] (inc (or-else x 0)))) (update {} :a (fn [x] (inc (or-else x 0)))) (update-or {:a 1} :b 5 inc)]
-;=> [{:a 2} {:a 1} {:a 1, :b 6}] : (Vec (Map Keyword s64))
+;=> [{:a 2} {:a 1} {:b 6, :a 1}] : (Vec (Map Keyword s64))
 (update-or ["a" "b"] 1 "" (fn [x] (str x "!")))
 ;=> ["a" "b!"] : (Vec string)
 [(merge {1 "a"} {2 "b" 1 "c"}) (merge {1 "a"} {1 "b"} {1 "c"}) (merge-with (fn [a b] (str a b)) {1 "a"} {1 "b" 2 "c"})]
@@ -98,7 +98,7 @@
 [(select-keys {1 2 3 4} [1 5]) (update-vals {1 2} inc) (update-keys {1 2} inc) (zipmap [1 2] [3 4]) (dissoc {1 1 2 2 3 3} 1 3)]
 ;=> [{1 2} {1 3} {2 2} {1 3, 2 4} {2 2}] : (Vec (Map s64 s64))
 (tuple (group-by even? [1 2 3]) (frequencies ["a" "b" "a"]))
-;=> (tuple {false [1 3], true [2]} {"a" 2, "b" 1}) : (Tuple (Map bool (Vec s64)) (Map string s64))
+;=> (tuple {true [2], false [1 3]} {"b" 1, "a" 2}) : (Tuple (Map bool (Vec s64)) (Map string s64))
 (merge {1 2} [1])
 ;=> error: expected `(Map number number)`, found `(Vec number)`
 

@@ -604,3 +604,49 @@ fn a_program_that_makes_requests() {
     let shown = stdout(project.abel_with(&["repl", "--http"], form));
     assert!(shown.contains("(err (connection-refused))"), "{shown}");
 }
+
+/// Whether a component that is built from a file imports a seed for hashes.
+fn has_seed(project: &Project, file: &str) -> bool {
+    stdout(project.abel(&["build", file, "-o", "built.wasm"]));
+    let bytes = std::fs::read(project.path().join("built.wasm")).unwrap();
+    let name = b"wasi:random/insecure-seed@0.3.0";
+    bytes.windows(name.len()).any(|part| part == name)
+}
+
+#[test]
+fn only_components_with_hashes_import_a_seed() {
+    let project = Project::empty();
+    project.write("plain.abel", "(defn ^:export main ^s64 [] 1)");
+    assert!(!has_seed(&project, "plain.abel"));
+    // The map is made before the program starts, but with the same key.
+    project.write(
+        "maps.abel",
+        "(def all {\"a\" 1 \"b\" 2})
+         (def hashed (hash \"a\"))
+         (defn ^:export main ^u32 [] (if (and (= (get all (str \"a\")) (some 1))
+                                            (= hashed (hash (str \"a\")))) hashed (u32 0)))",
+    );
+    assert!(has_seed(&project, "maps.abel"));
+    let results: std::collections::BTreeSet<_> =
+        (0..4).map(|_| stdout(project.abel(&["run", "maps.abel"]))).collect();
+    assert!(!results.contains("0\n"));
+    assert!(results.len() > 1, "{results:?}");
+}
+
+#[test]
+fn a_world_without_a_seed() {
+    let project = Project::empty();
+    project.write("abel.edn", "{:wit [\"w.wit\"] :world \"w\"}");
+    project.write("src/w.abel", "(ns w)\n(defn ^:export f [s] (count #{s \"b\"}))");
+    let build = |world: &str| {
+        project.write("w.wit", &format!("package demo:w;\nworld w {{ {world} }}"));
+        let output = project.abel(&["build"]);
+        let note = String::from_utf8_lossy(&output.stderr).into_owned();
+        stdout(output);
+        note
+    };
+    let note = build("export f: func(s: string) -> s64;");
+    assert!(note.contains("`import wasi:random/insecure-seed@0.3.0;`"), "{note}");
+    let import = "import wasi:random/insecure-seed@0.3.0;";
+    assert_eq!(build(&format!("{import} export f: func(s: string) -> s64;")), "");
+}

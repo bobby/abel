@@ -69,6 +69,9 @@ pub struct Component {
     pub core_size: usize,
     /// Where the core module's code can trap.
     pub sites: Vec<Site>,
+    /// Whether anyone can find keys that make its maps slow, because its world doesn't import
+    /// a seed for hashes.
+    pub known_hashes: bool,
 }
 
 impl Packages {
@@ -174,9 +177,23 @@ impl Packages {
     pub fn build(&self, compiler: &Compiler) -> Result<Component, Vec<Diagnostic>> {
         if self.inner.world.is_none() {
             let text = program::describe(self.resolve(), compiler)?;
-            let program = Self::add(self.resolve().clone(), &text, Some("program"));
-            return program.map_err(|e| vec![Diagnostic::new(e)])?.build(compiler);
+            return self.program(&text)?.build_for(compiler, Some((self, &text)));
         }
+        self.build_for(compiler, None)
+    }
+
+    /// These packages with an inferred world.
+    fn program(&self, text: &str) -> Result<Self, Vec<Diagnostic>> {
+        let program = Self::add(self.resolve().clone(), text, Some("program"));
+        program.map_err(|e| vec![Diagnostic::new(e)])
+    }
+
+    /// Builds a component for the world, which can get more imports if it was inferred.
+    fn build_for(
+        &self,
+        compiler: &Compiler,
+        inferred: Option<(&Self, &str)>,
+    ) -> Result<Component, Vec<Diagnostic>> {
         let state = compiler.state();
         let mut exports: Vec<(String, DefId)> = Vec::new();
         let mut diagnostics = Vec::new();
@@ -219,16 +236,27 @@ impl Packages {
         if !diagnostics.is_empty() {
             return Err(diagnostics);
         }
-        self.emit(state, &exports)
+        self.emit(state, &exports, inferred)
     }
 
     fn emit(
         &self,
         state: &State,
         exports: &[(String, DefId)],
+        inferred: Option<(&Self, &str)>,
     ) -> Result<Component, Vec<Diagnostic>> {
         let world = self.inner.world.expect("a component has a world");
-        let known = describe::world_imports(self.resolve(), world);
+        let mut known = describe::world_imports(self.resolve(), world);
+        let seed = emit::hash_seed();
+        let mut wider = None;
+        if let Some((packages, text)) = inferred
+            && !known.contains(&seed)
+            && packages.interface(&seed.module).is_ok()
+        {
+            // Whether it is needed is only known afterwards.
+            wider = Some((packages, text));
+            known.push(seed.clone());
+        }
         let output = emit::component(state, exports, &known, emit::Options::default());
         let missing = output.imports.iter().filter(|import| !known.contains(import));
         let missing: Vec<_> = missing.map(|import| self.missing_import(state, import)).collect();
@@ -236,10 +264,20 @@ impl Packages {
             return Err(missing);
         }
         let core_size = output.wasm.len();
-        let bytes = self
-            .encode(output.wasm, world)
+        let encoded = match wider.filter(|_| output.imports.contains(&seed)) {
+            Some((packages, text)) => {
+                let end = text.rfind('}').expect("the world is last");
+                let text = format!("{}  import {};\n}}\n", &text[..end], seed.module);
+                let program = packages.program(&text)?;
+                let world = program.inner.world.expect("it was selected");
+                program.encode(output.wasm, world)
+            }
+            None => self.encode(output.wasm, world),
+        };
+        let bytes = encoded
             .map_err(|e| vec![Diagnostic::new(format!("can't encode the component: {e:?}"))])?;
-        Ok(Component { bytes, core_size, sites: output.sites })
+        let known_hashes = output.hashes && !output.imports.contains(&seed);
+        Ok(Component { bytes, core_size, sites: output.sites, known_hashes })
     }
 
     fn missing_import(&self, state: &State, import: &Import) -> Diagnostic {

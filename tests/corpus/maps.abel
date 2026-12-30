@@ -1,7 +1,7 @@
 ; Maps, sets and keywords.
 
 {:a 1 :b 2}
-;=> {:a 1, :b 2} : (Map Keyword s64)
+;=> {:b 2, :a 1} : (Map Keyword s64)
 (let [^(Map string u8) none {}] none)
 ;=> {} : (Map string u8)
 #{"a"}
@@ -14,7 +14,7 @@
 (array (= :a :a) (= :a :b) (= :a :x/a))
 ;=> (array true false false) : (Array bool)
 {:a 1 :b 2.5}
-;=> {:a 1.0, :b 2.5} : (Map Keyword f64)
+;=> {:b 2.5, :a 1.0} : (Map Keyword f64)
 {1 [1] 2 []}
 ;=> {1 [1], 2 []} : (Map s64 (Vec s64))
 {:name "tea" :cents 450}
@@ -41,7 +41,7 @@
 
 ; Updates leave the old value as it was.
 (let [a {:x 1} b (assoc a :y 2 :x 3) c (dissoc b :x) d (dissoc c :z)] [a b c d (empty a)])
-;=> [{:x 1} {:y 2, :x 3} {:y 2} {:y 2} {}] : (Vec (Map Keyword s64))
+;=> [{:x 1} {:x 3, :y 2} {:y 2} {:y 2} {}] : (Vec (Map Keyword s64))
 (let [a {"x" ["a"]}] [(assoc a "x" ["b"]) (conj a (tuple "x" [])) a])
 ;=> [{"x" ["b"]} {"x" []} {"x" ["a"]}] : (Vec (Map string (Vec string)))
 (let [a #{"x"}] [(conj a "x") (disj a "x") (disj a "y") a])

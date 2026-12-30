@@ -331,14 +331,28 @@ child has at least two entries below it. Equal maps therefore have trees of the 
 so `=` compares nodes, and only looks for entries in any order where whole hashes collide.
 A set is a map from its items to `()`, which takes no memory. `dissoc`, `disj`, `keys`,
 `vals`, `vec`, `set` and `into-array` complete the operations above. The order of entries
-follows from the hashes: it is the same in every run, but means nothing.
+follows from the hashes and means nothing.
 
 Every type that works with `=` can be a key, and `(hash x)` returns a `u32` that is the
 same for equal values. It is derived for each type like `=` itself. There is no protocol
 to implement for either, so the two can't disagree. As keys, all NaNs are the same, unlike
 with `=`, because they could never be found otherwise. `-0.0` and `0.0` are the same key,
-as they are equal. An atom hashes by its identity. Hashes have no secret, so someone who
-chooses a program's keys can make its maps slow.
+as they are equal. An atom hashes by its identity.
+
+Hashes are those of SipHash-1-3 with a secret key, so whoever chooses a program's keys, such
+as the headers of a request, can't make its maps slow:
+
+- A component gets the key from `wasi:random/insecure-seed`, which exists for this, when it
+  starts. Hashes and the order of entries therefore differ from run to run. Only components
+  that use hashes import it.
+- A world that is named must import it itself. If it doesn't, the key is always the same, and
+  `abel build` says so.
+- In sessions, tests and macros the key is always the same. What they print and build doesn't
+  change between runs.
+
+A secret alone wouldn't be enough: with a simpler function, some changes to a key leave the hash
+as it is, whatever the secret. Hashing a number takes about 9 ns, instead of 1 ns with
+multiplication, and a short string 17 ns, as before.
 
 A keyword such as `:name` is a value of the type `Keyword`, which has a name and works
 with `=`. `(assoc m :name value)` sets a field of a record or the value of a keyword in a

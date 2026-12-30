@@ -93,6 +93,8 @@ pub struct Output {
     pub slots: u32,
     /// The imported functions, in order.
     pub imports: Vec<Import>,
+    /// Whether it has maps, sets or other hashes.
+    pub hashes: bool,
     /// The types of the values that are initialized in turn.
     pub steps: Vec<Type>,
     /// The session globals whose values `init` must be given to drop, if values are
@@ -188,6 +190,16 @@ pub fn global_name(global: u32, part: usize) -> String {
     format!("global-{global}-{part}")
 }
 
+/// The function of WASI that gives a component the key for its hashes. A module imports it if it
+/// can and needs hashes. Otherwise the key is always the same.
+pub fn hash_seed() -> Import {
+    Import {
+        module: "wasi:random/insecure-seed@0.3.0".into(),
+        name: "get-insecure-seed".into(),
+        suspends: false,
+    }
+}
+
 /// Emits a module that exports `exports` and contains only what they use. It can import what
 /// `imports` has.
 pub fn component(
@@ -199,6 +211,7 @@ pub fn component(
     let mut emitter = Emitter::new(state, false, options);
     emitter.find_channels(exports, imports);
     emitter.find_replacements(exports);
+    emitter.has_seed = imports.contains(&hash_seed());
     let exports = exports.iter().flat_map(|(name, id)| emitter.export(name, *id)).collect();
     emitter.finish(exports, &[], &[])
 }
@@ -372,6 +385,9 @@ const IMPORTED: u32 = 1 << 24;
 /// The same for globals with old values, which come between the two.
 const OLD_GLOBALS: u32 = 1 << 23;
 
+/// The function that is called once a component's imports are there.
+const INITIALIZE: &str = "_initialize";
+
 /// How many globals a helper function needs.
 fn own_count(key: &Key) -> u32 {
     if matches!(key, Key::Literal(..)) { 1 } else { 2 }
@@ -380,6 +396,8 @@ fn own_count(key: &Key) -> u32 {
 struct Emitter<'a> {
     state: &'a State,
     session: bool,
+    /// Whether `hash_seed` can be imported.
+    has_seed: bool,
     /// Whether functions are called as if nothing suspended, and async imports trap. Macros
     /// are compiled this way, since nothing can wait while code is being compiled.
     direct: bool,
@@ -448,6 +466,7 @@ impl<'a> Emitter<'a> {
     fn new(state: &'a State, session: bool, options: Options) -> Self {
         Self {
             state,
+            has_seed: false,
             session,
             direct: false,
             name: String::new(),
@@ -483,6 +502,10 @@ impl<'a> Emitter<'a> {
     fn find_replacements(&mut self, exports: &[(String, DefId)]) {
         let used = exports.iter().flat_map(|(_, id)| self.state.reachable(*id));
         self.replacements = used.filter(|id| self.state.replaced_import(*id).is_some()).collect();
+    }
+
+    fn hashes(&self) -> bool {
+        self.index.contains_key(&Key::Runtime(Runtime::named("sip")))
     }
 
     fn layouts(&self) -> Layouts<'a> {
@@ -697,7 +720,23 @@ impl<'a> Emitter<'a> {
             bodies.push((ty, body));
             // In a session, the initializers themselves are compiled only now.
             self.compile(&mut bodies);
-            exports.push((if self.session { INIT } else { "_initialize" }.to_owned(), index));
+            exports.push((if self.session { INIT } else { INITIALIZE }.to_owned(), index));
+        }
+        if self.has_seed && self.hashes() {
+            // The key must be there before the first value.
+            let ty = self.type_index(vec![ValType::I32], Vec::new());
+            let import = self.imported_function(&hash_seed(), ty);
+            let key = [I::I32Const(runtime::HASH_KEY as i32), I::Call(import)];
+            match self.index.get(&Key::Init) {
+                Some(index) => bodies[*index as usize].1.prepend(&key),
+                None => {
+                    let index = self.function(Key::Init);
+                    let (ty, mut body) = self.new_function(Vec::new(), Vec::new());
+                    body.extend(key);
+                    bodies.push((ty, body));
+                    exports.push((INITIALIZE.to_owned(), index));
+                }
+            }
         }
         if self.uses_realloc && !self.session {
             exports.push((REALLOC.to_owned(), self.runtime_function(REALLOC)));
@@ -943,7 +982,9 @@ impl<'a> Emitter<'a> {
             holders.push((slot, holder));
         }
         let heap_start = runtime::heap_start(self.data.len() as u32);
+        let hashes = self.hashes();
         Output {
+            hashes,
             wasm,
             sites,
             heap_start,
@@ -1420,6 +1461,12 @@ impl Body {
             _ => {}
         }
         self.instructions.push(instruction);
+    }
+
+    /// Puts instructions before the others.
+    fn prepend(&mut self, instructions: &[I<'static>]) {
+        self.instructions.splice(0..0, instructions.iter().cloned());
+        self.sites.iter_mut().for_each(|site| site.0 += instructions.len());
     }
 
     fn extend(&mut self, instructions: impl IntoIterator<Item = I<'static>>) {

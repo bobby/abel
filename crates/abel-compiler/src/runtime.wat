@@ -11,13 +11,14 @@
 ;; 64... Class 2k holds blocks of 3 * 2^(k-1) bytes, and class 2k+1 blocks of 2^(k+1).
 ;; Freed blocks go on their class's list and are never split or joined.
 ;;
-;; All state is in the first 256 bytes of memory, so that every module of a session
+;; All state is in the first 272 bytes of memory, so that every module of a session
 ;; can share it:
 ;;
 ;;   8           end of the memory handed out so far
 ;;   16          the header of the empty block, whose address, 24, stands for every
 ;;               empty string, array and environment that isn't allocated
 ;;   4 * class   first free block of the class, or 0 (classes 7 to 61)
+;;   256         the key for hashes: two words of 8 bytes
 ;;
 ;; and for tasks, which are described below:
 ;;
@@ -212,33 +213,71 @@
     (if (call $checked_release (local.get $pointer))
       (then (call $checked_free (local.get $pointer)))))
 
-  ;; Strings are UTF-8, so comparing bytes also orders characters.
-  ;; Adds a value to a hash. The low half of the result depends on every bit.
+  ;; Hashes are those of SipHash-1-3, whose key is at the address 256. Without knowing it, nobody
+  ;; can choose values with the same hash.
+  ;;
+  ;; Adds a value to a hash: the hash of the two words.
   (func $mix (export "mix") (param $hash i64) (param $value i64) (result i64)
-    (local.set $hash
-      (i64.mul
-        (i64.xor (local.get $hash) (local.get $value))
-        (i64.const 0x9e3779b97f4a7c15)))
-    (i64.xor (local.get $hash) (i64.shr_u (local.get $hash) (i64.const 32))))
+    (call $sip (local.get $hash) (local.get $value) (i32.const 0) (i32.const 0)))
 
+  ;; Adds bytes, after the number of them.
   (func (export "mix_bytes")
     (param $hash i64) (param $a i32) (param $size i32) (result i64)
-    (local.set $hash (call $mix (local.get $hash) (i64.extend_i32_u (local.get $size))))
-    (block $rest
-      (loop $words
-        (br_if $rest (i32.lt_u (local.get $size) (i32.const 8)))
-        (local.set $hash (call $mix (local.get $hash) (i64.load align=1 (local.get $a))))
-        (local.set $a (i32.add (local.get $a) (i32.const 8)))
-        (local.set $size (i32.sub (local.get $size) (i32.const 8)))
-        (br $words)))
-    (loop $bytes
-      (if (i32.eqz (local.get $size)) (then (return (local.get $hash))))
-      (local.set $hash (call $mix (local.get $hash) (i64.load8_u (local.get $a))))
-      (local.set $a (i32.add (local.get $a) (i32.const 1)))
-      (local.set $size (i32.sub (local.get $size) (i32.const 1)))
-      (br $bytes))
-    (unreachable))
+    (call $sip
+      (local.get $hash)
+      (i64.extend_i32_u (local.get $size))
+      (local.get $a)
+      (local.get $size)))
 
+  (func $sip (export "sip")
+    (param $word i64) (param $second i64) (param $a i32) (param $size i32) (result i64)
+    (local $v0 i64) (local $v1 i64) (local $v2 i64) (local $v3 i64) (local $step i32)
+    (local.set $v0 (i64.xor (i64.load (i32.const 256)) (i64.const 0x736f6d6570736575)))
+    (local.set $v1 (i64.xor (i64.load (i32.const 264)) (i64.const 0x646f72616e646f6d)))
+    (local.set $v2 (i64.xor (i64.load (i32.const 256)) (i64.const 0x6c7967656e657261)))
+    (local.set $v3 (i64.xor (i64.load (i32.const 264)) (i64.const 0x7465646279746573)))
+    (loop $rounds
+      (local.set $v3 (i64.xor (local.get $v3) (local.get $word)))
+      (local.set $v0 (i64.add (local.get $v0) (local.get $v1)))
+      (local.set $v1 (i64.xor (i64.rotl (local.get $v1) (i64.const 13)) (local.get $v0)))
+      (local.set $v0 (i64.rotl (local.get $v0) (i64.const 32)))
+      (local.set $v2 (i64.add (local.get $v2) (local.get $v3)))
+      (local.set $v3 (i64.xor (i64.rotl (local.get $v3) (i64.const 16)) (local.get $v2)))
+      (local.set $v0 (i64.add (local.get $v0) (local.get $v3)))
+      (local.set $v3 (i64.xor (i64.rotl (local.get $v3) (i64.const 21)) (local.get $v0)))
+      (local.set $v2 (i64.add (local.get $v2) (local.get $v1)))
+      (local.set $v1 (i64.xor (i64.rotl (local.get $v1) (i64.const 17)) (local.get $v2)))
+      (local.set $v2 (i64.rotl (local.get $v2) (i64.const 32)))
+      (local.set $v0 (i64.xor (local.get $v0) (local.get $word)))
+      (local.set $step (i32.add (local.get $step) (i32.const 1)))
+      (local.set $word (i64.const 0))
+      (if (i32.eq (local.get $step) (i32.const 1))
+        (then (local.set $word (local.get $second)) (br $rounds)))
+      (if (local.get $size)
+        (then
+          (local.set $step (i32.const 1))
+          (if (i32.ge_u (local.get $size) (i32.const 8))
+            (then
+              (local.set $word (i64.load align=1 (local.get $a)))
+              (local.set $a (i32.add (local.get $a) (i32.const 8)))
+              (local.set $size (i32.sub (local.get $size) (i32.const 8))))
+            (else
+              (loop $bytes
+                (local.set $size (i32.sub (local.get $size) (i32.const 1)))
+                (local.set $word
+                  (i64.or
+                    (i64.shl (local.get $word) (i64.const 8))
+                    (i64.load8_u (i32.add (local.get $a) (local.get $size)))))
+                (br_if $bytes (local.get $size)))))
+          (br $rounds)))
+      (if (i32.eq (local.get $step) (i32.const 2))
+        (then (local.set $v2 (i64.xor (local.get $v2) (i64.const 0xff)))))
+      (br_if $rounds (i32.lt_u (local.get $step) (i32.const 5))))
+    (i64.xor
+      (i64.xor (local.get $v0) (local.get $v1))
+      (i64.xor (local.get $v2) (local.get $v3))))
+
+  ;; Strings are UTF-8, so comparing bytes also orders characters.
   (func (export "bytes_equal")
     (param $a i32) (param $a_size i32) (param $b i32) (param $b_size i32) (result i32)
     (if (i32.ne (local.get $a_size) (local.get $b_size)) (then (return (i32.const 0))))

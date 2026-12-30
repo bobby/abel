@@ -133,6 +133,12 @@ fn run(command: Command) -> Result<ExitCode> {
                 built.component.bytes.len(),
                 built.component.core_size
             );
+            if built.component.known_hashes {
+                eprintln!(
+                    "note: whoever chooses the keys of its maps can make them slow; the world \
+                     can prevent that with `import wasi:random/insecure-seed@0.3.0;`"
+                );
+            }
         }
         Command::Check { file } => {
             Built::new(file.as_deref())?;
