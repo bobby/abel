@@ -157,7 +157,7 @@ pub enum ExprKind {
     Loop(LoopId, Vec<LocalId>, Vec<(LocalId, Expr)>, Box<Expr>),
     Recur(LoopId, Vec<LocalId>, Vec<Expr>),
     Ascribe(Annotation, Box<Expr>),
-    /// A call that must finish without suspending, because of what is at the span.
+    /// An expression that must finish without suspending, because of what is at the span.
     Steady(Box<Expr>, Span, &'static str),
     /// Changes what is called instead of an import, which this value holds, and returns
     /// what was before.
@@ -204,6 +204,8 @@ struct Target {
 
 /// Why what is in `Steady` can't suspend.
 const SWAP_IS_STEADY: &str = "`swap!` needs a function that can't suspend";
+/// This one is about each call in it, not about one function.
+pub(crate) const ATOMIC_IS_STEADY: &str = "`atomic` needs a body that can't suspend";
 const REDEFS_ARE_STEADY: &str = "`with-redefs` needs a body that can't suspend";
 
 /// The parts of a function form after its name.
@@ -1052,7 +1054,7 @@ impl<'a> Resolver<'a> {
                 let callee = self.new_expr(head.span, ExprKind::Value(id));
                 ExprKind::CallValue(Box::new(callee), self.args(args))
             }
-            Ok(Found::Builtin(builtin)) => self.builtin(form, head, builtin, args),
+            Ok(Found::Builtin(builtin)) => self.builtin(form, head, builtin, args, target),
             Ok(Found::Lambda(index)) => self.call_local(form, index, args),
             Ok(Found::Def(id)) if self.state.is_function(id) => {
                 let id = self.state.overload(id, args.len()).unwrap_or(id);
@@ -1555,7 +1557,14 @@ impl<'a> Resolver<'a> {
         }
     }
 
-    fn builtin(&mut self, form: &Form, head: &Form, builtin: Builtin, args: &[Form]) -> ExprKind {
+    fn builtin(
+        &mut self,
+        form: &Form,
+        head: &Form,
+        builtin: Builtin,
+        args: &[Form],
+        target: Option<&Target>,
+    ) -> ExprKind {
         let name = shown(head);
         if let (Builtin::Assoc, [record, pairs @ ..]) = (builtin, args)
             && pairs.first().is_some_and(|key| matches!(key.kind, Kind::Keyword(_)))
@@ -1573,6 +1582,10 @@ impl<'a> Resolver<'a> {
         }
         if let Builtin::Swap = builtin {
             return self.swap(form, head, args);
+        }
+        if let Builtin::Atomic = builtin {
+            let body = self.body(args, form.span, target);
+            return ExprKind::Steady(Box::new(body), head.span, ATOMIC_IS_STEADY);
         }
         if let Builtin::WithRedefs = builtin {
             return self.with_redefs(form, head, args);
@@ -1646,9 +1659,14 @@ impl<'a> Resolver<'a> {
             (Builtin::Get, _) => self.report(wrong("2 or 3 arguments")),
             (Builtin::Array, _) => ExprKind::Array(args),
             (Builtin::Str, _) => op(Op::Str, args),
-            (Builtin::Make(_) | Builtin::Swap | Builtin::Assert | Builtin::WithRedefs, _) => {
-                unreachable!("handled before")
-            }
+            (
+                Builtin::Make(_)
+                | Builtin::Swap
+                | Builtin::Assert
+                | Builtin::WithRedefs
+                | Builtin::Atomic,
+                _,
+            ) => unreachable!("handled before"),
             (Builtin::Minus, 1) => op(Op::Neg, args),
             (Builtin::Minus, 0) => self.report(wrong("at least 1 argument")),
             (Builtin::Fold(_) | Builtin::Chain(_), 0 | 1) => {

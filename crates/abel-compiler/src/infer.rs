@@ -379,6 +379,7 @@ fn result_span(expr: &Expr) -> Span {
         ExprKind::Let(_, body) | ExprKind::Do(_, body) | ExprKind::Loop(.., body) => {
             result_span(body)
         }
+        ExprKind::Steady(body, ..) => result_span(body),
         _ => expr.span,
     }
 }

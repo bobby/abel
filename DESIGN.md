@@ -687,7 +687,8 @@ therefore made easy to see and to forbid:
 - The REPL, error messages and editor tooling show which functions and calls may
   suspend.
 - `(atomic body...)` is a compile-time check that its body can't suspend. It has no
-  runtime cost.
+  runtime cost: it compiles to the same code as `do`. The check covers what the body calls.
+  A function that is only made there may suspend when it is called elsewhere.
 - Functions given to `swap!` are checked in the same way.
 
 ### 5.3 Structured tasks

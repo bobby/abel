@@ -977,3 +977,20 @@ fn programs_wait_for_imports() -> Result<()> {
     assert!(error.contains("the line is dead"), "{error}");
     Ok(())
 }
+
+/// `atomic` is only a check.
+#[test]
+fn atomic_adds_no_code() {
+    let text = r#"(ns room (:require ["demo:wait/source" :as source]))
+(def visits (atom 0))
+(defn total [^s64 n] (loop [i 0 sum 0] (BODY (if (< i n) (recur (inc i) (+ sum i)) sum))))
+(defn ^:export visit [name]
+  (let [found (source/fetch name)
+        n (BODY (swap! visits inc) (reset! visits (* @visits 2)) (total @visits))]
+    (str found n name)))"#;
+    let module = |name: &str| {
+        let text = text.replace("BODY", name);
+        module_for("room", &text, Options { checked: false, fault: None }).wasm
+    };
+    assert!(module("atomic") == module("do"));
+}

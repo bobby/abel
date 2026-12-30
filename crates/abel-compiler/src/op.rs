@@ -199,6 +199,8 @@ pub enum Builtin {
     Assert,
     /// Replaces imports while its body is evaluated.
     WithRedefs,
+    /// Checks that its body can't suspend.
+    Atomic,
     Make(Maker),
 }
 
@@ -297,6 +299,7 @@ pub const BUILTINS: &[(&str, Builtin)] = {
         ("compare-and-set!", Exact(Op::AtomCompare, 3)),
         ("assert", Assert),
         ("with-redefs", WithRedefs),
+        ("atomic", Atomic),
     ]
 };
 
@@ -346,6 +349,7 @@ impl Builtin {
             | Builtin::Swap
             | Builtin::Assert
             | Builtin::WithRedefs
+            | Builtin::Atomic
             | Builtin::Make(_) => None,
         }
     }

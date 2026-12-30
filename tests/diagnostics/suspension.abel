@@ -23,3 +23,16 @@
 
 (defn remember [cache key]
   (swap! cache (fn [old] (str old (fetch key)))))
+
+(defn transfer [from to id]
+  (let [amount @from]
+    (atomic
+      (reset! from 0)
+      (load-user id)
+      (swap! to + amount))))
+
+(defn pass-on [f]
+  (atomic (f "x")))
+
+(defn use-pass-on []
+  (pass-on fetch))
