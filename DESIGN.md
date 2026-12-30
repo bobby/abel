@@ -1370,7 +1370,7 @@ produces them.
 On 2026-12-30, the core module of an HTTP "hello" that uses `abel.http` had 69 KB of code, and the
 component 80 KB, or 24 KB with gzip. The target is not met. Streams of bytes take about 13 KB
 of it, WASI's two types of futures 12 KB and maps with strings as keys 6 KB; the rest is
-spread over many functions. M6.3 continues with this.
+spread over many functions.
 
 ## 11. Testing
 
