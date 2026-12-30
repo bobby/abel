@@ -118,6 +118,13 @@ its result. A task belongs to a scope, and leaving `with-scope` cancels what is 
 
 At the REPL, tasks go on while you type, and `:repl/cancel` stops them.
 
+`def` in a file can't wait or call imports. `deflazy` can, since it computes its value when
+that is first needed:
+
+```clojure
+(deflazy config (load-config "app.edn"))
+```
+
 Protocols are implemented for types, and calls are resolved when compiling:
 
 ```clojure

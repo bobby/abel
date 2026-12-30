@@ -85,6 +85,26 @@
   (let [tasks (map (fn [n] (let [k (str "m" n)] (spawn (str k (source/fetch k))))) [1 2 3])]
     (reduce (fn [out t] (str out (join t))) "" tasks)))
 
+;; Computed once, by whichever task needs it first.
+(deflazy config
+  (let [text (str "co" "nf")]
+    (log/note "computing")
+    (let [found (source/fetch text)]
+      (log/note "computed")
+      (str text found))))
+
+(defn uses-lazy []
+  (let [a (spawn (str "a" config))
+        b (spawn (str "b" config))]
+    (str (join b) (join a) config)))
+
+;; The one that computes it is cancelled, so another one does it again.
+(defn cancels-lazy []
+  (let [a (spawn (str "a" config))
+        b (spawn (str "b" config))]
+    (cancel a)
+    (str (match (try-join a) (some _) "" (none) "") (join b) config)))
+
 (defn ^:export run [n]
   (cond
     (= n 0) (both "a" "b")
@@ -98,4 +118,6 @@
     (= n 8) (uses-shared)
     (= n 9) (tree 2 "t")
     (= n 10) (many)
+    (= n 11) (uses-lazy)
+    (= n 12) (cancels-lazy)
     :else "?"))

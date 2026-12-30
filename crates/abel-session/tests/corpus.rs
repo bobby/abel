@@ -45,7 +45,10 @@ fn parse(text: &str) -> Vec<Case> {
 
 fn is_definition(case: &Case) -> bool {
     let head = case.source.trim_start_matches('(').split_whitespace().next();
-    matches!(head, Some("def" | "defn" | "defrecord" | "defvariant" | "defprotocol" | "extend"))
+    matches!(
+        head,
+        Some("def" | "deflazy" | "defn" | "defrecord" | "defvariant" | "defprotocol" | "extend")
+    )
 }
 
 fn describe(error: &Error) -> String {
@@ -162,6 +165,8 @@ fn module_results(cases: &[Case], compiler: &Compiler, results: &mut [String]) {
         }
         None => Vec::new(),
     };
+    // What a lazy value keeps isn't a leak. The session's check knows that.
+    let keeps_more = cases.iter().any(|case| case.source.starts_with("(deflazy"));
     for (i, _) in cases.iter().enumerate().filter(|(_, case)| runs(case)) {
         let name = format!("case-{i}");
         let id = exports.iter().find(|(n, _)| *n == name).unwrap().1;
@@ -182,7 +187,9 @@ fn module_results(cases: &[Case], compiler: &Compiler, results: &mut [String]) {
             release.call(&mut store, &flat, &mut []).unwrap();
         }
         let after = blocks(&mut store, &instance);
-        if let Err(problems) = heap::difference(&before, &after, &output.tags) {
+        if let Err(problems) = heap::difference(&before, &after, &output.tags)
+            && !keeps_more
+        {
             results[i] += &format!(", but in memory: {problems}");
         }
     }

@@ -24,6 +24,8 @@ pub const TAGS: [(u32, &str); 6] =
 
 /// The address of the block with the tasks that wait for calls, by the call's number.
 pub const WAITS: u32 = 248;
+/// Where a session counts how often it has recovered from a trap.
+pub const RECOVERIES: u32 = 252;
 /// The address of the task that a session's form was, once it is done.
 pub const FINISHED: u32 = 12;
 

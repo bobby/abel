@@ -1103,6 +1103,10 @@ impl<'a> Emitter<'a> {
                 self.retain(body, &slots, &expr.ty);
                 body.push_slots(&slots, &self.flat(&expr.ty));
             }
+            ExprKind::Op(Op::Recoveries, _) => {
+                self.uses_memory = true;
+                body.extend([I::I32Const(0), suspend::load(runtime::RECOVERIES)]);
+            }
             ExprKind::Op(Op::Fail(why), _) => body.trap(expr.span, Trap::Unable(*why)),
             ExprKind::Op(op, args) if let Some(function) = op.of_tasks() => {
                 if self.direct {

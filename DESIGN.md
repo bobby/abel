@@ -452,7 +452,13 @@ one owner and can be frozen into an `Array` without copying.
 instantiated. They can't suspend or call WIT imports.
 
 `(deflazy config (load-config))` runs its initializer once, on first use, and may do
-both. Tasks that need the value while it is being computed wait for it.
+both. Tasks that need the value while it is being computed wait for it. Reading it counts as
+a call that may suspend only if the initializer may. If the task that computes it is
+cancelled, the next one that needs it starts again, as does a session after a trap.
+
+Its name stands for the value, without `@` or `force`, so a lazy value that isn't computed
+yet can't be passed on or stored. A definition that needs its own value is an error if the
+compiler can see that, and a trap otherwise.
 
 A `def` entered at the REPL prompt has no such limits, so `(def user (fetch-user 1))`
 works there. In a file, the rule applies even when the REPL loads it.
@@ -535,8 +541,7 @@ kind of value isn't finished until it follows all of them.
 
 1. **It prints.** `pr-str`, `str` and the REPL accept every value, and no type is an
    exception. Printing only looks at a value: it doesn't change or use it up, wait, suspend,
-   or call imports. So a stream is printed without its items, and a lazy value that isn't
-   computed yet without computing it.
+   or call imports. So a stream is printed without its items.
 2. **It prints as source, if that can make an equal value.** The text is what a program would
    write. Anything else prints as `#<what it is>`, which no reader accepts. The text shows
    nothing of how a type is implemented.

@@ -92,7 +92,7 @@ impl Frame {
     }
 }
 
-fn load(offset: u32) -> I<'static> {
+pub(super) fn load(offset: u32) -> I<'static> {
     I::I32Load(MemArg { offset: offset.into(), align: 2, memory_index: 0 })
 }
 

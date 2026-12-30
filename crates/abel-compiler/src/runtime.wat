@@ -25,6 +25,7 @@
 ;;   4           the root whose fibers are running, or 0
 ;;   12          in a session, the fiber of a form that is done, with its result
 ;;   248         a block with the fibers that wait for calls, or 0
+;;   252         how often a session has recovered from a trap
 (module
   ;; Functions of the canonical ABI. The compiler imports those that are used.
   (import "$root" "[context-get-0]" (func $context_get (result i32)))

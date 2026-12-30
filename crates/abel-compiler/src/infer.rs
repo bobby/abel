@@ -756,7 +756,13 @@ impl<'a> Engine<'a> {
                 }
                 let def = self.state.def(*id);
                 let ty = self.state.value_type(*id).clone();
-                self.fixed(&ty, def.span, format!("`{}` is `{ty}`", def.name))
+                let text = match def.value_type() {
+                    Some(value) if def.is_lazy() => {
+                        format!("`{}` is `{value}`, computed when it is first used", def.name)
+                    }
+                    _ => format!("`{}` is `{ty}`", def.name),
+                };
+                self.fixed(&ty, def.span, text)
             }
             ExprKind::CallDef(id, args) => {
                 if let Some(index) = inputs.iter().position(|i| i.id == Some(*id)) {
@@ -783,9 +789,19 @@ impl<'a> Engine<'a> {
                         self.applied(ty, &vars, *span, text)
                     })
                     .collect();
-                let text = format!("`{}` may suspend", def.name);
+                // The source only mentions the name of a lazy value.
+                let (target, name) = match args.first().map(|arg| &arg.kind) {
+                    Some(ExprKind::Field(lazy, ..))
+                        if let ExprKind::Value(lazy) = lazy.kind
+                            && self.state.def(lazy).is_lazy() =>
+                    {
+                        (Target::Value, &self.state.def(lazy).name)
+                    }
+                    _ => (Target::Def(*id), &def.name),
+                };
+                let text = format!("`{name}` may suspend");
                 let used = self.applied(&signature.suspension, &vars, expr.span, text);
-                self.called(Target::Def(*id), &def.name, used, expr.span);
+                self.called(target, name, used, expr.span);
                 self.types[current].calls.insert(expr.id, used);
                 self.arguments(args, &signature.params, &vars, &params);
                 let ret = &signature.ret;
@@ -2160,6 +2176,10 @@ impl<'a> Engine<'a> {
                 let mut args = self.lower_all(args);
                 let suspends = args.first().is_none_or(|function| function.ty.suspends());
                 match (op, suspends) {
+                    (Op::MayWait, _) => {
+                        let value = ir::Expr::new(ty.clone(), span, ir::ExprKind::Bool(suspends));
+                        ir::ExprKind::Do(args, Box::new(value))
+                    }
                     (Op::TaskWaitFor, true) => {
                         let wait = ir::ExprKind::Op(*op, Vec::new());
                         let wait = suspend::await_if(true, wait, &ty, span);

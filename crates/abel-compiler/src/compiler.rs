@@ -118,6 +118,8 @@ struct DefSyntax<'f> {
 enum Content<'f> {
     Function(FnSyntax<'f>),
     Value(Option<&'f Form>, &'f Form),
+    /// A value that is computed when it is first needed.
+    Lazy(Option<&'f Form>, &'f Form),
     Type(TypeSyntax<'f>),
     /// The methods.
     Protocol(&'f [Form]),
@@ -175,7 +177,8 @@ impl TypeSyntax<'_> {
 }
 
 /// The forms that define something.
-const DEFINING: &[&str] = &["def", "defn", "defrecord", "defvariant", "defprotocol", "defmacro"];
+const DEFINING: &[&str] =
+    &["def", "deflazy", "defn", "defrecord", "defvariant", "defprotocol", "defmacro"];
 
 pub(crate) fn is_definition(form: &Form) -> bool {
     head(form).is_some_and(|name| DEFINING.contains(&name))
@@ -313,6 +316,7 @@ fn def_syntax(form: &Form) -> std::result::Result<DefSyntax<'_>, Diagnostic> {
         Content::Function(fn_syntax(form.span, rest)?)
     } else {
         match rest {
+            [init] if keyword == "deflazy" => Content::Lazy(ty, init),
             [init] if head(init) == Some("fn") => {
                 let mut rest = &init.list().unwrap()[1..];
                 // `(fn name [..] ..)` may call itself by either name.
@@ -324,7 +328,11 @@ fn def_syntax(form: &Form) -> std::result::Result<DefSyntax<'_>, Diagnostic> {
             [init] => Content::Value(ty, init),
             [] => return Err(Diagnostic::at(form.span, format!("`{name}` has no value"), "")),
             [_, extra, ..] => {
-                return Err(Diagnostic::at(extra.span, "`def` takes one value", "unexpected"));
+                return Err(Diagnostic::at(
+                    extra.span,
+                    format!("`{keyword}` takes one value"),
+                    "unexpected",
+                ));
             }
         }
     };
@@ -341,9 +349,11 @@ fn def_syntax(form: &Form) -> std::result::Result<DefSyntax<'_>, Diagnostic> {
         (Content::Protocol(_), _, Some(ty)) => {
             Err(Diagnostic::at(ty.span, "a protocol has no type", ""))
         }
-        (Content::Value(..) | Content::Type(_) | Content::Protocol(_), Some(export), _) => {
-            Err(Diagnostic::at(export.span, "only functions can be exported", ""))
-        }
+        (
+            Content::Value(..) | Content::Lazy(..) | Content::Type(_) | Content::Protocol(_),
+            Some(export),
+            _,
+        ) => Err(Diagnostic::at(export.span, "only functions can be exported", "")),
         _ => {
             let params = match &content {
                 Content::Type(syntax) => syntax.variables(),
@@ -764,7 +774,9 @@ impl Compiler {
                 if !errors.is_empty() {
                     return Err(errors);
                 }
-                let values = others.iter().filter(|id| !self.state.is_function(**id));
+                let values = others
+                    .iter()
+                    .filter(|id| !self.state.is_function(**id) && !self.state.def(**id).is_lazy());
                 let mut errors: Vec<_> =
                     values.filter_map(|id| self.check_initializer(*id)).collect();
                 errors.extend(self.check_macros(&others));
@@ -971,11 +983,13 @@ impl Compiler {
                 Kind::Vector(params) => params.iter().map(|p| p.span).collect(),
                 _ => unreachable!(),
             },
-            Content::Value(..) | Content::Type(_) | Content::Protocol(_) => Vec::new(),
+            Content::Value(..) | Content::Lazy(..) | Content::Type(_) | Content::Protocol(_) => {
+                Vec::new()
+            }
         };
         let class = match &syntax.content {
             Content::Function(_) => Class::Function,
-            Content::Value(..) => Class::Value,
+            Content::Value(..) | Content::Lazy(..) => Class::Value,
             Content::Type(_) => Class::Type,
             Content::Protocol(_) => Class::Protocol,
         };
@@ -1285,6 +1299,7 @@ impl Compiler {
         let body = match &syntax.content {
             Content::Function(function) => resolver.function(&name, function)?,
             Content::Value(ty, init) => resolver.value(&name, *ty, init)?,
+            Content::Lazy(ty, init) => resolver.lazy(&name, *ty, init)?,
             Content::Type(_) | Content::Protocol(_) => {
                 unreachable!("these are defined before functions")
             }

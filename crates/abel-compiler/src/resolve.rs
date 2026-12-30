@@ -21,6 +21,7 @@ const MAX_DEPTH: usize = 250;
 pub const SPECIAL: &[&str] = &[
     "ns",
     "def",
+    "deflazy",
     "defn",
     "defrecord",
     "defvariant",
@@ -48,7 +49,7 @@ pub const SPECIAL: &[&str] = &[
 ];
 
 /// Forms in the design that aren't implemented yet.
-const PLANNED: &[&str] = &["deflazy", "par", "pmap", "defer", "select"];
+const PLANNED: &[&str] = &["par", "pmap", "defer", "select"];
 
 #[derive(Clone, Debug)]
 pub struct Annotation {
@@ -511,17 +512,44 @@ impl<'a> Resolver<'a> {
 
     /// Resolves an expression as the body of a function with no parameters.
     pub fn value(
-        mut self,
+        self,
         name: &str,
         ret: Option<&Form>,
         form: &Form,
+    ) -> Result<Body, Vec<Diagnostic>> {
+        self.value_of(name, ret, form.span, |this| this.expr(form, None))
+    }
+
+    /// Resolves the value of `deflazy`, which has a function that computes what the program
+    /// sees.
+    pub fn lazy(self, name: &str, ty: Option<&Form>, form: &Form) -> Result<Body, Vec<Diagnostic>> {
+        self.value_of(name, None, form.span, |this| {
+            let annotation = ty.and_then(|form| this.parse_type(form));
+            let (index, _) = this.inner(name, form.span, |this| {
+                let value = this.expr(form, None);
+                match annotation {
+                    Some(ty) => this.new_expr(form.span, ExprKind::Ascribe(ty, Box::new(value))),
+                    None => value,
+                }
+            });
+            let init = this.new_expr(form.span, ExprKind::LocalFunction(index));
+            this.library_call(form.span, "make-lazy", vec![init])
+        })
+    }
+
+    fn value_of(
+        mut self,
+        name: &str,
+        ret: Option<&Form>,
+        span: Span,
+        body: impl FnOnce(&mut Self) -> Expr,
     ) -> Result<Body, Vec<Diagnostic>> {
         self.is_value = true;
         let ret = ret.and_then(|form| self.parse_type(form));
         self.functions.push(None);
         self.captures.push(Default::default());
         self.active.push(0);
-        let body = self.expr(form, None);
+        let body = body(&mut self);
         self.functions[0] = Some(Lambda {
             name: name.to_owned(),
             params: Vec::new(),
@@ -529,7 +557,7 @@ impl<'a> Resolver<'a> {
             body,
             captures: BTreeSet::new(),
             leaves: None,
-            span: form.span,
+            span,
             calls: BTreeSet::new(),
         });
         self.finish()
@@ -849,7 +877,7 @@ impl<'a> Resolver<'a> {
                             self.report(Diagnostic::at(form.span, message, ""))
                         }
                         Class::Function => ExprKind::Function(id),
-                        Class::Value => ExprKind::Value(id),
+                        Class::Value => self.value_def(form.span, id),
                         Class::Type => {
                             let message = format!("`{form}` is a type, not a value");
                             self.report(Diagnostic::at(form.span, message, ""))
@@ -876,6 +904,18 @@ impl<'a> Resolver<'a> {
                 Some((head, args)) => self.list(form, head, args, target),
             },
         }
+    }
+
+    /// Reads a value, computing it first if that is still to be done.
+    fn value_def(&mut self, span: Span, id: DefId) -> ExprKind {
+        if !self.state.def(id).is_lazy() {
+            return ExprKind::Value(id);
+        }
+        let args = ["state", "init"].map(|name| {
+            let lazy = self.new_expr(span, ExprKind::Value(id));
+            self.new_expr(span, ExprKind::Field(Box::new(lazy), name.into(), span))
+        });
+        self.library_call(span, "lazy-value", args.into()).kind
     }
 
     /// Makes a function that only calls a built-in one, so that it can be a value.
@@ -1108,7 +1148,8 @@ impl<'a> Resolver<'a> {
             Ok(Found::Def(id)) if self.state.is_macro(id) => self.expansion(id, form, target),
             Ok(Found::Def(id)) if self.state.def(id).class == Class::Value => {
                 self.deps.insert(id);
-                let callee = self.new_expr(head.span, ExprKind::Value(id));
+                let callee = self.value_def(head.span, id);
+                let callee = self.new_expr(head.span, callee);
                 ExprKind::CallValue(Box::new(callee), self.args(args))
             }
             Ok(Found::Builtin(builtin)) => self.builtin(form, head, builtin, args, target),

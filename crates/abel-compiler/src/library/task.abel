@@ -80,3 +80,55 @@
   (match (deref (:state task))
     (task-running number _) (task-stop number)
     _ ()))
+
+;;; Lazy values
+
+;; What has become of the value of `deflazy`. While it is computed, it has the task that does
+;; so and those that wait for it. If computing it can't wait, it has the number of recoveries
+;; instead: a trap can only end that in a session, which then has another number.
+(defvariant ^:private LazyState
+  (lazy-new)
+  (lazy-running [^u32 number ^(Array u32) waiting])
+  (lazy-done [^a value]))
+
+(defrecord ^:private Lazy [^(Atom (LazyState a)) state ^f init])
+
+;; What `deflazy` stands for.
+(defn ^:private make-lazy [init]
+  (let [state (atom (lazy-new))
+        ;; Only this tells the compiler that the types belong together.
+        _ (fn [] (reset! state (lazy-done (init))))]
+    (->Lazy state init)))
+
+;; What the name of a lazy value stands for.
+(defn ^:private lazy-value [^(Atom (LazyState a)) state init]
+  (let [waits (may-wait? init)
+        end (fn [^(LazyState a) to]
+              (match (deref state)
+                (lazy-running _ waiting) (do (reset! state to) (wake-all waiting))
+                _ ()))]
+    (loop []
+      (match (deref state)
+        (lazy-done value) value
+        (lazy-running number waiting)
+          (cond
+            (if waits (task-within? number) (= number (recoveries))) (fail-needs-itself)
+            waits
+              (let [me (task-current)]
+                (reset! state (lazy-running number (conj waiting me)))
+                (finally
+                  (fn [] (task-wait-for init))
+                  (fn []
+                    (match (deref state)
+                      (lazy-running number waiting)
+                        (do (reset! state (lazy-running number (without waiting me))) ())
+                      _ ())))
+                (recur))
+            :else (do (reset! state (lazy-new)) (recur)))
+        (lazy-new)
+          (do
+            (reset! state (lazy-running (if waits (task-current) (recoveries)) (array)))
+            (finally
+              (fn [] (let [value (init)] (end (lazy-done value)) value))
+              ;; If it was cancelled, the next one that needs it starts again.
+              (fn [] (end (lazy-new)))))))))

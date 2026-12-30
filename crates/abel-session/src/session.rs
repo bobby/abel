@@ -451,7 +451,7 @@ impl Session {
                     DefKind::Generic { generic, .. } | DefKind::Method { generic, .. } => {
                         generic.to_string()
                     }
-                    DefKind::Value { ty, .. } => state.show_type(ty),
+                    DefKind::Value { .. } => state.show_type(def.value_type().unwrap()),
                     DefKind::Type(_) => "type".to_owned(),
                     DefKind::Protocol { .. } => "protocol".to_owned(),
                 };
@@ -538,6 +538,7 @@ impl Session {
         }
         self.set_word(0, 0);
         self.set_word(4, 0);
+        self.set_word(runtime::RECOVERIES, self.word(runtime::RECOVERIES).wrapping_add(1));
         if self.fibers().iter().any(|fiber| fiber.leaf == 0) {
             // Their code needs valid memory.
             self.repair_memory();

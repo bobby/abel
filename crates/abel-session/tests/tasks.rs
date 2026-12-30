@@ -372,7 +372,7 @@ fn run(app: &Compiled, numbers: &[i64], script: &[usize]) -> Result<Outcome> {
     let model = store.into_data();
     assert!(model.roots.iter().all(|root| root.is_done), "it waits forever");
     assert!(model.calls.is_empty() && model.sets.is_empty() && model.futures.is_empty());
-    if !numbers.contains(&7) {
+    if !numbers.iter().any(|n| [7, 11, 12].contains(n)) {
         assert_eq!(left, 0, "blocks are left");
     }
     let results = model.roots.into_iter().map(|root| root.result.unwrap()).collect();
@@ -428,6 +428,8 @@ fn tasks_end_in_any_order() {
         (6, "as expected"),
         (9, "TLLTLRTRLTRR"),
         (10, "m1M1m2M2m3M3"),
+        (11, "bconfCONFaconfCONFconfCONF"),
+        (12, "bconfCONFconfCONF"),
     ];
     std::thread::scope(|scope| {
         for (number, expected) in expected {
@@ -446,6 +448,11 @@ fn tasks_end_in_any_order() {
                         // Nothing stops the tasks that are left.
                         1 => {
                             assert_eq!(notes.len(), 2, "{notes:?}");
+                        }
+                        11 => assert_eq!(notes, &["computing", "computed"]),
+                        12 => {
+                            assert_eq!(notes.last().unwrap(), "computed");
+                            assert!(notes.len() <= 3, "{notes:?}");
                         }
                         // Those in a scope don't go on after it.
                         2 => {
@@ -474,6 +481,14 @@ fn exports_can_wait_for_each_others_tasks() {
         }
     });
     explore(&app, &[8, 7, 2], |_| ());
+    // Whoever needs a lazy value can be cancelled, and another export computes it then.
+    let mut again = 0;
+    explore(&app, &[11, 12, 11], |outcome| {
+        let count = |text| outcome.notes.iter().filter(|note| *note == text).count();
+        assert!(count("computed") <= 1);
+        again += usize::from(count("computing") > 1 && count("computed") == 1);
+    });
+    assert!(again > 50, "{again}");
     assert!(wakes > 100 && got > 100, "{wakes} {got}");
 }
 
@@ -516,8 +531,8 @@ fn real_components() -> Result<()> {
         let mut store = Store::new(&engine, Vec::new());
         let instance = linker.instantiate_async(&mut store, &component).await?;
         let run = instance.get_typed_func::<(i64,), (String,)>(&mut store, "run")?;
-        for _ in 0..3 {
-            let numbers = [0, 1, 2, 3, 4, 5, 6, 7, 8, 8, 9, 10];
+        for turn in 0..3 {
+            let numbers = [0, 1, 2, 3, 4, 5, 6, 7, 8, 8, 9, 10, 11, 12];
             let found = store
                 .run_concurrent(async |a| {
                     let calls = numbers.map(|n| run.call_concurrent(a, (n,)));
@@ -541,6 +556,8 @@ fn real_components() -> Result<()> {
                 "got sh1-SH1",
                 "TLLTLRTRLTRR",
                 "m1M1m2M2m3M3",
+                "bconfCONFaconfCONFconfCONF",
+                "bconfCONFconfCONF",
             ];
             assert_eq!(found, expected);
             let notes = std::mem::take(store.data_mut());
@@ -548,6 +565,7 @@ fn real_components() -> Result<()> {
                 assert_eq!(notes.iter().filter(|n| *n == note).count(), 1, "{note} {notes:?}");
             }
             assert!(!notes.contains(&"c-C".into()), "{notes:?}");
+            assert_eq!(notes.contains(&"computed".into()), turn == 0);
         }
         store.assert_concurrent_state_empty();
         Ok(())

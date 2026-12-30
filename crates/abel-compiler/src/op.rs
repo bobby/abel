@@ -150,6 +150,10 @@ pub enum Op {
     /// The same if the function that it is given, and doesn't call, may suspend. Otherwise
     /// this traps, since no other task can run.
     TaskWaitFor,
+    /// Whether a function that it is given, and doesn't call, may suspend.
+    MayWait,
+    /// A number that is another one after a session has recovered from a trap.
+    Recoveries,
     /// Calls a function, and then another one, even if the first is cancelled.
     Finally,
     /// Changes what is called instead of an import, given the value that holds it, and
@@ -375,6 +379,8 @@ const INTERNAL: &[(&str, Builtin)] = &[
     ("task-within?", Builtin::Exact(Op::TaskWithin, 1)),
     ("task-wait", Builtin::Exact(Op::TaskWait, 0)),
     ("task-wait-for", Builtin::Exact(Op::TaskWaitFor, 1)),
+    ("may-wait?", Builtin::Exact(Op::MayWait, 1)),
+    ("recoveries", Builtin::Exact(Op::Recoveries, 0)),
     ("scope-open", Builtin::Exact(Op::ScopeOpen, 0)),
     ("scope-close", Builtin::Exact(Op::ScopeClose, 1)),
     ("finally", Builtin::Exact(Op::Finally, 2)),
@@ -421,7 +427,7 @@ impl Op {
 
     /// Whether it waits, if what it is given may suspend.
     pub fn waits(self) -> bool {
-        matches!(self, Op::TaskWait | Op::TaskWaitFor | Op::Finally)
+        matches!(self, Op::TaskWait | Op::TaskWaitFor | Op::MayWait | Op::Finally)
     }
 
     /// The function of the runtime that does it, for operations on tasks.
@@ -559,11 +565,12 @@ impl Op {
             Op::Assert => (&[Prim(crate::types::Prim::Bool)], UNIT),
             Op::Fail(_) => (&[], Any),
             Op::TaskStart => (&[Thunk(&UNIT, Some(true))], UNIT),
-            Op::TaskCurrent | Op::ScopeOpen => (&[], TASK),
+            Op::TaskCurrent | Op::ScopeOpen | Op::Recoveries => (&[], TASK),
             Op::TaskWake | Op::TaskStop | Op::ScopeClose => (&[TASK], UNIT),
             Op::TaskWithin => (&[TASK], Prim(crate::types::Prim::Bool)),
             Op::TaskWait => (&[], UNIT),
             Op::TaskWaitFor => (&[Thunk(&Any, None)], UNIT),
+            Op::MayWait => (&[Thunk(&Any, None)], Prim(crate::types::Prim::Bool)),
             Op::Finally => (&[Thunk(&Any, None), Thunk(&UNIT, Some(false))], Any),
             _ => return None,
         })

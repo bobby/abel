@@ -185,6 +185,25 @@ impl Def {
         }
     }
 
+    /// Whether it is computed when it is first needed. Its value is then a `Lazy`, which is a
+    /// type of the library that programs don't see.
+    pub fn is_lazy(&self) -> bool {
+        crate::compiler::head(&self.form) == Some("deflazy")
+    }
+
+    /// The type that a program sees, for a value.
+    pub fn value_type(&self) -> Option<&Type> {
+        let Some(DefKind::Value { ty, .. }) = &self.kind else { return None };
+        match ty {
+            // The function that computes it says whether that can wait.
+            Type::Con(_, parts) if self.is_lazy() => match &parts[1] {
+                Type::Con(Con::Fn, parts) => parts.first(),
+                _ => unreachable!("a lazy value has a function"),
+            },
+            ty => Some(ty),
+        }
+    }
+
     pub fn is_macro(&self) -> bool {
         self.macro_params.is_some()
     }
