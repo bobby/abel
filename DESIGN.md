@@ -388,6 +388,35 @@ Where Clojure's functions depend on `nil` or on changing types, Abel's differ:
 
 A trap in the library is reported at the call that led to it.
 
+#### Values as text
+
+- `(pr-str x)` writes any value as source, as the REPL prints it. The REPL leaves out parts
+  of large values, and adds a namespace to a constructor where its own needs that.
+- `(str x ...)` joins the texts of any values. Strings and characters stand for themselves,
+  as in Clojure, and everything else is written as by `pr-str`.
+- `(read-string text)` makes a value of a text. What it makes depends on the type that is
+  expected, as in `(let [^(Result (Vec u8) ReadError) v (read-string text)] ...)`. It only
+  makes data and calls nothing. A mistake in the text is a `ReadError`, with a message and
+  the characters to blame.
+
+Text has no types: a `(Vec u8)` is written `[1]`. That is no loss to `read-string`, which
+knows the type. At the REPL, `*1` is the last value with its exact type.
+
+Functions are written `#<function>`, and atoms with their value. Neither can be read: a
+function would be code, and an atom would be a new one. A type with either is an error at
+`read-string`, and types of functions say so: `a works with read-string`.
+
+A `Syntax` is written with a quote before it, and can be read from any form. The reader is
+the same as the compiler's, which tests ensure. Like that, it allows 200 levels of nesting,
+because each uses some stack, so a longer linked list can be written but not read.
+
+The compiler writes a version of both functions for each type, from resolved expressions,
+and the rest is Abel. Floating-point numbers get the shortest digits that are read as the
+same number, which takes exact arithmetic with large numbers. Measured in a session: about
+0.1 us for an integer and 4 us for a number with 17 digits to write, and 0.6 us and 7 us to
+read. A component that writes an integer takes 1.9 KB, one that writes an `f64` 7 KB, and
+one that reads a vector 31 KB.
+
 ### 3.6 State
 
 An atom is the only mutable reference in the core language.
@@ -493,6 +522,52 @@ Syntax quote works as in Clojure:
 The few primitive forms (`fn`, `let`, `if`, `match`, `loop`/`recur`, `def`, `quote`
 and the concurrency forms) are built in. Most others, including threading macros,
 are ordinary macros.
+
+### 3.9 Rules for every kind of value
+
+These hold for each type in the language, and for each one that is added to it: scalars,
+type constructors, types of the library, and whatever WIT or the runtime brings. A new
+kind of value isn't finished until it follows all of them.
+
+1. **It prints.** `pr-str`, `str` and the REPL accept every value, and no type is an
+   exception. Printing only looks at a value: it doesn't change or use it up, wait, suspend,
+   or call imports. So a stream is printed without its items, and a lazy value that isn't
+   computed yet without computing it.
+2. **It prints as source, if that can make an equal value.** The text is what a program would
+   write. Anything else prints as `#<what it is>`, which no reader accepts. The text shows
+   nothing of how a type is implemented.
+3. **It reads back, or is rejected when compiling.** If the text is source, `read-string`
+   makes a value from it that `=` finds equal, or the same key where a NaN is involved.
+   Otherwise the type is an error at `read-string`, wherever it is inside another type. It is
+   never an error only at run time.
+4. **The REPL and `pr-str` agree.** They differ only in what the REPL cuts short and in the
+   prefixes of constructors.
+5. **It compares and hashes, or does neither.** `hash` works for exactly those types that `=`
+   works for, and equal values have the same hash. Whatever has an identity, such as an atom,
+   is compared by that. A type that can't be compared is an error when compiling.
+6. **It has a type that can be written.** Messages and the REPL show that, and it can be
+   used in an annotation.
+7. **Its memory is accounted for.** Leak checks know what it refers to (section 11), and it
+   says which category of section 4.1 it belongs to.
+8. **It crosses WIT, or says why not.** Section 6.1 has its WIT type, or using it in an
+   export is an error that names what to use instead.
+
+| Values | Print as | Read | Compare and hash |
+|---|---|---|---|
+| Scalars, strings, keywords, `Syntax` | Source | Yes | By value |
+| Records, variants, `Option`, `Result`, tuples | Source | If their parts do | If their parts do |
+| `Vec`, `Map`, `Set`, `Array` | Source | If their parts do | If their parts do |
+| Atoms | `(atom 1)` | No, it would be another one | By identity |
+| Functions | `#<function>` | No | No |
+
+Atoms are the one exception to rule 2: their text is source, but makes another atom.
+Kinds of values that are planned, such as resources, streams, futures, tasks, buffers, weak
+references and `Dyn`, get a row here when they are designed.
+
+To keep these rules, the compiler's decisions about them name every type constructor and have
+no default, so adding one doesn't compile until each is made. Tests in
+`crates/abel-session/tests/text.rs` print and read random values of random types, and fail if
+a scalar or a type of the library isn't among them.
 
 ## 4. Memory and ownership
 
@@ -849,6 +924,8 @@ can disagree with the real one, so every test runs through both (section 11).
 ### 8.4 Behavior
 
 - Results print with their type and, for functions, whether they suspend.
+- `*1` is the value of the last expression. It is kept until the next one, or as long as a
+  function that was defined with it.
 - Suspending calls work at the prompt. The session runs the event loop until the form
   completes; spawned tasks continue in a session-wide root scope.
 - Ctrl-C interrupts the running form. If the form is waiting for a call, the bridge

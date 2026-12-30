@@ -1,0 +1,1131 @@
+
+;;; Values as text
+;;;
+;;; `write-value` and `read-value` are for any type: the compiler writes a version for each
+;;; type that they are used with, in place of the bodies here, which only show their types.
+;;; Those versions go through the cases of the type, and call the functions below for
+;;; everything else. Text is built as an array of bytes, which grows in place.
+
+(defrecord ReadError
+  "Why `read-string` can't make a value, and which characters of the text are to blame."
+  [^string message ^u32 start ^u32 end])
+
+(defn ^:private write-value ^(Array u8) [^(Array u8) out ^a value]
+  out)
+
+(defn ^:private read-value ^(Result a ReadError) [^Syntax form]
+  (err (->ReadError "" 0 0)))
+
+(defn ^:private write-text ^(Array u8) [^(Array u8) out ^string text]
+  (array-concat out (bytes text)))
+
+(defn ^:private write-digit ^(Array u8) [^(Array u8) out ^u64 digit]
+  (array-conj out (u8 (+ digit 48))))
+
+(defn ^:private write-u64 ^(Array u8) [^(Array u8) out ^u64 n]
+  (if (< n 10)
+    (write-digit out n)
+    (write-digit (write-u64 out (quot n 10)) (rem n 10))))
+
+(defn ^:private write-s64 ^(Array u8) [^(Array u8) out ^s64 n]
+  (if (< n 0)
+    (write-u64 (write-text out "-") (wrapping-sub 0 (wrapping-u64 n)))
+    (write-u64 out (u64 n))))
+
+(defn ^:private write-bool ^(Array u8) [^(Array u8) out ^bool value]
+  (write-text out (if value "true" "false")))
+
+(defn ^:private write-hex
+  "The last `count` hexadecimal digits of a number."
+  ^(Array u8) [^(Array u8) out ^u32 n ^s64 count]
+  (if (= count 0)
+    out
+    (let [digit (bit-and n 15)]
+      (array-conj (write-hex out (bit-shift-right n 4) (- count 1))
+                  (u8 (+ digit (if (< digit 10) 48 55)))))))
+
+(defn ^:private is-control ^bool [^u32 c]
+  (or (< c 32) (and (>= c 127) (< c 160))))
+
+(defn ^:private is-space
+  "Whether a character is white space in Unicode."
+  ^bool [^u32 c]
+  (or (= c 32)
+      (and (>= c 9) (<= c 13))
+      (and (>= c 128)
+           (or (= c 0x85) (= c 0xa0) (= c 0x1680) (and (>= c 0x2000) (<= c 0x200a))
+               (= c 0x2028) (= c 0x2029) (= c 0x202f) (= c 0x205f) (= c 0x3000)))))
+
+(defn ^:private char-text ^string [^char c]
+  (chars->string (array c)))
+
+(defn ^:private write-char ^(Array u8) [^(Array u8) out ^char c]
+  (let [out (write-text out "\\")
+        code (u32 c)]
+    (match c
+      \newline (write-text out "newline")
+      \space (write-text out "space")
+      \tab (write-text out "tab")
+      \return (write-text out "return")
+      \backspace (write-text out "backspace")
+      \formfeed (write-text out "formfeed")
+      _ (if (or (is-control code) (is-space code))
+          (write-hex (write-text out "u") code 4)
+          (write-text out (char-text c))))))
+
+(defn ^:private write-string ^(Array u8) [^(Array u8) out ^string text]
+  (let [all (bytes text)]
+    (loop [out (write-text out "\"")
+           i 0]
+      (if (= i (array-count all))
+        (write-text out "\"")
+        (let [byte (array-nth all i)]
+          (cond (= byte 34) (recur (write-text out "\\\"") (+ i 1))
+                (= byte 92) (recur (write-text out "\\\\") (+ i 1))
+                (= byte 10) (recur (write-text out "\\n") (+ i 1))
+                (= byte 13) (recur (write-text out "\\r") (+ i 1))
+                (= byte 9) (recur (write-text out "\\t") (+ i 1))
+                (or (< byte 32) (= byte 127))
+                (recur (write-hex (write-text out "\\u") (u32 byte) 4) (+ i 1))
+                ;; The other control characters are 0xc2 and one of these bytes.
+                (and (= byte 0xc2) (< (array-nth all (+ i 1)) 0xa0))
+                (recur (write-hex (write-text out "\\u") (u32 (array-nth all (+ i 1))) 4)
+                       (+ i 2))
+                :else (recur (array-conj out byte) (+ i 1))))))))
+
+(defn ^:private write-keyword ^(Array u8) [^(Array u8) out ^Keyword value]
+  (write-text (write-text out ":") (:name value)))
+
+(defn ^:private write-close
+  "Ends a collection, replacing the separator of `size` bytes after its last item."
+  ^(Array u8) [^(Array u8) out ^bool is-empty ^s64 size ^string close]
+  (write-text (cond is-empty out
+                    (= size 1) (array-pop out)
+                    :else (array-pop (array-pop out)))
+              close))
+
+(defn ^:private write-items ^(Array u8) [^(Array u8) out items]
+  (reduce (fn [out item] (write-text (write-value out item) " ")) out items))
+
+(defn ^:private write-vec ^(Array u8) [^(Array u8) out ^(Vec a) items]
+  (write-close (write-items (write-text out "[") items) (= (count items) 0) 1 "]"))
+
+(defn ^:private write-set ^(Array u8) [^(Array u8) out ^(Set a) items]
+  (write-close (write-items (write-text out "#{") items) (= (count items) 0) 1 "}"))
+
+(defn ^:private write-array ^(Array u8) [^(Array u8) out ^(Array a) items]
+  (write-close (write-items (write-text out "(array ") items) false 1 ")"))
+
+(defn ^:private write-map ^(Array u8) [^(Array u8) out ^(Map k v) entries]
+  (let [out (reduce (fn [out entry]
+                      (match entry
+                        (tuple key value)
+                        (write-text (write-value (write-text (write-value out key) " ") value)
+                                    ", ")))
+                    (write-text out "{")
+                    entries)]
+    (write-close out (= (count entries) 0) 2 "}")))
+
+;;; Syntax
+
+(defn ^:private write-name
+  ^(Array u8) [^(Array u8) out ^(Option string) namespace ^string name]
+  (match namespace
+    (some namespace) (write-text (write-text (write-text out namespace) "/") name)
+    (none) (write-text out name)))
+
+(defn ^:private write-form ^(Array u8) [^(Array u8) out ^Syntax form]
+  (let [out (reduce (fn [^(Array u8) out ^Syntax meta]
+                      (write-text (write-form (write-text out "^") meta) " "))
+                    out
+                    (:meta form))
+        parts (fn [^string open ^(Array Syntax) items ^string close]
+                (write-close (reduce (fn [^(Array u8) out ^Syntax item]
+                                       (write-text (write-form out item) " "))
+                                     (write-text out open)
+                                     items)
+                             (= (array-count items) 0) 1 close))]
+    (match (:kind form)
+      (abel.syntax/bool value) (write-bool out value)
+      (abel.syntax/int value) (write-s64 out value)
+      (abel.syntax/unsigned value) (write-u64 out value)
+      (abel.syntax/float text) (write-text out text)
+      (abel.syntax/char value) (write-char out value)
+      (abel.syntax/string value) (write-string out value)
+      (abel.syntax/symbol namespace name) (write-name out namespace name)
+      (abel.syntax/keyword namespace name) (write-name (write-text out ":") namespace name)
+      (abel.syntax/list items) (parts "(" items ")")
+      (abel.syntax/vector items) (parts "[" items "]")
+      (abel.syntax/map entries) (parts "{" entries "}")
+      (abel.syntax/set items) (parts "#{" items "}"))))
+
+(defn ^:private write-syntax ^(Array u8) [^(Array u8) out ^Syntax form]
+  (write-form (write-text out "'") form))
+
+;;; Large natural numbers
+;;;
+;;; Exact decimal digits of floating-point numbers need up to about 1100 bits. These are
+;;; digits of 32 bits, the lowest first, without zeros at the end.
+
+(defn ^:private big-mul
+  "The number times `by`, which is below 2^32."
+  ^(Array u32) [^(Array u32) n ^u64 by]
+  (loop [n n
+         i 0
+         carry (u64 0)]
+    (if (= i (array-count n))
+      (if (= carry 0) n (array-conj n (u32 carry)))
+      (let [all (+ (* (u64 (array-nth n i)) by) carry)]
+        (recur (array-assoc n i (wrapping-u32 all)) (+ i 1) (bit-shift-right all 32))))))
+
+(defn ^:private big ^(Array u32) [^u64 n]
+  (cond (= n 0) (array)
+        (< n 0x100000000) (array (u32 n))
+        :else (array (wrapping-u32 n) (u32 (bit-shift-right n 32)))))
+
+(defn ^:private big-shift
+  "The number times 2^by."
+  ^(Array u32) [^(Array u32) n ^s64 by]
+  (if (< by 32)
+    (big-mul n (bit-shift-left (u64 1) by))
+    (loop [out (array (u32 0))
+           left (- by 32)]
+      (if (< left 32)
+        (big-mul (array-concat out n) (bit-shift-left (u64 1) left))
+        (recur (array-conj out 0) (- left 32))))))
+
+(defn ^:private big-scale
+  "The number times 10^by."
+  ^(Array u32) [^(Array u32) n ^s64 by]
+  (cond (>= by 9) (recur (big-mul n 1000000000) (- by 9))
+        (> by 0) (recur (big-mul n 10) (- by 1))
+        :else n))
+
+(defn ^:private big-compare
+  "-1, 0 or 1, as the first number is smaller, equal or larger."
+  ^s64 [^(Array u32) a ^(Array u32) b]
+  (if (not= (array-count a) (array-count b))
+    (if (< (array-count a) (array-count b)) -1 1)
+    (loop [i (- (array-count a) 1)]
+      (if (< i 0)
+        0
+        (let [x (array-nth a i)
+              y (array-nth b i)]
+          (cond (< x y) -1
+                (< y x) 1
+                :else (recur (- i 1))))))))
+
+(defn ^:private big-add ^(Array u32) [^(Array u32) a ^(Array u32) b]
+  (if (< (array-count a) (array-count b))
+    (recur b a)
+    (loop [a a
+           i 0
+           carry (u64 0)]
+      (if (= i (array-count a))
+        (if (= carry 0) a (array-conj a (u32 carry)))
+        (let [other (if (< i (array-count b)) (u64 (array-nth b i)) 0)
+              all (+ (u64 (array-nth a i)) other carry)]
+          (recur (array-assoc a i (wrapping-u32 all)) (+ i 1) (bit-shift-right all 32)))))))
+
+(defn ^:private big-trim ^(Array u32) [^(Array u32) n]
+  (let [size (array-count n)]
+    (if (and (> size 0) (= (array-nth n (- size 1)) 0))
+      (recur (array-pop n))
+      n)))
+
+(defn ^:private big-sub
+  "The first number minus the second, which isn't larger."
+  ^(Array u32) [^(Array u32) a ^(Array u32) b]
+  (loop [a a
+         i 0
+         borrow 0]
+    (if (= i (array-count a))
+      (big-trim a)
+      (let [other (if (< i (array-count b)) (s64 (array-nth b i)) 0)
+            all (- (- (s64 (array-nth a i)) other) borrow)]
+        (recur (array-assoc a i (wrapping-u32 all)) (+ i 1) (if (< all 0) 1 0))))))
+
+(defn ^:private bit-length ^s64 [^u64 n]
+  (loop [n n
+         bits 0]
+    (if (= n 0) bits (recur (bit-shift-right n 1) (+ bits 1)))))
+
+(defn ^:private big-length ^s64 [^(Array u32) n]
+  (let [size (array-count n)]
+    (if (= size 0)
+      0
+      (+ (* 32 (- size 1)) (bit-length (u64 (array-nth n (- size 1))))))))
+
+;;; Floating-point numbers
+
+(defrecord ^:private Decimal
+  "0.123 times 10^point, for the digits 1, 2 and 3."
+  [^(Array u8) digits ^s64 point])
+
+(defn ^:private power-of-ten
+  "10^n, which is exact up to 10^22."
+  ^f64 [^s64 n]
+  (loop [power 1.0
+         n n]
+    (if (= n 0) power (recur (* power 10.0) (- n 1)))))
+
+(defn ^:private digits-of
+  "The digits of a number that is divided by 10^places."
+  ^Decimal [^u64 n ^s64 places]
+  (let [point (- (array-count (write-u64 (array) n)) places)]
+    (loop [n n]
+      (if (= (rem n 10) 0)
+        (recur (quot n 10))
+        (->Decimal (write-u64 (array) n) point)))))
+
+(defn ^:private short-digits
+  "The digits of a positive number if there are at most 15, or 6 for an `f32`. Two decimal
+  numbers that are so short are never nearest to the same number, so no others would do,
+  and all operations here are exact enough to find them."
+  ^(Option Decimal) [^f64 value ^bool is-narrow]
+  (let [end (if is-narrow 1000000.0 1000000000000000.0)
+        places (if is-narrow 8 22)]
+    (loop [i 0
+           power 1.0]
+      (let [scaled (* value power)]
+        (if (or (> i places) (>= scaled end))
+          (none)
+          (let [whole (floor (+ scaled 0.5))
+                same (/ whole power)]
+            (if (and (> whole 0.0)
+                     (if is-narrow (= (f32 same) (f32 value)) (= same value)))
+              (some (digits-of (u64 whole) i))
+              (recur (+ i 1) (* power 10.0)))))))))
+
+(defn ^:private exact-digits
+  "The shortest digits that are nearer to m * 2^e than to any other number, by the method of
+  Steele and White. `is-edge` says that the next smaller number is only half as far away as
+  the next larger one."
+  ^Decimal [^u64 m ^s64 e ^bool is-edge]
+  (let [extra (if is-edge 2 1)
+        up (if (> e 0) e 0)
+        down (if (< e 0) (- 0 e) 0)
+        ;; Numbers exactly between two are read as the one with an even m.
+        is-even (= (bit-and m 1) 0)
+        guess (s64 (ceil (- (* (f64 (+ e (- (bit-length m) 1))) 0.30102999566398114) 0.0000000001)))
+        grow (if (< guess 0) (- 0 guess) 0)
+        whole (big-scale (big-shift (big 1) (+ extra down)) (if (> guess 0) guess 0))
+        rest (big-scale (big-shift (big m) (+ up extra)) grow)
+        below (big-scale (big-shift (big 1) up) grow)
+        above (big-scale (big-shift (big 1) (+ up (- extra 1))) grow)
+        reaches (fn [^(Array u32) rest ^(Array u32) above]
+                  (> (big-compare (big-add rest above) whole) (if is-even -1 0)))
+        is-more (reaches rest above)]
+    (loop [digits (array)
+           rest (if is-more rest (big-mul rest 10))
+           below (if is-more below (big-mul below 10))
+           above (if is-more above (big-mul above 10))]
+      (match (loop [digit (u8 48)
+                    rest rest]
+               (if (< (big-compare rest whole) 0)
+                 (tuple digit rest)
+                 (recur (+ digit 1) (big-sub rest whole))))
+        (tuple digit rest)
+        (let [is-low (< (big-compare rest below) (if is-even 1 0))
+              is-high (reaches rest above)]
+          (if (or is-low is-high)
+            (let [is-up (and is-high
+                             (or (not is-low) (>= (big-compare (big-mul rest 2) whole) 0)))]
+              (->Decimal (array-conj digits (if is-up (+ digit 1) digit))
+                         (if is-more (+ guess 1) guess)))
+            (recur (array-conj digits digit)
+                   (big-mul rest 10)
+                   (big-mul below 10)
+                   (big-mul above 10))))))))
+
+(defn ^:private write-zeros ^(Array u8) [^(Array u8) out ^s64 count]
+  (if (> count 0) (recur (array-conj out 48) (- count 1)) out))
+
+(defn ^:private write-decimal ^(Array u8) [^(Array u8) out ^Decimal decimal]
+  (let [digits (:digits decimal)
+        point (:point decimal)
+        size (array-count digits)]
+    (cond (or (> point 16) (< point -3))
+          (let [out (array-conj out (array-nth digits 0))
+                out (if (= size 1)
+                      out
+                      (array-concat (write-text out ".") (array-slice digits 1 size)))]
+            (write-s64 (write-text out "e") (- point 1)))
+          (<= point 0)
+          (array-concat (write-zeros (write-text out "0.") (- 0 point)) digits)
+          (>= point size)
+          (write-text (write-zeros (array-concat out digits) (- point size)) ".0")
+          :else
+          (array-concat (write-text (array-concat out (array-slice digits 0 point)) ".")
+                        (array-slice digits point size)))))
+
+(defn ^:private write-float
+  "Writes a number given its magnitude, and the parts of that in memory."
+  ^(Array u8) [^(Array u8) out ^bool is-negative ^f64 value ^bool is-narrow
+               ^u64 mantissa ^s64 exponent]
+  (let [bits (if is-narrow 23 52)
+        lowest (if is-narrow -149 -1074)]
+    (cond (not= value value) (write-text out "##NaN")
+          (= exponent (if is-narrow 255 2047))
+          (write-text out (if is-negative "##-Inf" "##Inf"))
+          :else
+          (let [out (if is-negative (write-text out "-") out)]
+            (if (= value 0.0)
+              (write-text out "0.0")
+              (write-decimal
+                out
+                (match (short-digits value is-narrow)
+                  (some decimal) decimal
+                  (none)
+                  (if (= exponent 0)
+                    (exact-digits mantissa lowest false)
+                    (exact-digits (+ mantissa (bit-shift-left (u64 1) bits))
+                                  (+ lowest (- exponent 1))
+                                  (and (= mantissa 0) (> exponent 1)))))))))))
+
+(defn ^:private write-f64 ^(Array u8) [^(Array u8) out ^f64 value]
+  (let [bits (f64-bits value)]
+    (write-float out (= (bit-shift-right bits 63) 1) (abs value) false
+                 (bit-and bits 0xfffffffffffff)
+                 (s64 (bit-and (bit-shift-right bits 52) 2047)))))
+
+(defn ^:private write-f32 ^(Array u8) [^(Array u8) out ^f32 value]
+  (let [bits (f32-bits value)]
+    (write-float out (= (bit-shift-right bits 31) 1) (f64 (abs value)) true
+                 (u64 (bit-and bits 0x7fffff))
+                 (s64 (bit-and (bit-shift-right bits 23) 255)))))
+
+(defn pr-str
+  "A value as Abel source, as the REPL prints it. `read-string` makes an equal value of it,
+  unless that has functions or atoms. The names of cases and records have no namespace."
+  ^string [value]
+  (match (bytes->string (write-value (array) value))
+    (some text) text
+    (none) ""))
+
+;;; Text as values
+
+(defn ^:private wrong-form
+  "Says that a form can't be a value of the expected type."
+  ^ReadError [^Syntax form ^string expected]
+  (let [found (match (:kind form)
+                (abel.syntax/bool value) (if value "`true`" "`false`")
+                (abel.syntax/int _) "an integer"
+                (abel.syntax/unsigned _) "an integer"
+                (abel.syntax/float _) "a decimal number"
+                (abel.syntax/char _) "a character"
+                (abel.syntax/string _) "a string"
+                (abel.syntax/symbol _ name) (str "the name `" name "`")
+                (abel.syntax/keyword _ _) "a keyword"
+                (abel.syntax/list items)
+                (match (array-get items 0)
+                  (some first) (match (:kind first)
+                                 (abel.syntax/symbol _ name) (str "`(" name " ...)`")
+                                 _ "a list")
+                  (none) "`()`")
+                (abel.syntax/vector _) "a vector"
+                (abel.syntax/map _) "a map"
+                (abel.syntax/set _) "a set")
+        span (:span form)]
+    (->ReadError (str "expected " expected ", found " found) (:start span) (:end span))))
+
+(defn ^:private form-error ^ReadError [^Syntax form ^string message]
+  (->ReadError message (:start (:span form)) (:end (:span form))))
+
+(defn ^:private form-at ^Syntax [^(Array Syntax) items ^s64 at]
+  (array-nth items at))
+
+(defn ^:private read-call
+  "The name and arguments of a constructor. The type is known, so a namespace before the
+  name says nothing new."
+  ^(Result (Tuple string (Array Syntax)) ReadError) [^Syntax form ^string expected]
+  (match (:kind form)
+    (abel.syntax/list items)
+    (match (array-get items 0)
+      (some first) (match (:kind first)
+                     (abel.syntax/symbol _ name)
+                     (ok (tuple name (array-slice items 1 (array-count items))))
+                     _ (err (wrong-form form expected)))
+      (none) (err (wrong-form form expected)))
+    _ (err (wrong-form form expected))))
+
+(defn ^:private check-count
+  ^(Result unit ReadError) [^Syntax form ^(Array Syntax) args ^s64 count]
+  (if (= (array-count args) count)
+    (ok ())
+    (err (form-error form (str "expected " (pr-str count)
+                               (if (= count 1) " argument, found " " arguments, found ")
+                               (pr-str (array-count args)))))))
+
+(defn ^:private read-unit ^(Result unit ReadError) [^Syntax form]
+  (match (:kind form)
+    (abel.syntax/list items) (if (= (array-count items) 0)
+                               (ok ())
+                               (err (wrong-form form "`()`")))
+    _ (err (wrong-form form "`()`"))))
+
+(defn ^:private read-bool ^(Result bool ReadError) [^Syntax form]
+  (match (:kind form)
+    (abel.syntax/bool value) (ok value)
+    _ (err (wrong-form form "`true` or `false`"))))
+
+(defn ^:private read-char ^(Result char ReadError) [^Syntax form]
+  (match (:kind form)
+    (abel.syntax/char value) (ok value)
+    _ (err (wrong-form form "a character"))))
+
+(defn ^:private read-text ^(Result string ReadError) [^Syntax form]
+  (match (:kind form)
+    (abel.syntax/string value) (ok value)
+    _ (err (wrong-form form "a string"))))
+
+(defn ^:private read-integer
+  ^(Result s64 ReadError) [^Syntax form ^s64 min ^s64 max ^string type]
+  (match (:kind form)
+    (abel.syntax/int value)
+    (if (and (<= min value) (<= value max))
+      (ok value)
+      (err (form-error form (str "`" (pr-str value) "` doesn't fit in `" type "`"))))
+    (abel.syntax/unsigned value)
+    (err (form-error form (str "`" (pr-str value) "` doesn't fit in `" type "`")))
+    _ (err (wrong-form form "an integer"))))
+
+(defn ^:private read-s64 ^(Result s64 ReadError) [^Syntax form]
+  (read-integer form -9223372036854775808 9223372036854775807 "s64"))
+
+(defn ^:private read-u64 ^(Result u64 ReadError) [^Syntax form]
+  (match (:kind form)
+    (abel.syntax/unsigned value) (ok value)
+    _ (match (read-integer form 0 9223372036854775807 "u64")
+        (ok value) (ok (u64 value))
+        (err error) (err error))))
+
+(defn ^:private read-keyword ^(Result Keyword ReadError) [^Syntax form]
+  (match (:kind form)
+    (abel.syntax/keyword (some namespace) name) (ok (->Keyword (str namespace "/" name)))
+    (abel.syntax/keyword (none) name) (ok (->Keyword name))
+    _ (err (wrong-form form "a keyword"))))
+
+(defn ^:private read-syntax
+  "Any form. `pr-str` writes a quote before it, which isn't part of it."
+  ^(Result Syntax ReadError) [^Syntax form]
+  (match (:kind form)
+    (abel.syntax/list items)
+    (if (= (array-count items) 2)
+      (match (:kind (array-nth items 0))
+        (abel.syntax/symbol (none) "quote") (ok (array-nth items 1))
+        _ (ok form))
+      (ok form))
+    _ (ok form)))
+
+(defn ^:private read-parts ^(Result (Array a) ReadError) [^(Array Syntax) forms ^s64 start]
+  (loop [all (array)
+         i start]
+    (if (>= i (array-count forms))
+      (ok all)
+      (match (read-value (array-nth forms i))
+        (ok value) (recur (array-conj all value) (+ i 1))
+        (err error) (err error)))))
+
+(defn ^:private read-array ^(Result (Array a) ReadError) [^Syntax form]
+  (match (:kind form)
+    (abel.syntax/list items)
+    (match (array-get items 0)
+      (some first) (match (:kind first)
+                     (abel.syntax/symbol _ "array") (read-parts items 1)
+                     _ (err (wrong-form form "`(array ...)`")))
+      (none) (err (wrong-form form "`(array ...)`")))
+    _ (err (wrong-form form "`(array ...)`"))))
+
+(defn ^:private read-vec ^(Result (Vec a) ReadError) [^Syntax form]
+  (match (:kind form)
+    (abel.syntax/vector items) (match (read-parts items 0)
+                                 (ok items) (ok (vec-of items))
+                                 (err error) (err error))
+    _ (err (wrong-form form "a vector"))))
+
+(defn ^:private read-set ^(Result (Set a) ReadError) [^Syntax form]
+  (match (:kind form)
+    (abel.syntax/set items)
+    (loop [^(Set a) all #{}
+           i 0]
+      (if (= i (array-count items))
+        (ok all)
+        (match (read-value (array-nth items i))
+          (ok value) (if (set-contains all value)
+                       (err (form-error (array-nth items i) "duplicate set element"))
+                       (recur (set-conj all value) (+ i 1)))
+          (err error) (err error))))
+    _ (err (wrong-form form "a set"))))
+
+(defn ^:private read-map ^(Result (Map k v) ReadError) [^Syntax form]
+  (match (:kind form)
+    (abel.syntax/map entries)
+    (loop [^(Map k v) all {}
+           i 0]
+      (if (= i (array-count entries))
+        (ok all)
+        (match (read-value (array-nth entries i))
+          (ok key) (if (map-contains all key)
+                     (err (form-error (array-nth entries i) "duplicate map key"))
+                     (match (read-value (array-nth entries (+ i 1)))
+                       (ok value) (recur (map-assoc all key value) (+ i 2))
+                       (err error) (err error)))
+          (err error) (err error))))
+    _ (err (wrong-form form "a map"))))
+
+;;; Text as numbers
+
+(defn ^:private digit-value
+  "The value of a digit in bases up to 36, or 36 for anything else."
+  ^u64 [^u8 byte]
+  (cond (and (>= byte 48) (<= byte 57)) (u64 (- byte 48))
+        (and (>= byte 97) (<= byte 122)) (u64 (- byte 87))
+        (and (>= byte 65) (<= byte 90)) (u64 (- byte 55))
+        :else 36))
+
+(defn ^:private parse-digits
+  "The number that all bytes from `start` on write. `none` in it if that is too large."
+  ^(Option (Option u64)) [^(Array u8) text ^s64 start ^u64 radix]
+  (if (>= start (array-count text))
+    (none)
+    (loop [i start
+           all (some (u64 0))]
+      (if (= i (array-count text))
+        (some all)
+        (let [digit (digit-value (array-nth text i))]
+          (if (>= digit radix)
+            (none)
+            (recur (+ i 1)
+                   (match all
+                     (some all) (match (checked-mul all radix)
+                                  (some all) (checked-add all digit)
+                                  (none) (none))
+                     (none) (none)))))))))
+
+(defn ^:private digits-end
+  "Where the decimal digits from `i` on end."
+  ^s64 [^(Array u8) text ^s64 i]
+  (if (and (< i (array-count text)) (< (digit-value (array-nth text i)) 10))
+    (recur text (+ i 1))
+    i))
+
+(defn ^:private parse-decimal
+  "The digits of a decimal number without its sign, if it is one."
+  ^(Option Decimal) [^(Array u8) text]
+  (let [size (array-count text)
+        whole-end (digits-end text 0)
+        has-point (and (< whole-end size) (= (array-nth text whole-end) 46))
+        part-start (if has-point (+ whole-end 1) whole-end)
+        part-end (if has-point (digits-end text part-start) whole-end)
+        has-exponent (and (< part-end size) (= (bit-or (array-nth text part-end) 32) 101))
+        sign (if (and has-exponent (< (+ part-end 1) size)) (array-nth text (+ part-end 1)) 0)
+        start (+ part-end (if (or (= sign 43) (= sign 45)) 2 1))
+        exponent (if has-exponent
+                   (match (parse-digits text start 10)
+                     ;; Longer exponents lead to zero or infinity in any case, unless the
+                     ;; text is impossibly long.
+                     (some all) (some (match all
+                                        (some n) (if (> n 1000000000) 1000000000 (s64 n))
+                                        (none) 1000000000))
+                     (none) (none))
+                   (if (= part-end size) (some 0) (none)))]
+    (match exponent
+      (none) (none)
+      (some exponent)
+      (if (= whole-end 0)
+        (none)
+        (let [all (array-concat (array-slice text 0 whole-end)
+                                (array-slice text part-start part-end))
+              zeros (loop [i 0]
+                      (if (and (< i (array-count all)) (= (array-nth all i) 48))
+                        (recur (+ i 1))
+                        i))
+              end (loop [i (array-count all)]
+                    (if (and (> i zeros) (= (array-nth all (- i 1)) 48)) (recur (- i 1)) i))
+              digits (array-slice all zeros end)
+              ;; No more digits than these can matter, except that there are others.
+              digits (if (> (array-count digits) 800)
+                       (array-conj (array-slice digits 0 800) 49)
+                       digits)
+              exponent (if (= sign 45) (- 0 exponent) exponent)]
+          (some (->Decimal digits (- (+ whole-end exponent) zeros))))))))
+
+(defn ^:private digits-number ^(Array u32) [^(Array u8) digits]
+  (loop [n (big 0)
+         i 0]
+    (if (= i (array-count digits))
+      n
+      (recur (big-add (big-mul n 10) (big (digit-value (array-nth digits i)))) (+ i 1)))))
+
+(defn ^:private nearest-bits
+  "The bits of the floating-point number nearest to a decimal one, for `f32` or `f64`. `none`
+  if it is too large."
+  ^(Option u64) [^Decimal decimal ^bool is-narrow]
+  (let [digits (:digits decimal)
+        point (:point decimal)
+        size (if is-narrow 24 53)
+        lowest (if is-narrow -149 -1074)
+        exponent (- point (array-count digits))]
+    (cond (or (= (array-count digits) 0) (< point -330)) (some 0)
+          (> point 310) (none)
+          :else
+          (let [above (big-scale (digits-number digits) (if (> exponent 0) exponent 0))
+                below (big-scale (big 1) (if (< exponent 0) (- 0 exponent) 0))
+                ;; The number is at least 2^log, and below 2^(log + 1).
+                guess (- (big-length above) (big-length below))
+                is-less (if (>= guess 0)
+                          (< (big-compare above (big-shift below guess)) 0)
+                          (< (big-compare (big-shift above (- 0 guess)) below) 0))
+                log (if is-less (- guess 1) guess)
+                least (- log (- size 1))
+                e (if (< least lowest) lowest least)
+                ;; Find the quotient bit by bit, from the highest one that it can have.
+                divisor (big-shift below (+ (- size 1) (if (> e 0) e 0)))
+                start (if (< e 0) (big-shift above (- 0 e)) above)]
+            (match (loop [i 0
+                          quotient (u64 0)
+                          rest start]
+                     (cond (= i size) (tuple quotient rest)
+                           (>= (big-compare rest divisor) 0)
+                           (recur (+ i 1) (+ (* quotient 2) 1) (big-mul (big-sub rest divisor) 2))
+                           :else (recur (+ i 1) (* quotient 2) (big-mul rest 2))))
+              (tuple quotient rest)
+              (let [half (big-compare rest divisor)
+                    is-up (or (> half 0) (and (= half 0) (= (bit-and quotient 1) 1)))
+                    ;; Rounding up can carry into the exponent, as it should.
+                    mantissa (if is-up (+ quotient 1) quotient)
+                    hidden (bit-shift-left (u64 1) (- size 1))
+                    ;; Zero for numbers too small to have a hidden bit.
+                    biased (u64 (- e lowest))
+                    bits (+ (* biased hidden) mantissa)
+                    end (bit-shift-left (if is-narrow (u64 255) 2047) (- size 1))]
+                (if (>= bits end) (none) (some bits))))))))
+
+(defn ^:private parse-f64 ^(Option f64) [^(Array u8) text]
+  (match (parse-decimal text)
+    (none) (none)
+    (some decimal)
+    (let [digits (:digits decimal)
+          exponent (- (:point decimal) (array-count digits))]
+      ;; Both numbers are exact, so the result is rounded only once.
+      (if (and (<= (array-count digits) 15) (>= exponent -22) (<= exponent 22))
+        (let [n (match (parse-digits digits 0 10)
+                  (some (some n)) (f64 n)
+                  _ 0.0)]
+          (some (if (< exponent 0)
+                  (/ n (power-of-ten (- 0 exponent)))
+                  (* n (power-of-ten exponent)))))
+        (match (nearest-bits decimal false)
+          (some bits) (some (bits-f64 bits))
+          (none) (none))))))
+
+(defn ^:private parse-f32 ^(Option f32) [^(Array u8) text]
+  (match (parse-decimal text)
+    (none) (none)
+    (some decimal)
+    (match (nearest-bits decimal true)
+      (some bits) (some (bits-f32 (u32 bits)))
+      (none) (none))))
+
+(defn ^:private float-text
+  "A number as text without its sign, and whether it is negative."
+  ^(Result (Tuple bool (Array u8)) ReadError) [^Syntax form]
+  (let [unsigned (fn [^(Array u8) text]
+                   (let [first (array-nth text 0)
+                         start (if (or (= first 43) (= first 45)) 1 0)]
+                     (tuple (= first 45) (array-slice text start (array-count text)))))]
+    (match (:kind form)
+      (abel.syntax/float text) (ok (unsigned (bytes text)))
+      (abel.syntax/int value) (ok (unsigned (write-s64 (array) value)))
+      (abel.syntax/unsigned value) (ok (unsigned (write-u64 (array) value)))
+      _ (err (wrong-form form "a number")))))
+
+(defn ^:private read-f64 ^(Result f64 ReadError) [^Syntax form]
+  (match (:kind form)
+    (abel.syntax/float "##NaN") (ok ##NaN)
+    (abel.syntax/float "##Inf") (ok ##Inf)
+    (abel.syntax/float "##-Inf") (ok ##-Inf)
+    _ (match (? (float-text form))
+        (tuple is-negative text)
+        (match (parse-f64 text)
+          (some value) (ok (if is-negative (- value) value))
+          (none) (err (form-error form "this number is too large for `f64`"))))))
+
+(defn ^:private read-f32 ^(Result f32 ReadError) [^Syntax form]
+  (match (:kind form)
+    (abel.syntax/float "##NaN") (ok ##NaN)
+    (abel.syntax/float "##Inf") (ok ##Inf)
+    (abel.syntax/float "##-Inf") (ok ##-Inf)
+    _ (match (? (float-text form))
+        (tuple is-negative text)
+        (match (parse-f32 text)
+          (some value) (ok (if is-negative (- value) value))
+          (none) (err (form-error form "this number is too large for `f32`"))))))
+
+;;; Text as forms
+;;;
+;;; This accepts what the compiler's own reader does, except that it finds duplicates in
+;;; maps and sets only when they become values.
+
+(defrecord ^:private Reader
+  [^(Array char) text ^(Atom s64) at])
+
+(defn ^:private peek ^(Option char) [^Reader reader]
+  (array-get (:text reader) (deref (:at reader))))
+
+(defn ^:private skip-char ^unit [^Reader reader]
+  (swap! (:at reader) + 1)
+  ())
+
+(defn ^:private error-from
+  "Blames the text from `start` to where the reader is."
+  ^ReadError [^Reader reader ^s64 start ^string message]
+  (->ReadError message (u32 start) (u32 (deref (:at reader)))))
+
+(defn ^:private make-form ^Syntax [^Reader reader ^s64 start ^abel.syntax/Kind kind]
+  (abel.syntax/->Syntax kind
+            (abel.syntax/->Span 0xffffffff (u32 start) (u32 (deref (:at reader))))
+            (array)))
+
+(defn ^:private is-blank ^bool [^char c]
+  (or (= c \,) (is-space (u32 c))))
+
+(defn ^:private ends-token ^bool [^char c]
+  (match c
+    \( true
+    \) true
+    \[ true
+    \] true
+    \{ true
+    \} true
+    \" true
+    \; true
+    \@ true
+    \^ true
+    \` true
+    \~ true
+    \\ true
+    _ (is-blank c)))
+
+(defn ^:private skip-token
+  "Goes to the end of a symbol, number or name."
+  ^unit [^Reader reader]
+  (match (peek reader)
+    (some c) (if (ends-token c)
+               ()
+               (do (skip-char reader)
+                   (recur reader)))
+    (none) ()))
+
+(defn ^:private text-from ^string [^Reader reader ^s64 start]
+  (chars->string (array-slice (:text reader) start (deref (:at reader)))))
+
+(defn ^:private skip-line ^unit [^Reader reader]
+  (match (peek reader)
+    (some \newline) ()
+    (some _) (do (skip-char reader)
+                 (recur reader))
+    (none) ()))
+
+(defn ^:private read-name
+  "The namespace and name that a text means, if it can be a symbol."
+  ^(Option (Tuple (Option string) string)) [^string text]
+  (let [all (bytes text)
+        size (array-count all)
+        slash (if (= size 1)
+                -1
+                (loop [i 0]
+                  (cond (= i size) -1
+                        (= (array-nth all i) 47) i
+                        :else (recur (+ i 1)))))
+        is-valid (fn [^s64 start ^s64 end]
+                   (and (< start end)
+                        (let [first (array-nth all start)]
+                          (and (not= first 58) (or (< first 48) (> first 57))))))]
+    (cond (not (is-valid (+ slash 1) size)) (none)
+          (< slash 0) (some (tuple (none) text))
+          (is-valid 0 slash)
+          (some (tuple (some (subs text 0 slash)) (subs text (+ slash 1) size)))
+          :else (none))))
+
+(defn ^:private read-number
+  ^(Result abel.syntax/Kind ReadError) [^Reader reader ^s64 start ^string text]
+  (let [all (bytes text)
+        size (array-count all)
+        first (array-nth all 0)
+        sign (if (or (= first 43) (= first 45)) 1 0)
+        letter (loop [i sign]
+                 (cond (= i size) i
+                       (< (digit-value (array-nth all i)) 10) (recur (+ i 1))
+                       :else i))
+        mark (if (< letter size) (bit-or (array-nth all letter) 32) 0)
+        is-hex (and (= mark 120) (= letter (+ sign 1)) (= (array-nth all sign) 48))
+        radix (cond is-hex 16
+                    (= mark 114) (match (parse-digits (array-slice all sign letter) 0 10)
+                                   (some (some radix)) (if (<= radix 36) radix 0)
+                                   _ 0)
+                    :else 10)
+        begin (if (or is-hex (= mark 114)) (+ letter 1) sign)
+        large "this integer is too large for any type"]
+    (match (if (< radix 2) (none) (parse-digits all begin radix))
+      (some (some n))
+      (cond (not= first 45)
+            (ok (if (> n 9223372036854775807)
+                  (abel.syntax/unsigned n)
+                  (abel.syntax/int (s64 n))))
+            (<= n 9223372036854775808) (ok (abel.syntax/int (wrapping-s64 (wrapping-sub 0 n))))
+            :else (err (error-from reader start large)))
+      (some (none)) (err (error-from reader start large))
+      (none)
+      (match (if (= (digit-value (array-nth all (- size 1))) 36)
+               (none)
+               (parse-decimal (array-slice all sign size)))
+        (none) (err (error-from reader start (str "invalid number `" text "`")))
+        (some decimal)
+        (match (nearest-bits decimal false)
+          (some _) (ok (abel.syntax/float text))
+          (none) (err (error-from reader start "this number is too large for `f64`")))))))
+
+(defn ^:private hex-char
+  "The character whose code some hexadecimal digits write."
+  ^(Option char) [^string digits]
+  (match (parse-digits (bytes digits) 0 16)
+    (some (some code)) (if (or (> code 0x10ffff) (and (>= code 0xd800) (< code 0xe000)))
+                         (none)
+                         (some (char code)))
+    _ (none)))
+
+(defn ^:private read-string-kind
+  ^(Result abel.syntax/Kind ReadError) [^Reader reader ^s64 start]
+  (loop [all (array)]
+    (let [at (deref (:at reader))
+          next (peek reader)]
+      (skip-char reader)
+      (match next
+        (none) (err (error-from reader start "this string isn't closed"))
+        (some \") (ok (abel.syntax/string (chars->string all)))
+        (some \\)
+        (let [escape (peek reader)]
+          (skip-char reader)
+          (match escape
+            (some \n) (recur (array-conj all \newline))
+            (some \t) (recur (array-conj all \tab))
+            (some \r) (recur (array-conj all \return))
+            (some \\) (recur (array-conj all \\))
+            (some \") (recur (array-conj all \"))
+            (some \u)
+            (let [digits (deref (:at reader))
+                  end (min (+ digits 4) (array-count (:text reader)))]
+              (reset! (:at reader) end)
+              (match (if (= end (+ digits 4)) (hex-char (text-from reader digits)) (none))
+                (some c) (recur (array-conj all c))
+                (none) (err (error-from reader at "invalid Unicode escape"))))
+            (some _) (err (error-from reader at "unknown escape"))
+            (none) (err (error-from reader start "this string isn't closed"))))
+        (some c) (recur (array-conj all c))))))
+
+(defn ^:private read-char-kind
+  ^(Result abel.syntax/Kind ReadError) [^Reader reader ^s64 start]
+  (match (peek reader)
+    (none) (err (error-from reader start "expected a character after `\\`"))
+    (some first)
+    (do
+      (skip-char reader)
+      (cond (is-space (u32 first))
+            (err (error-from reader start "expected a character after `\\`"))
+            (ends-token first) (ok (abel.syntax/char first))
+            :else
+            (do
+              (skip-token reader)
+              (let [text (text-from reader (+ start 1))
+                    size (byte-count text)]
+                (if (= (deref (:at reader)) (+ start 2))
+                  (ok (abel.syntax/char first))
+                  (match (match text
+                           "newline" (some \newline)
+                           "space" (some \space)
+                           "tab" (some \tab)
+                           "return" (some \return)
+                           "backspace" (some \backspace)
+                           "formfeed" (some \formfeed)
+                           _ (if (and (= first \u) (>= size 5) (<= size 7))
+                               (hex-char (subs text 1 size))
+                               (none)))
+                    (some c) (ok (abel.syntax/char c))
+                    (none) (err (error-from reader start
+                                            (str "unknown character `\\" text "`")))))))))))
+
+(defn ^:private max-depth
+  "How deeply forms can be nested, in source as well, so that the stack is large enough."
+  ^s64 []
+  200)
+
+;; These call each other, so they pass on what may be a form, or nothing at the end.
+(defn ^:private read-next
+  "The next form, if there is one before the end of the text."
+  ^(Result (Option Syntax) ReadError) [^Reader reader ^s64 depth]
+  (match (peek reader)
+    (none) (ok (none))
+    (some c)
+    (cond (is-blank c) (do (skip-char reader)
+                           (recur reader depth))
+          (= c \;) (do (skip-line reader)
+                       (recur reader depth))
+          :else
+          (let [start (deref (:at reader))]
+            (skip-char reader)
+            (if (and (= c \#) (= (peek reader) (some \_)))
+              (do (skip-char reader)
+                  (? (read-required reader start depth))
+                  (recur reader depth))
+              (ok (some (? (read-form reader start c depth)))))))))
+
+(defn ^:private read-required
+  "The form that a prefix applies to."
+  ^(Result Syntax ReadError) [^Reader reader ^s64 start ^s64 depth]
+  (if (= depth (max-depth))
+    (err (error-from reader start "forms are nested too deeply"))
+    (match (? (read-next reader (+ depth 1)))
+      (some form) (ok form)
+      (none) (err (error-from reader start "expected a form after this")))))
+
+(defn ^:private read-prefixed
+  ^(Result Syntax ReadError) [^Reader reader ^s64 start ^string name ^s64 depth]
+  (let [prefix (make-form reader start (abel.syntax/symbol (none) name))
+        form (? (read-required reader start depth))]
+    (ok (make-form reader start (abel.syntax/list (array prefix form))))))
+
+(defn ^:private read-items
+  ^(Result (Array Syntax) ReadError) [^Reader reader ^s64 start ^char close ^s64 depth]
+  (if (= depth (max-depth))
+    (err (error-from reader start "forms are nested too deeply"))
+    (loop [all (array)]
+      ;; `read-form` returns closing brackets as an error, so look for the one here first.
+      (match (? (read-until reader close (+ depth 1)))
+        (some form) (recur (array-conj all form))
+        (none)
+        (if (= (peek reader) (some close))
+          (do (skip-char reader)
+              (ok all))
+          (err (error-from reader start (str "`" (char-text close) "` is missing"))))))))
+
+(defn ^:private read-until
+  "The next form, if there is one before a closing bracket."
+  ^(Result (Option Syntax) ReadError) [^Reader reader ^char close ^s64 depth]
+  (match (peek reader)
+    (none) (ok (none))
+    (some c)
+    (cond (= c close) (ok (none))
+          (is-blank c) (do (skip-char reader)
+                           (recur reader close depth))
+          (= c \;) (do (skip-line reader)
+                       (recur reader close depth))
+          :else
+          (let [start (deref (:at reader))]
+            (skip-char reader)
+            (if (and (= c \#) (= (peek reader) (some \_)))
+              (do (skip-char reader)
+                  (? (read-required reader start depth))
+                  (recur reader close depth))
+              (ok (some (? (read-form reader start c depth)))))))))
+
+(defn ^:private read-form
+  "The form that starts with `c`, which was read already."
+  ^(Result Syntax ReadError) [^Reader reader ^s64 start ^char c ^s64 depth]
+  (match c
+    \( (let [items (? (read-items reader start \) depth))]
+         (ok (make-form reader start (abel.syntax/list items))))
+    \[ (let [items (? (read-items reader start \] depth))]
+         (ok (make-form reader start (abel.syntax/vector items))))
+    \{ (let [items (? (read-items reader start \} depth))]
+         (if (= (rem (array-count items) 2) 1)
+           (err (error-from reader start "a map needs a value for every key"))
+           (ok (make-form reader start (abel.syntax/map items)))))
+    \" (let [kind (? (read-string-kind reader start))]
+         (ok (make-form reader start kind)))
+    \\ (let [kind (? (read-char-kind reader start))]
+         (ok (make-form reader start kind)))
+    \' (read-prefixed reader start "quote" depth)
+    \` (read-prefixed reader start "syntax-quote" depth)
+    \@ (read-prefixed reader start "deref" depth)
+    \^ (let [meta (? (read-required reader start depth))
+             form (? (read-required reader start depth))
+             can-be (match (:kind meta)
+                      (abel.syntax/symbol _ _) true
+                      (abel.syntax/list _) true
+                      (abel.syntax/keyword _ _) true
+                      (abel.syntax/map _) true
+                      _ false)
+             can-have (match (:kind form)
+                        (abel.syntax/symbol _ _) true
+                        (abel.syntax/list _) true
+                        (abel.syntax/vector _) true
+                        (abel.syntax/map _) true
+                        (abel.syntax/set _) true
+                        _ false)]
+         (cond (not can-be) (err (wrong-form meta "a type, a keyword or a map"))
+               (not can-have) (err (form-error form "this can't have metadata"))
+               :else (ok (assoc form :meta (array-concat (array meta) (:meta form))))))
+    \: (do
+         (skip-token reader)
+         (match (read-name (text-from reader (+ start 1)))
+           (some (tuple namespace name))
+           (ok (make-form reader start (abel.syntax/keyword namespace name)))
+           (none) (err (error-from reader start
+                                   (str "invalid name `" (text-from reader start) "`")))))
+    \# (match (peek reader)
+         (some \{)
+         (do (skip-char reader)
+             (let [items (? (read-items reader start \} depth))]
+               (ok (make-form reader start (abel.syntax/set items)))))
+         _ (do
+             (skip-token reader)
+             (let [text (text-from reader start)]
+               (if (or (= text "##Inf") (= text "##-Inf") (= text "##NaN"))
+                 (ok (make-form reader start (abel.syntax/float text)))
+                 (err (error-from reader start "unsupported `#` syntax"))))))
+    \~ (match (peek reader)
+         (some \@) (do (skip-char reader)
+                       (read-prefixed reader start "unquote-splicing" depth))
+         (some \>) (read-token reader start)
+         _ (read-prefixed reader start "unquote" depth))
+    _ (if (or (= c \)) (= c \]) (= c \}))
+        (err (error-from reader start (str "unexpected `" (char-text c) "`")))
+        (read-token reader start))))
+
+(defn ^:private read-token
+  "A symbol, a number, `true` or `false`."
+  ^(Result Syntax ReadError) [^Reader reader ^s64 start]
+  (skip-token reader)
+  (let [text (text-from reader start)
+        all (bytes text)
+        first (array-nth all 0)
+        has-sign (and (or (= first 43) (= first 45)) (> (array-count all) 1))
+        digit (if has-sign (array-nth all 1) first)]
+    (cond (= text "true") (ok (make-form reader start (abel.syntax/bool true)))
+          (= text "false") (ok (make-form reader start (abel.syntax/bool false)))
+          (< (digit-value digit) 10)
+          (let [kind (? (read-number reader start text))]
+            (ok (make-form reader start kind)))
+          :else
+          (match (read-name text)
+            (some (tuple namespace name))
+            (ok (make-form reader start (abel.syntax/symbol namespace name)))
+            (none) (err (error-from reader start (str "invalid name `" text "`")))))))
+
+(defn read-string
+  "The value that a text writes in Abel, as `pr-str` does. What is made of it depends on the
+  type that is expected here, such as `^(Result (Vec u8) ReadError)`. It is only data: names
+  other than those of constructors are errors, and nothing is called. A `Syntax` can be made
+  of any form."
+  [^string text]
+  (let [reader (->Reader (chars text) (atom 0))]
+    (match (? (read-next reader 0))
+      (none) (err (error-from reader 0 "expected a value, found nothing"))
+      (some form)
+      (let [value (read-value form)
+            start (deref (:at reader))]
+        (match (? (read-next reader 0))
+          (some more) (err (form-error more "expected only one value"))
+          (none) value)))))

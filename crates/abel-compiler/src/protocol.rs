@@ -13,6 +13,7 @@ use crate::DefId;
 use crate::compiler::{Compiler, Result, def_name, export_mark, head, one};
 use crate::infer::{Input, Output};
 use crate::layout::Layouts;
+use crate::op::Op;
 use crate::resolve::{
     Resolver, SPECIAL, annotation_form, fn_syntax, parse_type, suspending_result,
 };
@@ -54,8 +55,8 @@ pub(crate) struct Implementation {
 #[derive(Default)]
 struct Reduced {
     needs: Vec<Need>,
-    /// Variables whose values are compared with `=`, and with `<`.
-    compared: [BTreeSet<u32>; 2],
+    /// Variables whose values must have each of the abilities.
+    compared: [BTreeSet<u32>; 3],
     seen: HashSet<(DefId, Type)>,
 }
 
@@ -116,12 +117,13 @@ impl State {
         let shown = self.show_type(&need.ty);
         for generic in found.methods.values().filter_map(|method| self.generic(*method)) {
             for (limits, part) in generic.vars.iter().zip(parts) {
-                for (order, needed) in [limits.equality, limits.order].into_iter().enumerate() {
-                    if !needed || self.compare(part, order == 1, &mut all.compared[order]) {
+                for (i, (needed, op)) in limits.clone().abilities().into_iter().enumerate() {
+                    if !*needed || self.compare(part, op, &mut all.compared[i]) {
                         continue;
                     }
                     let part = self.show_type(part);
-                    let message = format!("values of `{part}` can't be compared");
+                    let what = if op == Op::Readable { "made from text" } else { "compared" };
+                    let message = format!("values of `{part}` can't be {what}");
                     let note = format!("`{shown}` implements `{protocol}` only if they can");
                     return Err(explain(message, need, because).note(note));
                 }
@@ -142,21 +144,26 @@ impl State {
         Ok(())
     }
 
-    /// Whether values of a type can be compared, given that those of the variables that
-    /// are collected can be.
-    fn compare(&self, ty: &Type, order: bool, vars: &mut BTreeSet<u32>) -> bool {
+    /// Whether values of a type can be compared, or made from text, given that those of the
+    /// variables that are collected can be.
+    fn compare(&self, ty: &Type, op: Op, vars: &mut BTreeSet<u32>) -> bool {
+        let is_order = op.is_comparison() && !op.is_equality();
         match ty {
             Type::Var(index) => {
                 vars.insert(*index);
                 true
             }
-            Type::Prim(prim) => !order || Mask::ORDERED.contains(*prim),
+            Type::Prim(prim) => !is_order || Mask::ORDERED.contains(*prim),
             Type::Con(Con::String, _) => true,
             Type::Con(Con::Fn, _) => false,
-            Type::Con(..) if order => false,
+            Type::Con(..) if is_order => false,
             Type::Con(_, parts) => {
-                !Layouts::new(self).has_function(ty)
-                    && parts.iter().all(|part| self.compare(part, order, vars))
+                let layouts = Layouts::new(self);
+                let lacks = match op {
+                    Op::Readable => layouts.is_unreadable(ty),
+                    _ => layouts.has_function(ty),
+                };
+                !lacks && parts.iter().all(|part| self.compare(part, op, vars))
             }
         }
     }
@@ -719,8 +726,7 @@ impl Compiler {
                 for (index, vars) in reduced.compared.iter().enumerate() {
                     for var in vars {
                         let limits = &mut generic.vars[*var as usize];
-                        let known = [&mut limits.equality, &mut limits.order];
-                        let known = known.into_iter().nth(index).unwrap();
+                        let (known, _) = limits.abilities().into_iter().nth(index).unwrap();
                         changed |= !std::mem::replace(known, true);
                     }
                 }
@@ -763,6 +769,7 @@ impl Compiler {
                 Some(need) => format!("implements `{}`", need.protocol.name),
                 None if limits.order => "works with `<`".to_owned(),
                 None if limits.equality => "works with `=`".to_owned(),
+                None if limits.readable => "works with `read-string`".to_owned(),
                 None => continue,
             };
             let (name, span) = &input.body.vars[index];

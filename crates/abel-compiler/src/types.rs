@@ -1,4 +1,5 @@
 use crate::DefId;
+use crate::op::Op;
 use abel_syntax::Span;
 use std::fmt;
 use std::sync::Arc;
@@ -258,6 +259,10 @@ pub enum Type {
 }
 
 /// What builds a type from others.
+///
+/// A new one must follow the rules for every kind of value in section 3.9 of DESIGN.md.
+/// The matches that decide about printing, reading and comparing name every constructor,
+/// so that none is forgotten.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Con {
     /// A function. The parts are its parameters, its result, and a `Suspension`.
@@ -497,11 +502,24 @@ pub struct Limits {
     pub equality: bool,
     /// Types whose values `<` can compare.
     pub order: bool,
+    /// Types whose values `read-string` can make.
+    pub readable: bool,
     /// For a variable that says whether a function may suspend: other such variables. If
     /// one of those functions may, so may this one.
     pub suspension: Option<Vec<u32>>,
     /// Only these collections.
     pub items: Option<Items>,
+}
+
+impl Limits {
+    /// What values must be able to do, and an operation that needs it.
+    pub(crate) fn abilities(&mut self) -> [(&mut bool, Op); 3] {
+        [
+            (&mut self.equality, Op::Eq),
+            (&mut self.order, Op::Lt),
+            (&mut self.readable, Op::Readable),
+        ]
+    }
 }
 
 impl Generic {
@@ -513,6 +531,7 @@ impl Generic {
             || limits.mask.is_some()
             || limits.equality
             || limits.order
+            || limits.readable
     }
 
     /// The signature for some types.
@@ -561,6 +580,7 @@ impl fmt::Display for Generic {
             }
             limits.extend(var.equality.then(|| format!("{name} works with `=`")));
             limits.extend(var.order.then(|| format!("{name} works with `<`")));
+            limits.extend(var.readable.then(|| format!("{name} works with `read-string`")));
         }
         limits.extend((self.needs.iter()).map(|need| {
             format!("{} implements `{}`", need.ty.substitute(&names), need.protocol.name)

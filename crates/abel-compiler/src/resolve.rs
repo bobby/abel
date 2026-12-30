@@ -67,6 +67,13 @@ pub struct Local {
     owner: usize,
 }
 
+impl Local {
+    /// A local of the definition itself that the source doesn't name.
+    pub(crate) fn hidden(span: Span) -> Self {
+        Self { name: String::new(), span, annotation: None, owner: 0 }
+    }
+}
+
 #[derive(Debug)]
 pub struct Lambda {
     pub name: String,
@@ -77,6 +84,14 @@ pub struct Lambda {
     /// The span of the parameter vector.
     pub span: Span,
     calls: BTreeSet<usize>,
+}
+
+impl Lambda {
+    /// A definition without local functions.
+    pub(crate) fn outermost(name: &str, params: Vec<LocalId>, body: Expr, span: Span) -> Self {
+        let (captures, calls) = (BTreeSet::new(), BTreeSet::new());
+        Self { name: name.to_owned(), params, ret: None, body, captures, span, calls }
+    }
 }
 
 /// A resolved definition or expression.
@@ -903,6 +918,9 @@ impl<'a> Resolver<'a> {
             }
             if let Some((id, case)) = self.state.library_case(name) {
                 return Ok(Found::Make(Maker::Case(id, case)));
+            }
+            if let Some(id) = self.state.library_record(name) {
+                return Ok(Found::Make(Maker::Case(id, 0)));
             }
         }
         if let Some(reason) = self.state.lookup_unsupported(self.names(), symbol, form.span) {

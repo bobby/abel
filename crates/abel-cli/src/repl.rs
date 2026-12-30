@@ -58,6 +58,7 @@ pub fn run() -> Result<ExitCode> {
     let interactive = std::io::stdin().is_terminal();
     let color = use_color(std::io::stdout());
     let mut session = open_session(color)?;
+    session.compiler.keep_last = true;
     let interrupter = session.interrupter();
     // While a line is being edited, the terminal doesn't send this signal.
     ctrlc::set_handler(move || {

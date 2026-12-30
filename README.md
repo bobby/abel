@@ -82,6 +82,16 @@ The core library has the functions and macros that Clojure programmers expect:
 (into [] (comp (map inc) (filter even?) (take 2)) (range 1000000))   ;=> [2 4]
 ```
 
+Any value can be written as text and read again. The expected type decides what is read:
+
+```clojure
+(str "total: " 1.5 " " [1 2])                                        ;=> "total: 1.5 [1 2]"
+(pr-str {:name "tea"})                                               ;=> "{:name \"tea\"}"
+(let [^(Result (Vec u8) ReadError) v (read-string "[1 2]")] v)       ;=> (ok [1 2])
+```
+
+At the REPL, `*1` is the last value.
+
 Whether a function may suspend is inferred too, starting from async functions in WIT. The
 result type `^(~> s64)` says that it may, and `^s64` promises that it doesn't. So far, only
 the body of an exported async function can call one.

@@ -53,7 +53,7 @@ pub enum Op {
     CheckedAdd,
     CheckedSub,
     CheckedMul,
-    /// Joins any number of strings.
+    /// Joins the texts of any number of values. Lowering leaves only strings.
     Str,
     ByteCount,
     /// The same memory seen as an array of bytes.
@@ -94,8 +94,13 @@ pub enum Op {
     Hash,
     /// Equality of keys. Unlike `=`, it holds for a value and itself if that has a NaN.
     SameKey,
+    /// The requirement that values can be made from text. No code uses it.
+    Readable,
     /// How many bits are set.
     BitCount,
+    /// The bits of a floating-point number as an integer of its size, and back.
+    FloatBits(Prim),
+    BitsFloat(Prim),
     /// The nodes of a set as those of its items, which are laid out the same.
     SetNodes,
     ArrayCount,
@@ -177,7 +182,7 @@ pub enum Builtin {
     /// Comparison with zero.
     Zero(Op),
     Not,
-    /// Any number of strings.
+    /// Any number of values.
     Str,
     Array,
     /// Replaces fields of a record or an item of a collection.
@@ -302,6 +307,10 @@ const INTERNAL: &[(&str, Builtin)] = &[
     ("check-argument", Builtin::Exact(Op::CheckArgument, 1)),
     ("same-key?", Builtin::Exact(Op::SameKey, 2)),
     ("bit-count", Builtin::Exact(Op::BitCount, 1)),
+    ("f32-bits", Builtin::Exact(Op::FloatBits(Prim::F32), 1)),
+    ("f64-bits", Builtin::Exact(Op::FloatBits(Prim::F64), 1)),
+    ("bits-f32", Builtin::Exact(Op::BitsFloat(Prim::F32), 1)),
+    ("bits-f64", Builtin::Exact(Op::BitsFloat(Prim::F64), 1)),
     ("set-nodes", Builtin::Exact(Op::SetNodes, 1)),
 ];
 
@@ -421,6 +430,14 @@ impl Op {
             Op::Hash => (&[Any], Prim(crate::types::Prim::U32)),
             Op::SameKey => (&[Any, Any], Prim(crate::types::Prim::Bool)),
             Op::BitCount => (&[Prim(crate::types::Prim::U32)], INDEX),
+            Op::FloatBits(crate::types::Prim::F32) => {
+                (&[Prim(crate::types::Prim::F32)], Prim(crate::types::Prim::U32))
+            }
+            Op::FloatBits(_) => (&[Prim(crate::types::Prim::F64)], Prim(crate::types::Prim::U64)),
+            Op::BitsFloat(crate::types::Prim::F32) => {
+                (&[Prim(crate::types::Prim::U32)], Prim(crate::types::Prim::F32))
+            }
+            Op::BitsFloat(_) => (&[Prim(crate::types::Prim::U64)], Prim(crate::types::Prim::F64)),
             Op::CheckItems | Op::CheckArgument => (&[INDEX], INDEX),
             Op::SetNodes => (
                 &[Library("MapNode", &Pair(&Any, &Prim(crate::types::Prim::Unit)))],

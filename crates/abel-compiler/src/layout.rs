@@ -130,19 +130,32 @@ impl<'a> Layouts<'a> {
 
     /// Whether values contain functions, which can't be compared.
     pub fn has_function(&self, ty: &Type) -> bool {
+        self.has(ty, false)
+    }
+
+    /// Whether values contain functions or atoms, which can't be made from text.
+    pub fn is_unreadable(&self, ty: &Type) -> bool {
+        self.has(ty, true)
+    }
+
+    fn has(&self, ty: &Type, or_atom: bool) -> bool {
         let (mut seen, mut open) = (HashSet::new(), vec![ty.clone()]);
         while let Some(ty) = open.pop() {
             let Type::Con(con, parts) = &ty else { continue };
             match con {
                 Con::Fn => return true,
                 // Atoms are compared by identity.
+                Con::Atom if or_atom => return true,
                 Con::Atom => {}
                 Con::Named(_) if !seen.insert(ty.clone()) => {}
                 Con::Named(_) => {
                     let cases = self.cases(&ty).unwrap().cases;
                     open.extend(cases.into_iter().flatten().map(|slot| slot.ty));
                 }
-                _ => open.extend(parts.iter().cloned()),
+                Con::Suspension(_) => {}
+                Con::Option | Con::Result | Con::Tuple | Con::Array | Con::String => {
+                    open.extend(parts.iter().cloned());
+                }
             }
         }
         false

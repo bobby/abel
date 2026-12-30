@@ -7,6 +7,7 @@
 //! that `abel-session` implements.
 
 mod compiler;
+mod derive;
 pub mod emit;
 mod expand;
 mod infer;

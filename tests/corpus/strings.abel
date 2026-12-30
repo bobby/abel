@@ -54,7 +54,7 @@ both
 (defn repeat-text [^string s ^s64 n] (loop [i 0 all ""] (if (= i n) all (recur (inc i) (str all s)))))
 (byte-count (repeat-text greeting 1000))
 ;=> 5000 : s64
-(str "a" 1)
-;=> error: expected `string`, found a number
+(str "a" 1 \b)
+;=> "a1b" : string
 (+ "a" "b")
 ;=> error: expected a number, found `string`
