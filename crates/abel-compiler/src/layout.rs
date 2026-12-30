@@ -77,7 +77,10 @@ impl<'a> Layouts<'a> {
                         Some(Cases { tag: 0, cases: vec![slots] })
                     }
                     TypeKind::Variant(cases) => with_tag(
-                        cases.iter().map(|c| c.fields.iter().map(slot).collect()).collect(),
+                        cases
+                            .iter()
+                            .map(|c| c.fields.iter().map(|f| slot(&f.ty)).collect())
+                            .collect(),
                     ),
                 }
             }
@@ -102,7 +105,7 @@ impl<'a> Layouts<'a> {
                         }
                         TypeKind::Variant(cases) => cases
                             .iter()
-                            .any(|c| c.fields.iter().any(|ty| self.contains(ty, other, seen))),
+                            .any(|c| c.fields.iter().any(|f| self.contains(&f.ty, other, seen))),
                     }
             }
             Con::Tuple | Con::Option | Con::Result => {
@@ -153,7 +156,9 @@ impl<'a> Layouts<'a> {
                 match &*kind {
                     TypeKind::Record(fields) => open.extend(fields.iter().map(|f| f.ty.clone())),
                     TypeKind::Variant(cases) => {
-                        open.extend(cases.iter().flat_map(|c| c.fields.iter().cloned()));
+                        open.extend(
+                            cases.iter().flat_map(|c| c.fields.iter().map(|f| f.ty.clone())),
+                        );
                     }
                 }
             }

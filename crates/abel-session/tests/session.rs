@@ -255,17 +255,19 @@ fn records_can_be_redefined() {
 #[test]
 fn variants_can_be_redefined() {
     let s = &mut session(&[]);
-    eval(s, "(defvariant Shape (circle s64) (square s64))");
+    eval(s, "(defvariant Shape (circle [^s64 radius]) (square [^s64 side]))");
     eval(s, "(defn size [s] (match s (circle r) r (square a) a))");
     assert_eq!(eval(s, "(size (square 3))"), "3 : s64");
     // The function doesn't cover the new case.
-    let evaluated = try_eval(s, "(defvariant Shape (circle s64) (square s64) (dot))").unwrap();
+    let evaluated =
+        try_eval(s, "(defvariant Shape (circle [^s64 radius]) (square [^s64 side]) (dot))")
+            .unwrap();
     assert_eq!(evaluated.broken[0].0, "size");
     assert!(evaluated.broken[0].1[0].message.contains("doesn't cover `(dot)`"));
     eval(s, "(defn size [s] (match s (circle r) r (square a) a (dot) 0))");
     assert_eq!(eval(s, "(size (dot))"), "0 : s64");
     // A case that is gone can be used for something else.
-    broken(s, "(defvariant Shape (circle s64) (dot))");
+    broken(s, "(defvariant Shape (circle [^s64 radius]) (dot))");
     assert_eq!(eval(s, "(defn square [x] (* x x)) (square 3)"), "9 : s64");
     assert!(fail(s, "(defn dot [] 1)").contains("`dot` is already a case of `Shape`"));
 }
@@ -281,7 +283,7 @@ const TYPES: &[(&str, &str)] = &[
                (recur (inc i)
                  (+ n (match (nth (:entries f) i) (file _) 1 (folder g) (count-all g)))))))
          (defrecord Folder [^string name ^(Array Entry) entries])
-         (defvariant Entry (file string) (folder Folder))",
+         (defvariant Entry (file [^string name]) (folder [^Folder folder]))",
     ),
     ("broken", "(ns broken)\n(defrecord A [^B b])\n(defrecord B [^Missing c])\n(defn f [^A a] a)"),
 ];
@@ -327,7 +329,10 @@ fn printed_values_can_be_read() {
     let s = &mut session(TYPES);
     eval(s, "(ns user (:require [files :as f]))");
     eval(s, "(defrecord Item [^string name ^(Option f64) weight])");
-    eval(s, "(defvariant Shape (dot) (circle Item f32) (group (Array Shape)))");
+    eval(
+        s,
+        "(defvariant Shape (dot) (circle [^Item item ^f32 radius]) (group [^(Array Shape) shapes]))",
+    );
     for text in [
         "\"tab\\t quote\\\" slash\\\\ λ\" : string",
         "\\newline : char",
@@ -371,7 +376,7 @@ fn large_values_are_cut_short() {
     let rows = "(loop [i 0 all (array)] (if (= i 90) all (recur (inc i) (conj all (numbers 90)))))";
     let rows = eval(s, rows);
     assert!(rows.len() < 10_000 && rows.contains(" more) ... "), "{}", rows.len());
-    eval(s, "(defvariant List (empty) (cons s64 List))");
+    eval(s, "(defvariant List (empty) (cons [^s64 first ^List rest]))");
     eval(s, "(defn list ^List [^s64 n ^List l] (if (= n 0) l (list (dec n) (cons n l))))");
     let list = eval(s, "(list 100000 (empty))");
     assert!(list.starts_with("(cons 1 (cons 2 ") && list.contains(" (cons 50 ...))"), "{list}");
@@ -386,7 +391,7 @@ fn generic_functions_across_forms() {
     assert_eq!(eval(s, "(defn add [a b] (+ a b))"), "add : (Fn [a a] a), where a is a number");
     let ty = eval(s, "(defn index-of [xs x] (loop [i 0] (if (= (nth xs i) x) i (recur (inc i)))))");
     assert_eq!(ty, "index-of : (Fn [(Array a) a] s64), where a works with `=`");
-    assert_eq!(eval(s, "(defrecord (Pair a b) [^a x ^b y])"), "Pair : type");
+    assert_eq!(eval(s, "(defrecord Pair [^a x ^b y])"), "Pair : type");
     assert_eq!(eval(s, "(defn pair [x y] (->Pair x y))"), "pair : (Fn [a b] (Pair a b))");
     assert_eq!(eval(s, "(def p (pair (add 1 2) \"three\"))"), "p : (Pair s64 string)");
     assert!(eval(s, "(pair p p)").ends_with(" : (Pair (Pair s64 string) (Pair s64 string))"));
@@ -463,7 +468,7 @@ fn generic_functions_that_call_each_other() {
     let s = &mut session(&[(
         "lists",
         "(ns lists)
-         (defvariant (Chain a) (end) (link a (Chain a)))
+         (defvariant Chain (end) (link [^a first ^Chain rest]))
          (defn evens [xs] (match xs (end) (end) (link x more) (link x (odds more))))
          (defn odds [xs] (match xs (end) (end) (link _ more) (evens more)))",
     )]);

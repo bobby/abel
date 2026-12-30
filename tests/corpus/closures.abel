@@ -31,7 +31,7 @@
 ;=> 1 : s64
 
 ; Constructors and operations are functions too.
-(defvariant Shape (circle f64) (square f64 string))
+(defvariant Shape (circle [^f64 radius]) (square [^f64 side ^string name]))
 (let [^(Fn [f64] Shape) f circle] (f 1.5))
 ;=> (circle 1.5) : Shape
 (let [^(Fn [s64 s64] s64) f +] (f 1 2))

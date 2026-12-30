@@ -106,7 +106,7 @@
 ;=> (array (some 2)) : (Array (Option s64))
 
 ; Records and variants with parameters.
-(defrecord (Pair a b) [^a first ^b second])
+(defrecord Pair [^a first ^b second])
 (->Pair 1 "one")
 ;=> (->Pair 1 "one") : (Pair s64 string)
 (:second (->Pair 1 "one"))
@@ -126,10 +126,10 @@
 ;=> error: `Pair` needs 2 type arguments
 (let [^(Pair s64) p (->Pair 1 2)] p)
 ;=> error: `Pair` needs 2 types, found 1
-(defrecord (Point a) [^a x ^a y])
+(defrecord Point [^a x ^a y])
 (->Point (u8 1) 2.5)
 ;=> (->Point 1.0 2.5) : (Point f64)
-(defvariant (Tree a) (leaf) (node (Tree a) a (Tree a)))
+(defvariant Tree (leaf) (node [^Tree left ^a value ^Tree right]))
 (defn insert [tree x]
   (match tree
     (leaf) (node (leaf) x (leaf))
@@ -144,15 +144,13 @@
     (node l _ r) (+ 1 (tree-size l) (tree-size r))))
 (tree-size (insert (leaf) \x))
 ;=> 1 : s64
-(defrecord (Wrapper a) [^a inner])
+(defrecord Wrapper [^a inner])
 (->Wrapper (->Wrapper "deep"))
 ;=> (->Wrapper (->Wrapper "deep")) : (Wrapper (Wrapper string))
-(defvariant (Nest a) (flat a) (deeper (Nest (Tuple a a))))
+(defvariant Nest (flat [^a x]) (deeper [^(Nest (Tuple a a)) x]))
 ;=> error: `(Nest a)` contains itself with ever larger types
-(defrecord (Bad a) [^b x])
-;=> error: unknown type variable `b`
-(defrecord (Bad Item) [^s64 x])
-;=> error: expected a type parameter
+(defrecord (Bad a) [^a x])
+;=> error: expected a plain name
 (defrecord p [^s64 x])
 ;=> error: `p` can't name a type
 
@@ -181,3 +179,26 @@
 ;=> (none) : (Option s64)
 (def value id)
 ;=> error: can't infer the result type of `value`
+
+; The parameters of a type are the variables in it, in the order they first appear.
+(defrecord Mixed [^s64 n ^(Array b) items ^(Fn [a b] c) f ^a last])
+(let [^(Mixed string char bool) m (->Mixed 1 (array "x") (fn [^char c ^string s] true) \c)]
+  ((:f m) (:last m) (nth (:items m) 0)))
+;=> true : bool
+(let [^(Mixed char string bool) m (->Mixed 1 (array "x") (fn [^char c ^string s] true) \c)] 1)
+;=> error: expected `(Mixed char string bool)`, found `(Mixed string char _)`
+(defvariant Either (left [^(Option b) x]) (right [^a x]))
+(let [^(Either s64 string) e (left (some 1))] (match e (left (some n)) n _ 0))
+;=> 1 : s64
+
+; Within its definition, a type's name alone means the type with its own parameters.
+(defrecord Link [^a value ^(Option Link) next])
+(let [l (->Link "x" (some (->Link "y" (none))))] (match (:next l) (some n) (:value n) (none) ""))
+;=> "y" : string
+(->Link 1 (some (->Link "y" (none))))
+;=> error: expected `s64`, found `string`
+(defvariant Switch (stop) (turn [^a x ^b y ^(Switch b a) next]))
+(match (turn 1 "b" (turn "c" 2 (stop))) (turn _ _ (turn c _ _)) c _ "")
+;=> "c" : string
+(defn bad [^Link x] x)
+;=> error: `Link` needs 1 type argument

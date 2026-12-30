@@ -14,7 +14,7 @@ use crate::compiler::{Compiler, Result, def_name, export_mark, head, one};
 use crate::infer::{Input, Output};
 use crate::layout::Layouts;
 use crate::resolve::{
-    Resolver, SPECIAL, Vars, annotation_form, fn_syntax, parse_type, suspending_result,
+    Resolver, SPECIAL, annotation_form, fn_syntax, parse_type, suspending_result,
 };
 use crate::state::{Class, Def, DefKind, State};
 use crate::types::{Con, Generic, Limits, Mask, Need, Prim, ProtocolName, Signature, Type};
@@ -360,7 +360,7 @@ impl Compiler {
         let MethodSyntax { name, span, params } = method_syntax(&def.form)?;
         let mut vars = method_vars(span);
         let mut parse =
-            |form: &Form| parse_type(&self.state, &def.namespace, form, deps, Vars::Any(&mut vars));
+            |form: &Form| parse_type(&self.state, &def.namespace, form, deps, &mut vars);
         let Kind::Vector(forms) = &params.kind else { unreachable!() };
         let mut types = Vec::new();
         for (index, form) in forms.iter().enumerate() {
@@ -430,8 +430,7 @@ impl Compiler {
         };
         let protocol_name = def.name.clone();
         let mut vars = Vec::new();
-        let ty =
-            parse_type(&self.state, ns, type_form, &mut BTreeSet::new(), Vars::Any(&mut vars))?;
+        let ty = parse_type(&self.state, ns, type_form, &mut BTreeSet::new(), &mut vars)?;
         let head = self.implementing(&ty, type_form)?;
         let home = &def.namespace;
         let type_home = match &head {
@@ -558,7 +557,7 @@ impl Compiler {
         let def = self.state.def(id);
         let Some(Part::Implementation(protocol, type_form)) = &def.part else { return None };
         let (mut deps, mut vars) = (BTreeSet::new(), Vec::new());
-        let any = Vars::Any(&mut vars);
+        let any = &mut vars;
         let ty = parse_type(&self.state, &def.namespace, type_form, &mut deps, any).ok()?;
         self.implementing(&ty, type_form).ok()?;
         let name = def.form.list()?.first()?.name()?;
@@ -595,7 +594,7 @@ impl Compiler {
         let protocol_def = self.state.def(protocol);
         let mut deps = BTreeSet::from([protocol]);
         let mut vars = Vec::new();
-        let any = Vars::Any(&mut vars);
+        let any = &mut vars;
         let ty = parse_type(&self.state, &def.namespace, type_form, &mut deps, any).map_err(one)?;
         self.implementing(&ty, type_form).map_err(one)?;
         let params = vars.len();
@@ -648,7 +647,7 @@ impl Compiler {
         for form in forms.iter().chain([params]) {
             if let Ok(Some(ty)) = annotation_form(form) {
                 let ty = suspending_result(ty).unwrap_or(ty);
-                let any = Vars::Any(&mut vars);
+                let any = &mut vars;
                 let _ = parse_type(&self.state, &def.namespace, ty, &mut BTreeSet::new(), any);
             }
         }

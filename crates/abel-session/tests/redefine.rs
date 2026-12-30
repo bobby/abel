@@ -19,7 +19,7 @@ const DEFINITIONS: &[&[&str]] = &[
         "(defrecord Item [^string name ^s64 count])",
         "(defrecord Item [^s64 name])",
     ],
-    &["(defrecord (Box a) [^a in])", "(defrecord (Box a) [^s64 id ^a in])"],
+    &["(defrecord Box [^a in])", "(defrecord Box [^s64 id ^a in])"],
     &[
         "(extend Show s64 (show [self] \"n\"))",
         "(extend Show s64 (show [self] (str \"n\" (help self))))",

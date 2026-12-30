@@ -16,7 +16,7 @@ use crate::op::{Maker, Op, Scheme};
 use crate::resolve::{
     Annotation, Body, Expr, ExprKind, Pattern, PatternKind, arity_error, count, unknown_field,
 };
-use crate::state::{DefKind, State, TypeKind};
+use crate::state::{DefKind, Field, State, TypeKind};
 use crate::types::{Con, Generic, Limits, Mask, Named, Need, Prim, ProtocolName, Signature, Type};
 use crate::{DefId, LocalId};
 use crate::{matching, own};
@@ -976,17 +976,15 @@ impl<'a> Engine<'a> {
         };
         match (con, case) {
             (Con::Named(named), _) => {
-                let fields: Vec<_> = match &self.state.type_def(named.id).kind {
-                    TypeKind::Record(fields) => fields.iter().map(|f| (&f.ty, f.span)).collect(),
-                    TypeKind::Variant(cases) => {
-                        cases[case].fields.iter().map(|ty| (ty, cases[case].span)).collect()
-                    }
+                let fields = match &self.state.type_def(named.id).kind {
+                    TypeKind::Record(fields) => fields,
+                    TypeKind::Variant(cases) => &cases[case].fields,
                 };
-                let field = |(declared, span): (&Type, Span)| {
-                    let ty = self.applied(declared, &parts, span, format!("this is `{declared}`"));
-                    FieldTy { ty, declared: declared.clone(), span: Some(span) }
+                let field = |Field { ty: declared, span, .. }: &Field| {
+                    let ty = self.applied(declared, &parts, *span, format!("this is `{declared}`"));
+                    FieldTy { ty, declared: declared.clone(), span: Some(*span) }
                 };
-                fields.into_iter().map(field).collect()
+                fields.iter().map(field).collect()
             }
             (Con::Option, 0) => Vec::new(),
             (Con::Result, case) => vec![part(case)],
@@ -1256,7 +1254,11 @@ impl<'a> Engine<'a> {
             let what = if con == Con::Tuple { "value" } else { "field" };
             let message =
                 format!("`{name}` has {}, found {}", count(fields.len(), what), args.len());
-            self.diagnostics.push(Diagnostic::at(pattern.span, message, ""));
+            let mut diagnostic = Diagnostic::at(pattern.span, message, "");
+            if let Con::Named(named) = &con {
+                diagnostic = diagnostic.note(self.state.case_example(named.id, case, name));
+            }
+            self.diagnostics.push(diagnostic);
         }
         for (arg, field) in args.iter().zip(fields) {
             self.pattern(arg, field.ty);

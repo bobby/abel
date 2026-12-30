@@ -64,8 +64,8 @@ the `.abel` extension.
 
 (defvariant Discount
   (full-price)
-  (percent s64)
-  (fixed s64))
+  (percent [^s64 amount])
+  (fixed [^s64 cents]))
 
 (defn subtotal ^s64 [^(Vec Item) items]
   (reduce + 0 (map (fn [i] (* (:cents i) (:quantity i))) items)))
@@ -107,20 +107,25 @@ complain about these annotations.
 - **`string`** is immutable UTF-8, as in the component ABI. Indexing by character
   is not constant time.
 - **Records and variants** are nominal and can refer to themselves. Reading a field is
-  checked at compile time. The types of fields must be given.
+  checked at compile time. The types of fields must be given, because
+  there is no code to infer them from. The fields of a case are named like those of a
+  record, but are constructed and matched in order.
 - **Functions** have type `(Fn [a b] r)`, or `(Fn [a b] (~> r))` if they may suspend
   (section 5).
 - **Generics** are inferred for top-level functions, in the Hindley–Milner style.
-  Local bindings are not generalized. Records and variants declare parameters in the
-  way that the type is then written:
+  Local bindings are not generalized. The type variables in the parts of a record or
+  variant are its parameters, in the order in which they first appear, so `Pair` below is
+  used as `(Pair a b)`. There is no separate list of them:
 
 ```clojure
-(defrecord (Pair a b) [^a first ^b second])
-(defvariant (Tree a) (leaf) (node (Tree a) a (Tree a)))
+(defrecord Pair [^a first ^b second])
+(defvariant Tree (leaf) (node [^Tree left ^a value ^Tree right]))
 (defn flip [^(Pair a b) p] (->Pair (:second p) (:first p)))
 ```
 
-  A generic type may not contain itself with ever larger arguments.
+  Within its own definition, the name of a type alone means the type with its own
+  parameters, so `^Tree` above is `^(Tree a)`. A generic type may not contain itself with
+  ever larger arguments.
 
 ```clojure
 (->Item "tea" 450 2)                          ; fields in order

@@ -38,7 +38,7 @@
 ;=> (array (none) (some 10)) : (Array (Option s64))
 
 ; `?` can convert an error, and works on options.
-(defvariant Failure (math string) (other))
+(defvariant Failure (math [^string why]) (other))
 (defn convert ^(Result s64 Failure) [a b] (ok (inc (? (divide a b) math))))
 (array (convert 6 2) (convert 6 0))
 ;=> (array (ok 4) (err (math "division by zero"))) : (Array (Result s64 Failure))

@@ -267,9 +267,10 @@ fn show(state: &State, ty: &Type, value: Option<&component::Val>) -> String {
                         panic!("`{ty}` isn't a variant")
                     };
                     let case = cases.iter().find(|case| case.name == *name).unwrap();
+                    let types: Vec<_> = case.fields.iter().map(|f| f.ty.clone()).collect();
                     call(
                         name,
-                        match (&case.fields[..], payload.as_deref()) {
+                        match (&types[..], payload.as_deref()) {
                             (types @ [_, _, ..], Some(V::Tuple(values))) => tuple(types, values),
                             (types, payload) => {
                                 types.iter().map(|ty| show(state, ty, payload)).collect()

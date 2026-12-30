@@ -122,9 +122,12 @@ impl Types<'_> {
                     let name = part_name(&case.name)?;
                     parts.push(match &case.fields[..] {
                         [] => format!("%{name}"),
-                        [ty] => format!("%{name}({})", self.show(ty)?),
+                        [field] => format!("%{name}({})", self.show(&field.ty)?),
                         // The layout is the same.
-                        fields => format!("%{name}({})", self.tuple(fields)?),
+                        fields => {
+                            let types: Vec<_> = fields.iter().map(|f| f.ty.clone()).collect();
+                            format!("%{name}({})", self.tuple(&types)?)
+                        }
                     });
                 }
             }

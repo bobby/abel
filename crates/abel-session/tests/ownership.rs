@@ -9,7 +9,7 @@ use abel_wit::Packages;
 
 const TYPES: &str = "
 (defrecord Item [^string name ^s64 cents ^(Option Item) next])
-(defvariant List (empty) (cons Item List) (more string List List))
+(defvariant List (empty) (cons [^Item first ^List rest]) (more [^string text ^List left ^List right]))
 (defn same-text [^string s] s)
 (defn short ^(Option string) [^string s] (if (< (byte-count s) 8) (some s) (none)))
 (defn no-text ^(Option string) [] (none))
