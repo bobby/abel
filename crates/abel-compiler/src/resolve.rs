@@ -157,7 +157,7 @@ pub enum ExprKind {
     Loop(LoopId, Vec<LocalId>, Vec<(LocalId, Expr)>, Box<Expr>),
     Recur(LoopId, Vec<LocalId>, Vec<Expr>),
     Ascribe(Annotation, Box<Expr>),
-    /// A call that must finish without suspending, because of what is at the span.
+    /// An expression that must finish without suspending, because of what is at the span.
     Steady(Box<Expr>, Span, &'static str),
     /// Changes what is called instead of an import, which this value holds, and returns
     /// what was before.
@@ -204,7 +204,8 @@ struct Target {
 
 /// Why what is in `Steady` can't suspend.
 const SWAP_IS_STEADY: &str = "`swap!` needs a function that can't suspend";
-const REDEFS_ARE_STEADY: &str = "`with-redefs` needs a body that can't suspend";
+/// This one is about each call in it, not about one function.
+pub(crate) const ATOMIC_IS_STEADY: &str = "`atomic` needs a body that can't suspend";
 
 /// The parts of a function form after its name.
 pub struct FnSyntax<'f> {
@@ -1052,7 +1053,7 @@ impl<'a> Resolver<'a> {
                 let callee = self.new_expr(head.span, ExprKind::Value(id));
                 ExprKind::CallValue(Box::new(callee), self.args(args))
             }
-            Ok(Found::Builtin(builtin)) => self.builtin(form, head, builtin, args),
+            Ok(Found::Builtin(builtin)) => self.builtin(form, head, builtin, args, target),
             Ok(Found::Lambda(index)) => self.call_local(form, index, args),
             Ok(Found::Def(id)) if self.state.is_function(id) => {
                 let id = self.state.overload(id, args.len()).unwrap_or(id);
@@ -1555,7 +1556,14 @@ impl<'a> Resolver<'a> {
         }
     }
 
-    fn builtin(&mut self, form: &Form, head: &Form, builtin: Builtin, args: &[Form]) -> ExprKind {
+    fn builtin(
+        &mut self,
+        form: &Form,
+        head: &Form,
+        builtin: Builtin,
+        args: &[Form],
+        target: Option<&Target>,
+    ) -> ExprKind {
         let name = shown(head);
         if let (Builtin::Assoc, [record, pairs @ ..]) = (builtin, args)
             && pairs.first().is_some_and(|key| matches!(key.kind, Kind::Keyword(_)))
@@ -1574,8 +1582,12 @@ impl<'a> Resolver<'a> {
         if let Builtin::Swap = builtin {
             return self.swap(form, head, args);
         }
+        if let Builtin::Atomic = builtin {
+            let body = self.body(args, form.span, target);
+            return ExprKind::Steady(Box::new(body), head.span, ATOMIC_IS_STEADY);
+        }
         if let Builtin::WithRedefs = builtin {
-            return self.with_redefs(form, head, args);
+            return self.with_redefs(form, args);
         }
         if let Builtin::Assert = builtin {
             // The message is only for whoever reads the source or the explanation of a trap.
@@ -1646,9 +1658,14 @@ impl<'a> Resolver<'a> {
             (Builtin::Get, _) => self.report(wrong("2 or 3 arguments")),
             (Builtin::Array, _) => ExprKind::Array(args),
             (Builtin::Str, _) => op(Op::Str, args),
-            (Builtin::Make(_) | Builtin::Swap | Builtin::Assert | Builtin::WithRedefs, _) => {
-                unreachable!("handled before")
-            }
+            (
+                Builtin::Make(_)
+                | Builtin::Swap
+                | Builtin::Assert
+                | Builtin::WithRedefs
+                | Builtin::Atomic,
+                _,
+            ) => unreachable!("handled before"),
             (Builtin::Minus, 1) => op(Op::Neg, args),
             (Builtin::Minus, 0) => self.report(wrong("at least 1 argument")),
             (Builtin::Fold(_) | Builtin::Chain(_), 0 | 1) => {
@@ -1781,7 +1798,7 @@ impl<'a> Resolver<'a> {
     /// Resolves `(with-redefs [import function ...] body...)`. The functions are evaluated
     /// first. The body is a function of its own, so nothing can leave it without putting
     /// back what was there before.
-    fn with_redefs(&mut self, form: &Form, head: &Form, args: &[Form]) -> ExprKind {
+    fn with_redefs(&mut self, form: &Form, args: &[Form]) -> ExprKind {
         let Some((pairs, body)) = self.pairs(form, args, "with-redefs") else {
             return ExprKind::Error;
         };
@@ -1803,11 +1820,7 @@ impl<'a> Resolver<'a> {
                 self.diagnostics.push(Diagnostic::at(name.span, message, label));
                 continue;
             };
-            let Some(held) = self.state.replacements.get(&import).copied() else {
-                let message = format!("`{name}` is async, which can't be replaced yet");
-                self.diagnostics.push(Diagnostic::at(name.span, message, ""));
-                continue;
-            };
+            let held = self.state.replacements[&import];
             self.deps.extend([import, held]);
             let value_span = value.span;
             let value = self.expr(value, None);
@@ -1828,8 +1841,6 @@ impl<'a> Resolver<'a> {
         let params = Form::new(Kind::Vector(Vec::new()), form.span);
         let body = self.lambda("with-redefs", None, &FnSyntax { params: &params, body });
         let call = self.new_expr(form.span, ExprKind::CallLocal(body, Vec::new()));
-        let call = ExprKind::Steady(Box::new(call), head.span, REDEFS_ARE_STEADY);
-        let call = self.new_expr(form.span, call);
         let result = self.new_local("", form.span, None);
         bindings.push((result, call));
         let mut restored = Vec::new();

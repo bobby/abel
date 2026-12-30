@@ -20,6 +20,7 @@ use super::data::{At, Slots, parameters};
 use super::wit::tuple;
 use super::{Body, Emitter, Fault, Key, Trap};
 use crate::ir::{Await, Callee, Expr, ExprKind, Function};
+use crate::state::DefKind;
 use crate::suspend::{LIFT, first_point, points};
 use crate::types::Type;
 use crate::wit::Import;
@@ -143,7 +144,14 @@ impl Emitter<'_> {
 
     /// Whether a definition is called as a function that may suspend.
     pub(super) fn suspends(&self, id: DefId) -> bool {
-        !self.direct && self.code(id).functions[0].suspends
+        if self.direct {
+            return false;
+        }
+        match &self.state.def(id).kind {
+            // A broken one has no code.
+            Some(DefKind::Function { signature, .. }) => signature.suspends(),
+            _ => self.code(id).functions[0].suspends,
+        }
     }
 
     fn callee_suspends(&self, body: &Body, callee: Callee) -> bool {
@@ -161,8 +169,8 @@ impl Emitter<'_> {
         body.push(I::LocalSet(to));
     }
 
-    fn frame_layout(&self, id: DefId, index: usize) -> Option<Arc<Frame>> {
-        let code = self.code(id);
+    fn frame_layout(&self, owner: Option<DefId>, index: usize) -> Option<Arc<Frame>> {
+        let code = self.owner_code(owner);
         let mut all = Vec::new();
         points(&code.functions[index].body, &mut all);
         let result = all.iter().map(|wait| self.layouts().size_align(&wait.call.ty).0).max()?;
@@ -190,19 +198,21 @@ impl Emitter<'_> {
         first: u32,
     ) {
         let (parent, frame) = (first, first + 1);
+        self.uses_memory = true;
         if let ExprKind::Import(import) = &function.body.kind {
             return self.async_import(body, import, function, parent);
         }
-        let id = body.owner.expect("only definitions are compiled this way");
-        let layout = self.frame_layout(id, index);
+        let owner = body.owner;
+        let layout = self.frame_layout(owner, index);
         let (mut resume, mut slots) = (0, [I::Nop, I::Nop]);
         if layout.is_some() {
-            slots = [Key::Resume(id, index), Key::Cancel(id, index)].map(|k| self.table_slot(k));
+            slots =
+                [Key::Resume(owner, index), Key::Cancel(owner, index)].map(|k| self.table_slot(k));
             resume = body.new_local(WORD);
             body.extend([I::LocalGet(frame), I::If(BlockType::Empty)]);
             body.extend([I::LocalGet(frame), load(POINT), I::LocalSet(resume), I::End]);
         }
-        let name = self.function_name(&Key::Def(id, index));
+        let name = self.function_name(&self.key(body, Callee::Local(index)));
         body.waiting = Some(Waiting { name, parent, frame, resume, layout, slots });
         self.expr(body, &function.body, true);
         self.leave(body, &function.ret);
@@ -316,6 +326,13 @@ impl Emitter<'_> {
         match call {
             Call::Function(callee) => {
                 body.push(I::I32Const(0));
+                if let (Callee::Def(id), true) = (*callee, self.session) {
+                    let mut params = self.flat_params(self.state.signature(id));
+                    params.extend([WORD; 2]);
+                    let slot = self.slot(id);
+                    body.push(slot);
+                    return self.call_indirect(body, params, vec![WORD], tail);
+                }
                 let function = self.function(self.key(body, *callee));
                 body.push(if tail { I::ReturnCall(function) } else { I::Call(function) });
             }
@@ -342,6 +359,7 @@ impl Emitter<'_> {
             return self.enter(body, Call::Function(&callee), true);
         }
         self.call_function(body, callee, false);
+        self.uses_memory = true;
         self.store_popped(body, (parent, RESULT), ret);
         body.push(I::I32Const(0));
     }
@@ -448,24 +466,25 @@ impl Emitter<'_> {
     }
 
     /// Calls a function again that waited.
-    pub(super) fn resume(&mut self, id: DefId, index: usize) -> (u32, Body) {
-        let code = self.code(id).clone();
+    pub(super) fn resume(&mut self, owner: Option<DefId>, index: usize) -> (u32, Body) {
+        let code = self.owner_code(owner);
         let (ty, mut body) = self.new_function(vec![WORD], vec![WORD]);
+        body.owner = owner;
         for local in &code.functions[index].params {
             // It saved those that it needs.
             let flat = self.flat(&code.locals[local.0 as usize]);
             body.extend(flat.into_iter().map(super::data::zero));
         }
         body.extend([I::LocalGet(0), load(PARENT), I::LocalGet(0)]);
-        let function = self.function(Key::Def(id, index));
+        let function = self.function(self.key(&body, Callee::Local(index)));
         body.push(I::ReturnCall(function));
         (ty, body)
     }
 
     /// Drops what a function saved when it waited.
-    pub(super) fn cancel(&mut self, id: DefId, index: usize) -> (u32, Body) {
-        let code = self.code(id).clone();
-        let layout = self.frame_layout(id, index).unwrap();
+    pub(super) fn cancel(&mut self, owner: Option<DefId>, index: usize) -> (u32, Body) {
+        let code = self.owner_code(owner);
+        let layout = self.frame_layout(owner, index).unwrap();
         let (ty, mut body) = self.new_function(vec![WORD], Vec::new());
         let mut all = Vec::new();
         points(&code.functions[index].body, &mut all);
@@ -518,6 +537,7 @@ impl Emitter<'_> {
     fn async_import(&mut self, body: &mut Body, import: &Import, function: &Function, parent: u32) {
         let types: Vec<_> = function.params.iter().map(|l| body.types[l].clone()).collect();
         let slots: Slots = function.params.iter().flat_map(|l| body.names[l].clone()).collect();
+        self.replaced_async_import(body, &slots, &types, parent);
         let args = Type::new(crate::types::Con::Tuple, types);
         let is_counted = self.layouts().is_counted(&args);
         let size = ARGS + self.layouts().size_align(&args).0;
@@ -582,6 +602,29 @@ impl Emitter<'_> {
         body.extend([store(SUBTASK), I::LocalGet(leaf)]);
     }
 
+    /// Calls what `with-redefs` has replaced an async import with, if anything.
+    fn replaced_async_import(
+        &mut self,
+        body: &mut Body,
+        params: &Slots,
+        types: &[Type],
+        parent: u32,
+    ) {
+        let Some(held) = self.replacement(body) else { return };
+        let [is_some, index, environment] = &self.global(held)[..] else {
+            unreachable!("a function has two parts")
+        };
+        body.extend([is_some.0.clone(), I::If(BlockType::Empty)]);
+        let slots = [is_some, index, environment].map(Clone::clone);
+        self.retain(body, &slots, self.type_of(held));
+        let mut flat: Vec<_> = types.iter().flat_map(|ty| self.flat(ty)).collect();
+        body.push_slots(params, &flat);
+        flat.extend([WORD; 2]);
+        body.extend([environment.0.clone(), I::LocalGet(parent), index.0.clone()]);
+        self.call_indirect(body, flat, vec![WORD], true);
+        body.push(I::End);
+    }
+
     pub(super) fn async_export(&mut self, name: &str, id: DefId) -> Vec<(String, u32)> {
         let signature = self.state.signature(id);
         self.uses_realloc |= signature.params.iter().any(|ty| self.layouts().is_counted(ty))
@@ -598,6 +641,59 @@ impl Emitter<'_> {
         let size = RESULT + self.layouts().size_align(ret).0;
         self.new_frame(body, size, "task".into(), task);
         task
+    }
+
+    /// The type of a value or of the expression being evaluated.
+    fn type_of_one(&self, owner: Option<DefId>) -> Type {
+        self.owner_code(owner).functions[0].ret.clone()
+    }
+
+    /// Starts something in a session that can wait. Returns what an export's callback does.
+    pub(super) fn start_one(&mut self, owner: Option<DefId>) -> (u32, Body) {
+        let (index, mut body) = self.new_function(Vec::new(), vec![WORD]);
+        body.owner = owner;
+        let ret = self.type_of_one(owner);
+        let task = self.new_task(&mut body, &ret);
+        body.push(I::LocalGet(task));
+        self.builtin(&mut body, ROOT, "[context-set-0]", &[WORD], false);
+        let function = self.function(self.key(&body, Callee::Local(0)));
+        body.extend([I::LocalGet(task), I::I32Const(0), I::Call(function)]);
+        let leaf = body.temp(WORD);
+        body.extend([I::LocalTee(leaf), I::If(BlockType::Empty), I::LocalGet(task)]);
+        self.builtin(&mut body, ROOT, "[waitable-set-new]", &[], true);
+        body.push(store(SET));
+        self.wait_for(&mut body, task, leaf);
+        body.extend([I::Return, I::End, I::I32Const(DONE)]);
+        (index, body)
+    }
+
+    /// Takes the result once that is done.
+    pub(super) fn finish_one(&mut self, owner: Option<DefId>) -> (u32, Body) {
+        let ret = self.type_of_one(owner);
+        let results = if owner.is_none() { self.flat(&ret) } else { Vec::new() };
+        let (index, mut body) = self.new_function(Vec::new(), results);
+        let task = body.new_local(WORD);
+        self.builtin(&mut body, ROOT, "[context-get-0]", &[], true);
+        body.push(I::LocalSet(task));
+        self.load(&mut body, &At::Memory(task, RESULT), &ret);
+        if let Some(id) = owner {
+            self.set_global(&mut body, id);
+        }
+        self.free_area(&mut body, task);
+        (index, body)
+    }
+
+    /// Drops the values that are given to it.
+    pub(super) fn drop_all(&mut self, types: &[Type]) -> (u32, Body) {
+        let params: Vec<_> = types.iter().flat_map(|ty| self.flat(ty)).collect();
+        let (index, mut body) = self.new_function(params.clone(), Vec::new());
+        let mut rest = parameters(&params, 0);
+        for ty in types {
+            let after = rest.split_off(self.flat(ty).len());
+            self.drop(&mut body, &rest, ty);
+            rest = after;
+        }
+        (index, body)
     }
 
     /// Starts an async export.

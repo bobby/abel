@@ -1,9 +1,12 @@
 //! Wasmtime host for the REPL, macros and tests.
 
 mod bridge;
+mod caller;
+mod calls;
 mod component;
 pub mod heap;
 mod host;
+mod join;
 mod macros;
 mod project;
 mod session;

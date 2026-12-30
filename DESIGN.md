@@ -675,9 +675,9 @@ chosen:
   the functions that it is given. No syntax says so; the REPL shows it.
 - An error shows the calls that lead from the promise to what suspends.
 
-M3 infers and checks this, so that the core library's types don't have to change in M4.
-Such functions wait anywhere in a component. In a session, calling an async import traps
-until M4.4, and computing the value of a `def` can't suspend yet.
+Such functions wait anywhere, in components and in sessions. Computing the value of a `def`
+can suspend at the REPL prompt, but not in a file, because a component's values are
+initialized before it can wait.
 
 ### 5.2 Controlling interleaving
 
@@ -687,7 +687,8 @@ therefore made easy to see and to forbid:
 - The REPL, error messages and editor tooling show which functions and calls may
   suspend.
 - `(atomic body...)` is a compile-time check that its body can't suspend. It has no
-  runtime cost.
+  runtime cost: it compiles to the same code as `do`. The check covers what the body calls.
+  A function that is only made there may suspend when it is called elsewhere.
 - Functions given to `swap!` are checked in the same way.
 
 ### 5.3 Structured tasks
@@ -745,6 +746,8 @@ saving what it still needs in a frame of its own:
 - An import has a frame while it is pending, or if it takes its arguments in memory. The
   frame holds them until the import has started, which is when it reads them.
 - A task has one frame, for its result, and one waitable set, made when it first waits.
+- Several tasks can be active in one instance, each with its own frames. They share only
+  top-level values, such as atoms.
 - When everything is done at once, nothing is saved, and no waitable set is made.
 
 To continue, the innermost function is called again with its frame. It skips what comes
@@ -932,19 +935,28 @@ The bridge calls imports through small **generated components**:
 
 - **A forwarder for each interface that the host implements.** The exports of another
   component can be called directly, but Wasmtime can't call a host function through
-  its component API. A forwarder can also cancel a call, which the host can't.
+  its component API.
+- **A caller for each interface with async functions.** The host can't cancel a call that
+  it has started, but a component can. A caller therefore waits for either the result or a
+  signal from the host, and cancels the call in the second case.
 - **A stream component for each element type.** Wasmtime's host API needs a stream's
   element type when the host is compiled. The generated component reads and writes
   chunks as `list<T>` instead, which works for any type.
 
-Both depend only on layouts, so they are simple to generate. A forwarder is compiled like
+They depend only on layouts, so they are simple to generate. A forwarder is compiled like
 any Abel program: it exports the functions that it imports. Compiling them is slow
 (hundreds of milliseconds for all of WASI), so those for WASI are precompiled and
 those for other interfaces are generated on first use and cached.
 
 The session alternates between two phases: running session code, and running the
 component store's event loop until a suspended task can continue. Results are written
-to session memory only when their event is delivered.
+to session memory only when their event is delivered. Session code uses the same state
+machines as a component (section 5.6), and the session implements the built-in functions
+of the canonical ABI that they need. An async import never returns at once in a session.
+
+The components that a session or a program uses are first joined into one, in which each
+imports from the others directly. The host can't pass calls between them itself, because a
+host function can't enter the event loop again while another call waits.
 
 This lets the REPL load any WIT dependency, including another component. The main
 remaining risk is that the bridge is a second implementation of the canonical ABI and
@@ -958,7 +970,8 @@ can disagree with the real one, so every test runs through both (section 11).
 - Suspending calls work at the prompt. The session runs the event loop until the form
   completes; spawned tasks continue in a session-wide root scope.
 - Ctrl-C interrupts the running form. If the form is waiting for a call, the bridge
-  cancels the call through its forwarder.
+  cancels the call through its caller, and the form cleans up as a cancelled task does. A
+  second Ctrl-C stops waiting for that and rebuilds the component store.
 - A trap or interrupt returns to the prompt and keeps the session. The host then frees
   what the form had allocated, by following references from the top-level values. A trap inside a component also closes open streams, calls
   and resources, because the component store is rebuilt. An atom interrupted during `swap!` is marked invalid until
@@ -1051,8 +1064,9 @@ HTTP client, while its body runs. The functions are evaluated first and can be c
 What was there before comes back after the body, or after a trap. Unlike in Clojure, only
 imports can be replaced: other functions are called directly or specialized for their types.
 It works in components too, where only the imports that the program replaces somewhere pay
-for the check. The body can't suspend, and async imports can't be replaced until section 5.6
-is implemented in sessions.
+for the check. Async imports can be replaced too, by functions that suspend or don't, and the
+body can wait. Other tasks of the same component see the replacement meanwhile. In a component,
+a task that is cancelled inside the body doesn't undo it yet; that needs the cleanup of M4.8.
 
 Failures are kept in an atom of `abel.test`, which the host reads after each test, so
 checks need no import and work in any code.

@@ -10,6 +10,7 @@
 use super::{Engine, Node, Reason, Shape, Ty};
 use crate::DefId;
 use crate::ir::{Await, Expr, ExprKind};
+use crate::resolve::ATOMIC_IS_STEADY;
 use crate::types::{Con, Generic, Type};
 use abel_syntax::{Diagnostic, Span};
 
@@ -31,6 +32,7 @@ pub(super) struct Bound {
     target: Target,
     name: String,
     span: Span,
+    is_atomic: bool,
 }
 
 /// Why something may suspend: a call, why its callee may, and so on.
@@ -75,15 +77,20 @@ impl<'a> Engine<'a> {
         let name = name.to_owned();
         if let Some((head, why)) = self.steady {
             let user = self.known_suspension(false, head, why.to_owned());
-            self.bounds.push(Bound { user, used, caller: None, target, name: name.clone(), span });
+            let is_atomic = why == ATOMIC_IS_STEADY;
+            self.bounds.push(Bound { user, used, caller: None, target, name, span, is_atomic });
+            // The caller doesn't suspend because of this.
+            return;
         }
-        self.bounds.push(Bound { user, used, caller: Some(caller), target, name, span });
+        let caller = Some(caller);
+        self.bounds.push(Bound { user, used, caller, target, name, span, is_atomic: false });
     }
 
     /// Returns the part for a mention of a function as a value.
     pub(super) fn mentioned(&mut self, target: Target, name: &str, used: Ty, span: Span) -> Ty {
         let user = self.unknown_suspension();
-        self.bounds.push(Bound { user, used, caller: None, target, name: name.to_owned(), span });
+        let name = name.to_owned();
+        self.bounds.push(Bound { user, used, caller: None, target, name, span, is_atomic: false });
         user
     }
 
@@ -98,6 +105,7 @@ impl<'a> Engine<'a> {
                     target: Target::Value,
                     name: self.state.def(id).name.clone(),
                     span,
+                    is_atomic: false,
                 });
             }
         }
@@ -141,7 +149,7 @@ impl<'a> Engine<'a> {
     /// Reports what suspends although it promises not to.
     pub(super) fn check_suspension(&mut self) {
         for index in 0..self.bounds.len() {
-            let Bound { user, used, caller, ref name, .. } = self.bounds[index];
+            let Bound { user, used, caller, ref name, is_atomic, .. } = self.bounds[index];
             if self.suspends(user) != Some(false) || self.suspends(used) != Some(true) {
                 continue;
             }
@@ -154,6 +162,12 @@ impl<'a> Engine<'a> {
                         }
                         _ => format!("`{caller}` can't suspend, but it calls `{name}`, which may"),
                     }
+                }
+                None if is_atomic && name == THIS => {
+                    "`atomic` can't suspend, but it calls a function that may".to_owned()
+                }
+                None if is_atomic => {
+                    format!("`atomic` can't suspend, but it calls `{name}`, which may")
                 }
                 None => format!("expected a function that can't suspend, but `{name}` may"),
             };

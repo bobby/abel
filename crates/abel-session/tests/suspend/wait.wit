@@ -35,6 +35,31 @@ world app {
   export heap: func() -> list<u8>;
 }
 
+world plain {
+  import source;
+  export jobs;
+}
+
+world relay {
+  import jobs;
+  export twice: async func(name: string) -> string;
+}
+
+interface relayed {
+  twice: async func(name: string) -> string;
+}
+
+world relay2 {
+  import jobs;
+  export relayed;
+}
+
+world room {
+  import source;
+  /// Who is here when the visit ends.
+  export visit: async func(name: string) -> string;
+}
+
 world race {
   import source;
   import jobs;

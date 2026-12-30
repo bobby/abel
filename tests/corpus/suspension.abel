@@ -94,3 +94,41 @@
 ;=> 10 : s64
 ((:run (->Handler inc)) 1)
 ;=> 2 : s64
+
+; `atomic` checks that its body can't suspend, and means the same as `do`.
+(let [a (atom 1)] (atomic (swap! a inc) (reset! a (* @a 10)) @a))
+;=> 20 : s64
+(atomic)
+;=> () : unit
+(loop [i 0] (atomic (if (< i 100000) (recur (inc i)) i)))
+;=> 100000 : s64
+(defn early [^(Result s64 string) r] (atomic (let [x (? r)] (ok (+ x 1)))))
+(early (ok 1))
+;=> (ok 2) : (Result s64 string)
+(atomic (+ 1 (fetch 2)))
+;=> error: `atomic` can't suspend, but it calls `fetch`, which may
+(atomic (caller 2))
+;=> error: `atomic` can't suspend, but it calls `caller`, which may
+(defn both ^s64 [] (atomic (fetch 2)))
+;=> error: `atomic` can't suspend, but it calls `fetch`, which may
+(atomic ((nth (array inc fetch) 0) 2))
+;=> error: `atomic` can't suspend, but it calls a function that may
+(atomic (map fetch [1]))
+;=> error: `atomic` can't suspend, but it calls `map`, which may
+(atomic (swap! (atom 1) (fn [x] (fetch x))))
+;=> error: expected a function that can't suspend, but `fn` may
+
+; A function that is only made there can suspend when it is called elsewhere.
+((atomic (fn [x] (fetch x))) 2)
+;=> 20 : s64
+
+; What an `atomic` calls can't suspend, so nor can what is passed to its function.
+(defn steadily [f] (atomic (f 1)))
+(steadily inc)
+;=> 2 : s64
+(steadily fetch)
+;=> error: expected a function that can't suspend, but `fetch` may
+
+; Waiting before and after it is fine.
+(let [a (atom 0) x (fetch 1)] (atomic (reset! a x) (swap! a inc)) (+ (fetch 1) @a))
+;=> 21 : s64

@@ -278,9 +278,6 @@ impl Compiler {
 
     /// Makes the value that holds what `with-redefs` replaces an import with.
     fn add_replacement(&mut self, import: DefId) {
-        if self.state.import(import).is_some_and(|import| import.suspends) {
-            return;
-        }
         let def = self.state.def(import);
         let Some(DefKind::Function { signature, .. }) = &def.kind else { unreachable!() };
         let ty = Type::new(Con::Option, [signature.ty()]);
@@ -376,10 +373,30 @@ impl Compiler {
 
     /// A value in a file is initialized before the program can call other components.
     pub(crate) fn check_initializer(&self, value: DefId) -> Option<Diagnostic> {
-        let diagnostic = self.uses_import(value, "the value of")?;
+        let Some(diagnostic) = self.uses_import(value, "the value of") else {
+            return self.waits_too_early(value);
+        };
         Some(
             diagnostic
                 .note("values in files are initialized before imports can be called")
+                .note("call it in a function, or define this at the REPL prompt"),
+        )
+    }
+
+    /// Reports a value in a file that may have to wait, even if not for an import.
+    fn waits_too_early(&self, value: DefId) -> Option<Diagnostic> {
+        let def = self.state.def(value);
+        let Some(DefKind::Value { code, .. }) = &def.kind else { return None };
+        if !code.functions[0].suspends {
+            return None;
+        }
+        let message = format!("computing the value of `{}` may suspend", def.name);
+        let diagnostic = Diagnostic::at(def.span, message, "");
+        let chain = def.suspension.iter();
+        let diagnostic = chain.fold(diagnostic, |d, (span, text)| d.label(*span, text));
+        Some(
+            diagnostic
+                .note("values in files are initialized before a program can wait")
                 .note("call it in a function, or define this at the REPL prompt"),
         )
     }

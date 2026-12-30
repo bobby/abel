@@ -210,7 +210,7 @@ fn returns_everything(component: &[u8], interface: &str, provider: Option<&[u8]>
         host.add("provider", provider).unwrap();
     }
     host.add("tested", component).unwrap();
-    let mut running = host.start().unwrap();
+    let mut running = host.start(&packages(None)).unwrap();
     let mut generator = Generator(0x9e37_79b9_7f4a_7c15);
     for (name, ty) in functions(&engine, component, interface) {
         let func = running.export(interface, &name).unwrap();
@@ -721,7 +721,7 @@ fn replacing_imports_in_a_component() {
     let mut host = Host::new(&Engine::default());
     host.add("echo", &RUST).unwrap();
     host.add("relay", &bytes).unwrap();
-    let mut running = host.start().unwrap();
+    let mut running = host.start(&packages(None)).unwrap();
     let func = running.export(RELAY, "same-text").unwrap();
     for _ in 0..3 {
         let mut results = [Val::Bool(false)];

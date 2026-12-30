@@ -48,3 +48,28 @@ error: expected a function that can't suspend, but `fn` may
    |    ----- `swap!` needs a function that can't suspend
    |                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `fn` may suspend
    |                                   ----------- `fetch` may suspend
+
+error: `atomic` can't suspend, but it calls `load-user`, which may
+  --> suspension.abel:31:7
+ 3 | (defn fetch ^(~> string) [key]
+   |              ----------- declared to suspend here
+   ...
+ 7 |   (str "user " (fetch id)))
+   |                ---------- `fetch` may suspend
+   ...
+29 |     (atomic
+   |      ------ `atomic` needs a body that can't suspend
+   ...
+31 |       (load-user id)
+   |       ^^^^^^^^^^^^^^ `load-user` may suspend
+
+error: expected a function that can't suspend, but `fetch` may
+  --> suspension.abel:38:12
+ 3 | (defn fetch ^(~> string) [key]
+   |              ----------- declared to suspend here
+   ...
+34 | (defn pass-on [f]
+   |                - `pass-on` takes `(Fn [string] a)` here
+   ...
+38 |   (pass-on fetch))
+   |            ^^^^^ `fetch` may suspend

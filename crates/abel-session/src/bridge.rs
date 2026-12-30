@@ -5,6 +5,7 @@
 //! component being called and shares no code with the compiler's own layouts, so that
 //! tests which run both ways compare the two.
 
+use crate::caller;
 use abel_compiler::layout::{Flat, align_to, join};
 use wasmtime::component::Val;
 use wasmtime::component::types::{ComponentFunc, Type};
@@ -12,6 +13,8 @@ use wasmtime::{Result, ValType, bail};
 
 /// More flat parameters than this are passed in memory.
 const MAX_PARAMS: usize = 16;
+/// The same for an async function.
+const MAX_ASYNC_PARAMS: usize = 4;
 
 pub struct Layout {
     size: u32,
@@ -41,6 +44,8 @@ enum Shape {
 pub struct Signature {
     params: Layout,
     ret: Option<Layout>,
+    /// How to call an async function through its caller.
+    shape: Option<caller::Shape>,
 }
 
 /// Session memory while a function runs that an import calls.
@@ -332,7 +337,8 @@ fn scalar_bits(value: &Val) -> u64 {
 pub fn structure(ty: &ComponentFunc) -> String {
     let params: Vec<_> = ty.params().map(|(name, ty)| format!("{name}: {}", expand(&ty))).collect();
     let ret = ty.results().next().map(|ty| format!(" -> {}", expand(&ty)));
-    format!("func({}){}", params.join(", "), ret.unwrap_or_default())
+    let kind = if ty.async_() { "async func" } else { "func" };
+    format!("{kind}({}){}", params.join(", "), ret.unwrap_or_default())
 }
 
 fn expand(ty: &Type) -> String {
@@ -371,7 +377,36 @@ impl Signature {
         Ok(Self {
             params: Layout::cases(Shape::Tuple, vec![ty.params().map(|(_, ty)| ty).collect()])?,
             ret: ty.results().next().map(|ty| Layout::new(&ty)).transpose()?,
+            shape: None,
         })
+    }
+
+    /// The signature of an async function, given its caller.
+    pub fn of_caller(ty: &ComponentFunc, shape: caller::Shape) -> Result<Self> {
+        let item = |ty: Type| match ty {
+            Type::List(list) => list.ty(),
+            _ => unreachable!("callers use lists"),
+        };
+        let mut params: Vec<_> = ty.params().skip(1).map(|(_, ty)| ty).collect();
+        if shape.in_memory {
+            let Type::Tuple(all) = item(params.remove(0)) else { unreachable!("as above") };
+            params = all.types().collect();
+        }
+        let ret = ty.results().next().filter(|_| shape.has_result);
+        Ok(Self {
+            params: Layout::cases(Shape::Tuple, vec![params])?,
+            ret: ret.map(|ty| Layout::new(&item(ty))).transpose()?,
+            shape: Some(shape),
+        })
+    }
+
+    /// The arguments for the caller.
+    pub fn caller_args(&self, ticket: u32, args: Vec<Val>) -> Vec<Val> {
+        let args = match self.shape {
+            Some(caller::Shape { in_memory: true, .. }) => vec![Val::List(vec![Val::Tuple(args)])],
+            _ => args,
+        };
+        [Val::U32(ticket)].into_iter().chain(args).collect()
     }
 
     pub fn has_result(&self) -> bool {
@@ -384,12 +419,18 @@ impl Signature {
 
     /// Reads the arguments that a session's code passed.
     pub fn lift(&self, memory: &[u8], args: &[u64]) -> Result<Vec<Val>> {
-        let values = match self.params.flat.len() > MAX_PARAMS {
+        let max = if self.shape.is_some() { MAX_ASYNC_PARAMS } else { MAX_PARAMS };
+        let values = match self.params.flat.len() > max {
             true => self.params.load(memory, args[0] as u32)?,
             false => self.params.lift(memory, args)?,
         };
         let Val::Tuple(values) = values else { unreachable!() };
         Ok(values)
+    }
+
+    /// Writes the result of an async function, which is always in memory.
+    pub fn store(&self, memory: &mut dyn Memory, at: u32, value: &Val) -> Result<()> {
+        self.ret.as_ref().map_or(Ok(()), |ret| ret.store(memory, at, value))
     }
 
     /// Writes the result, returning what is passed directly.

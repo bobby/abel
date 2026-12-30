@@ -412,3 +412,71 @@ world till { import stock; export price: func(name: string) -> string; }";
     let expected = "in user\n(some (s/->item \"tea\" 450)) : (Option item)\n\"high\" : string\n";
     assert_eq!(stdout(till.abel_with(&["repl"], input)), expected);
 }
+
+/// `:components` can have async functions, and import from each other.
+#[test]
+fn a_program_waits_for_components() {
+    let wit = "package demo:chain;
+interface names { find: async func(id: u32) -> string; }
+interface greetings { greet: async func(id: u32) -> string; }
+world names-world { export names; }
+world greetings-world { import names; export greetings; }
+world app { import names; import greetings; export both: async func(id: u32) -> string; }";
+    let build = |world: &str, name: &str, text: &str| {
+        let project = Project::empty();
+        project.write("abel.edn", &format!("{{:wit [\"c.wit\"] :world \"{world}\"}}"));
+        project.write("c.wit", wit);
+        project.write(&format!("src/{name}.abel"), text);
+        stdout(project.abel(&["build", "--output", "out.wasm"]));
+        project
+    };
+    let names =
+        build("names-world", "names", "(ns names) (defn ^:export find [id] (str \"n\" id))");
+    let greetings = build(
+        "greetings-world",
+        "greetings",
+        "(ns greetings (:require [\"demo:chain/names\" :as names]))
+         (defn ^:export greet [id] (str \"hello \" (names/find id)))",
+    );
+    let app = Project::empty();
+    app.write("c.wit", wit);
+    app.write(
+        "src/app.abel",
+        "(ns app (:require [\"demo:chain/names\" :as names]
+                         [\"demo:chain/greetings\" :as greetings]))
+         (defn ^:export both [id] (str (greetings/greet id) \", \" (names/find (inc id))))",
+    );
+    for (from, to) in [(&names, "names.wasm"), (&greetings, "greetings.wasm")] {
+        std::fs::copy(from.path().join("out.wasm"), app.path().join(to)).unwrap();
+    }
+    // Their order doesn't matter.
+    let components = "[\"greetings.wasm\" \"names.wasm\"]";
+    let settings = format!("{{:wit [\"c.wit\"] :world \"app\" :components {components}}}");
+    app.write("abel.edn", &settings);
+    assert_eq!(stdout(app.abel(&["run", "--invoke", "both(1)"])), "\"hello n1, n2\"\n");
+
+    // So do sessions.
+    let input = "(ns user (:require [app] [\"demo:chain/names\" :as names]))
+(app/both 1)
+(def name (names/find 7))
+(str name (names/find 8))
+*1";
+    let expected = "in user\n\"hello n1, n2\" : string\nname : string\n\"n7n8\" : string\n\
+                    \"n7n8\" : string\n";
+    assert_eq!(stdout(app.abel_with(&["repl"], input)), expected);
+    app.write(
+        "test/app_test.abel",
+        "(ns app_test (:require [abel.test :refer [deftest is]] [app]
+                               [\"demo:chain/names\" :as names]))
+         (deftest waits (is (= \"hello n1, n2\" (app/both 1))))
+         (deftest replaced
+           (with-redefs [names/find (fn [id] (str \"m\" id))]
+             (is (= \"hello n1, n2\" (app/both 1)))))",
+    );
+    let output = app.abel(&["test"]);
+    assert_eq!(output.status.code(), Some(1));
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("ok     app_test/waits"), "{text}");
+    assert!(text.contains("hello n1, m2"), "{text}");
+    assert!(text.contains("1 passed, 1 failed"), "{text}");
+}

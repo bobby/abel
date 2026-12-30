@@ -96,6 +96,13 @@ impl Emitter<'_> {
         (index, body)
     }
 
+    /// The value that holds what is called instead of the import that a body stands for, if
+    /// the program can replace it.
+    pub(super) fn replacement(&self, body: &Body) -> Option<DefId> {
+        let held = body.owner.and_then(|id| self.state.replacements.get(&id)).copied();
+        held.filter(|held| self.replacements.contains(held))
+    }
+
     /// The body of a function that stands for an import, which `with-redefs` may have
     /// replaced.
     pub(super) fn import_body(
@@ -105,8 +112,7 @@ impl Emitter<'_> {
         params: &[(Slots, Type)],
         ret: &Type,
     ) {
-        let held = body.owner.and_then(|id| self.state.replacements.get(&id)).copied();
-        let Some(held) = held.filter(|held| self.replacements.contains(held)) else {
+        let Some(held) = self.replacement(body) else {
             return self.call_import(body, import, params, ret);
         };
         let ty = self.type_of(held);

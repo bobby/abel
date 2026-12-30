@@ -21,8 +21,9 @@ wit-parser = "=0.258.0"
 wit-component = "=0.258.0"
 wat = "=1.264.0"
 wasmtime = "=52.0.1"
+wac-graph = "=0.12.1"
 futures = "0.3"
-tokio = { version = "1.53", features = ["rt", "time"] }
+tokio = { version = "1.53", features = ["rt", "sync", "time"] }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

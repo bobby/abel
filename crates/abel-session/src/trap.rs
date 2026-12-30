@@ -64,7 +64,7 @@ pub fn explain<'a>(
             Trap::Inside => unreachable!("a call doesn't trap itself"),
             Trap::Suspends(id) => {
                 let name = &state.def(id).name;
-                format!("`{name}` may suspend, which isn't supported in a session yet")
+                format!("`{name}` has to wait, which isn't possible here")
             }
             Trap::Broken(id) => {
                 let def = state.def(id);

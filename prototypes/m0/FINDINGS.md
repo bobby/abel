@@ -40,7 +40,8 @@ on 2026-12-29. `DESIGN.md` has the resulting design; this file has the evidence.
 - A forwarder must drop each borrowed handle it receives before it returns.
 - The host can't cancel a component call it has started: dropping the future leaves
   the call running. Cancelling from the REPL has to go through the forwarder, since a
-  guest can cancel its subtasks. **This is not prototyped.**
+  guest can cancel its subtasks. M0 did not prototype this; M4.4 does it with a generated
+  caller (`crates/abel-session/src/caller.rs`).
 
 ## State machines
 

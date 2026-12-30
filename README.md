@@ -95,7 +95,15 @@ At the REPL, `*1` is the last value.
 
 Whether a function may suspend is inferred too, starting from async functions in WIT. The
 result type `^(~> s64)` says that it may, and `^s64` promises that it doesn't. A
-function that suspends can be used like any other, in a component. The REPL can't wait yet.
+function that suspends can be used like any other, also at the REPL, where Ctrl-C cancels
+what a form waits for.
+
+State changes only between a program's steps or while it waits. `atomic` makes sure that
+its body doesn't wait:
+
+```clojure
+(atomic (reset! from 0) (swap! to + amount))  ; an error if anything here may suspend
+```
 
 Protocols are implemented for types, and calls are resolved when compiling:
 
@@ -127,7 +135,7 @@ in the next form.
 directory, the same commands work without a file name. A project can also use other
 components: `(:require ["demo:shop/stock" :as stock])` imports a WIT interface, and
 `:components` in `abel.edn` lists what implements it in `abel repl`, `abel run` and
-`abel test`.
+`abel test`. They can import from each other, and their functions can be async.
 
 Tests are written as with `clojure.test`, and a project's are in its `test` directory.
 `abel test` runs them, shows what each failed check compared, and reports memory that a test

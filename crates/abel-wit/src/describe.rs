@@ -147,7 +147,8 @@ fn show(resolve: &Resolve, ty: &Type) -> String {
 /// component has.
 pub fn structure(resolve: &Resolve, import: &Import) -> Option<String> {
     let find = |world: WorldId| {
-        resolve.worlds[world].imports.values().find_map(|item| match item {
+        let world = &resolve.worlds[world];
+        world.imports.values().chain(world.exports.values()).find_map(|item| match item {
             WorldItem::Function(function) if function.name == import.name => Some(function),
             _ => None,
         })
@@ -163,7 +164,11 @@ pub fn structure(resolve: &Resolve, import: &Import) -> Option<String> {
         .map(|p| format!("{}: {}", p.name, expand(resolve, &p.ty)))
         .collect();
     let ret = function.result.as_ref().map(|ty| format!(" -> {}", expand(resolve, ty)));
-    Some(format!("func({}){}", params.join(", "), ret.unwrap_or_default()))
+    let kind = match function.kind {
+        FunctionKind::AsyncFreestanding => "async func",
+        _ => "func",
+    };
+    Some(format!("{kind}({}){}", params.join(", "), ret.unwrap_or_default()))
 }
 
 fn expand(resolve: &Resolve, ty: &Type) -> String {
