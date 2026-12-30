@@ -44,6 +44,7 @@ does not promise Clojure compatibility.
 | Async implementation | State machines over the component callback ABI |
 | Macros | Abel functions over syntax, run at build time in embedded Wasmtime |
 | REPL | Native host, incremental compiled modules in one session |
+| Platform | WASI 0.3 as it is, with small Abel libraries in Clojure's style on top |
 | Implementation | Rust, using Wasmtime and the `wasm-tools` crates |
 
 ## 3. Language
@@ -594,11 +595,13 @@ kind of value isn't finished until it follows all of them.
 | Tasks | `#<task>` | No | By identity |
 | Ends of streams and futures | `#<reader>`, `#<writer>`, `#<future>`, `#<promise>` | No | By identity |
 | Buffers | `#<buffer>` | No | By identity |
+| Resources | Their type, such as `#<http/request>` | No | By identity |
+| `Shared` | `#<shared>` | No | By identity |
 | Functions | `#<function>` | No | No |
 
 Atoms are the one exception to rule 2: their text is source, but makes another atom.
-Kinds of values that are planned, such as resources, weak
-references and `Dyn`, get a row here when they are designed.
+Kinds of values that are planned, such as weak references and `Dyn`, get a row here when
+they are designed.
 
 To keep these rules, the compiler's decisions about them name every type constructor and have
 no default, so adding one doesn't compile until each is made. Tests in
@@ -664,8 +667,10 @@ is a compile error, which shows where that happened.
 - A generic function can be used with owned values if its code treats them correctly. This
   is checked for each type it is used with.
 - An owned value is dropped straight after its last use, like any other.
-- `(share handle)` converts an owned resource into a counted one. It can be borrowed
-  for calls but never given away, and is dropped with its last reference.
+- `(share x)` turns an owned value, such as a resource, into a counted `(Shared a)`, which
+  can be stored and passed around freely. `@shared` borrows what is inside, as in
+  `(http/fields.get @shared "accept")`. Giving that away is an error. It is dropped with the
+  last reference.
 
 ### 4.4 Cycles
 
@@ -759,7 +764,7 @@ Calls run in order unless the program asks otherwise.
 - **`(join task)`** waits for the result. A handle is an ordinary shared value: it can be in
   a collection and be joined more than once, and `(map join tasks)` waits for several. Only a
   task whose result is an owned value has an owned handle. The function that joins strings is
-  `join-str`.
+  `join` in `abel.string`.
 - **`(cancel task)`** cancels it. `join` then traps, and `try-join` returns `none`. Since an
   import may take time to stop, `cancel` counts as a call that may suspend. A task that
   cancels itself goes on until it next has to wait.
@@ -840,7 +845,7 @@ there this is a trap.
 ```clojure
 (select
   [items (read! reader)] (use items)
-  [_ (pause 100)] (give-up)
+  [_ (time/sleep (time/ms 100))] (give-up)
   :default (do-something-else))
 ```
 
@@ -947,6 +952,21 @@ WIT's kebab-case names are already idiomatic in Lisp and are kept as they are. I
 case has the name of something else in its interface, it is written with its type, as in
 `(http/error-code.timeout)`.
 
+A resource's functions are written with its type, a dot and WIT's name, because several
+resources often have a function of the same name. Its constructor has an arrow, like that of
+a record:
+
+```clojure
+(let [headers (http/->fields)]
+  (http/fields.append headers "accept" (bytes "text/html"))
+  (http/fields.has headers "accept"))
+```
+
+The type is `http/fields`, also where WIT says `borrow<fields>`: what a function does with
+its argument is inferred (section 4.3). An export whose parameter is a `borrow` can't give it
+away. Lists and streams of resources aren't supported until the filesystem and sockets need
+them, and neither is a `borrow` inside another type.
+
 An interface's types are the same Abel types wherever the interface is used, and values
 cross the boundary in place: lists and strings that arrive are used where they are.
 
@@ -969,12 +989,19 @@ Versions come from the project's WIT packages. Source gives one, as in
 its name gives access to the types and functions it has outside of interfaces. Anything
 Abel doesn't support yet is reported only when it is used.
 
+The WIT packages of WASI 0.3.0 come with Abel, so `"wasi:http/types"` needs no setup. A
+project's own packages take priority. To compile against any other dependency, only its WIT is
+needed. To run, something has to implement it: a component or the host.
+
 The project names its WIT world, and exports are checked against it:
 
 - `^:export` finds the function with the same name in the world. If several exported
   interfaces have one, the build fails and lists them.
 - `^{:export "interface#function"}` chooses one, and allows a different Abel name.
 - Exported functions get their types from WIT, so they need no annotations.
+
+- `^:main` and `^:http-handler` export a function through one of Abel's libraries
+  (section 6.4).
 
 A program that names no world gets one from its exports and their inferred types.
 Records and variants are included under kebab-case names, and a case that holds several
@@ -988,6 +1015,107 @@ component's handle owns its value.
 A build produces one core module, which `wit-component` wraps as a component. Output
 is always validated. The core module uses only features Wasmtime enables by default:
 multi-value, bulk memory and tail calls among them, but not GC, exceptions or threads.
+
+### 6.4 Platform libraries
+
+Every WASI interface can be used directly. On top of that, Abel has small libraries for what
+most programs need. They are ordinary Abel code with names from Clojure and its popular
+libraries, and only what a program uses becomes part of it. Others can be built on the same
+interfaces.
+
+#### Text: `abel.string`
+
+It has the names of `clojure.string`, such as `split`, `join`, `trim`, `replace`,
+`upper-case`, `lower-case`, `starts-with?`, `ends-with?`, `includes?` and `blank?`.
+
+- Changing case follows Unicode, without rules for single languages. There are separate
+  versions for ASCII, which are much smaller and are what protocols such as HTTP need.
+- Nothing uses positions of characters, because strings are UTF-8. `split-once` divides a
+  string at the first match.
+- There are no regular expressions.
+
+#### Programs: `^:main` and `abel.cli`
+
+```clojure
+(defn ^:main greet [^(Array string) args]
+  (println "Hello" (nth args 0)))
+```
+
+`^:main` exports the function as `wasi:cli/run`. The parameter can be left out. Returning
+`unit` or an `ok` is success. An `err` is printed to standard error, and the exit status is
+1. `abel.cli` has `exit`, for any other status, and access to environment variables.
+
+`print`, `println`, `prn`, `eprintln` and `read-line` are in `abel.core`. WASI only has
+asynchronous output, so each exists in two versions:
+
+- **The plain one blocks.** It doesn't count as suspending, so it can be used anywhere, also in
+  `atomic`. While it waits, every task of the program waits.
+- **The one that ends in `-async`,** such as `println-async`, suspends, so that other tasks go
+  on.
+- An export that isn't `async` can't block in WASI. Output there is written if it is taken at
+  once, and otherwise dropped, because a message shouldn't end the program. `read-line` traps if
+  it would have to wait.
+- What different tasks print is never mixed within one call. If the output is closed, printing
+  does nothing. `read-line` returns `none` at the end.
+
+These are the only functions with two versions. Whatever else waits, such as `sleep`, HTTP and
+files, suspends.
+
+Blocking works by starting the operation and calling `waitable-set.wait`, which Wasmtime 52
+allows by default in async exports. The synchronous form of `stream.write` needs a feature
+that is off by default. Both were tried with components written by hand.
+
+#### Time and random values: `abel.time` and `abel.random`
+
+```clojure
+(defrecord Duration [^u64 nanoseconds])
+(defrecord Instant [^s64 seconds ^u32 nanoseconds])
+
+(time/sleep (time/ms 100))
+(= (time/ms 1000) (time/seconds 1))       ; true
+(time/plus (time/now) (time/minutes 5))   ; an Instant
+```
+
+- A `Duration` has WASI's precision, but a type of its own, so that `(time/sleep 100)` is an
+  error and doesn't wait for 100 nanoseconds. It is a record and not a variant of units,
+  because equal durations must be equal. It can't be negative.
+- An `Instant` is wall-clock time, which can jump when the clock is set.
+- A `Mark` is a reading of the clock that never goes back. `(time/since mark)` is the
+  `Duration` since `(time/mark)`.
+- `plus`, `minus`, `between`, `before?` and `after?` calculate and compare. `(between a b)` is
+  `none` if `b` is before `a`.
+- `(time/format instant)` gives text such as `2026-12-30T17:00:00Z`. Calendars and time zones
+  are left to other libraries.
+- `abel.random` has `rand`, `rand-int`, `rand-nth` and `shuffle`, from WASI's secure source.
+
+#### HTTP: `abel.http`
+
+It follows Ring. A handler is a function from a request to a response, both of them records:
+
+```clojure
+(defn ^:http-handler app [^http/Request request]
+  (match (:uri request)
+    "/" (-> (http/response "Hello") (http/content-type "text/plain"))
+    _   (http/not-found "No such page")))
+```
+
+- `^:http-handler` exports the function as `wasi:http/handler`. It can also return a `Result`
+  whose error is WASI's `error-code`. At the REPL, a handler is called with a record.
+- A request has `:request-method`, `:uri`, `:query-string`, `:headers`, `:scheme`,
+  `:server-name`, `:server-port` and `:body`. WASI doesn't tell the client's address, so there
+  is no `:remote-addr`. A response has `:status`, `:headers` and `:body`.
+- `response`, `redirect`, `created`, `not-found`, `bad-request`, `status`, `header`,
+  `content-type` and `get-header` are as in `ring.util.response`.
+- Headers are a map from names in lower case to a `Vec` of values, so one can occur more than
+  once.
+- A protocol decides what can be a body: strings, `(Array u8)` and `(Reader u8)`, which
+  streams.
+- Middleware is a function that takes a handler and returns one, named `wrap-…`.
+- The client is like `clj-http`: `(http/get url)`, `(http/post url options)` and
+  `(http/request options)`.
+- Trailers are only in WASI's own interface.
+
+Interceptors, as in Pedestal, and routing can be libraries on either level.
 
 ## 7. Compiler
 
@@ -1022,7 +1150,7 @@ such as the chain of calls that makes a function suspend.
 
 The compiler reaches macros through a trait that `abel-session` implements. Versions
 start from those Suss has proven together: Wasmtime 52.0.1 and the 0.258 `wasm-tools`
-crates, with WASI 0.3.1.
+crates, with WASI 0.3.0, the version of the WIT packages in Wasmtime 52.
 
 The runtime itself (allocator, counts, task scheduler) is small. The standard library
 is written in Abel, in the namespaces `abel.core` and `abel.syntax`. A process checks it
@@ -1140,7 +1268,9 @@ can disagree with the real one, so every test runs through both (section 11).
   closes open streams, calls and resources, because the component store is rebuilt. Using
   such a stream afterwards is an error. An atom interrupted during `swap!` is marked invalid until
   `reset!`.
-- WASI capabilities are granted with flags such as `--dir`, as in Wasmtime.
+- What most programs need works without asking: arguments, the standard streams, exit, clocks
+  and random values. The rest is granted with flags, as in Wasmtime: `--env` for environment
+  variables, `--http` for outgoing requests, `--dir` for directories.
 - `abel repl --listen` for editor connections is planned. It will use a small protocol
   of its own, not nREPL, so that it can carry types and suspension information.
 
