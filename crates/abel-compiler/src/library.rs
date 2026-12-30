@@ -40,6 +40,7 @@ const FILES: &[(&str, &str)] = &[
 pub(crate) const BUNDLED: &[(&str, &str, &str)] = &[
     (TEST, "abel/test.abel", include_str!("library/test.abel")),
     (CLI, "abel/cli.abel", include_str!("library/cli.abel")),
+    (HTTP, "abel/http.abel", include_str!("library/http.abel")),
     ("abel.time", "abel/time.abel", include_str!("library/time.abel")),
     ("abel.random", "abel/random.abel", include_str!("library/random.abel")),
     (
@@ -70,6 +71,9 @@ pub(crate) fn channel_name(is_future: bool, item: &Type) -> String {
 
 /// The namespace for command-line programs.
 pub(crate) const CLI: &str = "abel.cli";
+
+/// The namespace for HTTP.
+pub(crate) const HTTP: &str = "abel.http";
 
 /// The namespace for writing tests.
 pub const TEST: &str = "abel.test";

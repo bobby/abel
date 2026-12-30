@@ -48,6 +48,9 @@ pub(crate) struct Implementation {
     pub span: Span,
     /// How many arguments the type has. They are the first type variables of each method.
     pub params: usize,
+    /// The only type that it is for, instead of all with other arguments. Only the library
+    /// has such implementations.
+    pub exact: Option<Type>,
     pub methods: BTreeMap<String, DefId>,
 }
 
@@ -89,7 +92,11 @@ impl State {
         let params = if let Type::Con(_, parts) = ty { parts.len() } else { 0 };
         let methods = self.protocol_methods(protocol)?;
         let is_complete = methods.keys().all(|name| found.methods.contains_key(name));
-        (found.params == params && is_complete).then_some(found)
+        let is_for = match &found.exact {
+            Some(exact) => ty == exact,
+            None => found.params == params,
+        };
+        (is_for && is_complete).then_some(found)
     }
 
     /// Finds out what a requirement means for the variables in its type.
@@ -188,10 +195,21 @@ impl State {
             .map(|name| format!("`{name}`"))
             .collect();
         let label = match lacking.is_empty() {
+            true if let Some(exact) = &found.exact => {
+                return diagnostic.note(format!("`{}` does", self.show_type(exact)));
+            }
             true => "this implementation is for the type's previous definition".to_owned(),
             false => format!("this implementation lacks {}", lacking.join(", ")),
         };
         diagnostic.label(found.span, label)
+    }
+}
+
+fn is_concrete(ty: &Type) -> bool {
+    match ty {
+        Type::Prim(_) => true,
+        Type::Var(_) => false,
+        Type::Con(_, parts) => parts.iter().all(is_concrete),
     }
 }
 
@@ -537,7 +555,9 @@ impl Compiler {
         let ids = methods.values().copied().collect();
         let params = vars.len();
         let span = type_form.span;
-        let new = Implementation { namespace: ns.to_owned(), span, params, methods };
+        let exact = (is_concrete(&ty) && matches!(&ty, Type::Con(_, parts) if !parts.is_empty()))
+            .then_some(ty);
+        let new = Implementation { namespace: ns.to_owned(), span, params, exact, methods };
         self.state.implementations.insert((protocol, head), new);
         self.unit.extended = Some(format!("{protocol_name} for {shown}"));
         Ok(Extended { methods: ids, is_new, protocol })
@@ -577,7 +597,7 @@ impl Compiler {
             Type::Con(_, parts) => parts,
         };
         let is_plain = (parts.iter().enumerate()).all(|(i, part)| *part == Type::Var(i as u32));
-        if !is_plain {
+        if !is_plain && !(self.state.is_library_file(form.span) && is_concrete(ty)) {
             let vars = (0..parts.len() as u32).map(Type::Var);
             let Type::Con(con, _) = ty else { unreachable!() };
             let general = Type::new(con.clone(), vars);

@@ -9,6 +9,7 @@
 
 mod data;
 mod scalar;
+mod share;
 mod suspend;
 mod wit;
 
@@ -31,7 +32,7 @@ use wasm_encoder::{
 };
 
 /// Why code emitted by the compiler traps.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Trap {
     Overflow,
     DivideByZero,
@@ -521,7 +522,8 @@ impl<'a> Emitter<'a> {
             self.table.len() - 1
         });
         self.uses_table = true;
-        I::I32Const((self.free_slot + index as u32) as i32)
+        // This becomes a constant when it is encoded.
+        I::RefFunc(self.free_slot + index as u32)
     }
 
     /// The first global that belongs to a helper function.
@@ -750,10 +752,13 @@ impl<'a> Emitter<'a> {
 
     fn assemble(
         mut self,
-        bodies: Vec<(u32, Body)>,
-        exports: Vec<(String, u32)>,
+        mut bodies: Vec<(u32, Body)>,
+        mut exports: Vec<(String, u32)>,
         slots: &[(u32, u32)],
     ) -> Output {
+        if !self.session && !self.options.checked {
+            bodies = self.share(bodies, &mut exports);
+        }
         let mut module = Module::new();
         let mut types = TypeSection::new();
         for (params, results) in &self.types {
@@ -1472,6 +1477,7 @@ impl Body {
                 I::GlobalSet(index) => I::GlobalSet(global_index(*index)),
                 I::Call(index) => I::Call(function_index(*index)),
                 I::ReturnCall(index) => I::ReturnCall(function_index(*index)),
+                I::RefFunc(slot) => I::I32Const(*slot as i32),
                 instruction => instruction.clone(),
             });
         }

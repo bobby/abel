@@ -22,6 +22,7 @@ wit-component = "=0.258.0"
 wat = "=1.264.0"
 wasmtime = "=52.0.1"
 wasmtime-wasi = "=52.0.1"
+wasmtime-wasi-http = "=52.0.1"
 wac-graph = "=0.12.1"
 futures = "0.3"
 tokio = { version = "1.53", features = ["rt", "sync", "time"] }

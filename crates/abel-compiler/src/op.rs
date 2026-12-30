@@ -196,7 +196,7 @@ pub enum Op {
 }
 
 /// Why the library can't go on.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Unable {
     /// `join` of a task that was cancelled.
     Cancelled,

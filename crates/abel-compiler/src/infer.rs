@@ -1175,6 +1175,10 @@ impl<'a> Engine<'a> {
                 self.new_type(Shape::Scalar(Mask::INT), None)
             }
             PatternKind::String(_) => self.fixed(&Type::string(), span, "this is a string"),
+            PatternKind::Keyword(_) => {
+                let keyword = Type::new(self.state.core_con("Keyword"), []);
+                self.fixed(&keyword, span, "this is a keyword")
+            }
             PatternKind::Case(..) => {
                 return self.require(Pending::Case { value: ty, pattern });
             }
@@ -1981,7 +1985,9 @@ impl<'a> Engine<'a> {
                 return ir::Callee::Def(id);
             };
             id = found.methods[&method.name];
-            if let Type::Con(_, parts) = own {
+            if let Type::Con(_, parts) = own
+                && found.exact.is_none()
+            {
                 args.splice(0..0, parts.iter().cloned());
             }
             if args.is_empty() {
@@ -2538,6 +2544,10 @@ impl<'a> Engine<'a> {
                 return ir::Pattern::Int(*value);
             }
             PatternKind::String(text) => return ir::Pattern::String(text.clone()),
+            // It is a record of its name.
+            PatternKind::Keyword(name) => {
+                return ir::Pattern::Case(0, vec![(0, ir::Pattern::String(name.clone()))]);
+            }
             PatternKind::Case(name, _, _, args) => {
                 let Type::Con(con, _) = ty else { unreachable!() };
                 fields.extend(args.iter().enumerate());

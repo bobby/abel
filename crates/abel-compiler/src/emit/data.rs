@@ -95,6 +95,9 @@ fn is_array(ty: &Type) -> Option<&Type> {
     }
 }
 
+/// The first number of a type. Smaller ones are reserved.
+const FIRST_TAG: i32 = 8;
+
 impl Body {
     /// Moves the value on the stack to locals that stay reserved until they are freed.
     pub(super) fn pop(&mut self, types: &[ValType]) -> Slots {
@@ -181,9 +184,13 @@ impl Emitter<'_> {
     }
 
     pub(super) fn tag_named(&mut self, name: String) -> i32 {
+        // Nothing reads it in a finished component.
+        if !self.session && !self.options.checked {
+            return FIRST_TAG;
+        }
         // FNV-1a. The first numbers are reserved.
         let hash = name.bytes().fold(0x811c_9dc5u32, |h, b| (h ^ b as u32).wrapping_mul(16777619));
-        let tag = ((hash >> 8) ^ (hash & 0xff)).max(8);
+        let tag = ((hash >> 8) ^ (hash & 0xff)).max(FIRST_TAG as u32);
         self.tags.insert(tag, name);
         tag as i32
     }

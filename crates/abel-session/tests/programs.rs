@@ -335,7 +335,7 @@ fn mistakes() {
     let errors = [
         ("(defn ^:main start [a b] ())", "marks a function with at most one parameter"),
         ("(def ^:main start 1)", "marks a function with at most one parameter"),
-        ("(defn ^:main a [])\n(defn ^:main b [])", "can only have one `^:main` function"),
+        ("(defn ^:main a [])\n(defn ^:main b [])", "can only have one `^:main`"),
         ("(defn ^:main start [] 5)", "`s64` doesn't implement `MainResult`"),
         ("(def x (do (println \"a\") 1))", "the value of `x` can't print"),
         ("(def x (or-else (read-line) \"\"))", "the value of `x` can't read standard input"),

@@ -189,6 +189,8 @@ pub enum PatternKind {
     Char(char),
     Int(i128),
     String(Arc<str>),
+    /// The name of a keyword.
+    Keyword(Arc<str>),
     /// A case with a pattern for each of its fields. The name decides the case if the
     /// type is known already, and what it means in the current scope otherwise.
     Case(String, Span, Option<Maker>, Vec<Pattern>),
@@ -1283,6 +1285,7 @@ impl<'a> Resolver<'a> {
             Kind::Char(c) => PatternKind::Char(*c),
             Kind::Int(value) => PatternKind::Int(*value),
             Kind::String(text) => PatternKind::String((&**text).into()),
+            Kind::Keyword(name) => PatternKind::Keyword(name.to_string().into()),
             Kind::Float(_) => {
                 return Err(Diagnostic::at(form.span, "decimal numbers can't be patterns", "")
                     .note("compare with `=` or `<` instead"));

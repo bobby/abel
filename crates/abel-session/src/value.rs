@@ -435,7 +435,16 @@ impl fmt::Display for Data {
                 }
                 write!(f, "{{{}}}", all.join(", "))
             }
-            Data::Keyword(name) => write!(f, ":{name}"),
+            Data::Keyword(name) => {
+                let text = format!(":{name}");
+                let read = abel_syntax::read_all(Sources::default().add("", &*text), &text);
+                match read.as_deref() {
+                    Ok([Form { kind: Kind::Keyword(read), .. }]) if read.to_string() == *name => {
+                        f.write_str(&text)
+                    }
+                    _ => write!(f, "(keyword {})", Data::String(name.clone(), 0)),
+                }
+            }
             Data::Function => f.write_str("#<function>"),
             Data::Unreadable(text) => f.write_str(text),
             Data::Interrupted => f.write_str("#<interrupted atom>"),

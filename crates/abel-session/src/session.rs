@@ -797,7 +797,7 @@ impl Session {
         std::mem::take(&mut self.failures)
     }
 
-    /// Cancels all tasks.
+    /// Cancels all tasks, except for those that send what a component still relies on.
     pub fn cancel_tasks(&mut self) {
         self.listen();
         if self.has_tasks() {
@@ -806,7 +806,8 @@ impl Session {
             let _ = self.step(deliver, &[EVENT_CANCELLED, 0, 0]);
         }
         // One may have started others at its end.
-        debug_assert!(!self.has_tasks());
+        let goes_on = |fiber: &heap::Fiber| self.word(fiber.address + 28) & 4 != 0;
+        debug_assert!(self.fibers().iter().all(goes_on));
     }
 
     /// Lets tasks go on until none of them can, or until `is_enough`. Whoever sets that must

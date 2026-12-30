@@ -15,6 +15,9 @@ wac-graph.workspace = true
 wat.workspace = true
 wasmtime = { workspace = true, features = ["wave"] }
 wasmtime-wasi = { workspace = true, default-features = false, features = ["p2", "p3"] }
+wasmtime-wasi-http = { workspace = true, default-features = false, features = ["default-send-request", "p3"] }
+http = "1"
+http-body-util = "0.1"
 wit-component.workspace = true
 wit-parser.workspace = true
 

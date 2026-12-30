@@ -31,3 +31,20 @@ loop-value
 (defn max [^s64 a ^s64 b] (- a b))
 (max 5 3)
 ;=> 2 : s64
+
+; Keywords as patterns, and ones that are made from text
+(defn kind [k] (match k :get 1 (:post) 2 _ 3))
+;=> error: a list can't be a pattern
+(defn kind [k] (match k :get 1 :a/post 2 _ 3))
+[(kind :get) (kind (keyword "get")) (kind :a/post) (kind :post)]
+;=> [1 1 2 3] : (Vec s64)
+(match (tuple :get "/") (tuple :get "/a") 1 (tuple :get _) 2 _ 3)
+;=> 2 : s64
+(str (name :get) (keyword "a"))
+;=> "get:a" : string
+(match :get :get 1)
+;=> error: this `match` doesn't cover `_`
+(match :a :a 1 :a 2 _ 3)
+;=> error: this case can't be reached
+[(keyword "a b") (keyword "a") (keyword "") (keyword "1") (keyword "a/b") (keyword "a;") (keyword "é")]
+;=> [(keyword "a b") :a (keyword "") (keyword "1") :a/b (keyword "a;") :é] : (Vec Keyword)

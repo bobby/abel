@@ -228,6 +228,44 @@ Functions for text have the names of `clojure.string`:
 (string/split-once "name=tea" "=")                 ;=> (some (tuple "name" "tea"))
 ```
 
+## An HTTP service
+
+`abel.http` follows Ring. A handler is a function from a request to a response:
+
+```clojure
+(ns app (:require [abel.http :as http]))
+
+(defn count-down ^(~> unit) [^(Writer u8) out ^s64 n]
+  (when (and (> n 0) (write! out (bytes (str n "\n"))))
+    (recur out (dec n))))
+
+(defn ^:http-handler app [^http/Request request]
+  (match (:uri request)
+    "/"      (-> (http/response "Hello") (http/content-type "text/plain"))
+    "/count" (match (stream)
+               (tuple out in)
+                 (do
+                   (spawn (count-down out 1000))   ; goes on after the response is returned
+                   (http/response in)))
+    _        (http/not-found "No such page")))
+```
+
+```sh
+abel build app.abel
+wasmtime serve app.wasm
+```
+
+At the REPL, `(app (http/->request :get "/"))` calls it. The same namespace makes requests,
+which `abel run`, `abel repl` and `abel test` allow with `--http`:
+
+```clojure
+(match (http/get "https://example.com/")
+  (ok response) (println (:status response) (http/body-string response))
+  (err error)   (println "failed:" error))
+```
+
+## More about WASI
+
 WASI 0.3's own interfaces need no setup. A resource has one owner and is dropped straight after its
 last use. `share` lets several others use it:
 
@@ -240,7 +278,7 @@ last use. `share` lets several others use it:
   (map (fn [h] (accepts-all? @h)) both))
 ```
 
-`abel run` and the REPL have all of WASI, but no directories or network yet.
+`abel run` and the REPL have all of WASI, but no directories or sockets yet.
 
 Tests are written as with `clojure.test`, and a project's are in its `test` directory.
 `abel test` runs them, shows what each failed check compared, and reports memory that a test

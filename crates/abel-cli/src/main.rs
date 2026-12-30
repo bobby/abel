@@ -23,7 +23,11 @@ struct Args {
 #[derive(Subcommand)]
 enum Command {
     /// Start an interactive session, loading the current project if there is one
-    Repl,
+    Repl {
+        /// Let programs make HTTP requests
+        #[arg(long)]
+        http: bool,
+    },
     /// Run a source file, a component, or the current project
     Run {
         /// An `.abel` file or a component
@@ -36,6 +40,9 @@ enum Command {
         /// which `abel` sees
         #[arg(long, value_name = "NAME[=VALUE]")]
         env: Vec<String>,
+        /// Let the program make HTTP requests
+        #[arg(long)]
+        http: bool,
         /// The program's own arguments, after `--`
         #[arg(last = true)]
         args: Vec<String>,
@@ -55,6 +62,9 @@ enum Command {
         /// Only run tests whose full name, such as `shop.pricing-test/discounts`, contains this
         #[arg(short, long, value_name = "TEXT")]
         filter: Vec<String>,
+        /// Let the tests make HTTP requests
+        #[arg(long)]
+        http: bool,
     },
     /// Report errors without writing anything
     Check {
@@ -83,16 +93,19 @@ fn main() -> ExitCode {
 
 fn run(command: Command) -> Result<ExitCode> {
     match command {
-        Command::Repl => return repl::run(),
-        Command::Test { file, filter } => return test::run(file.as_deref(), &filter),
-        Command::Run { file: Some(file), invoke, env, args } if !is_source(&file) => {
+        Command::Repl { http } => return repl::run(http),
+        Command::Test { file, filter, http } => {
+            return test::run(file.as_deref(), &filter, http);
+        }
+        Command::Run { file: Some(file), invoke, env, http, args } if !is_source(&file) => {
             let bytes = read(&file)?;
             let mut program =
                 Program::new(&bytes).map_err(|e| plain(format!("{}: {e:#}", file.display())))?;
             grant(&mut program, Some(&file), &env, args);
+            program.host.grants.http = http;
             return start(&program, invoke.as_deref(), None, &Sources::default());
         }
-        Command::Run { file, invoke, env, args } => {
+        Command::Run { file, invoke, env, http, args } => {
             let built = Built::new(file.as_deref())?;
             let mut program =
                 Program::new(&built.component.bytes).map_err(|e| plain(format!("{e:#}")))?;
@@ -102,6 +115,7 @@ fn run(command: Command) -> Result<ExitCode> {
             let source =
                 Some((built.compiler.state(), &built.compiler.sources, &built.component.sites[..]));
             grant(&mut program, file.as_deref(), &env, args);
+            program.host.grants.http = http;
             return start(&program, invoke.as_deref(), source, &built.compiler.sources);
         }
         Command::Build { file, output } => {

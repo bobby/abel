@@ -94,7 +94,15 @@
                 :else (recur (array-conj out byte) (+ i 1))))))))
 
 (defn ^:private write-keyword ^(Array u8) [^(Array u8) out ^Keyword value]
-  (write-text (write-text out ":") (:name value)))
+  (let [name (:name value)]
+    (if (and (some? (read-name name))
+             (let [all (chars name)]
+               (loop [i 0]
+                 (cond (= i (array-count all)) true
+                       (ends-token (array-nth all i)) false
+                       :else (recur (+ i 1))))))
+      (write-text (write-text out ":") name)
+      (write-text (write-string (write-text out "(keyword ") name) ")"))))
 
 (defn ^:private write-close
   "Ends a collection, replacing the separator of `size` bytes after its last item."
@@ -504,6 +512,14 @@
   (match (:kind form)
     (abel.syntax/keyword (some namespace) name) (ok (->Keyword (str namespace "/" name)))
     (abel.syntax/keyword (none) name) (ok (->Keyword name))
+    ;; This is how one is written whose name can't follow a colon.
+    (abel.syntax/list items)
+    (if (= (array-count items) 2)
+      (match (tuple (:kind (array-nth items 0)) (:kind (array-nth items 1)))
+        (tuple (abel.syntax/symbol (none) "keyword") (abel.syntax/string name))
+        (ok (->Keyword name))
+        _ (err (wrong-form form "a keyword")))
+      (err (wrong-form form "a keyword")))
     _ (err (wrong-form form "a keyword"))))
 
 (defn ^:private read-syntax

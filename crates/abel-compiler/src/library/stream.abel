@@ -206,6 +206,8 @@
 ;; Waits for items. Returns whether there are any: otherwise the stream has ended.
 (defn ^:private ^:trusted arrives? ^(~> bool) [^(Flow a) flow ^s64 max]
   (cond
+    ;; It was given away, but what shared it still has it.
+    (match @(:link flow) (link-out _) true _ false) (fail-busy)
     (has-items? flow) true
     (not @(:writes flow)) false
     :else
@@ -312,37 +314,86 @@
     (some value) value
     (none) (fail-undelivered)))
 
+;; Ends that need nobody at the other end any more.
+(defn ^:private ^:trusted ready-flow ^(Flow a) [^bool single ^(Array a) items]
+  (let [flow (new-flow single (link-none))]
+    (reset! (:items flow) items)
+    (reset! (:writes flow) false)
+    flow))
+
+(defn ^:private ^:trusted ready-reader ^(Reader a) [^(Array a) items]
+  (->Reader (reading-end (ready-flow false items))))
+
+(defn ^:private ^:trusted ^:takes ready-future ^(Future a) [^a value]
+  (->Future (reading-end (ready-flow true (array value)))))
+
+;; Takes the end out of what shares it, for giving it to another component. What is left there
+;; has ended.
+(defn ^:private ^:trusted moved-end ^(Atom (End a)) [^(Atom (End a)) end]
+  (let [flow (flow-of end)]
+    (match @(:link flow)
+      (link-in handle)
+        (if @(:writes flow)
+          (let [new (new-flow-from flow handle)]
+            (reset! (:writes flow) false)
+            (keep-end end)
+            (reading-end new))
+          end)
+      (link-out _) (fail-busy)
+      (link-none) end)))
+
+(defn ^:private ^:trusted unshare-reader ^(Reader a) [^(Shared (Reader a)) shared]
+  (->Reader (moved-end (:end @shared))))
+
+(defn ^:private ^:trusted unshare-future ^(Future a) [^(Shared (Future a)) shared]
+  (->Future (moved-end (:end @shared))))
+
 ;; Moves the items of a stream to another one.
 (defn ^:private ^:trusted forward ^(~> unit) [^(Reader a) from ^(Writer a) to]
   (match (read! from)
     (some items) (when (write! to items) (recur from to))
     (none) ()))
 
-;; Gives the reading end to another component, as the number that it is returned as.
+;; Gives the reading end to another component, as the number that it is returned as. Items
+;; that a stream has read already go first.
 (defn ^:private ^:trusted give-flow ^u32 [^(Flow a) flow]
-  (when (and (has-items? flow) (:single flow)) (close-input flow))
-  (when (not @(:writes flow)) (close-input flow))
-  (match @(:link flow)
-    (link-in handle)
+  (match (when-link-in flow)
+    (some handle)
       (if (has-items? flow)
         (let [local (new-flow false (link-none))
               from (->Reader (reading-end (new-flow-from flow handle)))
               to (->Writer (writing-end local))]
           (start-in-root (fn [] (forward from to)))
-          (give-flow local))
+          (give-local local))
         (do
           (reset! (:link flow) (link-none))
           handle))
-    _ (let [ends (channel-new @(:items flow) (:single flow))
-            reader (wrapping-u32 ends)
-            writer (wrapping-u32 (quot ends 4294967296))]
-        (reset! (:link flow) (link-out writer))
-        (cond
-          @(:writes flow) (wake-one (:writer flow))
-          (has-items? flow) (send-rest flow writer)
-          (:single flow) ^unit (fail-undelivered)
-          :else (channel-drop-writer @(:items flow) false writer))
-        reader)))
+    (none) (give-local flow)))
+
+;; The same for a future, which has nothing to forward. This needs much less code.
+(defn ^:private ^:trusted give-single ^u32 [^(Flow a) flow]
+  (match (when-link-in flow)
+    (some handle) (do (reset! (:link flow) (link-none)) handle)
+    (none) (give-local flow)))
+
+;; The other component's end, if it still has something to give.
+(defn ^:private ^:trusted when-link-in ^(Option u32) [^(Flow a) flow]
+  (when (or (not @(:writes flow)) (and (has-items? flow) (:single flow))) (close-input flow))
+  (match @(:link flow)
+    (link-in handle) (some handle)
+    _ (none)))
+
+(defn ^:private ^:trusted give-local ^u32 [^(Flow a) flow]
+  (let [ends (channel-new @(:items flow) (:single flow))
+        reader (wrapping-u32 ends)
+        writer (wrapping-u32 (quot ends 4294967296))]
+    (reset! (:link flow) (link-out writer))
+    (cond
+      @(:writes flow) (wake-one (:writer flow))
+      (has-items? flow) (send-rest flow writer)
+      (:single flow) ^unit (fail-undelivered)
+      :else (channel-drop-writer @(:items flow) false writer))
+    reader))
 
 ;; Lets go of an end that has nothing more to give.
 (defn ^:private ^:trusted close-input ^unit [^(Flow a) flow]
@@ -368,7 +419,7 @@
     handle))
 
 (defn ^:private ^:trusted ^:takes give-future ^u32 [^(Future a) future]
-  (let [handle (give-flow (flow-of (:end future)))]
+  (let [handle (give-single (flow-of (:end future)))]
     (keep-end future)
     handle))
 

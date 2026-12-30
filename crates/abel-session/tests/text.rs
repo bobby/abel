@@ -469,7 +469,9 @@ fn random_value(random: &mut Random, ty: &str, depth: usize) -> String {
                 .into()
         }
         "unit" => "()".into(),
-        "Keyword" => (*random.pick(&[":a", ":b-c", ":x/y"])).into(),
+        "Keyword" => {
+            (*random.pick(&[":a", ":b-c", ":x/y", "(keyword \"a b\")", "(keyword \"\")"])).into()
+        }
         "Syntax" => {
             (*random.pick(&["'a", "'(f ^s64 x [1 :k])", "'(quote \"s\")", "'#{\\a}", "'()", "'-5"]))
                 .into()

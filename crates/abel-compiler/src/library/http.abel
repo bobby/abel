@@ -1,0 +1,362 @@
+(ns abel.http
+  "Serving HTTP and making requests, like Ring. A handler is a function from a `Request` to a
+  `Response`. The one that is marked `^:http-handler` answers what the component is asked."
+  (:require [abel.string :as text]
+            ["wasi:http/types@0.3.0" :as wasi]
+            ["wasi:http/client@0.3.0" :as client]))
+
+(defvariant Body
+  "The body of a message: nothing, text, bytes, or a stream. That can be read once, and at its
+  end the future says whether all of it has arrived."
+  (no-body)
+  (text-body [^string text])
+  (bytes-body [^(Array u8) bytes])
+  (stream-body [^(Shared (Reader u8)) reader
+                ^(Option (Shared (Future (Result (Option wasi/fields) wasi/error-code)))) end]))
+
+(defrecord Request
+  "What a client asks for, with the names of Ring. The names of the headers are in lower case."
+  [^Keyword request-method
+   ^Keyword scheme
+   ^string server-name
+   ^u16 server-port
+   ^string uri
+   ^(Option string) query-string
+   ^(Map string (Vec string)) headers
+   ^Body body])
+
+(defrecord Response
+  "The answer to a request. The names of the headers are in lower case."
+  [^u16 status ^(Map string (Vec string)) headers ^Body body])
+
+(defprotocol Content
+  "What can be the body of a message: a string, bytes, a `(Reader u8)`, a `Body`, or `()`."
+  (as-body ^Body [content] "The body that this is."))
+
+(extend Content Body (as-body [content] content))
+(extend Content unit (as-body [content] (no-body)))
+(extend Content string (as-body [content] (text-body content)))
+(extend Content (Array u8) (as-body [content] (bytes-body content)))
+(extend Content (Reader u8) (as-body [content] (stream-body (share content) (none))))
+
+(defprotocol Message
+  "A request or a response."
+  (headers-of ^(Map string (Vec string)) [message] "All headers.")
+  (with-headers ^Self [message ^(Map string (Vec string)) headers] "Replaces all headers.")
+  (body-of ^Body [message] "The body.")
+  (with-body ^Self [message ^Body body] "Replaces the body."))
+
+(extend Message Request
+  (headers-of [message] (:headers message))
+  (with-headers [message headers] (assoc message :headers headers))
+  (body-of [message] (:body message))
+  (with-body [message body] (assoc message :body body)))
+
+(extend Message Response
+  (headers-of [message] (:headers message))
+  (with-headers [message headers] (assoc message :headers headers))
+  (body-of [message] (:body message))
+  (with-body [message body] (assoc message :body body)))
+
+;;; Headers and bodies
+
+(defn header "Sets a header of a request or response." [message ^string name value]
+  (with-headers message
+    (assoc (headers-of message) (text/lower-case-ascii name) [(str value)])))
+
+(defn add-header "Adds a header, which can be there already, such as `set-cookie`."
+  [message ^string name value]
+  (let [all (headers-of message)
+        name (text/lower-case-ascii name)
+        old (match (abel.core/get all name) (some old) old (none) [])]
+    (with-headers message (assoc all name (conj old (str value))))))
+
+(defn get-header "The value of a header, or the first one if there are several."
+  ^(Option string) [message ^string name]
+  (match (abel.core/get (headers-of message) (text/lower-case-ascii name))
+    (some values) (abel.core/get values 0)
+    (none) (none)))
+
+(defn content-type "Sets the header `content-type`." [message ^string type]
+  (header message "content-type" type))
+
+(defn body "Sets the body of a request or response." [message content]
+  (with-body message (as-body content)))
+
+(defn ^:private read-all ^(~> (Array u8)) [^(Shared (Reader u8)) reader ^(Array u8) all]
+  (match (read! @reader)
+    (some items) (recur reader (array-concat all items))
+    (none) all))
+
+(defn body-bytes
+  "Waits for the whole body of a request or response. It fails if the connection does. A
+  stream is empty after that."
+  ^(~> (Result (Array u8) wasi/error-code)) [message]
+  (match (body-of message)
+    (no-body) (ok (array))
+    (text-body text) (ok (bytes text))
+    (bytes-body all) (ok all)
+    (stream-body reader end)
+      (let [all (read-all reader (array))]
+        (match end
+          (some end) (match (try-await (abel.core/unshare-future end))
+                       (some (err error)) (err error)
+                       _ (ok all))
+          (none) (ok all)))))
+
+(defn body-string
+  "The same as text. What isn't UTF-8 becomes U+FFFD."
+  ^(~> (Result string wasi/error-code)) [message]
+  (match (body-bytes message)
+    (ok all) (ok (abel.core/lossy-text all))
+    (err error) (err error)))
+
+(defn body-reader
+  "Takes the body of a request or response as a stream."
+  ^(Reader u8) [message]
+  (match (body-of message)
+    (no-body) (abel.core/ready-reader (array))
+    (text-body text) (abel.core/ready-reader (bytes text))
+    (bytes-body all) (abel.core/ready-reader all)
+    (stream-body reader _) (abel.core/unshare-reader reader)))
+
+;;; Responses
+
+(defn response "A response with status 200." ^Response [content]
+  (->Response 200 {} (as-body content)))
+
+(defn status "Sets the status of a response." ^Response [^Response response ^u16 status]
+  (assoc response :status status))
+
+(defn redirect
+  "Sends the client to another address, with status 302 or another one."
+  ^Response [^string url]
+  (header (->Response 302 {} (no-body)) "location" url))
+
+(defn ^:private redirect*2 ^Response [^string url ^u16 code] (status (redirect url) code))
+
+(defn created "Says where something new is, with status 201." ^Response [^string url]
+  (header (->Response 201 {} (no-body)) "location" url))
+
+(defn ^:private created*2 ^Response [^string url content] (body (created url) content))
+
+(defn bad-request "A response with status 400." ^Response [content]
+  (status (response content) 400))
+
+(defn not-found "A response with status 404." ^Response [content]
+  (status (response content) 404))
+
+;;; Requests
+
+(defn ^:private split-port
+  "The name of a server, and its port if there is one."
+  ^(Tuple string (Option u16)) [^string authority]
+  (let [all (bytes authority)
+        size (array-count all)]
+    (loop [i size
+           port 0
+           scale 1]
+      (let [byte (if (> i 0) (array-nth all (- i 1)) 0)]
+        (cond
+          (and (= byte 58) (< i size) (< port 65536))
+            (tuple (subs authority 0 (- i 1)) (some (u16 port)))
+          (and (>= byte 48) (<= byte 57) (< (- size i) 5))
+            (recur (- i 1) (+ port (* scale (- (s64 byte) 48))) (* scale 10))
+          :else (tuple authority (none)))))))
+
+(defn ^:private request-of
+  ^Request [^Keyword method ^Keyword scheme ^string authority ^string path headers ^Body body]
+  (let [usual (if (= scheme :https) 443 80)]
+    (match (tuple (split-port authority) (text/split-once path "?"))
+      (tuple (tuple name port) parts)
+        (match (match parts
+                 (some (tuple uri query)) (tuple uri (some query))
+                 (none) (tuple path (none)))
+          (tuple uri query)
+            (->Request method scheme name (or-else port (u16 usual)) uri query headers body)))))
+
+(defn ->request
+  "A request without headers and body, which `header` and `body` add. It can be sent with
+  `request`, or given to a handler. For that, the URL can be only a path."
+  ^Request [^Keyword method ^string url]
+  (let [url (match (text/split-once url "#") (some (tuple url _)) url (none) url)
+        parts (match (text/split-once url "://")
+                (some (tuple scheme rest)) (tuple (keyword (text/lower-case-ascii scheme)) rest)
+                (none) (tuple :http (if (text/starts-with? url "/") (str "localhost" url) url)))]
+    (match parts
+      (tuple scheme rest)
+        (let [all (bytes rest)
+              end (loop [i 0]
+                    (if (or (= i (array-count all))
+                            (= (array-nth all i) 47)
+                            (= (array-nth all i) 63))
+                      i
+                      (recur (+ i 1))))
+              path (subs rest end (array-count all))
+              path (if (text/starts-with? path "/") path (str "/" path))]
+          (request-of method scheme (subs rest 0 end) path {} (no-body))))))
+
+;;; WASI's side
+
+(defn ^:private method-name ^Keyword [^wasi/method method]
+  (match method
+    (get) :get
+    (head) :head
+    (post) :post
+    (put) :put
+    (delete) :delete
+    (connect) :connect
+    (options) :options
+    (trace) :trace
+    (patch) :patch
+    (wasi/method.other name) (keyword (text/lower-case-ascii name))))
+
+(defn ^:private to-method ^wasi/method [^Keyword name]
+  (match name
+    :get (wasi/get)
+    :head (wasi/head)
+    :post (wasi/post)
+    :put (wasi/put)
+    :delete (wasi/delete)
+    :connect (wasi/connect)
+    :options (wasi/options)
+    :trace (wasi/trace)
+    :patch (wasi/patch)
+    _ (wasi/method.other (text/upper-case-ascii (abel.core/name name)))))
+
+(defn ^:private read-headers ^(Map string (Vec string)) [^wasi/fields fields]
+  (reduce
+    (fn [^(Map string (Vec string)) all entry]
+      (match entry
+        (tuple name value)
+          (let [name (text/lower-case-ascii name)
+                old (match (abel.core/get all name) (some old) old (none) [])]
+            (assoc all name (conj old (abel.core/lossy-text value))))))
+    {}
+    (wasi/fields.copy-all fields)))
+
+(defn ^:private incoming-body
+  ^Body [^(Tuple (Reader u8) (Future (Result (Option wasi/fields) wasi/error-code))) parts]
+  (match parts
+    (tuple reader end) (stream-body (share reader) (some (share end)))))
+
+(defn ^:private write-headers
+  ^(Result wasi/fields wasi/error-code) [^(Map string (Vec string)) headers ^Body body]
+  (let [entries (reduce
+                  (fn [^(Array (Tuple string (Array u8))) all header]
+                    (match header
+                      (tuple name values)
+                        (reduce (fn [^(Array (Tuple string (Array u8))) all ^string value]
+                                  (array-conj all (tuple name (bytes value))))
+                                all
+                                values)))
+                  (array)
+                  headers)
+        size (match body
+               (text-body text) (byte-count text)
+               (bytes-body all) (array-count all)
+               _ -1)
+        entries (if (or (< size 0) (contains? headers "content-length"))
+                  entries
+                  (array-conj entries (tuple "content-length" (bytes (str size)))))]
+    (match (wasi/fields.from-list entries)
+      (ok fields) (ok fields)
+      (err _) (err (wasi/internal-error (some "a header is invalid or can't be set"))))))
+
+(defn ^:private outgoing-stream ^(Option (Reader u8)) [^Body body]
+  (match body
+    (no-body) (none)
+    (text-body text) (some (abel.core/ready-reader (bytes text)))
+    (bytes-body all) (some (abel.core/ready-reader all))
+    (stream-body reader _) (some (abel.core/unshare-reader reader))))
+
+(defn ^:private outgoing-end
+  ^(Future (Result (Option wasi/fields) wasi/error-code)) [^Body body]
+  (match body
+    ;; This tells the other side if a body that is passed on breaks off.
+    (stream-body _ (some end)) (abel.core/unshare-future end)
+    _ (abel.core/ready-future (ok (none)))))
+
+(defprotocol Answer
+  "What a handler can return: a `Response`, or a `Result` whose error is WASI's `error-code`."
+  (answer ^(Result Response wasi/error-code) [result] "The response, or what went wrong."))
+
+(extend Answer Response (answer [result] (ok result)))
+(extend Answer (Result Response wasi/error-code) (answer [result] result))
+
+(defn serve
+  "Answers a request of WASI with a handler. This is what `^:http-handler` exports."
+  ^(~> (Result wasi/response wasi/error-code)) [^(Fn [Request] (~> a)) handler
+                                               ^wasi/request request]
+  (let [method (method-name (wasi/request.get-method request))
+        scheme (match (wasi/request.get-scheme request)
+                 (some (wasi/HTTPS)) :https
+                 (some (wasi/scheme.other name)) (keyword (text/lower-case-ascii name))
+                 _ :http)
+        authority (or-else (wasi/request.get-authority request) "")
+        path (or-else (wasi/request.get-path-with-query request) "/")
+        headers (read-headers (wasi/request.get-headers request))
+        body (incoming-body (wasi/request.consume-body request (abel.core/ready-future (ok ()))))
+        response (? (answer (handler (request-of method scheme authority path headers body))))
+        body (:body response)
+        fields (? (write-headers (:headers response) body))]
+    (match (wasi/response.new fields (outgoing-stream body) (outgoing-end body))
+      (tuple out _)
+        (match (wasi/response.set-status-code out (:status response))
+          (ok _) (ok out)
+          (err _) (err (wasi/internal-error (some "the status is invalid")))))))
+
+(defn request
+  "Sends a request, such as one that `->request` makes, and waits for the response, whose body
+  can still be on its way. Any status is `ok`; an `err` says why there is no response."
+  ^(~> (Result Response wasi/error-code)) [^Request request]
+  (let [body (:body request)
+        fields (? (write-headers (:headers request) body))
+        name (:server-name request)
+        scheme (:scheme request)
+        port (:server-port request)
+        authority (if (= port (if (= scheme :https) 443 80)) name (str name ":" port))
+        path (match (:query-string request)
+               (some query) (str (:uri request) "?" query)
+               (none) (:uri request))
+        scheme (match scheme
+                 :http (wasi/HTTP)
+                 :https (wasi/HTTPS)
+                 _ (wasi/scheme.other (abel.core/name scheme)))]
+    (match (wasi/request.new fields (outgoing-stream body) (outgoing-end body) (none))
+      (tuple out _)
+        (cond
+          (err? (wasi/request.set-method out (to-method (:request-method request))))
+            (err (wasi/HTTP-request-method-invalid))
+          (or (= name "")
+              (err? (wasi/request.set-scheme out (some scheme)))
+              (err? (wasi/request.set-authority out (some authority)))
+              (err? (wasi/request.set-path-with-query out (some path))))
+            (err (wasi/HTTP-request-URI-invalid))
+          :else
+            (let [found (? (client/send out))
+                  status (wasi/response.get-status-code found)
+                  headers (read-headers (wasi/response.get-headers found))]
+              (ok (->Response status headers
+                    (incoming-body (wasi/response.consume-body found (abel.core/ready-future (ok ())))))))))))
+
+(defn get "Sends a `GET` request." ^(~> (Result Response wasi/error-code)) [^string url]
+  (request (->request :get url)))
+
+(defn head "Sends a `HEAD` request." ^(~> (Result Response wasi/error-code)) [^string url]
+  (request (->request :head url)))
+
+(defn delete "Sends a `DELETE` request." ^(~> (Result Response wasi/error-code)) [^string url]
+  (request (->request :delete url)))
+
+(defn post "Sends a `POST` request with a body."
+  ^(~> (Result Response wasi/error-code)) [^string url content]
+  (request (body (->request :post url) content)))
+
+(defn put "Sends a `PUT` request with a body."
+  ^(~> (Result Response wasi/error-code)) [^string url content]
+  (request (body (->request :put url) content)))
+
+(defn patch "Sends a `PATCH` request with a body."
+  ^(~> (Result Response wasi/error-code)) [^string url content]
+  (request (body (->request :patch url) content)))

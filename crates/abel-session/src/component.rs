@@ -39,6 +39,10 @@ impl Program {
         Ok(Self { engine, bytes: bytes.to_owned(), component, host, joined: Mutex::default() })
     }
 
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
     /// Incrementing this engine's epoch from another thread interrupts a call.
     pub fn engine(&self) -> &Engine {
         &self.engine

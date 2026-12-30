@@ -395,6 +395,12 @@
   "A name that stands for itself, such as `:name`."
   [^string name])
 
+(defn keyword "The keyword with a name: `(keyword \"a\")` is `:a`." ^Keyword [^string name]
+  (->Keyword name))
+
+(defn name "The name of a keyword, without the colon." ^string [^Keyword keyword]
+  (:name keyword))
+
 ;;; Arrays
 
 (defn ^:private array-contains ^bool [^(Array a) items ^s64 at]
