@@ -24,8 +24,8 @@ const MAX_NESTED: usize = 8;
 
 /// The types of `abel.syntax` that are visible everywhere.
 const VISIBLE: &[&str] = &["Syntax", "MacroError"];
-/// Forms whose results have those types.
-const QUOTES: &[&str] = &["quote", "syntax-quote"];
+/// Forms that involve those types.
+const QUOTES: &[&str] = &["quote", "syntax-quote", "defmacro"];
 /// Built-in types that aren't scalars.
 const CORE_TYPES: &[&str] = &["string", "Bytes", "Fn", "Option", "Result", "Array", "Tuple"];
 /// Names that mean the same everywhere without being definitions.
@@ -292,7 +292,7 @@ impl Resolver<'_> {
             name: symbol.name.clone(),
         };
         if symbol.namespace.is_some() {
-            return match self.state.full_namespace(self.ns, symbol, span) {
+            return match self.state.full_namespace(self.names(), symbol, span) {
                 Ok(namespace) => within(namespace),
                 Err(diagnostic) => {
                     self.diagnostics.push(diagnostic.note(format!(
@@ -317,12 +317,12 @@ impl Resolver<'_> {
         let home = |id: DefId| &*self.state.def(id).namespace;
         let find = |name: &str| {
             let symbol = Symbol::plain(name);
-            self.state.lookup(self.ns, &symbol, span).ok().flatten()
+            self.state.lookup(self.names(), &symbol, span).ok().flatten()
         };
         if let Some(id) = find(name) {
             return within(home(id));
         }
-        if let Ok(Some((id, _))) = self.state.lookup_case(self.ns, symbol, span) {
+        if let Ok(Some((id, _))) = self.state.lookup_case(self.names(), symbol, span) {
             return within(home(id));
         }
         let record = name.strip_prefix("map->").or(name.strip_prefix("->"));

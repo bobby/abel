@@ -125,15 +125,15 @@ fn a_session_survives_traps_and_interrupts() {
     eval(s, "(def x 7) (defn deep ^s64 [^s64 n] (+ 1 (deep n)))");
     assert!(fail(s, "(quot x 0)").contains("division by zero"));
     assert!(fail(s, "(deep 1)").contains("stack overflow"));
-    let engine = s.engine().clone();
-    let interrupter = std::thread::spawn(move || {
+    let interrupter = s.interrupter();
+    let thread = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(50));
-        engine.increment_epoch();
+        interrupter.interrupt();
     });
     assert!(
         fail(s, "(loop [i 0] (if (< i 0) i (recur (wrapping-add i 0))))").contains("interrupted")
     );
-    interrupter.join().unwrap();
+    thread.join().unwrap();
     assert_eq!(eval(s, "(+ x 1)"), "8 : s64");
 }
 

@@ -110,8 +110,7 @@ impl Reader<'_> {
 
     /// Reads syntax as the form it stands for, if it isn't too large to show.
     fn syntax(&self, read: impl FnOnce(&mut syntax::Reader) -> Result<Tree, Problem>) -> Data {
-        let Self { state, memory, .. } = *self;
-        let mut reader = syntax::Reader { state, memory, left: 10 * MAX_PARTS };
+        let mut reader = syntax::Reader::new(self.state, self.memory, 10 * MAX_PARTS);
         let place = nowhere();
         match read(&mut reader).and_then(|tree| tree.form(&|_| place)) {
             Ok(form) => Data::Syntax(form),

@@ -110,6 +110,8 @@ fn val_type(prim: Prim) -> Option<ValType> {
 
 /// The export of a session module that initializes values.
 pub const INIT: &str = "init";
+/// The export of a macro's module that expands it.
+pub const MACRO: &str = "macro";
 /// The canonical ABI's allocation function.
 pub const REALLOC: &str = "cabi_realloc";
 /// The export of a session module that evaluates an expression.
@@ -142,6 +144,14 @@ pub fn allocator() -> Vec<u8> {
     let mut emitter = Emitter::new(&state, true, Options::default());
     let function = emitter.runtime_function(REALLOC);
     emitter.finish(vec![(REALLOC.to_owned(), function)], &[], &[]).wasm
+}
+
+/// Emits a module that exports a macro as `MACRO`, and an allocator for its arguments.
+pub fn macro_module(state: &State, id: DefId) -> Output {
+    let mut emitter = Emitter::new(state, false, Options::default());
+    emitter.uses_realloc = true;
+    let function = emitter.function(Key::Def(id, 0));
+    emitter.finish(vec![(MACRO.to_owned(), function)], &[], &[])
 }
 
 /// Like `component`, but for a host that uses the module directly, for testing. For an

@@ -58,11 +58,11 @@ pub fn run() -> Result<ExitCode> {
     let interactive = std::io::stdin().is_terminal();
     let color = use_color(std::io::stdout());
     let mut session = open_session(color)?;
-    let engine = session.engine().clone();
+    let interrupter = session.interrupter();
     // While a line is being edited, the terminal doesn't send this signal.
     ctrlc::set_handler(move || {
         if interactive {
-            engine.increment_epoch();
+            interrupter.interrupt();
         } else {
             std::process::exit(130);
         }

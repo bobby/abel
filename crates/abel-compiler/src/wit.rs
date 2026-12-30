@@ -320,6 +320,16 @@ impl Compiler {
 
     /// A value in a file is initialized before the program can call other components.
     pub(crate) fn check_initializer(&self, value: DefId) -> Option<Diagnostic> {
+        let diagnostic = self.uses_import(value, "the value of")?;
+        Some(
+            diagnostic
+                .note("values in files are initialized before imports can be called")
+                .note("call it in a function, or define this at the REPL prompt"),
+        )
+    }
+
+    /// Reports that a definition that can't use imports does. `what` comes before its name.
+    pub(crate) fn uses_import(&self, value: DefId, what: &str) -> Option<Diagnostic> {
         // Each definition that was reached, with the position of the one that uses it.
         let mut reached = vec![(value, 0)];
         let mut next = 0;
@@ -327,7 +337,7 @@ impl Compiler {
             let id = reached[next].0;
             if let Some(import) = self.state.import(id) {
                 let (def, name) = (self.state.def(value), &self.state.def(id).name);
-                let message = format!("the value of `{}` can't use an import", def.name);
+                let message = format!("{what} `{}` can't use an import", def.name);
                 let mut diagnostic = Diagnostic::at(def.span, message, "");
                 let mut at = reached[next].1;
                 while at != 0 {
@@ -336,10 +346,7 @@ impl Compiler {
                     at = reached[at].1;
                 }
                 return Some(
-                    diagnostic
-                        .note(format!("`{name}` is imported from `{}`", import.module))
-                        .note("values in files are initialized before imports can be called")
-                        .note("call it in a function, or define this at the REPL prompt"),
+                    diagnostic.note(format!("`{name}` is imported from `{}`", import.module)),
                 );
             }
             for dep in self.state.uses(id) {

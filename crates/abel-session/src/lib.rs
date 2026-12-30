@@ -4,6 +4,7 @@ mod bridge;
 mod component;
 pub mod heap;
 mod host;
+mod macros;
 mod project;
 mod session;
 mod syntax;
@@ -12,7 +13,8 @@ mod value;
 
 pub use component::Program;
 pub use host::{Host, ImportFailed};
+pub use macros::MacroHost;
 pub use project::Project;
-pub use session::{Error, Evaluated, Outcome, Session};
+pub use session::{Error, Evaluated, Interrupter, Outcome, Session};
 pub use trap::explain;
 pub use value::Value;

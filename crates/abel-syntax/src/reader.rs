@@ -46,6 +46,25 @@ fn ends_token(c: char) -> bool {
         || matches!(c, '(' | ')' | '[' | ']' | '{' | '}' | '"' | ';' | '@' | '^' | '`' | '~' | '\\')
 }
 
+impl Symbol {
+    /// Whether it could have been read from source, or names a WIT interface.
+    pub fn is_valid(&self) -> bool {
+        let starts_well = |part: &str| {
+            !part.is_empty() && !part.starts_with(|c: char| c.is_ascii_digit() || c == ':')
+        };
+        // `~>` is the only name with a character that otherwise ends names.
+        let is_name = *self.name == *"~>" && self.namespace.is_none()
+            || starts_well(&self.name)
+                && !self.name.starts_with(['#', '\''])
+                && !self.name.contains(ends_token)
+                && (*self.name == *"/" || !self.name.contains('/'));
+        // The names of interfaces contain `@` and `/`.
+        let is_allowed = |c: char| !ends_token(c) || c == '@';
+        let namespace = self.namespace.as_deref();
+        is_name && namespace.is_none_or(|n| starts_well(n) && n.chars().all(is_allowed))
+    }
+}
+
 impl<'a> Reader<'a> {
     fn peek(&self) -> Option<char> {
         self.text[self.at..].chars().next()

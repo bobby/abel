@@ -96,18 +96,18 @@ fn traps_and_interrupts_leave_nothing_behind() {
     }
     // Interrupt at different moments, including while a long list is dropped.
     for delay in [1, 3, 10, 30, 60] {
-        let engine = s.engine().clone();
+        let interrupter = s.interrupter();
         let (done, is_done) = std::sync::mpsc::channel::<()>();
         // The first one can come before the code runs, so this goes on until it stops.
-        let interrupter = std::thread::spawn(move || {
+        let thread = std::thread::spawn(move || {
             while is_done.recv_timeout(std::time::Duration::from_millis(delay)).is_err() {
-                engine.increment_epoch();
+                interrupter.interrupt();
             }
         });
         let work = "(loop [i 0] (do (build 20000 list) (if (< i 0) i (recur (wrapping-add i 1)))))";
         assert_eq!(eval(s, work).unwrap_err(), "interrupted");
         done.send(()).unwrap();
-        interrupter.join().unwrap();
+        thread.join().unwrap();
         s.check_memory().unwrap();
         assert_eq!(eval(s, "(sum (build 100 list) 0)").unwrap(), "5105 : s64");
         assert_eq!(eval(s, "item").unwrap(), "(->Item \"ab\" 1) : Item");
