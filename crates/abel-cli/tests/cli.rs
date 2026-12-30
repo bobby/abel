@@ -171,6 +171,208 @@ fn the_example_works() {
     assert_eq!(run("is-prime(91)"), "false\n");
 }
 
+/// Tests in the example are run too.
+#[test]
+fn the_example_passes_its_tests() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/math");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_abel"));
+    let text = stdout(command.arg("test").current_dir(&root).output().unwrap());
+    assert!(text.ends_with(" passed, 0 failed\n"), "{text}");
+}
+
+const SHOP_WIT: &str = "package demo:shop;
+interface clock { now: func() -> u64; later: async func() -> u64; }
+world shop { import clock; export age: func(born: u64) -> u64; }";
+
+fn shop_with_tests(tests: &str) -> Project {
+    let project = Project::empty();
+    project.write("abel.edn", "{:wit [\"shop.wit\"] :world \"shop\"}");
+    project.write("shop.wit", SHOP_WIT);
+    project.write(
+        "src/shop/core.abel",
+        "(ns shop.core (:require [\"demo:shop/clock\" :as clock]))
+(defn ^:export age [born] (- (clock/now) born))",
+    );
+    let header = "(ns shop.core-test
+  (:require [abel.test :refer [deftest is testing]]
+            [shop.core :as shop]
+            [\"demo:shop/clock\" :as clock]))";
+    project.write("test/shop/core-test.abel", &format!("{header}\n{tests}"));
+    project
+}
+
+#[test]
+fn passing_tests() {
+    let project = shop_with_tests(
+        "(deftest sums (is (= 3 (+ 1 2))) (is (< 1 2 3) \"order\") (is (not false)))
+(deftest ages
+  (let [calls (atom 0)]
+    (with-redefs [clock/now (fn [] (swap! calls inc) 42)]
+      (is (= 2 (shop/age 40))))
+    (is (= 1 @calls))))",
+    );
+    let all = "ok     shop.core-test/sums\nok     shop.core-test/ages\n2 passed, 0 failed\n";
+    assert_eq!(stdout(project.abel(&["test"])), all);
+    let one = "ok     shop.core-test/ages\n1 passed, 0 failed, 1 not run\n";
+    assert_eq!(stdout(project.abel(&["test", "--filter", "age"])), one);
+    assert_eq!(stdout(project.abel(&["test", "-f", "sums", "-f", "ages"])), all);
+    let error = stderr(project.abel(&["test", "-f", "nothing"]));
+    assert_eq!(error, "error: none of the 2 tests has such a name\n");
+    // They aren't a part of the program.
+    stdout(project.abel(&["build"]));
+    project.write("test/shop/bad.abel", "(ns shop.bad)\n(defn f [] (+ 1 \"\"))");
+    stdout(project.abel(&["build"]));
+    let error = stderr(project.abel(&["test"]));
+    assert!(error.contains("--> test/shop/bad.abel:2:"), "{error}");
+    project.write("test/shop/bad.abel", "(ns shop.bad)");
+    project.write("test/shop/core.abel", "(ns shop.core)");
+    let error = stderr(project.abel(&["test"]));
+    assert!(error.contains("both have the namespace `shop.core`"), "{error}");
+}
+
+#[test]
+fn failing_tests() {
+    let project = shop_with_tests(
+        "(defrecord Node [^(Atom (Option Node)) next])
+(deftest checks
+  (let [x 5]
+    (testing \"numbers\"
+      (is (= 3 (+ 1 x)) \"sums\")
+      (testing \"order\" (is (< 9 x (+ x 1)))))
+    (is (= [\"a\"] [(str \"b\" x)]))
+    (is (zero? x))))
+(deftest traps
+  (with-redefs [clock/now (fn [] 1)]
+    (is (= 1 2))
+    (shop/age 40)))
+(deftest unreplaced (shop/age 1))
+(deftest leaks
+  (let [node (->Node (atom (none)))]
+    (reset! (:next node) (some node))
+    ()))
+(deftest last (is true))",
+    );
+    let output = project.abel(&["test"]);
+    assert_eq!(output.status.code(), Some(1));
+    let expected = "\
+failed shop.core-test/checks
+
+error: sums
+ --> test/shop/core-test.abel:9:11
+9 |       (is (= 3 (+ 1 x)) \"sums\")
+  |           ^^^^^^^^^^^^^
+  = expected: 3
+  = actual:   6
+  = testing numbers
+
+error: this check failed
+  --> test/shop/core-test.abel:10:28
+10 |       (testing \"order\" (is (< 9 x (+ x 1)))))
+   |                            ^^^^^^^^^^^^^^^
+   = x:       5
+   = (+ x 1): 6
+   = testing numbers, order
+
+error: this check failed
+  --> test/shop/core-test.abel:11:9
+11 |     (is (= [\"a\"] [(str \"b\" x)]))
+   |         ^^^^^^^^^^^^^^^^^^^^^^^
+   = expected: [\"a\"]
+   = actual:   [\"b5\"]
+
+error: this check failed
+  --> test/shop/core-test.abel:12:9
+12 |     (is (zero? x))))
+   |         ^^^^^^^^^
+
+failed shop.core-test/traps
+
+error: this check failed
+  --> test/shop/core-test.abel:15:9
+15 |     (is (= 1 2))
+   |         ^^^^^^^
+   = expected: 1
+   = actual:   2
+
+error: integer overflow
+ --> src/shop/core.abel:2:27
+2 | (defn ^:export age [born] (- (clock/now) born))
+  |                           ^^^^^^^^^^^^^^^^^^^^
+
+failed shop.core-test/unreplaced
+
+error: nothing implements `demo:shop/clock#now`
+  = list a component that exports it in `:components` in `abel.edn`
+
+failed shop.core-test/leaks
+
+error: the test `leaks` leaves memory that nothing can use
+  --> test/shop/core-test.abel:18:10
+18 | (deftest leaks
+   |          ^^^^^
+   = 1 x leaked `(Option (Option Node))`
+   = values that refer to each other in a cycle are never freed
+
+ok     shop.core-test/last
+1 passed, 4 failed
+";
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(text, expected, "{text}");
+}
+
+#[test]
+fn tests_in_a_file() {
+    let project = Project::empty();
+    project.write(
+        "a.abel",
+        "(ns a (:require [abel.test :refer [deftest is]]))
+(defn half [n] (quot n 2))
+(deftest halves (is (= 2 (half 4))))
+(defn ^:test by-hand [] (is (= 1 (half 3))))",
+    );
+    let text = stdout(project.abel(&["test", "a.abel"]));
+    assert_eq!(text, "ok     a/halves\nok     a/by-hand\n2 passed, 0 failed\n");
+    project.write("b.abel", "(defn f [] 1)");
+    assert_eq!(stdout(project.abel(&["test", "b.abel"])), "0 passed, 0 failed\n");
+    assert!(stderr(project.abel(&["test"])).contains("name a file"));
+}
+
+#[test]
+fn tests_at_the_prompt() {
+    let project = shop_with_tests("(deftest wrong (is (= 1 2)))");
+    let input = "(ns user (:require [shop.core-test :as t] [abel.test :refer [is]]))
+(t/wrong)
+(is (= 1 1))
+(def a (atom 0))
+(dotimes [i 5] (swap! a inc))
+@a
+(assert (= @a 6))";
+    let output = project.abel_with(&["repl"], input);
+    assert_eq!(output.status.code(), Some(1));
+    let text = String::from_utf8(output.stdout).unwrap();
+    let expected = "\
+in user
+error: this check failed
+ --> test/shop/core-test.abel:5:20
+5 | (deftest wrong (is (= 1 2)))
+  |                    ^^^^^^^
+  = expected: 1
+  = actual:   2
+
+() : unit
+true : bool
+a : (Atom s64)
+() : unit
+5 : s64
+error: the assertion failed
+ --> stdin:7:1
+7 | (assert (= @a 6))
+  | ^^^^^^^^^^^^^^^^^
+
+";
+    assert_eq!(text, expected, "{text}");
+}
+
 /// One project implements an interface that the other imports.
 #[test]
 fn a_project_that_uses_a_component() {

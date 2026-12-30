@@ -1123,6 +1123,14 @@ impl Emitter<'_> {
             Op::AtomGet | Op::AtomTake | Op::AtomPut | Op::AtomReset | Op::AtomCompare => {
                 self.atom_op(body, op, &slots, args, span);
             }
+            Op::Replace(held) => {
+                let held = self.global(held);
+                body.push_slots(&held, &self.flat(&expr.ty));
+                for ((global, _), (new, _)) in held.iter().zip(slots[0]) {
+                    let I::GlobalGet(global) = global else { unreachable!() };
+                    body.extend([new.clone(), I::GlobalSet(*global)]);
+                }
+            }
             _ => unreachable!("{op:?} works on scalars"),
         }
         for (index, ((slots, owned), arg)) in operands.iter().zip(args).enumerate() {

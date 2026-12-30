@@ -10,6 +10,7 @@ pub const FILE: &str = "abel.edn";
 ///
 /// ```clojure
 /// {:paths ["src"]              ; where namespaces are found
+///  :test-paths ["test"]        ; where those are that only tests and sessions can use
 ///  :wit ["wit"]                ; WIT packages, as files or directories
 ///  :world "demo:math/math"     ; the world to build
 ///  :components ["shop.wasm"]}  ; what implements its imports when it runs here
@@ -18,6 +19,9 @@ pub const FILE: &str = "abel.edn";
 pub struct Project {
     pub root: PathBuf,
     paths: Vec<PathBuf>,
+    test_paths: Vec<PathBuf>,
+    /// Whether namespaces can also come from the test paths.
+    pub finds_tests: bool,
     pub packages: Packages,
     /// Their names and contents.
     components: Vec<(String, Vec<u8>)>,
@@ -61,12 +65,14 @@ impl Project {
                 })
                 .collect()
         };
+        let mut tests = None;
         let (mut source, mut wit, mut world) = (None, Vec::new(), None);
         let mut components = Vec::new();
         for entry in entries.chunks(2) {
             let (key, value) = (&entry[0], &entry[1]);
             match key.to_string().as_str() {
                 ":paths" => source = Some(paths(value)?),
+                ":test-paths" => tests = Some(paths(value)?),
                 ":wit" => wit = paths(value)?,
                 ":components" => {
                     for path in paths(value)? {
@@ -82,7 +88,10 @@ impl Project {
                 },
                 _ => {
                     return Err(Diagnostic::at(key.span, format!("unknown setting `{key}`"), "")
-                        .note("the settings are `:paths`, `:wit`, `:world` and `:components`"));
+                        .note(
+                            "the settings are `:paths`, `:test-paths`, `:wit`, `:world` and \
+                             `:components`",
+                        ));
                 }
             }
         }
@@ -99,7 +108,12 @@ impl Project {
             Some(paths) => paths,
             None => vec![root.join("src")],
         };
-        Ok(Self { root: root.to_owned(), paths, packages, components })
+        // Not every project has tests.
+        let test_paths = tests.unwrap_or_else(|| {
+            vec![root.join("test")].into_iter().filter(|p| p.is_dir()).collect()
+        });
+        let root = root.to_owned();
+        Ok(Self { root, paths, test_paths, finds_tests: false, packages, components })
     }
 
     pub fn compiler(&self) -> wasmtime::Result<Compiler> {
@@ -124,6 +138,21 @@ impl Project {
 
     /// Every namespace that the source paths contain, in a fixed order.
     pub fn namespaces(&self) -> Result<Vec<String>, String> {
+        Self::find_namespaces(&self.paths)
+    }
+
+    /// The same for the test paths.
+    pub fn test_namespaces(&self) -> Result<Vec<String>, String> {
+        let (all, tests) = (self.namespaces()?, Self::find_namespaces(&self.test_paths)?);
+        match tests.iter().find(|name| all.contains(name)) {
+            Some(name) => {
+                Err(format!("the source and test paths both have the namespace `{name}`"))
+            }
+            None => Ok(tests),
+        }
+    }
+
+    fn find_namespaces(paths: &[PathBuf]) -> Result<Vec<String>, String> {
         fn visit(directory: &Path, prefix: &str, found: &mut Vec<String>) -> std::io::Result<()> {
             for entry in directory.read_dir()? {
                 let path = entry?.path();
@@ -137,7 +166,7 @@ impl Project {
             Ok(())
         }
         let mut found = Vec::new();
-        for path in &self.paths {
+        for path in paths {
             visit(path, "", &mut found).map_err(|e| format!("{}: {e}", path.display()))?;
         }
         found.sort();
@@ -149,7 +178,8 @@ impl Project {
 impl Loader for Project {
     fn load(&self, namespace: &str) -> Result<Option<(String, String)>, String> {
         let relative = format!("{}.abel", namespace.replace('.', "/"));
-        for directory in &self.paths {
+        let tests = self.test_paths.iter().filter(|_| self.finds_tests);
+        for directory in self.paths.iter().chain(tests) {
             let path = directory.join(&relative);
             if path.is_file() {
                 let name = path.strip_prefix(&self.root).unwrap_or(&path).display().to_string();

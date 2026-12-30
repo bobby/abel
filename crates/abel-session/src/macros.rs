@@ -195,7 +195,7 @@ impl Macros for MacroHost {
                     .note("it was stopped after about four billion instructions");
                 return Failure { diagnostic, stopped };
             }
-            let cause = explain(&error, state, |_| Some(&compiled.output.sites));
+            let cause = explain(&error, state, sources, |_| Some(&compiled.output.sites));
             let message = format!("the macro `{name}` failed: {}", cause.message);
             let mut diagnostic = Diagnostic::at(call, message, "");
             diagnostic.labels.extend(cause.labels.into_iter().map(|mut label| {

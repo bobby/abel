@@ -8,10 +8,11 @@ mod macros;
 mod project;
 mod session;
 mod syntax;
+mod test;
 mod trap;
 mod value;
 
-pub use component::Program;
+pub use component::{Program, Source};
 pub use host::{Host, ImportFailed};
 pub use macros::MacroHost;
 pub use project::Project;

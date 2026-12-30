@@ -637,3 +637,95 @@ fn a_component_with_another_type_is_refused() {
     assert!(error.contains("has another type than the project's WIT says"), "{error}");
     assert!(error.contains("func() -> string") && error.contains("func() -> s64"), "{error}");
 }
+
+/// Every import is replaced by a function that returns its arguments. No component runs.
+#[test]
+fn replaced_imports_take_and_return_everything() {
+    let mut session = session();
+    eval(&mut session, REQUIRE).unwrap();
+    // These were compiled before anything was replaced.
+    let (mut before, mut fakes, mut calls) = (String::new(), String::new(), String::new());
+    let mut generator = Generator(0x0123_4567_89ab_cdef);
+    for (name, ty) in functions(&Engine::default(), &RUST, ECHO) {
+        let names: Vec<_> = (0..ty.params().len()).map(|i| format!("p{i}")).collect();
+        let result = match &names[..] {
+            [] => "()".to_owned(),
+            [one] => one.clone(),
+            all => format!("(tuple {})", all.join(" ")),
+        };
+        let params = names.join(" ");
+        before += &format!("(defn call-{name} [{params}] (echo/{name} {params}))\n");
+        fakes += &format!("echo/{name} (fn [{params}] {result})\n");
+        for _ in 0..3 {
+            let args: Vec<_> = ty.params().map(|(_, ty)| generator.value(&ty)).collect();
+            let args: String = args.iter().map(|value| format!(" {}", write(value))).collect();
+            let expected = match ty.params().len() {
+                0 => "()".to_owned(),
+                1 => args.clone(),
+                _ => format!("(tuple {args})"),
+            };
+            calls += &format!("(assert (= (call-{name}{args}) {expected}))\n");
+        }
+    }
+    eval(&mut session, &before).unwrap();
+    eval(&mut session, &format!("(with-redefs [{fakes}] {calls})")).unwrap();
+    let error = eval(&mut session, "(call-same-text \"\")").unwrap_err();
+    assert!(error.contains("nothing implements"), "{error}");
+}
+
+#[test]
+fn replacing_imports() {
+    let mut session = session();
+    session.host().add("echo", &RUST).unwrap();
+    let s = &mut session;
+    eval(s, REQUIRE).unwrap();
+    eval(s, "(defn twice [x] (str (echo/same-text x) (echo/same-text x)))").unwrap();
+    assert_eq!(eval(s, "(twice \"a\")").unwrap(), "\"aa\" : string");
+    // They can keep values, nest, and be passed around.
+    let text = "(let [mark (str \"<\" \">\") log (atom [])]
+        (with-redefs [echo/same-text (fn [x] (swap! log conj x) (str mark x))]
+          (let [outer (twice \"a\")
+                inner (with-redefs [echo/same-text (fn [x] \"i\")] (twice \"b\"))]
+            [outer inner (twice \"c\") (str (count @log))])))";
+    let all = "[\"<>a<>a\" \"ii\" \"<>c<>c\" \"4\"] : (Vec string)";
+    assert_eq!(eval(s, text).unwrap(), all);
+    assert_eq!(eval(s, "(twice \"a\")").unwrap(), "\"aa\" : string");
+    // `?` leaves only the body, and the functions are evaluated before any is in place.
+    let text = "(with-redefs [echo/same-text (fn [x] \"new\")]
+        (let [x (? (if true (err 5) (ok 1)))] (ok (+ x 1))))";
+    assert_eq!(eval(s, text).unwrap(), "(err 5) : (Result s64 s64)");
+    let text = "(with-redefs [echo/same-text (fn [x] \"new\")
+                              echo/same-small (let [was (echo/same-text \"old\")]
+                                                (fn [n] (if (= was \"old\") n 0)))]
+                  (echo/same-small 7))";
+    assert_eq!(eval(s, text).unwrap(), "7 : s8");
+    // A trap ends the replacement as well.
+    let text =
+        "(with-redefs [echo/same-text (fn [x] (assert (= x \"\") \"empty\") x)] (twice \"a\"))";
+    let error = eval(s, text).unwrap_err();
+    assert!(error.contains("the assertion failed: empty"), "{error}");
+    assert_eq!(eval(s, "(twice \"a\")").unwrap(), "\"aa\" : string");
+}
+
+/// It means the same in a component, though it is made for tests.
+#[test]
+fn replacing_imports_in_a_component() {
+    let relay = std::fs::read_to_string(directory().join("relay.abel")).unwrap();
+    let plain = "[value] (echo/same-text value))";
+    let replaced = "[value]
+      (let [mark (str value \"!\")
+            inside (with-redefs [echo/same-text (fn [x] (str mark x))] (echo/same-text value))]
+        (str inside \" \" (echo/same-text value))))";
+    assert!(relay.contains(plain));
+    let bytes = build(packages(Some("relayed")), &relay.replace(plain, replaced)).unwrap();
+    let mut host = Host::new(&Engine::default());
+    host.add("echo", &RUST).unwrap();
+    host.add("relay", &bytes).unwrap();
+    let mut running = host.start().unwrap();
+    let func = running.export(RELAY, "same-text").unwrap();
+    for _ in 0..3 {
+        let mut results = [Val::Bool(false)];
+        func.call(&mut running.store, &[Val::String("a".into())], &mut results).unwrap();
+        assert_eq!(results[0], Val::String("a!a a".into()));
+    }
+}

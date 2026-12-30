@@ -18,6 +18,7 @@ cargo install --path crates/abel-cli
 abel run fact.abel --invoke 'fact(20)'   # 2432902008176640000
 abel build fact.abel                     # writes the component fact.wasm
 abel check fact.abel                     # only reports errors
+abel test fact.abel                      # runs the tests in it
 abel repl                                # evaluates forms as you type them
 ```
 
@@ -125,7 +126,25 @@ in the next form.
 [examples/math](examples/math) is a project that implements a WIT world. In its
 directory, the same commands work without a file name. A project can also use other
 components: `(:require ["demo:shop/stock" :as stock])` imports a WIT interface, and
-`:components` in `abel.edn` lists what implements it in `abel repl` and `abel run`.
+`:components` in `abel.edn` lists what implements it in `abel repl`, `abel run` and
+`abel test`.
+
+Tests are written as with `clojure.test`, and a project's are in its `test` directory.
+`abel test` runs them, shows what each failed check compared, and reports memory that a test
+leaves behind. `with-redefs` replaces what is imported from other components:
+
+```clojure
+(ns shop.core-test
+  (:require [abel.test :refer [deftest is testing]]
+            [shop.core :as shop]
+            ["demo:shop/clock" :as clock]))
+
+(deftest ages
+  (with-redefs [clock/now (fn [] 42)]
+    (is (= 2 (shop/age 40)))))
+```
+
+`(assert condition "why")` stops a program that has gone wrong.
 
 ## Development
 

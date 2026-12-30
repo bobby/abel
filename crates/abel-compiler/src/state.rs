@@ -17,6 +17,9 @@ pub struct State {
     pub(crate) types: Vec<Arc<TypeDef>>,
     /// Imports and library functions that a session has code for already.
     pub(crate) installed: BTreeSet<DefId>,
+    /// For each import that isn't async, the value that holds what is called instead of it,
+    /// if anything. No namespace contains these values.
+    pub(crate) replacements: BTreeMap<DefId, DefId>,
     /// How many of the definitions belong to the library. They come first.
     pub(crate) library: u32,
     /// Generic functions compiled for concrete types. Each is a definition of its own,
@@ -118,6 +121,8 @@ pub struct Def {
     pub(crate) expanded: bool,
     /// Whether only its own namespace can name it. The library uses this.
     pub(crate) is_private: bool,
+    /// Whether `^:test` marks it as a test.
+    pub is_test: bool,
     /// Whether a session gave up its value, which nothing uses any more.
     pub is_released: bool,
 }
@@ -175,6 +180,7 @@ impl Def {
             macro_params: None,
             expanded: false,
             is_private: false,
+            is_test: false,
             is_released: false,
         }
     }

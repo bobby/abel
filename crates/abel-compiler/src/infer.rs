@@ -197,7 +197,7 @@ struct Engine<'a> {
     requests: Vec<Request>,
     bounds: Vec<Bound>,
     /// What needs the calls being inferred to finish without suspending.
-    steady: Option<Span>,
+    steady: Option<(Span, &'static str)>,
     /// Types that must implement protocols.
     needs: Vec<(Ty, Arc<ProtocolName>, Chain)>,
     /// Whether a missing implementation is reported here. Otherwise that is done once
@@ -943,8 +943,15 @@ impl<'a> Engine<'a> {
                 expected
             }
             ExprKind::Op(op, name, head, args) => self.op(expr, *op, name, *head, args),
-            ExprKind::Steady(inner, head) => {
-                let outer = self.steady.replace(*head);
+            ExprKind::Replace(held, value) => {
+                let state = self.state;
+                let text = "this replaces an import";
+                let ty = self.fixed(state.value_type(*held), value.span, text);
+                self.expect(value, ty);
+                ty
+            }
+            ExprKind::Steady(inner, head, why) => {
+                let outer = self.steady.replace((*head, *why));
                 let ty = self.expr(inner);
                 self.steady = outer;
                 ty
@@ -2234,7 +2241,10 @@ impl<'a> Engine<'a> {
             ExprKind::Recur(id, params, args) => {
                 ir::ExprKind::Recur(*id, params.clone(), self.lower_all(args))
             }
-            ExprKind::Ascribe(_, inner) | ExprKind::Steady(inner, _) => return self.lower(inner),
+            ExprKind::Replace(held, value) => {
+                ir::ExprKind::Op(Op::Replace(*held), vec![self.lower(value)])
+            }
+            ExprKind::Ascribe(_, inner) | ExprKind::Steady(inner, ..) => return self.lower(inner),
             ExprKind::Error => unreachable!(),
         };
         ir::Expr { ty, span, kind }

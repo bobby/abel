@@ -1,14 +1,27 @@
 use crate::host::ImportFailed;
 use abel_compiler::State;
 use abel_compiler::emit::{Site, Trap};
-use abel_syntax::Diagnostic;
+use abel_syntax::{Diagnostic, Kind, Sources, Span, read_one};
 use wasmtime::WasmBacktrace;
+
+/// The message in the source of an `assert`.
+fn assertion(sources: &Sources, span: Span) -> Option<String> {
+    let (form, _) = read_one(span.file, &sources.text(span.file), span.start as usize).ok()??;
+    match form.list()? {
+        [head, _, message] if head.name() == Some("assert") => match &message.kind {
+            Kind::String(text) => Some(text.to_string()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
 
 /// Explains a trap, using the source position of the instruction that caused it.
 /// `find` returns the sites of the module with a given name.
 pub fn explain<'a>(
     error: &wasmtime::Error,
     state: &State,
+    sources: &Sources,
     find: impl Fn(Option<&str>) -> Option<&'a [Site]>,
 ) -> Diagnostic {
     if let Some(ImportFailed { message, notes }) = error.downcast_ref() {
@@ -38,6 +51,10 @@ pub fn explain<'a>(
             Trap::Atom => {
                 "the atom is being changed by `swap!`, or a trap interrupted that".to_owned()
             }
+            Trap::Assert => match span.and_then(|span| assertion(sources, span)) {
+                Some(message) => format!("the assertion failed: {message}"),
+                None => "the assertion failed".to_owned(),
+            },
             Trap::OutOfMemory => "out of memory".to_owned(),
             Trap::UseAfterFree => "memory was used after it was freed".to_owned(),
             Trap::Overflow => "integer overflow".to_owned(),

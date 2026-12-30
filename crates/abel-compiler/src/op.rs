@@ -130,6 +130,11 @@ pub enum Op {
     AtomReset,
     /// Replaces the value if it is identical to the second operand.
     AtomCompare,
+    /// Traps if the operand is false.
+    Assert,
+    /// Changes what is called instead of an import, given the value that holds it, and
+    /// returns what was before.
+    Replace(DefId),
 }
 
 /// The type of an operand or result, for operations on values with parts.
@@ -190,6 +195,10 @@ pub enum Builtin {
     /// Finds a part of a collection, possibly with a value for when there is none.
     Get,
     Swap,
+    /// Traps if a condition is false. A message can follow it.
+    Assert,
+    /// Replaces imports while its body is evaluated.
+    WithRedefs,
     Make(Maker),
 }
 
@@ -286,6 +295,8 @@ pub const BUILTINS: &[(&str, Builtin)] = {
         ("reset!", Exact(Op::AtomReset, 2)),
         ("swap!", Swap),
         ("compare-and-set!", Exact(Op::AtomCompare, 3)),
+        ("assert", Assert),
+        ("with-redefs", WithRedefs),
     ]
 };
 
@@ -330,7 +341,12 @@ impl Builtin {
             Builtin::Fold(_) | Builtin::Chain(_) | Builtin::Minus | Builtin::Str => Some(2),
             Builtin::With(..) | Builtin::Zero(_) | Builtin::Not => Some(1),
             Builtin::Get => Some(2),
-            Builtin::Array | Builtin::Assoc | Builtin::Swap | Builtin::Make(_) => None,
+            Builtin::Array
+            | Builtin::Assoc
+            | Builtin::Swap
+            | Builtin::Assert
+            | Builtin::WithRedefs
+            | Builtin::Make(_) => None,
         }
     }
 }
@@ -459,6 +475,7 @@ impl Op {
             Op::AtomGet | Op::AtomTake => (&[ATOM], Any),
             Op::AtomPut | Op::AtomReset => (&[ATOM, Any], Any),
             Op::AtomCompare => (&[ATOM, Any, Any], Prim(crate::types::Prim::Bool)),
+            Op::Assert => (&[Prim(crate::types::Prim::Bool)], Prim(crate::types::Prim::Unit)),
             _ => return None,
         })
     }

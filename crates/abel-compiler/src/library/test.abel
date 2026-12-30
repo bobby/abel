@@ -1,0 +1,127 @@
+(ns abel.test
+  "Tests, which `abel test` runs. A test goes on after a check that fails.")
+
+(defrecord Shown
+  "A value that a check compared, as text, and what it is."
+  [^string label ^string text])
+
+(defrecord Failure
+  "A check that failed: the bytes of the source file that it was read from, the text of the
+  `testing` forms around it, its own message if there is one, and what it compared."
+  [^u32 file ^u32 start ^u32 end ^(Vec string) contexts ^(Vec string) message ^(Vec Shown) shown])
+
+;; `abel test` and the REPL report what is in here, and call `clear`.
+(def ^(Atom (Vec Failure)) failures (atom []))
+
+(def ^(Atom (Vec string)) contexts (atom []))
+
+(defn clear
+  "Forgets all failures."
+  []
+  (reset! failures [])
+  (reset! contexts [])
+  ())
+
+(defn fail
+  "Records a failure."
+  [^u32 file ^u32 start ^u32 end ^(Vec string) message ^(Vec Shown) shown]
+  (swap! failures conj (->Failure file start end (deref contexts) message shown))
+  ())
+
+(defn enter
+  "Adds what the checks that follow are about. Returns how much there was before."
+  ^s64 [^string context]
+  (let [depth (count (deref contexts))]
+    (swap! contexts conj context)
+    depth))
+
+(defn leave
+  "Goes back to what there was before `enter`."
+  [^s64 depth]
+  (swap! contexts slice 0 depth)
+  ())
+
+(defmacro deftest
+  "Defines a test, a function without parameters: `(deftest name body...)`."
+  [name & body]
+  (let [mark (abel.syntax/make (abel.syntax/keyword (none) "test"))]
+    (ok `(defn ~(abel.syntax/add-meta name (array mark)) [] ~@body ()))))
+
+(defmacro testing
+  "Evaluates its body, and shows a string with the checks in it that fail."
+  [context & body]
+  (ok `(let [depth# (enter ~context)
+             result# (do ~@body)]
+         (leave depth#)
+         result#)))
+
+(defn source-text
+  "How a form is written."
+  ^string [^Syntax form]
+  (let [text (pr-str form)]
+    (if (= (subs text 0 1) "'") (subs text 1 (byte-count text)) text)))
+
+(defn is-literal
+  ^bool [^Syntax form]
+  (match (:kind form)
+    (abel.syntax/bool _) true
+    (abel.syntax/int _) true
+    (abel.syntax/unsigned _) true
+    (abel.syntax/float _) true
+    (abel.syntax/char _) true
+    (abel.syntax/string _) true
+    (abel.syntax/keyword _ _) true
+    _ false))
+
+(defn compared
+  "The name of the comparison that a form makes, and the parts of the form."
+  ^(Option (Tuple string (Array Syntax))) [^Syntax form]
+  (match (:kind form)
+    (abel.syntax/list items)
+    (if (> (count items) 2)
+      (match (:kind (nth items 0))
+        (abel.syntax/symbol (none) name)
+        (if (contains? #{"=" "not=" "<" ">" "<=" ">="} name) (some (tuple name items)) (none))
+        _ (none))
+      (none))
+    _ (none)))
+
+(defmacro is
+  "Checks that a condition is true, and returns whether it is. If it isn't, that is recorded
+  with an optional message. For a comparison, so are the values: `(is (= expected actual))`."
+  [condition & message]
+  (if (> (count message) 1)
+    (err (abel.syntax/error (nth message 1) "`is` takes a condition and maybe a message"))
+    (let [span (:span condition)
+          number (fn ^Syntax [^u32 n] (abel.syntax/make (abel.syntax/int (s64 n))))
+          report (fn ^Syntax [^(Array Syntax) shown]
+                   `(do
+                      (fail ~(number (:file span))
+                            ~(number (:start span))
+                            ~(number (:end span))
+                            [~@message]
+                            [~@shown])
+                      false))]
+      (match (compared condition)
+        (none) (ok `(if ~condition true ~(report (array))))
+        (some (tuple name items))
+        (loop [i 1
+               bindings (array)
+               names (array (nth items 0))
+               shown (array)]
+          (if (= i (count items))
+            (ok `(let [~@bindings] (if (~@names) true ~(report shown))))
+            (let [item (nth items i)
+                  ;; Every expansion makes other names from these.
+                  value (assoc (abel.syntax/named (str "value__" i "#")) :span (:span item))
+                  is-pair (and (= name "=") (= (count items) 3))
+                  label (cond
+                          (and is-pair (= i 1)) "expected"
+                          is-pair "actual"
+                          :else (source-text item))
+                  text (abel.syntax/make (abel.syntax/string label))
+                  shows (or is-pair (not (is-literal item)))]
+              (recur (+ i 1)
+                     (conj bindings value item)
+                     (conj names value)
+                     (if shows (conj shown `(->Shown ~text (pr-str ~value))) shown)))))))))

@@ -61,6 +61,11 @@ impl Emitter<'_> {
                     body.push(I::I32WrapI64);
                 }
             }
+            Op::Assert => {
+                self.args(body, args);
+                body.push(I::I32Eqz);
+                body.trap_if(expr.span, Trap::Assert);
+            }
             Op::BitCount => {
                 self.args(body, args);
                 body.extend([I::I32Popcnt, I::I64ExtendI32U]);

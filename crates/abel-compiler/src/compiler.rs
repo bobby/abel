@@ -4,9 +4,9 @@ use crate::expand::{
     Expansion, Macros, NoMacros, explain_expansion, explain_result, macro_function,
 };
 use crate::infer::{Inferred, Input, Output, Request, Solved, infer, specialize};
-use crate::ir::Code;
+use crate::ir::{self, Code};
 use crate::layout::Layouts;
-use crate::library::{LAST, Library, always_visible};
+use crate::library::{BUNDLED, LAST, Library, always_visible};
 use crate::protocol::{Extended, Part, check_methods, method_names};
 use crate::resolve::{
     FnSyntax, Resolver, SPECIAL, Vars, annotation_form, fn_syntax, is_type_variable, parse_part,
@@ -243,6 +243,12 @@ fn is_private(form: &Form) -> bool {
     name.is_some_and(|name| name.meta.iter().any(is_mark))
 }
 
+/// The mark that makes a definition a test.
+fn test_mark(form: &Form) -> Option<Span> {
+    let is_mark = |meta: &&Form| matches!(&meta.kind, Kind::Keyword(k) if *k.name == *"test");
+    form.list()?.get(1)?.meta.iter().find(is_mark).map(|meta| meta.span)
+}
+
 /// Checks a form that names a new definition.
 pub(crate) fn def_name(form: &Form) -> std::result::Result<&str, Diagnostic> {
     let Some(name) = form.name() else {
@@ -416,6 +422,12 @@ impl Compiler {
         self.slots += count;
     }
 
+    /// Allocates a session's global for a value.
+    pub(crate) fn new_global(&mut self) -> u32 {
+        self.globals += 1;
+        self.globals - 1
+    }
+
     /// Runs a change, undoing it if it fails.
     fn change(&mut self, change: impl FnOnce(&mut Self) -> Result<()>) -> Result<Unit> {
         let saved = self.save();
@@ -455,6 +467,26 @@ impl Compiler {
     /// Loads a namespace, unless it is loaded already.
     pub fn require(&mut self, namespace: &str) -> Result<Unit> {
         self.change(|c| c.require_from(namespace, None))
+    }
+
+    /// Calls a function that has no parameters.
+    pub fn call(&mut self, id: DefId) -> Unit {
+        let def = self.state.def(id);
+        let ret = self.state.signature(id).ret.clone();
+        let call = ir::ExprKind::Call(ir::Callee::Def(id), Vec::new());
+        let function = ir::Function {
+            name: def.name.clone(),
+            captures: 0,
+            params: Vec::new(),
+            ret: ret.clone(),
+            body: ir::Expr::new(ret.clone(), def.span, call),
+        };
+        let code = Arc::new(ir::Code { functions: vec![function], locals: Vec::new() });
+        self.change(|c| {
+            c.unit.entry = Some((ret, code));
+            Ok(())
+        })
+        .expect("a call of a compiled function is valid")
     }
 
     /// Evaluates one form in the current namespace.
@@ -616,7 +648,12 @@ impl Compiler {
                 None => diagnostic,
             })
         };
-        let (name, text) = match self.loader.load(namespace) {
+        let bundled = |(name, file, text): &(&str, &str, &str)| {
+            (*name == namespace).then(|| ((*file).to_owned(), (*text).to_owned()))
+        };
+        let found = BUNDLED.iter().find_map(bundled);
+        let (name, text) = match found.map_or_else(|| self.loader.load(namespace), |f| Ok(Some(f)))
+        {
             Ok(Some(found)) => found,
             Ok(None) => return Err(message(format!("can't find the namespace `{namespace}`"))),
             Err(error) => return Err(message(error)),
@@ -884,6 +921,22 @@ impl Compiler {
             let message = format!("`{}` is already referred from another namespace", syntax.name);
             return Err(one(Diagnostic::at(syntax.span, message, "")));
         }
+        let test = test_mark(form);
+        if let Some(mark) = test {
+            let can_be_test = match &syntax.content {
+                Content::Function(f) => {
+                    macro_params.is_none()
+                        && matches!(&f.params.kind, Kind::Vector(params) if params.is_empty())
+                }
+                _ => false,
+            };
+            if !can_be_test {
+                let message = "a test must be a function without parameters";
+                return Err(one(
+                    Diagnostic::at(syntax.span, message, "").label(mark, "marked here")
+                ));
+            }
+        }
         let old = namespace.defs.get(syntax.name).copied();
         if let Some(old) = old.filter(|_| !redefine) {
             return Err(one(self.already_defined(syntax.name, syntax.span, old)));
@@ -925,6 +978,7 @@ impl Compiler {
             macro_params,
             expanded: scope.expanded,
             is_private: is_private(form),
+            is_test: test.is_some(),
             docs: documentation(form),
             ..Def::new(ns, syntax.name, syntax.span, form.clone(), class)
         };
@@ -1229,7 +1283,8 @@ impl Compiler {
         };
         let (mut expected, mut core_name) = (None, None);
         // A component's functions have one type each, and a value has one too.
-        let concrete = def.export.is_some() || def.class == Class::Value || def.is_macro();
+        let concrete =
+            def.export.is_some() || def.class == Class::Value || def.is_macro() || def.is_test;
         if let Some(export) = def.export.clone()
             && let Some(found) =
                 self.wit.export(&name, &export, def.param_spans.len()).map_err(one)?

@@ -119,6 +119,17 @@ impl Wit for NoWit {
 }
 
 impl State {
+    /// The session globals that hold what is called instead of imports. They are zero
+    /// while that is nothing.
+    pub fn replacements(&self) -> impl Iterator<Item = &DefKind> {
+        self.replacements.values().map(|id| self.def(*id).kind())
+    }
+
+    /// The import that a value holds the replacement of.
+    pub(crate) fn replaced_import(&self, value: DefId) -> Option<DefId> {
+        self.replacements.iter().find(|(_, held)| **held == value).map(|(import, _)| *import)
+    }
+
     /// The import that a definition stands for.
     pub fn import(&self, id: DefId) -> Option<&Import> {
         let Some(DefKind::Function { code, .. }) = &self.defs.get(id.0 as usize)?.kind else {
@@ -223,7 +234,8 @@ impl Compiler {
                     };
                     self.reserve_slots(1);
                     let params = params.iter().map(place).collect();
-                    self.add_wit_def(&full, item.name, at, item.docs, kind, params);
+                    let id = self.add_wit_def(&full, item.name, at, item.docs, kind, params);
+                    self.add_replacement(id);
                     continue;
                 }
             };
@@ -262,6 +274,31 @@ impl Compiler {
         };
         self.state.defs.push(def.into());
         id
+    }
+
+    /// Makes the value that holds what `with-redefs` replaces an import with.
+    fn add_replacement(&mut self, import: DefId) {
+        if self.state.import(import).is_some_and(|import| import.suspends) {
+            return;
+        }
+        let def = self.state.def(import);
+        let Some(DefKind::Function { signature, .. }) = &def.kind else { unreachable!() };
+        let ty = Type::new(Con::Option, [signature.ty()]);
+        let (namespace, name, span) = (def.namespace.clone(), def.name.clone(), def.span);
+        let none = Function {
+            name: name.clone(),
+            captures: 0,
+            params: Vec::new(),
+            ret: ty.clone(),
+            body: Expr::new(ty.clone(), span, ExprKind::Make(0, Vec::new())),
+        };
+        let code = Arc::new(Code { functions: vec![none], locals: Vec::new() });
+        let kind = DefKind::Value { ty, global: self.new_global(), code, order: 0 };
+        let form = Form::new(Kind::Vector(Vec::new()), span);
+        let def = Def { kind: Some(kind), ..Def::new(&namespace, &name, span, form, Class::Value) };
+        let id = DefId(self.state.defs.len() as u32);
+        self.state.defs.push(def.into());
+        self.state.replacements.insert(import, id);
     }
 
     /// Makes the cases of a type available in a namespace, except for taken names.
@@ -319,7 +356,14 @@ impl Compiler {
         loop {
             for id in std::mem::take(&mut used) {
                 let is_ready = |id| self.state.import(id).is_some() || self.state.is_library(id);
-                if is_ready(id) && self.state.installed.insert(id) {
+                if let Some(import) = self.state.replaced_import(id) {
+                    if self.state.installed.insert(id) {
+                        self.unit.values.push(id);
+                        // From now on, it must check for a replacement.
+                        self.state.installed.insert(import);
+                        self.unit.functions.push(import);
+                    }
+                } else if is_ready(id) && self.state.installed.insert(id) {
                     self.unit.functions.push(id);
                     open.push(id);
                 }

@@ -13,11 +13,11 @@ pub struct Value {
     pub ty: Type,
     /// The type as Abel writes it. A type that has been redefined since is marked.
     shown_type: String,
-    data: Data,
+    pub(crate) data: Data,
 }
 
 #[derive(Clone, Debug)]
-enum Data {
+pub(crate) enum Data {
     Unit,
     Bool(bool),
     Char(char),
@@ -40,6 +40,31 @@ enum Data {
     Syntax(Form),
     /// A part that is too deep or too much to show.
     Hidden,
+}
+
+impl Data {
+    /// The arguments of a constructor or the items of a vector.
+    pub fn parts(&self) -> &[Data] {
+        match self {
+            Data::Call(_, parts, _) | Data::Items(_, parts, _, _) => parts,
+            _ => &[],
+        }
+    }
+
+    pub fn integer(&self) -> Option<u32> {
+        match self {
+            Data::Int(value) => (*value).try_into().ok(),
+            _ => None,
+        }
+    }
+
+    pub fn text(&self) -> Option<String> {
+        match self {
+            Data::String(text, 0) => Some(text.clone()),
+            Data::String(text, hidden) => Some(format!("{text}... ({hidden} more bytes)")),
+            _ => None,
+        }
+    }
 }
 
 /// What to leave out. A linked list is as deep as it is long.

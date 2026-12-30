@@ -235,6 +235,10 @@ A programming error, such as overflow or a failed assertion, is a **trap**. It
 can't be caught in Abel. In a deployed component a trap ends the instance; in the
 REPL it ends the evaluation (section 8.4).
 
+`(assert condition)` traps if the condition is false. A literal string after the
+condition says why, and is shown with the source when the trap is explained. It takes no
+room in the program. Assertions are never left out of a build.
+
 ### 3.4 Protocols
 
 Protocols resemble Rust traits. Calls resolve at compile time, and generic code is
@@ -946,13 +950,14 @@ can disagree with the real one, so every test runs through both (section 11).
 | `abel run <file or component>` | Build if needed, then run. `--invoke 'add(1, 2)'` calls one function |
 | `abel build` | Produce a component |
 | `abel check` | Type-check only |
-| `abel test` | Run tests in a session |
+| `abel test` | Run the tests of a project or file in a session. `--filter` chooses them by name |
 
 A project is a directory with an `abel.edn` file naming its source paths, WIT
 world and dependencies:
 
 ```clojure
 {:paths ["src"]             ; where namespaces are found, "src" by default
+ :test-paths ["test"]       ; where those are that only tests use, "test" by default
  :wit ["wit"]               ; WIT packages, as files or directories
  :world "demo:math/math"    ; can be left out if there is only one
  :components ["shop.wasm"]} ; implement imports in `abel repl` and `abel run`
@@ -984,8 +989,50 @@ produces them.
 
 ## 11. Testing
 
-Tests and REPL sessions can replace a WIT import with an Abel implementation, such as
-a fake clock or HTTP client.
+### 11.1 Tests of Abel programs
+
+The namespace `abel.test` has what `clojure.test` has for the usual cases. It is compiled
+only when something requires it.
+
+```clojure
+(ns shop.core-test
+  (:require [abel.test :refer [deftest is testing]]
+            [shop.core :as shop]
+            ["demo:shop/clock" :as clock]))
+
+(deftest ages
+  (with-redefs [clock/now (fn [] 42)]
+    (is (= 2 (shop/age 40)))
+    (testing "in the future"
+      (is (> (shop/age 41) 0) "still counts"))))
+```
+
+- `(deftest name body...)` defines a function without parameters and marks it with
+  `^:test`. Tests can be in any namespace. `abel test` loads the source paths and the test
+  paths; `abel build`, `run` and `check` never load the test paths, and the REPL does so
+  only for a namespace that is required.
+- `(is condition)` records a failure and goes on, with an optional message. It returns
+  whether the condition holds. The arguments of `=`, `not=`, `<`, `>`, `<=` and `>=` are
+  evaluated once and shown as `pr-str` writes them. For `=` the first is the expected one.
+- `(testing "context" body...)` adds its string to the failures inside.
+- A trap ends the test but not the run. After each test, memory must hold only what
+  top-level values refer to, so a cycle that a program leaves behind is a failure.
+- All tests share one session, so top-level atoms keep their values between tests.
+- `abel test` exits with 1 if a test fails, if anything doesn't compile, or if `--filter`
+  matches no test. At the REPL, failures are shown after the evaluation that caused them.
+
+`(with-redefs [import function ...] body...)` replaces WIT imports, such as a clock or an
+HTTP client, while its body runs. The functions are evaluated first and can be closures.
+What was there before comes back after the body, or after a trap. Unlike in Clojure, only
+imports can be replaced: other functions are called directly or specialized for their types.
+It works in components too, where only the imports that the program replaces somewhere pay
+for the check. The body can't suspend, and async imports can't be replaced until section 5.6
+is implemented in sessions.
+
+Failures are kept in an atom of `abel.test`, which the host reads after each test, so
+checks need no import and work in any code.
+
+### 11.2 Tests of Abel itself
 
 - **Two paths, one corpus.** Each language test runs both in a session and as a built
   component, and the results must match. This is the main defense against bridge
