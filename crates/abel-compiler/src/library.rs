@@ -6,7 +6,7 @@
 
 use crate::DefId;
 use crate::compiler::Compiler;
-use crate::state::{Def, Scope, State};
+use crate::state::{Class, Def, Scope, State};
 use crate::types::{Collection, Con, Named, Type};
 use abel_syntax::{Diagnostic, Sources, Span, Symbol};
 use std::sync::{Arc, LazyLock};
@@ -19,8 +19,14 @@ pub const SYNTAX: &str = "abel.syntax";
 /// The names of the files and their text, each after those that it requires.
 const FILES: &[(&str, &str)] = &[
     ("abel/syntax.abel", include_str!("library/syntax.abel")),
-    ("abel/core.abel", include_str!("library/core.abel")),
+    (
+        "abel/core.abel",
+        concat!(include_str!("library/core.abel"), include_str!("library/text.abel")),
+    ),
 ];
+
+/// The name of the last value at a prompt.
+pub(crate) const LAST: &str = "*1";
 
 /// The types of `abel.syntax` that need no prefix.
 const VISIBLE: &[&str] = &["Syntax", "MacroError"];
@@ -79,6 +85,7 @@ impl State {
     /// What a name without a prefix means everywhere, unless it is built in or defined.
     pub(crate) fn library_def(&self, name: &str) -> Option<DefId> {
         match VISIBLE.contains(&name) {
+            _ if name == LAST => self.last,
             true => self.syntax_def(name),
             false => self.core_def(name).filter(|id| !self.def(*id).is_private),
         }
@@ -154,6 +161,17 @@ impl State {
     pub fn public_library(&self) -> impl Iterator<Item = &Def> {
         let all = self.defs().map(|(_, def)| def);
         all.filter(|def| def.namespace == CORE && !def.is_private && def.instance.is_none())
+    }
+
+    /// The record that a constructor such as `->ReadError` makes, if it needs no prefix.
+    pub(crate) fn library_record(&self, constructor: &str) -> Option<DefId> {
+        let id = self.library_def(constructor.strip_prefix("->")?)?;
+        if self.def(id).class != Class::Type {
+            return None;
+        }
+        let ty = self.type_of_def(id);
+        let is_hidden = ty.named().is_some_and(|named| self.is_opaque(named));
+        (!is_hidden && self.record(&ty).is_some()).then_some(id)
     }
 
     /// The constructor of a variant that needs no prefix.

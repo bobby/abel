@@ -9,7 +9,7 @@ use abel_compiler::emit::{
 };
 use abel_compiler::layout::Layouts;
 use abel_compiler::wit::Import;
-use abel_compiler::{Compiler, DefKind, Loader, Type, Unit, runtime};
+use abel_compiler::{Compiler, DefId, DefKind, Loader, Type, Unit, runtime};
 use abel_syntax::{Diagnostic, Form, Sources};
 use abel_wit::Packages;
 use std::collections::{BTreeMap, HashMap};
@@ -287,7 +287,7 @@ impl Session {
     fn roots(&mut self) -> Vec<(Type, Vec<u64>)> {
         let state = self.compiler.state();
         let mut roots = Vec::new();
-        for (_, def) in state.defs() {
+        for (_, def) in state.defs().filter(|(_, def)| !def.is_released) {
             let DefKind::Value { ty, global, .. } = def.kind() else { continue };
             let count = Layouts::new(state).flat(ty).len();
             let parts: Option<Vec<_>> =
@@ -357,6 +357,7 @@ impl Session {
             && unit.values.is_empty()
             && unit.replaced.is_empty()
             && unit.entry.is_none()
+            && unit.last.is_none()
         {
             return Ok(None);
         }
@@ -408,6 +409,9 @@ impl Session {
             }
             return Err(error);
         }
+        if let Some(id) = unit.last {
+            return Ok(Some(self.kept(id)));
+        }
         let Some((ty, _)) = &unit.entry else { return Ok(None) };
         let eval = instance.get_func(&mut self.store, EVAL).unwrap();
         let mut results = vec![Val::I32(0); eval.ty(&self.store).results().len()];
@@ -419,6 +423,17 @@ impl Session {
             release.call(&mut self.store, &results, &mut [])?;
         }
         Ok(Some(value))
+    }
+
+    /// Reads a value from the globals that hold it.
+    fn kept(&mut self, id: DefId) -> Value {
+        let state = self.compiler.state();
+        let DefKind::Value { ty, global, .. } = state.def(id).kind() else { unreachable!() };
+        let count = Layouts::new(state).flat(ty).len();
+        let parts: Vec<_> = (0..count).map(|i| self.globals[&global_name(*global, i)]).collect();
+        let flat: Vec<_> = parts.iter().map(|part| part.get(&mut self.store)).collect();
+        let memory = self.memory.data(&self.store);
+        Value::read(state, self.compiler.namespace(), ty, &flat, memory)
     }
 
     /// The function that stands for an import in the session's modules.

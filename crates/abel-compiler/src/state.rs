@@ -24,6 +24,8 @@ pub struct State {
     pub(crate) instances: HashMap<(DefId, Arc<[Type]>), DefId>,
     /// How types implement protocols.
     pub(crate) implementations: HashMap<(DefId, Head), Implementation>,
+    /// The value of the last expression, which `*1` names, if a session keeps it.
+    pub(crate) last: Option<DefId>,
 }
 
 /// A record or variant type. It never changes: redefining a name makes a new type.
@@ -116,6 +118,8 @@ pub struct Def {
     pub(crate) expanded: bool,
     /// Whether only its own namespace can name it. The library uses this.
     pub(crate) is_private: bool,
+    /// Whether a session gave up its value, which nothing uses any more.
+    pub is_released: bool,
 }
 
 /// How many arguments a macro takes.
@@ -171,6 +175,7 @@ impl Def {
             macro_params: None,
             expanded: false,
             is_private: false,
+            is_released: false,
         }
     }
 
@@ -304,7 +309,8 @@ impl State {
         let home = &self.def(def).namespace;
         let is_visible = home == ns
             || current.refers.values().any(|id| *id == def) && !current.cases.contains_key(&plain)
-            || self.library_case(&plain) == Some((def, case))
+            || (self.library_case(&plain) == Some((def, case))
+                || self.library_record(&plain) == Some(def))
                 && !current.cases.contains_key(&plain)
                 && !current.defs.contains_key(&plain);
         if is_visible {

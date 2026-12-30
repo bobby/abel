@@ -1234,14 +1234,22 @@ impl<'a> Engine<'a> {
                 None => false,
                 Some(false) => {
                     let found = self.describe(self.shape(ty));
-                    let message = match op.is_equality() {
-                        true => {
+                    let message = match op {
+                        Op::Readable => format!(
+                            "{found} can't be made from text, because it contains a function or \
+                             an atom"
+                        ),
+                        _ if op.is_equality() => {
                             format!("{found} can't be compared, because it contains a function")
                         }
-                        false => format!("expected a number, character or string, found {found}"),
+                        _ => format!("expected a number, character or string, found {found}"),
                     };
-                    let diagnostic = Diagnostic::at(span, message, format!("this is {found}"))
-                        .label(head, format!("`{name}` compares its arguments"));
+                    let mut diagnostic = Diagnostic::at(span, message, "");
+                    if op != Op::Readable {
+                        diagnostic =
+                            Diagnostic::at(span, diagnostic.message, format!("this is {found}"))
+                                .label(head, format!("`{name}` compares its arguments"));
+                    }
                     self.diagnostics.push(diagnostic);
                     true
                 }
@@ -1312,14 +1320,15 @@ impl<'a> Engine<'a> {
 
     /// Whether values of a type can be compared, or `None` if that isn't known yet.
     fn comparable(&self, ty: Ty, op: Op) -> Option<bool> {
+        let is_any = op.is_equality() || op == Op::Readable;
         match self.shape(ty) {
             Shape::Any | Shape::Suspension => None,
-            Shape::Scalar(mask) => Some(op.is_equality() || mask.meet(Mask::ORDERED).is_some()),
+            Shape::Scalar(mask) => Some(is_any || mask.meet(Mask::ORDERED).is_some()),
             Shape::Con(Con::String, _) => Some(true),
-            Shape::Con(con, parts) if op.is_equality() => match con {
+            Shape::Con(con, parts) if is_any => match con {
                 Con::Fn => Some(false),
-                Con::Atom => Some(true),
-                Con::Named(named) if self.has_function(named) => Some(false),
+                Con::Atom => Some(op != Op::Readable),
+                Con::Named(named) if self.lacks(named, op) => Some(false),
                 _ => {
                     let parts: Vec<_> = parts.iter().map(|p| self.comparable(*p, op)).collect();
                     match parts.contains(&Some(false)) {
@@ -1328,7 +1337,7 @@ impl<'a> Engine<'a> {
                     }
                 }
             },
-            Shape::Items(_, parts) if op.is_equality() => {
+            Shape::Items(_, parts) if is_any => {
                 let parts = parts.map(|part| self.comparable(part, op));
                 match parts.contains(&Some(false)) {
                     true => Some(false),
@@ -1339,11 +1348,14 @@ impl<'a> Engine<'a> {
         }
     }
 
-    /// Whether a type always contains functions, whatever its arguments are.
-    fn has_function(&self, named: &Arc<Named>) -> bool {
+    /// Whether a type can never do what an operation needs, whatever its arguments are.
+    fn lacks(&self, named: &Arc<Named>, op: Op) -> bool {
         let params = (0..self.state.type_def(named.id).params as u32).map(Type::Var);
         let ty = Type::new(Con::Named(named.clone()), params);
-        Layouts::new(self.state).has_function(&ty)
+        match op {
+            Op::Readable => Layouts::new(self.state).is_unreadable(&ty),
+            _ => Layouts::new(self.state).has_function(&ty),
+        }
     }
 
     fn case_pattern(&mut self, value: Ty, pattern: &'a Pattern) -> bool {
@@ -1399,7 +1411,12 @@ impl<'a> Engine<'a> {
     fn heap_op(&mut self, op: Op, name: &'a str, head: Span, args: &'a [Expr]) -> Ty {
         let (params, result) = op.scheme().unwrap();
         let mut var = Vars::default();
-        if let Scheme::Integer = params[0] {
+        if op == Op::Str {
+            for arg in args {
+                let any = self.any();
+                self.expect(arg, any);
+            }
+        } else if let Scheme::Integer = params[0] {
             var.any = Some(self.operands(args, Mask::INT, name, head));
         } else {
             for (i, arg) in args.iter().enumerate() {
@@ -1418,6 +1435,17 @@ impl<'a> Engine<'a> {
             self.require(Pending::Compare { ty, op: Op::Eq, name, head, span });
         }
         self.instantiate(&result, &mut var, name, head)
+    }
+
+    /// The text that `str` uses for a value.
+    fn text_of(&mut self, value: ir::Expr) -> ir::Expr {
+        let name = match &value.ty {
+            Type::Con(Con::String, _) => return value,
+            Type::Prim(Prim::Char) => "char-text",
+            _ => "pr-str",
+        };
+        let span = value.span;
+        self.library_call(name, vec![value], Type::string(), span)
     }
 
     fn instantiate(&mut self, scheme: &Scheme, var: &mut Vars, name: &str, head: Span) -> Ty {
@@ -1628,9 +1656,13 @@ impl<'a> Engine<'a> {
             let mut free = Vec::new();
             self.collect(ty, &mut free);
             for ty in free {
-                let limits = limits.entry(ty.0).or_default();
-                limits.equality |= op.is_equality();
-                limits.order |= !op.is_equality();
+                for (needed, other) in limits.entry(ty.0).or_default().abilities() {
+                    let is_same = match op {
+                        Op::Readable => other == op,
+                        _ => other == if op.is_equality() { Op::Eq } else { Op::Lt },
+                    };
+                    *needed |= is_same;
+                }
             }
         }
         let mut all = Vec::new();
@@ -1770,8 +1802,8 @@ impl<'a> Engine<'a> {
             .collect();
         self.instantiate_items(generic, &vars, span, name);
         for (ty, limits) in vars.iter().zip(&generic.vars) {
-            for (needed, op) in [(limits.equality, Op::Eq), (limits.order, Op::Lt)] {
-                if needed {
+            for (needed, op) in limits.clone().abilities() {
+                if *needed {
                     self.require(Pending::Compare { ty: *ty, op, name, head: span, span });
                 }
             }
@@ -2026,6 +2058,11 @@ impl<'a> Engine<'a> {
             }
             ExprKind::Op(op, _, _, args) if op.collection().is_some() => {
                 return self.lower_collection(*op, args, ty, span);
+            }
+            ExprKind::Op(Op::Str, _, _, args) => {
+                let args = self.lower_all(args);
+                let args = args.into_iter().map(|arg| self.text_of(arg)).collect();
+                ir::ExprKind::Op(Op::Str, args)
             }
             ExprKind::Op(op, _, _, args) => ir::ExprKind::Op(*op, self.lower_all(args)),
             ExprKind::Vector(items) => {

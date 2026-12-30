@@ -401,7 +401,7 @@ fn initializers_and_imports() {
 (defn both [] (str (fetch \"a\") \"b\"))
 (def fine (str \"a\" \"b\"))
 (def items (both))
-(defn ^:export same-text [x] (str x items fine))";
+(defn ^:export same-text [^string x] (str x items fine))";
     let error = build(packages(Some("relayed")), file).unwrap_err();
     assert!(error.contains("the value of `items` can't use an import"), "{error}");
     for part in

@@ -5,13 +5,19 @@
 
 use crate::DefId;
 use crate::compiler::Compiler;
-use crate::ir::{Callee, Code, Expr, ExprKind};
+use crate::ir::{Callee, Code, Expr, ExprKind, Function};
 use crate::state::{Class, DefKind, State};
 use abel_syntax::Diagnostic;
 use std::collections::{HashMap, HashSet};
 
 impl Code {
     /// Adds the definitions that the code uses, in order.
+    pub(crate) fn uses(&self, all: &mut Vec<DefId>) {
+        self.functions.iter().for_each(|function| function.uses(all));
+    }
+}
+
+impl Function {
     pub(crate) fn uses(&self, all: &mut Vec<DefId>) {
         fn visit(expr: &Expr, all: &mut Vec<DefId>) {
             match expr.kind {
@@ -26,7 +32,7 @@ impl Code {
             }
             expr.parts(&mut |part| visit(part, all));
         }
-        self.functions.iter().for_each(|function| visit(&function.body, all));
+        visit(&self.body, all);
     }
 }
 

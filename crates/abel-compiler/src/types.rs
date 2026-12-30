@@ -1,4 +1,5 @@
 use crate::DefId;
+use crate::op::Op;
 use abel_syntax::Span;
 use std::fmt;
 use std::sync::Arc;
@@ -497,11 +498,24 @@ pub struct Limits {
     pub equality: bool,
     /// Types whose values `<` can compare.
     pub order: bool,
+    /// Types whose values `read-string` can make.
+    pub readable: bool,
     /// For a variable that says whether a function may suspend: other such variables. If
     /// one of those functions may, so may this one.
     pub suspension: Option<Vec<u32>>,
     /// Only these collections.
     pub items: Option<Items>,
+}
+
+impl Limits {
+    /// What values must be able to do, and an operation that needs it.
+    pub(crate) fn abilities(&mut self) -> [(&mut bool, Op); 3] {
+        [
+            (&mut self.equality, Op::Eq),
+            (&mut self.order, Op::Lt),
+            (&mut self.readable, Op::Readable),
+        ]
+    }
 }
 
 impl Generic {
@@ -513,6 +527,7 @@ impl Generic {
             || limits.mask.is_some()
             || limits.equality
             || limits.order
+            || limits.readable
     }
 
     /// The signature for some types.
@@ -561,6 +576,7 @@ impl fmt::Display for Generic {
             }
             limits.extend(var.equality.then(|| format!("{name} works with `=`")));
             limits.extend(var.order.then(|| format!("{name} works with `<`")));
+            limits.extend(var.readable.then(|| format!("{name} works with `read-string`")));
         }
         limits.extend((self.needs.iter()).map(|need| {
             format!("{} implements `{}`", need.ty.substitute(&names), need.protocol.name)

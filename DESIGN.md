@@ -388,6 +388,35 @@ Where Clojure's functions depend on `nil` or on changing types, Abel's differ:
 
 A trap in the library is reported at the call that led to it.
 
+#### Values as text
+
+- `(pr-str x)` writes any value as source, as the REPL prints it. The REPL leaves out parts
+  of large values, and adds a namespace to a constructor where its own needs that.
+- `(str x ...)` joins the texts of any values. Strings and characters stand for themselves,
+  as in Clojure, and everything else is written as by `pr-str`.
+- `(read-string text)` makes a value of a text. What it makes depends on the type that is
+  expected, as in `(let [^(Result (Vec u8) ReadError) v (read-string text)] ...)`. It only
+  makes data and calls nothing. A mistake in the text is a `ReadError`, with a message and
+  the characters to blame.
+
+Text has no types: a `(Vec u8)` is written `[1]`. That is no loss to `read-string`, which
+knows the type. At the REPL, `*1` is the last value with its exact type.
+
+Functions are written `#<function>`, and atoms with their value. Neither can be read: a
+function would be code, and an atom would be a new one. A type with either is an error at
+`read-string`, and types of functions say so: `a works with read-string`.
+
+A `Syntax` is written with a quote before it, and can be read from any form. The reader is
+the same as the compiler's, which tests ensure. Like that, it allows 200 levels of nesting,
+because each uses some stack, so a longer linked list can be written but not read.
+
+The compiler writes a version of both functions for each type, from resolved expressions,
+and the rest is Abel. Floating-point numbers get the shortest digits that are read as the
+same number, which takes exact arithmetic with large numbers. Measured in a session: about
+0.1 us for an integer and 4 us for a number with 17 digits to write, and 0.6 us and 7 us to
+read. A component that writes an integer takes 1.9 KB, one that writes an `f64` 7 KB, and
+one that reads a vector 31 KB.
+
 ### 3.6 State
 
 An atom is the only mutable reference in the core language.
@@ -849,6 +878,8 @@ can disagree with the real one, so every test runs through both (section 11).
 ### 8.4 Behavior
 
 - Results print with their type and, for functions, whether they suspend.
+- `*1` is the value of the last expression. It is kept until the next one, or as long as a
+  function that was defined with it.
 - Suspending calls work at the prompt. The session runs the event loop until the form
   completes; spawned tasks continue in a session-wide root scope.
 - Ctrl-C interrupts the running form. If the form is waiting for a call, the bridge

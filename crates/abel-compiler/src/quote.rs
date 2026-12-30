@@ -284,7 +284,8 @@ impl Resolver<'_> {
         if let Some(id) = self.state.library_def(name) {
             return within(home(id));
         }
-        if let Some((id, _)) = self.state.library_case(name) {
+        let case = self.state.library_case(name).map(|(id, _)| id);
+        if let Some(id) = case.or_else(|| self.state.library_record(name)) {
             return within(home(id));
         }
         let is_core = builtin(name).is_some()

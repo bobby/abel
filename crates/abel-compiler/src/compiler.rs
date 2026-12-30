@@ -1,11 +1,12 @@
 use crate::DefId;
+use crate::derive::READ;
 use crate::expand::{
     Expansion, Macros, NoMacros, explain_expansion, explain_result, macro_function,
 };
 use crate::infer::{Inferred, Input, Output, Request, Solved, infer, specialize};
 use crate::ir::Code;
 use crate::layout::Layouts;
-use crate::library::{Library, always_visible};
+use crate::library::{LAST, Library, always_visible};
 use crate::protocol::{Extended, Part, check_methods, method_names};
 use crate::resolve::{
     FnSyntax, Resolver, SPECIAL, Vars, annotation_form, fn_syntax, is_type_variable, parse_part,
@@ -51,6 +52,8 @@ pub struct Unit {
     pub values: Vec<DefId>,
     /// An expression to evaluate, as a function with no parameters.
     pub entry: Option<(Type, Arc<Code>)>,
+    /// The definition that holds the value of such an expression instead, if it is kept.
+    pub last: Option<DefId>,
     /// Functions that no longer type-check.
     pub broken: Vec<DefId>,
     /// Globals whose values were replaced, with the types of those values.
@@ -68,6 +71,8 @@ pub struct Compiler {
     pub(crate) state: State,
     /// The namespace that evaluated forms belong to.
     namespace: String,
+    /// Whether `*1` names the value of the last expression.
+    pub keep_last: bool,
     loader: Box<dyn Loader>,
     pub(crate) wit: Box<dyn Wit>,
     pub(crate) unit: Unit,
@@ -360,6 +365,7 @@ impl Compiler {
             namespace: "user".into(),
             loader: Box::new(NoLoader),
             wit: Box::new(NoWit),
+            keep_last: false,
             unit: Unit::default(),
             loading: Vec::new(),
             // An index of zero means that a function has nothing to drop.
@@ -533,6 +539,7 @@ impl Compiler {
                 let resolver = Resolver::new(&c.state, scope, c.expander());
                 let mut body = resolver.value("result", None, form)?;
                 c.expansions.append(&mut body.expansions);
+                let deps = body.deps.clone();
                 let input = Input {
                     id: None,
                     name: "result".into(),
@@ -547,12 +554,46 @@ impl Compiler {
                     return Err(errors);
                 }
                 let Some(Inferred::Code(output)) = all.pop() else { unreachable!() };
-                c.unit.entry = Some((output.signature.ret, Arc::new(output.code)));
                 c.add_instances(requests, None)?;
+                match c.keep_last {
+                    true => c.keep(ns, form, deps, output),
+                    false => {
+                        c.unit.entry = Some((output.signature.ret, Arc::new(output.code)));
+                    }
+                }
                 c.finish_instances(false)?;
             }
         }
         Ok(())
+    }
+
+    /// Makes the value of an expression the one that `*1` names, and gives up the one before
+    /// unless something can still use it.
+    fn keep(&mut self, ns: &str, form: &Form, deps: BTreeSet<DefId>, output: Output) {
+        let old = self.state.last;
+        let id = DefId(self.state.defs.len() as u32);
+        let def = Def { deps, ..Def::new(ns, LAST, form.span, form.clone(), Class::Value) };
+        self.state.defs.push(def.into());
+        self.install(id, output);
+        self.state.last = Some(id);
+        self.unit.last = Some(id);
+        let Some(old) = old else { return };
+        let is_used = self.state.defs().any(|(_, def)| {
+            def.deps.contains(&old)
+                && match &def.kind {
+                    // Its own code is done, but functions that it made may not be.
+                    Some(DefKind::Value { code, .. }) => {
+                        let mut uses = Vec::new();
+                        code.functions[1..].iter().for_each(|function| function.uses(&mut uses));
+                        uses.contains(&old)
+                    }
+                    _ => true,
+                }
+        });
+        if !is_used && let Some(DefKind::Value { ty, global, .. }) = &self.state.def(old).kind {
+            self.unit.replaced.push((*global, ty.clone()));
+            self.state.def_mut(old).is_released = true;
+        }
     }
 
     pub(crate) fn require_from(&mut self, namespace: &str, span: Option<Span>) -> Result<()> {
@@ -1309,7 +1350,10 @@ impl Compiler {
             let ancestors = std::iter::successors(parent, |id| {
                 self.state.def(*id).instance.as_ref().unwrap().parent
             });
+            // What the compiler writes only follows the parts of a type.
+            let is_derived = |id: &DefId| self.state.is_derived(self.state.origin(*id));
             let same = ancestors
+                .take_while(|id| !is_derived(id))
                 .filter(|id| self.state.def(*id).instance.as_ref().unwrap().generic == generic);
             let def = self.state.def(generic);
             if same.take(MAX_NESTED).count() == MAX_NESTED
@@ -1342,6 +1386,10 @@ impl Compiler {
             let broken = def.broken.clone();
             let result = match &broken {
                 Some(_) => Ok((Output::broken(generic.specialize(&args)), Vec::new())),
+                None if self.state.is_derived(origin) => {
+                    let input = self.state.derive(origin, &args[0]);
+                    specialize(&self.state, &[input], 0, &[])
+                }
                 None => specialize(&self.state, group, *index, &args),
             };
             let def = self.state.def_mut(id);
@@ -1377,16 +1425,20 @@ impl Compiler {
     pub(crate) fn install_generic(
         &mut self,
         id: DefId,
-        generic: Generic,
+        mut generic: Generic,
         group: Arc<Vec<Input>>,
         index: usize,
     ) -> bool {
+        let is_reader = self.state.is_library(id) && self.state.core_def(READ) == Some(id);
         self.unit.broken.retain(|broken| *broken != id);
         let def = self.state.def_mut(id);
         let old = def.kind.take();
         def.broken = None;
         let is_implementation = matches!(def.part, Some(Part::Implementation(..)));
         let same = matches!(&old, Some(DefKind::Generic { generic: old, .. }) if *old == generic);
+        if is_reader {
+            generic.vars[0].readable = true;
+        }
         def.kind = Some(DefKind::Generic { generic, group, index });
         if let Some(DefKind::Value { ty, global, .. }) = &old {
             self.unit.replaced.push((*global, ty.clone()));

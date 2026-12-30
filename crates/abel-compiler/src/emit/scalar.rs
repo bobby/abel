@@ -65,6 +65,20 @@ impl Emitter<'_> {
                 self.args(body, args);
                 body.extend([I::I32Popcnt, I::I64ExtendI32U]);
             }
+            Op::FloatBits(from) => {
+                self.args(body, args);
+                body.push(match from {
+                    Prim::F32 => I::I32ReinterpretF32,
+                    _ => I::I64ReinterpretF64,
+                });
+            }
+            Op::BitsFloat(to) => {
+                self.args(body, args);
+                body.push(match to {
+                    Prim::F32 => I::F32ReinterpretI32,
+                    _ => I::F64ReinterpretI64,
+                });
+            }
             Op::CheckIndex | Op::CheckRange | Op::CheckItems | Op::CheckArgument => {
                 self.args(body, args);
                 let types = vec![ValType::I64; args.len()];

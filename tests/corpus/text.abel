@@ -1,0 +1,72 @@
+; Values as text, and text as values.
+
+; `pr-str` writes any value as source.
+(defrecord Item [^string name ^(Option f64) weight])
+(defvariant Shape (dot) (circle [^Item item ^f32 radius]) (group [^(Array Shape) shapes]))
+(pr-str (group (array (dot) (circle (->Item "a\"b" (some 0.5)) 2.0) (group (array)))))
+;=> "(group (array (dot) (circle (->Item \"a\\\"b\" (some 0.5)) 2.0) (group (array))))" : string
+(array (pr-str [1 -2]) (pr-str {:a "x" :b "y"}) (pr-str #{\a}) (pr-str (tuple () true (u8 7))))
+;=> (array "[1 -2]" "{:a \"x\", :b \"y\"}" "#{\\a}" "(tuple () true 7)") : (Array string)
+(array (pr-str (atom [1])) (pr-str inc) (pr-str '(f ^s64 x :k)))
+;=> (array "(atom [1])" "#<function>" "'(f ^s64 x :k)") : (Array string)
+(array (pr-str 0.1) (pr-str (f32 0.1)) (pr-str 1e16) (pr-str 0.00001) (pr-str (/ 0.0 0.0)) (pr-str (/ -1.0 0.0)))
+;=> (array "0.1" "0.1" "1e16" "1e-5" "##NaN" "##-Inf") : (Array string)
+(array (pr-str -9223372036854775808) (pr-str (u64 18446744073709551615)))
+;=> (array "-9223372036854775808" "18446744073709551615") : (Array string)
+
+; `str` leaves strings and characters as they are.
+(str "n = " 5 \! " " 1.5 " " [\a \b] (some "c"))
+;=> "n = 5! 1.5 [\\a \\b](some \"c\")" : string
+(array (str) (str 1) (str "a") (reduce str "" ["a" "b"]))
+;=> (array "" "1" "a" "ab") : (Array string)
+(defn label [x] (str "<" x ">"))
+(array (label "a") (label 5) (label (->Item "a" (none))))
+;=> (array "<a>" "<5>" "<(->Item \"a\" (none))>") : (Array string)
+
+; What `read-string` makes depends on the type that is expected.
+(let [^(Result (Vec u8) ReadError) bytes (read-string " [1, 0x10 #_ 3 2] ; done")] bytes)
+;=> (ok [1 16 2]) : (Result (Vec u8) ReadError)
+(let [^(Result (Vec f32) ReadError) floats (read-string "[1 0.1 ##Inf]")] floats)
+;=> (ok [1.0 0.1 ##Inf]) : (Result (Vec f32) ReadError)
+(defn read-shape ^(Result Shape ReadError) [text] (read-string text))
+(read-shape "(group (array (dot) (circle (->Item \"a\" (some 1)) 2)))")
+;=> (ok (group (array (dot) (circle (->Item "a" (some 1.0)) 2.0)))) : (Result Shape ReadError)
+; A prefix says nothing new, since the type is known.
+(read-shape "(other/dot)")
+;=> (ok (dot)) : (Result Shape ReadError)
+(let [^(Result (Map Keyword (Set char)) ReadError) sets (read-string "{:a #{\\x} :b #{}}")] sets)
+;=> (ok {:a #{\x}, :b #{}}) : (Result (Map Keyword (Set char)) ReadError)
+(let [^(Result Syntax ReadError) form (read-string "(defn f [x] (* x 2))")] form)
+;=> (ok '(defn f [x] (* x 2))) : (Result Syntax ReadError)
+(defn copy [x] (match (read-string (pr-str x)) (ok same) (= x same) (err _) false))
+(array (copy 1) (copy "a") (copy [(some 1.5)]) (copy {:a [1]}) (copy (dot)) (copy '[a "b"]))
+;=> (array true true true true true true) : (Array bool)
+
+; Mistakes are values, with the characters to blame.
+(read-shape "(square)")
+;=> (err (->ReadError "expected `Shape`, found `(square ...)`" 0 8)) : (Result Shape ReadError)
+(read-shape "(group (array (dot 1)))")
+;=> (err (->ReadError "expected 0 arguments, found 1" 14 21)) : (Result Shape ReadError)
+(read-shape "[é (dot)")
+;=> (err (->ReadError "`]` is missing" 0 8)) : (Result Shape ReadError)
+(array (read-shape "") (read-shape "(dot) 1"))
+;=> (array (err (->ReadError "expected a value, found nothing" 0 0)) (err (->ReadError "expected only one value" 6 7))) : (Array (Result Shape ReadError))
+(let [^(Result (Vec s8) ReadError) v (read-string "[1 200]")] v)
+;=> (err (->ReadError "`200` doesn't fit in `s8`" 3 6)) : (Result (Vec s8) ReadError)
+(let [^(Result (Map s64 bool) ReadError) v (read-string "{1 true 0x1 false}")] v)
+;=> (err (->ReadError "duplicate map key" 8 11)) : (Result (Map s64 bool) ReadError)
+(let [^(Result f32 ReadError) v (read-string "1e39")] v)
+;=> (err (->ReadError "this number is too large for `f32`" 0 4)) : (Result f32 ReadError)
+(:message (->ReadError "a" 1 2))
+;=> "a" : string
+
+; Functions and atoms can't be made of text.
+(let [^(Result (Vec (Fn [] s64)) ReadError) v (read-string "[]")] v)
+;=> error: `(Vec (Fn [] s64))` can't be made from text, because it contains a function or an atom
+(defrecord Counter [^(Atom s64) count])
+(let [^(Result Counter ReadError) v (read-string "")] v)
+;=> error: `Counter` can't be made from text, because it contains a function or an atom
+(copy (atom 1))
+;=> error: `(Atom number)` can't be made from text, because it contains a function or an atom
+(let [v (read-string "1")] 1)
+;=> error: can't infer the type of `v`
