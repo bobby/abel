@@ -3,7 +3,7 @@
 
 use crate::expand::{Expander, Expansion, endless, explain_expansion};
 use crate::ir::LoopId;
-use crate::library::CORE;
+use crate::library::{CORE, is_bundled};
 use crate::op::{Builtin, Maker, Op, builtin, internal};
 use crate::quote::core_name;
 use crate::state::{Class, Field, Scope, State, TypeKind};
@@ -988,7 +988,7 @@ impl<'a> Resolver<'a> {
                 ));
             }
         }
-        let own = |name: &str| internal(name).filter(|_| self.ns == CORE);
+        let own = |name: &str| internal(name).filter(|_| self.ns == CORE || is_bundled(self.ns));
         let built_in = |name: &str| {
             builtin(name).or_else(|| own(name)).map(|builtin| match builtin {
                 Builtin::Make(maker) => Found::Make(maker),

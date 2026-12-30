@@ -1030,9 +1030,14 @@ It has the names of `clojure.string`, such as `split`, `join`, `trim`, `replace`
 
 - Changing case follows Unicode, without rules for single languages. There are separate
   versions for ASCII, which are much smaller and are what protocols such as HTTP need.
+  They are `upper-case-ascii` and `lower-case-ascii`. The tables come from Rust's, and only
+  components that use them have them (about 8 kB for `upper-case`).
+- `Σ` becomes `ς` at the end of a word, which here ends before any character without case.
+  Unicode also looks past accents and apostrophes.
 - Nothing uses positions of characters, because strings are UTF-8. `split-once` divides a
   string at the first match.
-- There are no regular expressions.
+- There are no regular expressions. `split`, `replace` and the others take a string.
+- Unlike in Clojure, `split` keeps empty parts at the end, so that `join` always undoes it.
 
 #### Programs: `^:main` and `abel.cli`
 

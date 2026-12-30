@@ -360,7 +360,9 @@ fn all_types_of_the_library_are_covered() {
     for name in prims {
         assert!(SIMPLE.contains(&name), "`{name}` isn't among the random types");
     }
-    for def in state.public_library().filter(|def| def.class == abel_compiler::Class::Type) {
+    for def in
+        state.public_library("abel.core").filter(|def| def.class == abel_compiler::Class::Type)
+    {
         const ORDINARY: &[&str] = &["Step", "ReadError"];
         // What these print isn't source. `tests/corpus` has examples.
         const UNREADABLE: &[&str] =

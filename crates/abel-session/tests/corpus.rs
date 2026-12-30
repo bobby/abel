@@ -47,7 +47,15 @@ fn is_definition(case: &Case) -> bool {
     let head = case.source.trim_start_matches('(').split_whitespace().next();
     matches!(
         head,
-        Some("def" | "deflazy" | "defn" | "defrecord" | "defvariant" | "defprotocol" | "extend")
+        Some(
+            "ns" | "def"
+                | "deflazy"
+                | "defn"
+                | "defrecord"
+                | "defvariant"
+                | "defprotocol"
+                | "extend"
+        )
     )
 }
 
@@ -393,7 +401,7 @@ fn the_harness_detects_failures() {
 /// in a test.
 #[test]
 fn the_library_is_documented_and_tested() {
-    let compiler = Compiler::new(Box::new(NoLoader), Box::new(NoWit));
+    let compiler = compile("(ns user (:require [abel.string]))").unwrap_or_else(|_| panic!());
     let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus");
     let files = std::fs::read_dir(directory).unwrap();
     let texts: Vec<_> =
@@ -403,10 +411,13 @@ fn the_library_is_documented_and_tested() {
         .iter()
         .flat_map(|text| text.lines().filter(|line| !line.starts_with(';')))
         .flat_map(|line| line.split(|c| !is_part(c)))
+        // A name of another namespace has a prefix.
+        .flat_map(|word| [Some(word), word.split_once('/').map(|(_, name)| name)])
+        .flatten()
         .collect();
     let state = compiler.state();
     let mut count = 0;
-    for def in state.public_library() {
+    for def in ["abel.core", "abel.string"].iter().flat_map(|ns| state.public_library(ns)) {
         count += 1;
         assert!(def.docs.is_some(), "`{}` has no documentation", def.name);
         assert!(words.contains(&*def.name), "`{}` has no test", def.name);

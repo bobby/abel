@@ -1094,27 +1094,6 @@
         (< b a) 1
         :else 0))
 
-;;; Text
-
-(defn ^:private join-str*1 [items]
-  (join-str "" items))
-
-(defn join-str
-  "The given strings after each other, with a separator between them if there is one:
-  `(join-str items)` or `(join-str separator items)`."
-  [^string separator items]
-  (let [separator (bytes separator)
-        all (reduce (fn [all item]
-                      (match all
-                        (some all)
-                        (some (array-concat (array-concat all separator) (bytes item)))
-                        (none) (some (bytes item))))
-                    (none)
-                    items)]
-    (match all
-      (some all) (match (bytes->string all) (some text) text (none) "")
-      (none) "")))
-
 ;;; Macros
 ;;;
 ;;; They can't be used in this namespace itself. `and`, `or`, `cond`, `when`, `if-let` and

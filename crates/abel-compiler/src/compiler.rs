@@ -673,6 +673,7 @@ impl Compiler {
             (*name == namespace).then(|| ((*file).to_owned(), (*text).to_owned()))
         };
         let found = BUNDLED.iter().find_map(bundled);
+        let (is_bundled, start) = (found.is_some(), self.state.defs.len());
         let (name, text) = match found.map_or_else(|| self.loader.load(namespace), |f| Ok(Some(f)))
         {
             Ok(Some(found)) => found,
@@ -681,6 +682,9 @@ impl Compiler {
         };
         self.loading.push((namespace.to_owned(), span));
         self.load(&name, &text, Some(namespace))?;
+        if is_bundled {
+            self.state.hide_arities(start);
+        }
         self.loading.pop();
         Ok(())
     }
@@ -688,6 +692,9 @@ impl Compiler {
     /// Loads a file's definitions, returning its namespace.
     fn load(&mut self, name: &str, text: &str, expected: Option<&str>) -> Result<String> {
         let file = self.sources.add(name, text);
+        if expected.is_some_and(crate::library::is_bundled) {
+            self.state.bundled_files.push(file);
+        }
         let forms = read_all(file, text).map_err(|e| one(e.diagnostic))?;
         let (ns, forms) = match forms.first() {
             Some(first) if head(first) == Some("ns") => {

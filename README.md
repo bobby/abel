@@ -190,6 +190,14 @@ components: `(:require ["demo:shop/stock" :as stock])` imports a WIT interface, 
 `:components` in `abel.edn` lists what implements it in `abel repl`, `abel run` and
 `abel test`. They can import from each other, and their functions can be async.
 
+Functions for text have the names of `clojure.string`:
+
+```clojure
+(ns user (:require [abel.string :as string]))
+(string/join ", " (map string/capitalize (string/split "tea,milk" ",")))   ;=> "Tea, Milk"
+(string/split-once "name=tea" "=")                 ;=> (some (tuple "name" "tea"))
+```
+
 WASI 0.3's own interfaces need no setup. A resource has one owner and is dropped straight after its
 last use. `share` lets several others use it:
 

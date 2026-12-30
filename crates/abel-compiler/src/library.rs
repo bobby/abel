@@ -35,8 +35,19 @@ const FILES: &[(&str, &str)] = &[
 ];
 
 /// Namespaces that are compiled only when they are required: their names, files and text.
-pub(crate) const BUNDLED: &[(&str, &str, &str)] =
-    &[(TEST, "abel/test.abel", include_str!("library/test.abel"))];
+pub(crate) const BUNDLED: &[(&str, &str, &str)] = &[
+    (TEST, "abel/test.abel", include_str!("library/test.abel")),
+    (
+        "abel.string",
+        "abel/string.abel",
+        concat!(include_str!("library/string.abel"), include_str!("library/case.abel")),
+    ),
+];
+
+/// Whether a namespace is one of those.
+pub(crate) fn is_bundled(namespace: &str) -> bool {
+    BUNDLED.iter().any(|(name, ..)| *name == namespace)
+}
 
 /// The functions that give the reading end of a stream or future to another component, and
 /// that take one over.
@@ -78,13 +89,7 @@ static COMPILED: LazyLock<Library> = LazyLock::new(|| {
         }
     }
     let mut state = compiler.state;
-    for def in &mut state.defs {
-        // Messages name a function as programs do.
-        if let Some((name, _)) = def.name.split_once('*').filter(|(name, _)| !name.is_empty()) {
-            let name = name.into();
-            Arc::make_mut(def).name = name;
-        }
-    }
+    state.hide_arities(0);
     state.library = state.defs.len() as u32;
     state.installed.clear();
     Library { sources: compiler.sources, state, slots: compiler.slots }
@@ -104,7 +109,17 @@ impl Library {
 impl State {
     /// Whether something was defined in Abel's own namespaces.
     pub fn is_library(&self, id: DefId) -> bool {
-        id.0 < self.library || self.library == 0
+        id.0 < self.library || self.library == 0 || self.def(id).is_bundled
+    }
+
+    /// Makes messages name the functions from some definition on as programs do.
+    pub(crate) fn hide_arities(&mut self, start: usize) {
+        for def in &mut self.defs[start..] {
+            if let Some((name, _)) = def.name.split_once('*').filter(|(name, _)| !name.is_empty()) {
+                let name = name.into();
+                Arc::make_mut(def).name = name;
+            }
+        }
     }
 
     /// The tests, in the order in which they were defined.
@@ -285,7 +300,8 @@ impl State {
         if !self.is_library(id) {
             return None;
         }
-        self.core_def(&format!("{}*{count}", self.def(id).name))
+        let def = self.def(id);
+        self.namespaces.get(&def.namespace)?.defs.get(&format!("{}*{count}", def.name)).copied()
     }
 
     /// Whether more arguments than two make more calls, as for `+`.
@@ -295,10 +311,12 @@ impl State {
         FOLDED.iter().any(|name| self.core_def(name) == Some(id))
     }
 
-    /// What programs can use of `abel.core`, apart from what is built in.
-    pub fn public_library(&self) -> impl Iterator<Item = &Def> {
+    /// What programs can use of one of Abel's namespaces, apart from what is built in.
+    pub fn public_library(&self, namespace: &str) -> impl Iterator<Item = &Def> {
         let all = self.defs().map(|(_, def)| def);
-        all.filter(|def| def.namespace == CORE && !def.is_private && def.instance.is_none())
+        all.filter(move |def| {
+            def.namespace == namespace && !def.is_private && def.instance.is_none()
+        })
     }
 
     /// The record that a constructor such as `->ReadError` makes, if it needs no prefix.
@@ -321,12 +339,15 @@ impl State {
     /// Whether something in the library can't be named in a namespace, not even with its
     /// prefix.
     pub(crate) fn is_internal(&self, id: DefId, ns: &str) -> bool {
+        if is_bundled(ns) {
+            return false;
+        }
         self.is_library(id) && self.def(id).is_private && self.def(id).namespace != ns
     }
 
     /// Whether source is the library's.
     pub fn is_library_file(&self, span: Span) -> bool {
-        (span.file.index() as usize) < FILES.len()
+        (span.file.index() as usize) < FILES.len() || self.bundled_files.contains(&span.file)
     }
 
     /// The generic function that a version for some types was made from, or the same.

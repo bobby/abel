@@ -1,8 +1,8 @@
 ; Tasks that never wait for anything outside. Tests in Rust cover those that do.
 (join (spawn (+ 1 2)))
 ;=> 3 : s64
-(join-str " " (map join (map (fn [n] (spawn (str "t" n))) [1 2 3])))
-;=> "t1 t2 t3" : string
+(reduce str (map join (map (fn [n] (spawn (str "t" n))) [1 2 3])))
+;=> "t1t2t3" : string
 (let [t (spawn (str "a" 1))] (str (join t) (join t)))
 ;=> "a1a1" : string
 (try-join (spawn [1 2]))
