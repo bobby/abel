@@ -103,3 +103,23 @@
 ;=> error: expected a function to call
 nope
 ;=> error: unknown name `nope`
+; Assertions.
+(defn half [n] (assert (even? n) "only even numbers") (quot n 2))
+(half 4)
+;=> 2 : s64
+(half 3)
+;=> trap: the assertion failed: only even numbers
+(assert (= 1 2))
+;=> trap: the assertion failed
+(assert (= 1 1))
+;=> () : unit
+(assert 1)
+;=> error: expected `bool`, found a number
+(assert true (str "a"))
+;=> error: the message of `assert` must be a literal string
+(assert)
+;=> error: `assert` needs a condition and maybe a message
+(with-redefs [half (fn [n] n)] (half 3))
+;=> error: `with-redefs` can only replace an import
+(defn ^:test needs [x] x)
+;=> error: a test must be a function without parameters

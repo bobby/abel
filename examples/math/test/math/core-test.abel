@@ -1,0 +1,12 @@
+(ns math.core-test
+  (:require [abel.test :refer [deftest is testing]]
+            [math.core :as math]))
+
+(deftest gcd
+  (is (= 6 (math/gcd 48 18)))
+  (testing "zero"
+    (is (= 5 (math/gcd 5 0)))
+    (is (= 5 (math/gcd 0 5)))))
+
+(deftest primes
+  (is (= [2 3 5 7 11 13] (into [] (filter (fn [n] (math/is-prime (u32 n)))) (range 0 15)))))

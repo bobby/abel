@@ -95,9 +95,45 @@ impl Emitter<'_> {
         (index, body)
     }
 
-    /// The body of a function that stands for an import. It owns its parameters, which
-    /// the import only borrows.
-    pub(super) fn call_import(
+    /// The body of a function that stands for an import, which `with-redefs` may have
+    /// replaced.
+    pub(super) fn import_body(
+        &mut self,
+        body: &mut Body,
+        import: &Import,
+        params: &[(Slots, Type)],
+        ret: &Type,
+    ) {
+        let held = body.owner.and_then(|id| self.state.replacements.get(&id)).copied();
+        let Some(held) = held.filter(|held| self.replacements.contains(held)) else {
+            return self.call_import(body, import, params, ret);
+        };
+        let ty = self.type_of(held);
+        let [is_some, index, environment] = &self.global(held)[..] else {
+            unreachable!("a function has two parts")
+        };
+        let result = self.block_type(ret);
+        body.extend([is_some.0.clone(), I::If(result)]);
+        let slots = [is_some, index, environment].map(Clone::clone);
+        self.retain(body, &slots, ty);
+        let mut core_params = Vec::new();
+        for (slots, ty) in params {
+            let flat = self.flat(ty);
+            body.push_slots(slots, &flat);
+            core_params.extend(flat);
+        }
+        core_params.push(ValType::I32);
+        body.extend([environment.0.clone(), index.0.clone()]);
+        let type_index = self.type_index(core_params, self.flat(ret));
+        self.uses_table = true;
+        body.extend([I::CallIndirect { type_index, table_index: 0 }, I::Else]);
+        self.call_import(body, import, params, ret);
+        body.push(I::End);
+    }
+
+    /// Calls an import. The function around this owns its parameters, which the import only
+    /// borrows.
+    fn call_import(
         &mut self,
         body: &mut Body,
         import: &Import,

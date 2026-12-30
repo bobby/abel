@@ -6,6 +6,7 @@
 use crate::DefId;
 use crate::compiler::Compiler;
 use crate::ir::{Callee, Code, Expr, ExprKind, Function};
+use crate::op::Op;
 use crate::state::{Class, DefKind, State};
 use abel_syntax::Diagnostic;
 use std::collections::{HashMap, HashSet};
@@ -28,6 +29,7 @@ impl Function {
                 {
                     all.push(id)
                 }
+                ExprKind::Op(Op::Replace(id), _) if !all.contains(&id) => all.push(id),
                 _ => {}
             }
             expr.parts(&mut |part| visit(part, all));

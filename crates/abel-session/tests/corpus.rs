@@ -157,7 +157,7 @@ fn module_results(cases: &[Case], compiler: &Compiler, results: &mut [String]) {
         let function = instance.get_func(&mut store, &name).unwrap();
         let mut flat = vec![Val::I32(0); function.ty(&store).results().len()];
         if let Err(error) = function.call(&mut store, &[], &mut flat) {
-            let diagnostic = explain(&error, state, |_| Some(&output.sites[..]));
+            let diagnostic = explain(&error, state, &compiler.sources, |_| Some(&output.sites[..]));
             results[i] = describe(&Error::Trap(diagnostic));
             instance = start(&mut store);
             continue;
@@ -206,7 +206,7 @@ fn component_results(cases: &[Case], program: &str, results: &mut [String]) {
     let component = built.unwrap_or_else(|e| panic!("{}", render(&compiler, e)));
     let state = compiler.state();
     let running = Program::new(&component.bytes).unwrap();
-    let source = Some((state, &component.sites[..]));
+    let source = Some((state, &compiler.sources, &component.sites[..]));
     for (i, _) in cases.iter().enumerate().filter(|(_, case)| runs(case)) {
         let name = format!("case-{i}");
         let (id, def) = state.defs().find(|(_, def)| def.name == name).unwrap();

@@ -43,7 +43,8 @@ fn open_session(color: bool) -> Result<Session> {
     let Some(root) = Project::find(&current) else {
         return Session::new(Box::new(NoLoader), Packages::default()).map_err(error);
     };
-    let project = Project::open(&root, color)?;
+    let mut project = Project::open(&root, color)?;
+    project.finds_tests = true;
     let mut session = project.session().map_err(error)?;
     // A broken project is no reason not to start: the session can help to fix it.
     for namespace in project.namespaces().map_err(plain)? {
@@ -144,7 +145,12 @@ fn evaluate(session: &mut Session, name: &str, text: &str, color: bool) -> Optio
             }
             continue;
         }
-        match session.eval(&form) {
+        let result = session.eval(&form);
+        for failure in session.take_failures() {
+            ok = false;
+            println!("{}", failure.render(&session.compiler.sources, color));
+        }
+        match result {
             Ok(evaluated) => print(session, &evaluated, color),
             Err(error) => {
                 ok = false;

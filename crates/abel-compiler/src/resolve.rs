@@ -158,7 +158,10 @@ pub enum ExprKind {
     Recur(LoopId, Vec<LocalId>, Vec<Expr>),
     Ascribe(Annotation, Box<Expr>),
     /// A call that must finish without suspending, because of what is at the span.
-    Steady(Box<Expr>, Span),
+    Steady(Box<Expr>, Span, &'static str),
+    /// Changes what is called instead of an import, which this value holds, and returns
+    /// what was before.
+    Replace(DefId, Box<Expr>),
     /// Reported already.
     Error,
 }
@@ -198,6 +201,10 @@ struct Target {
     id: LoopId,
     params: Vec<LocalId>,
 }
+
+/// Why what is in `Steady` can't suspend.
+const SWAP_IS_STEADY: &str = "`swap!` needs a function that can't suspend";
+const REDEFS_ARE_STEADY: &str = "`with-redefs` needs a body that can't suspend";
 
 /// The parts of a function form after its name.
 pub struct FnSyntax<'f> {
@@ -1567,6 +1574,22 @@ impl<'a> Resolver<'a> {
         if let Builtin::Swap = builtin {
             return self.swap(form, head, args);
         }
+        if let Builtin::WithRedefs = builtin {
+            return self.with_redefs(form, head, args);
+        }
+        if let Builtin::Assert = builtin {
+            // The message is only for whoever reads the source or the explanation of a trap.
+            if let Some(message) = args.get(1).filter(|a| !matches!(a.kind, Kind::String(_))) {
+                let text = "the message of `assert` must be a literal string";
+                return self.report(Diagnostic::at(message.span, text, ""));
+            }
+            if let [condition] | [condition, _] = args {
+                let condition = self.expr(condition, None);
+                return ExprKind::Op(Op::Assert, name.clone(), head.span, vec![condition]);
+            }
+            let message = format!("`{name}` needs a condition and maybe a message");
+            return self.report(Diagnostic::at(form.span, message, ""));
+        }
         let args = self.args(args);
         let wrong = |arity: &str| {
             let message = format!("`{name}` needs {arity}, found {}", args.len());
@@ -1623,7 +1646,9 @@ impl<'a> Resolver<'a> {
             (Builtin::Get, _) => self.report(wrong("2 or 3 arguments")),
             (Builtin::Array, _) => ExprKind::Array(args),
             (Builtin::Str, _) => op(Op::Str, args),
-            (Builtin::Make(_) | Builtin::Swap, _) => unreachable!("handled before"),
+            (Builtin::Make(_) | Builtin::Swap | Builtin::Assert | Builtin::WithRedefs, _) => {
+                unreachable!("handled before")
+            }
             (Builtin::Minus, 1) => op(Op::Neg, args),
             (Builtin::Minus, 0) => self.report(wrong("at least 1 argument")),
             (Builtin::Fold(_) | Builtin::Chain(_), 0 | 1) => {
@@ -1745,11 +1770,76 @@ impl<'a> Resolver<'a> {
         self.scope.push(("(taken)".into(), Binding::Local(taken)));
         all.push((taken, take));
         let call = self.expr(&Form::new(Kind::List(call), function.span), None);
-        let call = self.new_expr(function.span, ExprKind::Steady(Box::new(call), head.span));
+        let call = self
+            .new_expr(function.span, ExprKind::Steady(Box::new(call), head.span, SWAP_IS_STEADY));
         self.scope.truncate(scope);
         let put = op(self, Op::AtomPut, Some(call));
         let put = self.new_expr(form.span, put);
         ExprKind::Let(all, Box::new(put))
+    }
+
+    /// Resolves `(with-redefs [import function ...] body...)`. The functions are evaluated
+    /// first. The body is a function of its own, so nothing can leave it without putting
+    /// back what was there before.
+    fn with_redefs(&mut self, form: &Form, head: &Form, args: &[Form]) -> ExprKind {
+        let Some((pairs, body)) = self.pairs(form, args, "with-redefs") else {
+            return ExprKind::Error;
+        };
+        let mut bindings = Vec::new();
+        let mut replaced = Vec::new();
+        for (name, value) in pairs {
+            let found = match name.symbol().is_some().then(|| self.lookup(name)) {
+                Some(Err(diagnostic)) => {
+                    self.diagnostics.push(diagnostic);
+                    continue;
+                }
+                Some(Ok(Found::Def(id))) => Some(id),
+                _ => None,
+            };
+            let import = found.filter(|id| self.state.import(*id).is_some());
+            let Some(import) = import else {
+                let message = "`with-redefs` can only replace an import";
+                let label = "this isn't a function of a WIT interface";
+                self.diagnostics.push(Diagnostic::at(name.span, message, label));
+                continue;
+            };
+            let Some(held) = self.state.replacements.get(&import).copied() else {
+                let message = format!("`{name}` is async, which can't be replaced yet");
+                self.diagnostics.push(Diagnostic::at(name.span, message, ""));
+                continue;
+            };
+            self.deps.extend([import, held]);
+            let value_span = value.span;
+            let value = self.expr(value, None);
+            let local = self.new_local("", value_span, None);
+            bindings.push((local, value));
+            replaced.push((held, local, value_span));
+        }
+        let mut old = Vec::new();
+        for (held, local, span) in replaced {
+            let new = self.new_expr(span, ExprKind::Local(local));
+            let new = ExprKind::Make(Maker::Some, "some".into(), vec![new]);
+            let new = self.new_expr(span, new);
+            let before = self.new_expr(span, ExprKind::Replace(held, Box::new(new)));
+            let local = self.new_local("", span, None);
+            bindings.push((local, before));
+            old.push((held, local, span));
+        }
+        let params = Form::new(Kind::Vector(Vec::new()), form.span);
+        let body = self.lambda("with-redefs", None, &FnSyntax { params: &params, body });
+        let call = self.new_expr(form.span, ExprKind::CallLocal(body, Vec::new()));
+        let call = ExprKind::Steady(Box::new(call), head.span, REDEFS_ARE_STEADY);
+        let call = self.new_expr(form.span, call);
+        let result = self.new_local("", form.span, None);
+        bindings.push((result, call));
+        let mut restored = Vec::new();
+        for (held, local, span) in old.into_iter().rev() {
+            let before = self.new_expr(span, ExprKind::Local(local));
+            restored.push(self.new_expr(span, ExprKind::Replace(held, Box::new(before))));
+        }
+        let result = self.new_expr(form.span, ExprKind::Local(result));
+        let last = self.new_expr(form.span, ExprKind::Do(restored, Box::new(result)));
+        ExprKind::Let(bindings, Box::new(last))
     }
 
     fn fold(&mut self, o: Op, op: impl Fn(Op, Vec<Expr>) -> ExprKind, args: Vec<Expr>) -> ExprKind {

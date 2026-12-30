@@ -50,6 +50,8 @@ pub enum Trap {
     OutOfMemory,
     /// An atom whose value is taken out.
     Atom,
+    /// `assert` found something false.
+    Assert,
     /// Something that this call of a library function does.
     Inside,
     /// A checked build used memory after freeing it.
@@ -143,6 +145,7 @@ pub fn global_name(global: u32, part: usize) -> String {
 /// Emits a module that exports `exports` and contains only what they use.
 pub fn component(state: &State, exports: &[(String, DefId)], options: Options) -> Output {
     let mut emitter = Emitter::new(state, false, options);
+    emitter.find_replacements(exports);
     let exports = exports.iter().flat_map(|(name, id)| emitter.export(name, *id)).collect();
     emitter.finish(exports, &[], &[])
 }
@@ -167,6 +170,7 @@ pub fn macro_module(state: &State, id: DefId) -> Output {
 /// export `f` whose result must be dropped, it adds `release-f` to do that.
 pub fn module(state: &State, exports: &[(String, DefId)], options: Options) -> Output {
     let mut emitter = Emitter::new(state, false, options);
+    emitter.find_replacements(exports);
     let mut all = Vec::new();
     for (name, id) in exports {
         all.push((name.clone(), emitter.function(Key::Def(*id, 0))));
@@ -184,6 +188,8 @@ pub fn module(state: &State, exports: &[(String, DefId)], options: Options) -> O
 pub fn session(state: &State, unit: &Unit, name: &str, free_slot: u32, options: Options) -> Output {
     let mut emitter = Emitter::new(state, true, options);
     emitter.name = name.to_owned();
+    let is_installed = |id: &DefId| state.installed.contains(id);
+    emitter.replacements = state.replacements.values().copied().filter(is_installed).collect();
     emitter.free_slot = free_slot;
     let mut slots = Vec::new();
     // A function can be listed twice if it was compiled and then broke.
@@ -319,6 +325,8 @@ struct Emitter<'a> {
     data: Vec<u8>,
     /// Globals of a session whose values must be dropped, with their types.
     replaced: Vec<(u32, Type)>,
+    /// The values that hold replacements of imports and can be something else than `none`.
+    replacements: BTreeSet<DefId>,
 }
 
 /// A function body under construction.
@@ -367,7 +375,14 @@ impl<'a> Emitter<'a> {
             strings: Vec::new(),
             data: Vec::new(),
             replaced: Vec::new(),
+            replacements: BTreeSet::new(),
         }
+    }
+
+    /// Finds out which imports the code of a component can replace.
+    fn find_replacements(&mut self, exports: &[(String, DefId)]) {
+        let used = exports.iter().flat_map(|(_, id)| self.state.reachable(*id));
+        self.replacements = used.filter(|id| self.state.replaced_import(*id).is_some()).collect();
     }
 
     fn layouts(&self) -> Layouts<'a> {
@@ -494,6 +509,9 @@ impl<'a> Emitter<'a> {
             let parts = [address, text.len() as u32];
             return Some(parts.map(|part| ConstExpr::i32_const(part as i32)).to_vec());
         }
+        if let ExprKind::Unit = &body.kind {
+            return Some(Vec::new());
+        }
         constant(body).map(|value| vec![value])
     }
 
@@ -516,7 +534,7 @@ impl<'a> Emitter<'a> {
             }
             let (id, _) = self.globals[seen_globals];
             seen_globals += 1;
-            if !self.flat(self.type_of(id)).is_empty() && self.constant(id).is_none() {
+            if self.constant(id).is_none() {
                 self.function(Key::Def(id, 0));
             }
         }
@@ -527,7 +545,6 @@ impl<'a> Emitter<'a> {
                 all.into_iter().filter(|id| self.constant(*id).is_none()).collect()
             }
         };
-        init.retain(|id| !self.flat(self.type_of(*id)).is_empty());
         init.sort_by_key(|id| match self.state.def(*id).kind {
             Some(DefKind::Value { order, .. }) => order,
             _ => unreachable!(),
@@ -1004,7 +1021,7 @@ impl<'a> Emitter<'a> {
                 let params: Vec<_> = (code.functions[0].params.iter())
                     .map(|local| (body.names[local].clone(), body.types[local].clone()))
                     .collect();
-                self.call_import(body, import, &params, &expr.ty);
+                self.import_body(body, import, &params, &expr.ty);
             }
             ExprKind::Return(value) => {
                 self.expr(body, value, body.task.is_none());

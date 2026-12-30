@@ -320,10 +320,19 @@ impl Session {
         self.memory.data(&self.store).windows(bytes.len()).any(|window| window == bytes)
     }
 
-    /// Frees what code that trapped was working on.
-    fn repair_memory(&mut self) {
+    /// Frees what code that trapped was working on, and stops replacing imports.
+    pub(crate) fn repair_memory(&mut self) {
         for global in &self.resets {
             global.set(&mut self.store, Val::I32(0)).unwrap();
+        }
+        let state = self.compiler.state();
+        for kind in state.replacements() {
+            let DefKind::Value { ty, global, .. } = kind else { unreachable!() };
+            for part in 0..Layouts::new(state).flat(ty).len() {
+                if let Some(global) = self.globals.get(&global_name(*global, part)) {
+                    global.set(&mut self.store, Val::I32(0)).unwrap();
+                }
+            }
         }
         let roots = self.roots();
         let heap =
@@ -332,7 +341,7 @@ impl Session {
     }
 
     /// Compiles a change and runs its code. If either fails, the change is undone.
-    fn run(
+    pub(crate) fn run(
         &mut self,
         change: impl FnOnce(&mut Compiler) -> Result<Unit, Vec<Diagnostic>>,
     ) -> Result<(Unit, Option<Value>), Error> {
@@ -343,7 +352,8 @@ impl Session {
             Err(error) => {
                 let find =
                     |name: Option<&str>| Some(&self.sites.get(name?.parse::<usize>().ok()?)?[..]);
-                let diagnostic = explain(&error, self.compiler.state(), find);
+                let diagnostic =
+                    explain(&error, self.compiler.state(), &self.compiler.sources, find);
                 let undo = self.compiler.restore(saved, &unit);
                 self.execute(&undo).expect("replacing functions runs no code");
                 self.repair_memory();
@@ -426,7 +436,7 @@ impl Session {
     }
 
     /// Reads a value from the globals that hold it.
-    fn kept(&mut self, id: DefId) -> Value {
+    pub(crate) fn kept(&mut self, id: DefId) -> Value {
         let state = self.compiler.state();
         let DefKind::Value { ty, global, .. } = state.def(id).kind() else { unreachable!() };
         let count = Layouts::new(state).flat(ty).len();

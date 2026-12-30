@@ -90,7 +90,8 @@ impl Built {
 
     /// The result, or the message of a trap.
     fn call(&self, name: &str, args: &[Val]) -> Result<Val, String> {
-        let source = Some((self.compiler.state(), &self.component.sites[..]));
+        let source =
+            Some((self.compiler.state(), &self.compiler.sources, &self.component.sites[..]));
         match self.program.invoke(name, args, source) {
             Ok(val) => Ok(val.unwrap()),
             Err(Error::Trap(diagnostic)) => Err(diagnostic.message),

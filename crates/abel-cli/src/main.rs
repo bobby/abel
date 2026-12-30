@@ -1,6 +1,7 @@
 //! The `abel` command.
 
 mod repl;
+mod test;
 
 use abel_compiler::{Compiler, Loader, NoWit};
 use abel_session::{Error, MacroHost, Program, Project};
@@ -39,6 +40,14 @@ enum Command {
         #[arg(short, long, value_name = "FILE")]
         output: Option<PathBuf>,
     },
+    /// Run the tests of a source file or the current project
+    Test {
+        /// An `.abel` file
+        file: Option<PathBuf>,
+        /// Only run tests whose full name, such as `shop.pricing-test/discounts`, contains this
+        #[arg(short, long, value_name = "TEXT")]
+        filter: Vec<String>,
+    },
     /// Report errors without writing anything
     Check {
         /// An `.abel` file
@@ -67,6 +76,7 @@ fn main() -> ExitCode {
 fn run(command: Command) -> Result<ExitCode> {
     match command {
         Command::Repl => return repl::run(),
+        Command::Test { file, filter } => return test::run(file.as_deref(), &filter),
         Command::Run { file: Some(file), invoke } if !is_source(&file) => {
             let bytes = read(&file)?;
             let program =
@@ -80,7 +90,8 @@ fn run(command: Command) -> Result<ExitCode> {
             if let Some(project) = &built.project {
                 project.provide(&mut program.host).map_err(|e| plain(format!("{e:#}")))?;
             }
-            let source = Some((built.compiler.state(), &built.component.sites[..]));
+            let source =
+                Some((built.compiler.state(), &built.compiler.sources, &built.component.sites[..]));
             print_result(program.call(&invoke, source), &built.compiler.sources)?;
         }
         Command::Build { file, output } => {
@@ -124,6 +135,18 @@ fn is_source(path: &Path) -> bool {
 
 fn read(path: &Path) -> Result<Vec<u8>> {
     std::fs::read(path).map_err(|e| plain(format!("{}: {e}", path.display())))
+}
+
+fn read_source(path: &Path) -> Result<String> {
+    String::from_utf8(read(path)?).map_err(|_| plain(format!("{} isn't UTF-8", path.display())))
+}
+
+/// Opens the project around the current directory.
+fn open_project() -> Result<Project> {
+    let current = std::env::current_dir().map_err(plain)?;
+    let root = Project::find(&current)
+        .ok_or_else(|| plain("name a file, or run this in a directory with `abel.edn`"))?;
+    Project::open(&root, use_color(std::io::stderr()))
 }
 
 fn print_result(
@@ -179,8 +202,7 @@ impl Built {
     }
 
     fn file(file: &Path) -> Result<Self> {
-        let text = String::from_utf8(read(file)?)
-            .map_err(|_| plain(format!("{} isn't UTF-8", file.display())))?;
+        let text = read_source(file)?;
         let directory = source_root(file, &text);
         let mut compiler = Compiler::new(Box::new(Directory(directory)), Box::new(NoWit));
         compiler.macros = Box::new(MacroHost::new().map_err(plain)?);
@@ -191,10 +213,8 @@ impl Built {
     }
 
     fn project() -> Result<Self> {
-        let current = std::env::current_dir().map_err(plain)?;
-        let root = Project::find(&current)
-            .ok_or_else(|| plain("name a file, or run this in a directory with `abel.edn`"))?;
-        let project = Project::open(&root, use_color(std::io::stderr()))?;
+        let project = open_project()?;
+        let root = project.root.clone();
         let mut compiler = project.compiler().map_err(plain)?;
         for namespace in project.namespaces().map_err(plain)? {
             compiler.require(&namespace).map_err(|errors| render(&compiler, errors))?;

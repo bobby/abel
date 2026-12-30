@@ -146,7 +146,7 @@ fn ambiguous_names_need_an_interface() {
 (defn ^:export is-big [x] true)";
     let (compiler, component) = build("two", text).unwrap_or_else(|e| panic!("{e}"));
     let program = Program::new(&component.bytes).unwrap();
-    let source = Some((compiler.state(), &component.sites[..]));
+    let source = Some((compiler.state(), &compiler.sources, &component.sites[..]));
     let call = |text| program.call(text, source);
     assert_eq!(call("demo:math/api@1.2.0#add(200, 100)").unwrap().as_deref(), Some("300"));
     let Err(Error::Trap(trap)) = call("demo:math/other@1.2.0#add(200, 100)") else { panic!() };

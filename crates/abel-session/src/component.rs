@@ -3,10 +3,13 @@ use crate::session::Error;
 use crate::trap::explain;
 use abel_compiler::State;
 use abel_compiler::emit::Site;
-use abel_syntax::Diagnostic;
+use abel_syntax::{Diagnostic, Sources};
 use wasmtime::component::types::ComponentFunc;
 use wasmtime::component::{Component, Func, Val};
 use wasmtime::{Config, Engine, Store};
+
+/// What a component was compiled from, for explaining traps.
+pub type Source<'a> = (&'a State, &'a Sources, &'a [Site]);
 
 /// A component that can be called from the command line and from tests.
 pub struct Program {
@@ -36,7 +39,7 @@ impl Program {
         &self,
         path: &str,
         args: &[Val],
-        source: Option<(&State, &[Site])>,
+        source: Option<Source>,
     ) -> Result<Option<Val>, Error> {
         self.run(path, source, |_, _| Ok(args.to_vec()))
     }
@@ -45,11 +48,7 @@ impl Program {
     /// the name can include an interface, as in `demo:math/api#add(1, 2)`.
     ///
     /// `source` explains traps, if the component was just compiled.
-    pub fn call(
-        &self,
-        call: &str,
-        source: Option<(&State, &[Site])>,
-    ) -> Result<Option<String>, Error> {
+    pub fn call(&self, call: &str, source: Option<Source>) -> Result<Option<String>, Error> {
         let fail = |message: String| Error::Trap(Diagnostic::new(message));
         let (path, args) = call
             .split_once('(')
@@ -74,12 +73,14 @@ impl Program {
     fn run(
         &self,
         path: &str,
-        source: Option<(&State, &[Site])>,
+        source: Option<Source>,
         args: impl FnOnce(&str, &ComponentFunc) -> Result<Vec<Val>, Error>,
     ) -> Result<Option<Val>, Error> {
         let fail = |message: String| Error::Trap(Diagnostic::new(message));
         let explained = |e: wasmtime::Error| match source {
-            Some((state, sites)) => Error::Trap(explain(&e, state, |_| Some(sites))),
+            Some((state, sources, sites)) => {
+                Error::Trap(explain(&e, state, sources, |_| Some(sites)))
+            }
             None => match e.root_cause().downcast_ref::<wasmtime::Trap>() {
                 Some(trap) => fail(trap.to_string()),
                 None => fail(format!("{e:#}")),

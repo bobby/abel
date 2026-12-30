@@ -25,6 +25,13 @@ const FILES: &[(&str, &str)] = &[
     ),
 ];
 
+/// Namespaces that are compiled only when they are required: their names, files and text.
+pub(crate) const BUNDLED: &[(&str, &str, &str)] =
+    &[(TEST, "abel/test.abel", include_str!("library/test.abel"))];
+
+/// The namespace for writing tests.
+pub const TEST: &str = "abel.test";
+
 /// The name of the last value at a prompt.
 pub(crate) const LAST: &str = "*1";
 
@@ -75,6 +82,16 @@ impl State {
     /// Whether something was defined in Abel's own namespaces.
     pub fn is_library(&self, id: DefId) -> bool {
         id.0 < self.library || self.library == 0
+    }
+
+    /// The tests, in the order in which they were defined.
+    pub fn tests(&self) -> impl Iterator<Item = DefId> {
+        self.defs().filter(|(_, def)| def.is_test).map(|(id, _)| id)
+    }
+
+    /// A definition of `abel.test`, if that has been required.
+    pub fn test_def(&self, name: &str) -> Option<DefId> {
+        self.namespaces.get(TEST)?.defs.get(name).copied()
     }
 
     /// A definition of `abel.core`, public or not.
