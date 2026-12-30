@@ -722,11 +722,14 @@ Calls run in order unless the program asks otherwise.
 - **Each async export has a root scope.** It is the exception: it stays open after
   the export returns its value, until its spawned tasks finish or the caller cancels.
 - **`(par [a x b y] body...)`** runs its bindings concurrently and waits for all of them.
-  They can't use each other's names. If `?` fails in one, the enclosing function returns
+  They can't use each other's names. All of them start. If `?` fails in one, the enclosing function returns
   that failure and the others are cancelled. If several have failed by then, the first in
   the source counts.
 - **`(pmap f coll)`** does this for a collection and keeps its order. All calls run at the
   same time, without a limit.
+
+`par` ends the scope of its tasks before the body begins, so the body is like that of `let`:
+what it starts belongs to the scope around it, and `recur` works there.
 
 The root scope is what lets an HTTP handler return a response while a spawned task
 is still writing the body.

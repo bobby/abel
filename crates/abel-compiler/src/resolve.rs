@@ -49,7 +49,7 @@ pub const SPECIAL: &[&str] = &[
 ];
 
 /// Forms in the design that aren't implemented yet.
-const PLANNED: &[&str] = &["par", "pmap", "defer", "select"];
+const PLANNED: &[&str] = &["defer", "select"];
 
 #[derive(Clone, Debug)]
 pub struct Annotation {
@@ -236,6 +236,8 @@ pub struct Resolver<'a> {
     captures: Vec<(BTreeSet<LocalId>, BTreeSet<usize>)>,
     /// The local functions that are bodies of forms, and whether `?` leaves them.
     inner: HashMap<usize, bool>,
+    /// The names that each `par` around this will bind.
+    together: Vec<String>,
     exprs: usize,
     loops: u32,
     used_loops: BTreeSet<LoopId>,
@@ -474,6 +476,7 @@ impl<'a> Resolver<'a> {
             active: Vec::new(),
             captures: Vec::new(),
             inner: HashMap::new(),
+            together: Vec::new(),
             exprs: 0,
             loops: 0,
             used_loops: BTreeSet::new(),
@@ -1039,6 +1042,10 @@ impl<'a> Resolver<'a> {
                 .note("a function with nothing to return ends with `()`");
         } else if PLANNED.contains(&name) {
             diagnostic = Diagnostic::at(form.span, format!("`{name}` isn't supported yet"), "");
+        } else if self.together.iter().any(|other| other == name) {
+            diagnostic = diagnostic
+                .note("`par` evaluates its values at the same time, so they can't use each other")
+                .note("use `let` for what one needs from another");
         } else if let Some(similar) = self.similar(symbol.namespace.as_deref(), name) {
             diagnostic = diagnostic.note(format!("did you mean `{similar}`?"));
         }
@@ -1703,6 +1710,9 @@ impl<'a> Resolver<'a> {
         if let Builtin::WithScope = builtin {
             return self.call_with_body(form, "with-scope*", args);
         }
+        if let Builtin::Par = builtin {
+            return self.par(form, args, target);
+        }
         if let Builtin::Assert = builtin {
             // The message is only for whoever reads the source or the explanation of a trap.
             if let Some(message) = args.get(1).filter(|a| !matches!(a.kind, Kind::String(_))) {
@@ -1779,7 +1789,8 @@ impl<'a> Resolver<'a> {
                 | Builtin::WithRedefs
                 | Builtin::Atomic
                 | Builtin::Spawn
-                | Builtin::WithScope,
+                | Builtin::WithScope
+                | Builtin::Par,
                 _,
             ) => unreachable!("handled before"),
             (Builtin::Minus, 1) => op(Op::Neg, args),
@@ -1850,6 +1861,102 @@ impl<'a> Resolver<'a> {
 
     /// Resolves `(swap! atom f args...)`. Everything but the call of `f` comes first, since
     /// the atom can't be used while its value is taken out.
+    /// Evaluates several expressions at the same time, each in a task. These belong to a scope
+    /// that ends before the body begins.
+    fn par(&mut self, form: &Form, args: &[Form], target: Option<&Target>) -> ExprKind {
+        let Some((pairs, body)) = self.pairs(form, args, "par") else { return ExprKind::Error };
+        if pairs.is_empty() {
+            return self.body(body, form.span, target).kind;
+        }
+        let before = self.together.len();
+        let mut names = Vec::new();
+        for (binding, _) in &pairs {
+            let Some(name) = self.binding_name(binding) else { return ExprKind::Error };
+            if self.together[before..].iter().any(|other| other == name) {
+                let message = format!("`par` binds `{name}` twice");
+                self.diagnostics.push(Diagnostic::at(binding.span, message, ""));
+            }
+            self.together.push(name.to_owned());
+            names.push((name, binding.span));
+        }
+        let span = form.span;
+        let (index, is_left) = self.inner("par", span, |this| {
+            let group = this.new_local("", span, None);
+            let read = |this: &mut Self, local| this.new_expr(span, ExprKind::Local(local));
+            let count = this.new_expr(span, ExprKind::Int(pairs.len() as i128));
+            let mut bindings = vec![(group, this.library_call(span, "par-group", vec![count]))];
+            let mut tasks = Vec::new();
+            for (binding, value) in &pairs {
+                let (index, can_fail) = this.inner("par", value.span, |this| {
+                    let annotation = this.annotation(binding);
+                    let kind = this.expr(value, None);
+                    match annotation {
+                        Some(ty) => {
+                            this.new_expr(value.span, ExprKind::Ascribe(ty, Box::new(kind)))
+                        }
+                        None => kind,
+                    }
+                });
+                let function = this.new_expr(value.span, ExprKind::LocalFunction(index));
+                let args = vec![read(this, group), function];
+                let name = if can_fail { "par-try" } else { "par-start" };
+                let task = this.new_local("", value.span, None);
+                bindings.push((task, this.library_call(value.span, name, args)));
+                tasks.push((task, can_fail, value.span));
+            }
+            let args = vec![read(this, group)];
+            let mut steps = vec![this.library_call(span, "par-wait", args)];
+            let result = |this: &mut Self, (task, can_fail, span): (LocalId, bool, Span)| {
+                let args = vec![read(this, task)];
+                let value = this.library_call(span, "join*1", args);
+                match can_fail {
+                    true => this.new_expr(span, ExprKind::Left(Box::new(value))),
+                    false => value,
+                }
+            };
+            for (task, _, span) in &tasks {
+                let args = vec![read(this, *task)];
+                steps.push(this.library_call(*span, "par-check", args));
+            }
+            // The first in the source that has failed counts.
+            for task in tasks.iter().filter(|(_, can_fail, _)| *can_fail) {
+                let args = vec![read(this, task.0)];
+                let has_failed = this.library_call(span, "par-failed?", args);
+                let failure = result(this, *task);
+                let units = [0; 2].map(|_| this.new_expr(span, ExprKind::Unit));
+                let [then, other] = units.map(Box::new);
+                let then = this.new_expr(span, ExprKind::Do(vec![failure], then));
+                let check = ExprKind::If(Box::new(has_failed), Box::new(then), other, span);
+                steps.push(this.new_expr(span, check));
+            }
+            let results = tasks.into_iter().map(|task| result(this, task)).collect();
+            let results = ExprKind::Make(Maker::Tuple, "tuple".into(), results);
+            let results = this.new_expr(span, results);
+            let end = this.new_expr(span, ExprKind::Do(steps, Box::new(results)));
+            this.new_expr(span, ExprKind::Let(bindings, Box::new(end)))
+        });
+        self.together.truncate(before);
+        let all = self.new_expr(span, ExprKind::LocalFunction(index));
+        let mut results = self.library_call(span, "par*", vec![all]);
+        if is_left {
+            results = self.new_expr(span, ExprKind::Left(Box::new(results)));
+        }
+        let scope = self.scope.len();
+        let mut parts = Vec::new();
+        for (name, span) in names {
+            let local = self.new_local(name, span, None);
+            self.scope.push((name.to_owned(), Binding::Local(local)));
+            self.exprs += 1;
+            parts.push(Pattern { id: self.exprs - 1, span, kind: PatternKind::Bind(local) });
+        }
+        let kind = PatternKind::Case("tuple".into(), span, Some(Maker::Tuple), parts);
+        let body = self.body(body, span, target);
+        self.scope.truncate(scope);
+        self.exprs += 1;
+        let pattern = Pattern { id: self.exprs - 1, span, kind };
+        ExprKind::Match(Box::new(results), vec![(pattern, body)])
+    }
+
     fn swap(&mut self, form: &Form, head: &Form, args: &[Form]) -> ExprKind {
         let [atom, function, rest @ ..] = args else {
             self.args(args);

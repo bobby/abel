@@ -100,13 +100,21 @@ impl Generator {
 
     /// An expression that starts tasks.
     fn tasks(&mut self, ty: Ty, d: usize) -> String {
-        match self.below(4) {
+        match self.below(6) {
             0 => format!("(with-scope {})", self.expr(ty, d)),
             1 => {
                 let kind = ALL[self.below(ALL.len() - 2)];
                 let task = self.task(kind, d);
                 // It can go on after this.
                 format!("(do {task} {})", self.expr(ty, d))
+            }
+            2 | 3 => {
+                let kinds = [0; 2].map(|_| ALL[self.below(ALL.len() - 2)]);
+                let [a, b] = [0; 2].map(|_| self.name());
+                // If `?` leaves one of them, it always has the same result.
+                let [x, y] = kinds.map(|kind| self.alone(kind, d));
+                let rest = self.with(&[(&a, kinds[0]), (&b, kinds[1])], ty, d);
+                format!("(par [{a} {x} {b} {y}] {rest})")
             }
             _ => {
                 let kind = ALL[self.below(ALL.len() - 2)];
@@ -119,13 +127,19 @@ impl Generator {
     }
 
     fn task(&mut self, ty: Ty, d: usize) -> String {
-        // Its result must not depend on when others change an atom.
+        let can_return = std::mem::replace(&mut self.can_return, false);
+        let body = self.alone(ty, d);
+        self.can_return = can_return;
+        format!("(spawn {body})")
+    }
+
+    /// An expression whose result doesn't depend on when others change an atom.
+    fn alone(&mut self, ty: Ty, d: usize) -> String {
         let scope = self.scope.clone();
         self.scope.retain(|(_, ty)| !matches!(ty, Ty::Cell | Ty::Function));
-        let can_return = std::mem::replace(&mut self.can_return, false);
         let body = self.expr(ty, d);
-        (self.scope, self.can_return) = (scope, can_return);
-        format!("(spawn {body})")
+        self.scope = scope;
+        body
     }
 
     fn expr(&mut self, ty: Ty, depth: usize) -> String {

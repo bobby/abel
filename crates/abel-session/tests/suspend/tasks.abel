@@ -131,6 +131,24 @@
     (log/note "seen")
     (str found more)))
 
+(defn together []
+  (let [k (str "k" 1)]
+    (par [a (fetch-and-note k)
+          b (do (source/pause 1) (str k "b"))
+          c "c"]
+      (log/note "all")
+      (str a b c))))
+
+;; One fails, so the other doesn't go on.
+(defn one-fails ^(~> (Result string string)) [a b]
+  (let [kept (str a b)]
+    (par [x (let [x (? (checked a))] (source/pause 1) (log/note "x") x)
+          y (let [y (? (checked b))] (source/pause 1) (log/note "y") y)]
+      (ok (str kept x y)))))
+
+(defn many-at-once []
+  (str (pmap (fn [x] (let [k (str "p" x)] (str k (source/fetch k)))) [1 2 3])))
+
 (defn ^:export run [n]
   (cond
     (= n 0) (both "a" "b")
@@ -149,4 +167,8 @@
     (= n 13) (replaces false)
     (= n 14) (replaces true)
     (= n 15) (leaves-redefs)
+    (= n 16) (together)
+    (= n 17) (text (one-fails "a" "bad"))
+    (= n 18) (text (one-fails "bad" "bad"))
+    (= n 19) (many-at-once)
     :else "?"))

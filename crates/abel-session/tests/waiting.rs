@@ -712,6 +712,33 @@ fn mistakes_with_tasks() {
     assert_eq!(failures(test), "");
 }
 
+/// If one of several traps, the others don't go on.
+#[test]
+fn a_trap_ends_all_at_once() {
+    let (mut test, _) = with_gates();
+    let test = &mut test;
+    let text = "(let [k (str \"k\" 1)]
+        (par [a (str k (jobs/quick k)) b (do (source/pause 1) (nth [k] 1))] (str a b)))";
+    for _ in 0..2 {
+        let error = eval_with_tasks(test, text).unwrap_err();
+        assert!(error.contains("this joins was cancelled\n --> test:2:42"), "{error}");
+        let failed = failures(test);
+        assert!(failed.contains("the index is out of range"), "{failed}");
+        assert!(!test.session.has_tasks());
+        assert_eq!(test.shared.active.load(SeqCst), 0);
+    }
+    let text = "(pmap (fn [k] (source/fetch k)) [\"a\" \"b\" \"c\"])";
+    for interrupted in 0..=3 {
+        test.calls();
+        test.shared.interrupted.store(interrupted, SeqCst);
+        match test.eval(text) {
+            Ok(result) => assert_eq!(result, "[\"A\" \"B\" \"C\"] : (Vec string)"),
+            Err(error) => assert!(interrupted > 0 && error == "error: interrupted\n", "{error}"),
+        }
+        assert_eq!(test.calls(), 3);
+    }
+}
+
 /// A replacement lasts as long as the task that made it, whatever happens to others.
 #[test]
 fn tasks_replace_imports() {

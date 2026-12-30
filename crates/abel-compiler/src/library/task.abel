@@ -132,3 +132,68 @@
               (fn [] (let [value (init)] (end (lazy-done value)) value))
               ;; If it was cancelled, the next one that needs it starts again.
               (fn [] (end (lazy-new)))))))))
+
+;;; Doing several things at the same time
+
+;; What the tasks of a `par` share: how many go on, whether one has failed, and the task
+;; that waits for them, or zero.
+(defrecord ^:private ParGroup [^(Atom s64) left ^(Atom bool) failed ^(Atom u32) waiting])
+
+;; The scope of the tasks.
+(defn ^:private par* ^(~> a) [^(Fn [] (~> a)) body]
+  (let [scope (scope-open)]
+    (finally body (fn [] (scope-close scope)))))
+
+(defn ^:private par-group [^s64 count] (->ParGroup (atom count) (atom false) (atom 0)))
+
+(defn ^:private par-end ^unit [^ParGroup group]
+  (swap! (:left group) dec)
+  (let [waiting @(:waiting group)]
+    (when (not= waiting 0) (task-wake waiting))))
+
+(defn ^:private par-start ^(~> (Task a)) [^ParGroup group ^(Fn [] (~> a)) body]
+  (let [ended (atom false)]
+    (spawn*
+      (fn []
+        (finally
+          (fn [] (let [value (body)] (reset! ended true) value))
+          (fn []
+            ;; In a session, a trap ends only the task.
+            (when (not @ended) (reset! (:failed group) true) ())
+            (par-end group)))))))
+
+;; The same for one that `?` can leave.
+(defn ^:private par-try
+  ^(~> (Task (Result a b))) [^ParGroup group ^(Fn [] (~> (Result a b))) body]
+  (par-start group
+    (fn []
+      (let [result (body)]
+        (match result
+          (err _) (do (reset! (:failed group) true) ())
+          _ ())
+        result))))
+
+;; Waits until all are done, or one has failed.
+(defn ^:private par-wait ^(~> unit) [^ParGroup group]
+  (when (and (> @(:left group) 0) (not @(:failed group)))
+    (reset! (:waiting group) (task-current))
+    (finally (fn [] (task-wait)) (fn [] (reset! (:waiting group) 0) ()))
+    (recur group)))
+
+(defn ^:private par-check ^unit [^(Task a) task]
+  (match (deref (:state task))
+    (task-cancelled) (fail-cancelled)
+    _ ()))
+
+(defn ^:private par-failed? ^bool [^(Task (Result a b)) task]
+  (match (deref (:state task))
+    (task-finished (err _)) true
+    _ false))
+
+(defn pmap
+  "Calls `f` with each item at the same time, and returns a vector of the results in the
+  order of the items. There is no limit to how many calls go on at once."
+  [f items]
+  (with-scope
+    (let [tasks (map (fn [item] (spawn (f item))) items)]
+      (map join*1 tasks))))

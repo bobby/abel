@@ -437,6 +437,10 @@ fn tasks_end_in_any_order() {
         (13, "5"),
         (14, "ended"),
         (15, "nothinga!"),
+        (16, "k1-K1k1bc"),
+        (17, "err bad!"),
+        (18, "err bad!"),
+        (19, "[\"p1P1\" \"p2P2\" \"p3P3\"]"),
     ];
     std::thread::scope(|scope| {
         for (number, expected) in expected {
@@ -461,6 +465,10 @@ fn tasks_end_in_any_order() {
                             assert_eq!(notes.last().unwrap(), "computed");
                             assert!(notes.len() <= 3, "{notes:?}");
                         }
+                        16 => assert_eq!(notes, &["k1-K1", "all"]),
+                        // The first can be done before the second fails.
+                        17 => assert!(notes.is_empty() || notes == &["x"], "{notes:?}"),
+                        18 => assert!(notes.is_empty(), "{notes:?}"),
                         13..=15 => assert_eq!(notes, &["seen"]),
                         // Those in a scope don't go on after it.
                         2 => {

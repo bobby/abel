@@ -242,6 +242,8 @@ pub enum Builtin {
     Spawn,
     /// Cancels the tasks that its body leaves.
     WithScope,
+    /// Evaluates several expressions at the same time.
+    Par,
     Make(Maker),
 }
 
@@ -343,6 +345,7 @@ pub const BUILTINS: &[(&str, Builtin)] = {
         ("atomic", Atomic),
         ("spawn", Spawn),
         ("with-scope", WithScope),
+        ("par", Par),
     ]
 };
 
@@ -410,6 +413,7 @@ impl Builtin {
             | Builtin::Atomic
             | Builtin::Spawn
             | Builtin::WithScope
+            | Builtin::Par
             | Builtin::Make(_) => None,
         }
     }

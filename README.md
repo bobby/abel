@@ -116,6 +116,15 @@ its result. A task belongs to a scope, and leaving `with-scope` cancels what is 
       (str (join x) (join y)))))
 ```
 
+`par` is a `let` whose values are computed at the same time, and `pmap` does that for a
+collection. If one fails, the others are cancelled:
+
+```clojure
+(par [stock (? (find-stock item))
+      price (? (find-price item))]
+  (ok (->Offer stock price)))
+```
+
 At the REPL, tasks go on while you type, and `:repl/cancel` stops them.
 
 `def` in a file can't wait or call imports. `deflazy` can, since it computes its value when

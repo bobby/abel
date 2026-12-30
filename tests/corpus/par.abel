@@ -1,0 +1,50 @@
+; Several expressions at the same time. Tests in Rust cover those that wait.
+(par [a 1 b (str "b" 2)] (tuple a b))
+;=> (tuple 1 "b2") : (Tuple s64 string)
+(par [a (join (spawn 1)) ^u8 b 2] [a (s64 b)])
+;=> [1 2] : (Vec s64)
+(par [] 5)
+;=> 5 : s64
+(par [a "only"] a)
+;=> "only" : string
+(let [a 1] (par [b a c (+ a 1)] (+ b c)))
+;=> 3 : s64
+
+; The first that fails returns from the function.
+(defn positive ^(Result s64 string) [^s64 n] (if (> n 0) (ok n) (err (str "not " n))))
+(defn add [a b]
+  (let [kept (str "k" a)
+        sum (par [x (? (positive a)) y (* 2 (? (positive b)))] (str kept (+ x y)))]
+    (ok (str sum "!"))))
+[(add 1 2) (add -1 2) (add 1 -2) (add -1 -2)]
+;=> [(ok "k15!") (err "not -1") (err "not -2") (err "not -1")] : (Vec (Result string string))
+(defn find-both ^(~> (Option string)) [items]
+  (some (par [a (? (get items 0)) b (? (get items 1))] (str a b))))
+[(find-both ["a" "b"]) (find-both ["a"])]
+;=> [(some "ab") (none)] : (Vec (Option string))
+; Results without `?` are values like others.
+(par [a (positive 1) b (positive -1)] [a b])
+;=> [(ok 1) (err "not -1")] : (Vec (Result s64 string))
+; In others, and in a loop
+(par [a (par [b 1 c 2] (+ b c)) d (par [e 3] e)] (+ a d))
+;=> 6 : s64
+(loop [i 0 all ""]
+  (par [a (str i) b (inc i)]
+    (if (< i 3) (recur b (str all a)) all)))
+;=> "012" : string
+
+(par [a 1 b a] b)
+;=> error: unknown name `a`
+(par [a 1 a 2] a)
+;=> error: `par` binds `a` twice
+(par [a 1 b] a)
+;=> error: this binding has no value
+(atomic (par [a 1] a))
+;=> error: `atomic` can't suspend, but it calls `par`, which may
+
+(pmap (fn [x] (str x "!")) [1 2 3])
+;=> ["1!" "2!" "3!"] : (Vec string)
+(pmap inc (array 1 2))
+;=> [2 3] : (Vec s64)
+(count (pmap (fn [x] (* x x)) (range 1000)))
+;=> 1000 : s64
