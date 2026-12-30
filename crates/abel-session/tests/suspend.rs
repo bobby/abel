@@ -9,13 +9,14 @@ use self::random::{Generator, TYPES};
 use abel_compiler::emit::{self, Fault, Options};
 use abel_compiler::runtime::{self, Block};
 use abel_compiler::{Compiler, NoLoader};
-use abel_session::{Error, Session};
+use abel_session::{Error, Program, Session};
 use abel_syntax::read_all;
 use abel_wit::Packages;
+use futures::future::try_join_all;
 use std::sync::LazyLock;
 use std::time::Duration;
-use tokio::time::sleep;
-use wasmtime::component::{Component, Linker as ComponentLinker, Val as Value};
+use tokio::time::{Instant, sleep};
+use wasmtime::component::{Accessor, Component, Linker as ComponentLinker, Val as Value};
 use wasmtime::{
     AsContextMut, Caller, Engine, Instance, Linker, Memory, Module, Result, Store, StoreContextMut,
     TypedFunc, Val,
@@ -27,7 +28,11 @@ const WIT: &str = include_str!("suspend/wait.wit");
 const APP: &str = include_str!("suspend/app.abel");
 
 fn compile(text: &str) -> std::result::Result<Compiler, String> {
-    let packages = Packages::parse(WIT, Some("app")).unwrap();
+    compile_for("app", text)
+}
+
+fn compile_for(world: &str, text: &str) -> std::result::Result<Compiler, String> {
+    let packages = Packages::parse(WIT, Some(world)).unwrap();
     let mut compiler = Compiler::new(Box::new(NoLoader), Box::new(packages));
     match compiler.load_file("app.abel", text) {
         Ok(_) => Ok(compiler),
@@ -36,7 +41,11 @@ fn compile(text: &str) -> std::result::Result<Compiler, String> {
 }
 
 fn module(text: &str, options: Options) -> emit::Output {
-    let compiler = compile(text).unwrap_or_else(|e| panic!("{e}"));
+    module_for("app", text, options)
+}
+
+fn module_for(world: &str, text: &str, options: Options) -> emit::Output {
+    let compiler = compile_for(world, text).unwrap_or_else(|e| panic!("{e}"));
     let state = compiler.state();
     let exports = state.defs().filter_map(|(id, def)| Some((def.export_name.clone()?, id)));
     emit::component(state, &exports.collect::<Vec<_>>(), options)
@@ -691,16 +700,19 @@ fn imports_start_suspension() {
     assert_eq!(ty("greet"), "(Fn [string] (~> string))");
 }
 
+/// The text of a component, named so that it can be nested in another one.
 fn encode(module: &mut Vec<u8>, world: &str) -> String {
+    let text = wasmprinter::print_bytes(encode_bytes(module, world)).unwrap();
+    text.replacen("(component", &format!("(component ${world}"), 1)
+}
+
+fn encode_bytes(module: &mut Vec<u8>, world: &str) -> Vec<u8> {
     let mut resolve = Resolve::default();
     let package = resolve.push_source("wait.wit", WIT).unwrap();
     let id = resolve.select_world(&[package], Some(world)).unwrap();
     embed_component_metadata(module, &resolve, id, StringEncoding::UTF8).unwrap();
     let mut encoder = ComponentEncoder::default();
-    let bytes = encoder.validate(true).module(module).unwrap().encode().unwrap();
-    let text = wasmprinter::print_bytes(bytes).unwrap();
-    // Name the component so that it can be nested in another one.
-    text.replacen("(component", &format!("(component ${world}"), 1)
+    encoder.validate(true).module(module).unwrap().encode().unwrap()
 }
 
 /// The compiled program and one that calls it, joined.
@@ -733,18 +745,18 @@ fn composed(app: &[u8]) -> String {
     )
 }
 
-/// Races `greet`, whose import takes 20 ms, against a timer in real components. Returns
-/// the outcome and how many blocks are left.
-fn race(fault: Option<Fault>, ms: u32) -> Result<(u32, usize)> {
-    let engine = Engine::default();
-    let app = module(APP, Options { checked: true, fault });
-    let component = Component::new(&engine, composed(&app.wasm))?;
-    let mut linker = ComponentLinker::<()>::new(&engine);
+/// The functions that the program imports. `fetch` takes as long as `delay` says.
+fn source(
+    engine: &Engine,
+    delay: impl Fn(&str) -> u32 + Send + Sync + 'static,
+) -> Result<ComponentLinker<()>> {
+    let mut linker = ComponentLinker::<()>::new(engine);
     let mut source = linker.instance("demo:wait/source")?;
     let wait = |ms: u32| sleep(Duration::from_millis(ms.into()));
     source.func_wrap_concurrent("fetch", move |_, (key,): (String,)| {
+        let delay = delay(&key);
         Box::pin(async move {
-            wait(20).await;
+            wait(delay).await;
             Ok((key.to_uppercase(),))
         })
     })?;
@@ -763,6 +775,16 @@ fn race(fault: Option<Fault>, ms: u32) -> Result<(u32, usize)> {
             Ok(())
         })
     })?;
+    Ok(linker)
+}
+
+/// Races `greet`, whose import takes 20 ms, against a timer in real components. Returns
+/// the outcome and how many blocks are left.
+fn race(fault: Option<Fault>, ms: u32) -> Result<(u32, usize)> {
+    let engine = Engine::default();
+    let app = module(APP, Options { checked: true, fault });
+    let component = Component::new(&engine, composed(&app.wasm))?;
+    let linker = source(&engine, |_| 20)?;
     // Time is simulated, so that each cancellation comes at a known point.
     let runtime =
         tokio::runtime::Builder::new_current_thread().enable_time().start_paused(true).build()?;
@@ -812,5 +834,146 @@ fn real_components() -> Result<()> {
     assert_eq!(left, 0);
     // Each of the three cancelled calls forgets the name and the greeting.
     assert_eq!(race(Some(Fault::Leak), 5)?, (CANCELLED, 6));
+    Ok(())
+}
+
+/// Calls everything at the same time in one instance, together with a call that is
+/// cancelled. Each call takes as long as it would alone, and returns the same.
+#[test]
+fn overlapping_calls() -> Result<()> {
+    let engine = Engine::default();
+    let app = module(APP, Options { checked: true, fault: None });
+    let component = Component::new(&engine, composed(&app.wasm))?;
+    let run = |seed: u32| {
+        // Another order of events for each seed.
+        let delay = move |key: &str| {
+            let hash = key.bytes().fold(seed, |h, b| (h ^ b as u32).wrapping_mul(0x0100_0193));
+            1 + (hash >> 8) % 40
+        };
+        let linker = source(&engine, delay)?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()?;
+        runtime.block_on(async {
+            let mut store = Store::new(&engine, ());
+            let instance = linker.instantiate_async(&mut store, &component).await?;
+            let race = instance.get_typed_func::<(u32,), (u32,)>(&mut store, "race")?;
+            let heap = instance.get_typed_func::<(), (Vec<u8>,)>(&mut store, "heap")?;
+            let jobs = instance.get_export_index(&mut store, None, "jobs").unwrap();
+            let mut calls = Vec::new();
+            for (name, n, expected) in CASES {
+                let function = instance.get_export_index(&mut store, Some(&jobs), name).unwrap();
+                let function = instance.get_func(&mut store, function).unwrap();
+                calls.push((function, name, n, expected));
+            }
+            let call = async |accessor: &Accessor<()>, (function, name, n, expected): &_| {
+                let function: &wasmtime::component::Func = function;
+                let names = ["a", "b", "c"].map(|name| Value::String(name.into()));
+                let args = [Value::List(names.into()), Value::S64(*n)];
+                let mut text = [Value::Bool(false)];
+                let start = Instant::now();
+                function.call_concurrent(accessor, &args, &mut text).await?;
+                let expected: &&str = expected;
+                assert_eq!(text[0], Value::String(expected.to_string()), "{seed} {name} {n}");
+                wasmtime::error::Ok(start.elapsed())
+            };
+            let mut alone = Vec::new();
+            for one in &calls {
+                alone.push(store.run_concurrent(async |a| call(a, one).await).await??);
+            }
+            // `greet` fetches this key, and is cancelled just before it has it.
+            let ms = delay("key-bob") - 1;
+            let start = Instant::now();
+            let (together, raced) = store
+                .run_concurrent(async |a| {
+                    let all = try_join_all(calls.iter().map(|one| call(a, one)));
+                    futures::future::try_join(all, race.call_concurrent(a, (ms,))).await
+                })
+                .await??;
+            assert_eq!(together, alone, "{seed}");
+            assert_eq!(start.elapsed(), *alone.iter().max().unwrap(), "{seed}");
+            let (memory,) = heap.call_async(&mut store, ()).await?;
+            assert_eq!(in_use(&memory, app.heap_start).len(), 0, "{seed}");
+            store.assert_concurrent_state_empty();
+            wasmtime::error::Ok(raced.0)
+        })
+    };
+    for seed in 1..=30 {
+        // It is cancelled while it waits, except if it takes no time at all.
+        assert_eq!(run(seed)?, 4, "{seed}");
+    }
+    Ok(())
+}
+
+/// What one call does to an atom is seen by the others when they continue.
+#[test]
+fn overlapping_calls_share_state() -> Result<()> {
+    let engine = Engine::default();
+    let text = r#"(ns room (:require ["demo:wait/source" :as source]))
+; Other calls change the atom while this one waits.
+(def ^(Atom (Vec string)) present (atom []))
+(defn ^:export visit [name]
+  (swap! present conj name)
+  (source/fetch name)
+  (let [all @present]
+    (reset! present (filter (fn [other] (not= other name)) all))
+    (reduce (fn [out other] (str out other " ")) "" all)))"#;
+    let mut app = module_for("room", text, Options { checked: true, fault: None });
+    let component = Component::new(&engine, encode(&mut app.wasm, "room"))?;
+    let linker = source(&engine, |key| key.parse().unwrap())?;
+    let runtime =
+        tokio::runtime::Builder::new_current_thread().enable_time().start_paused(true).build()?;
+    runtime.block_on(async {
+        let mut store = Store::new(&engine, ());
+        let instance = linker.instantiate_async(&mut store, &component).await?;
+        let visit = instance.get_typed_func::<(String,), (String,)>(&mut store, "visit")?;
+        let found = store
+            .run_concurrent(async |a| {
+                let call = |name: &str| visit.call_concurrent(a, (name.to_owned(),));
+                try_join_all(["30", "10", "20"].map(call)).await
+            })
+            .await??;
+        assert_eq!(
+            found.iter().map(|(text,)| &text[..]).collect::<Vec<_>>(),
+            ["30 ", "30 10 20 ", "30 20 "]
+        );
+        Ok(())
+    })
+}
+
+/// A program that runs from the command line can wait for the host and for components
+/// that wait themselves.
+#[test]
+fn programs_wait_for_imports() -> Result<()> {
+    let app = encode_bytes(&mut module(APP, Options { checked: true, fault: None }).wasm, "plain");
+    let relay = r#"(ns relay (:require ["demo:wait/jobs" :as jobs]))
+(defn ^:export twice [name] (str (jobs/greet name) "; " (jobs/greet (str name "2"))))"#;
+    let relay = encode_bytes(
+        &mut module_for("relay", relay, Options { checked: true, fault: None }).wasm,
+        "relay",
+    );
+    let mut program = Program::new(&relay)?;
+    let mut source = program.host.linker.instance("demo:wait/source")?;
+    source.func_wrap_concurrent("fetch", |_, (key,): (String,)| {
+        Box::pin(async move {
+            sleep(Duration::from_millis(2)).await;
+            match &key[..] {
+                "key-bad" => Err(wasmtime::format_err!("the line is dead")),
+                _ => Ok((key.to_uppercase(),)),
+            }
+        })
+    })?;
+    source.func_wrap_concurrent("pick", |_, (_, all, _): (String, Vec<String>, i64)| {
+        Box::pin(async move { Ok((Ok::<_, String>(all),)) })
+    })?;
+    source.func_wrap_concurrent("pause", |_, (_,): (u32,)| Box::pin(async { Ok(()) }))?;
+    program.host.add("app", &app)?;
+    let call =
+        |text: &str| program.call(text, None).map_err(|e| e.render(&Default::default(), false));
+    let expected = "\"hello al, KEY-AL and al; hello al2, KEY-AL2 and al2\"";
+    assert_eq!(call("twice(\"al\")").unwrap().unwrap(), expected);
+    let error = call("twice(\"bad\")").unwrap_err();
+    assert!(error.contains("the line is dead"), "{error}");
     Ok(())
 }

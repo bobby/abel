@@ -127,7 +127,7 @@ in the next form.
 directory, the same commands work without a file name. A project can also use other
 components: `(:require ["demo:shop/stock" :as stock])` imports a WIT interface, and
 `:components` in `abel.edn` lists what implements it in `abel repl`, `abel run` and
-`abel test`.
+`abel test`. They can import from each other, and their functions can be async.
 
 Tests are written as with `clojure.test`, and a project's are in its `test` directory.
 `abel test` runs them, shows what each failed check compared, and reports memory that a test

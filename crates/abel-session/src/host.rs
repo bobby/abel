@@ -1,31 +1,34 @@
 //! Runs the components that a session or a program imports.
 
 use crate::bridge::{Signature, structure};
+use crate::join::{check, join};
 use abel_compiler::wit::Import;
 use abel_wit::Packages;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::sync::Arc;
-use wasmtime::component::types::ComponentItem;
+use tokio::runtime::{Builder, Runtime};
 use wasmtime::component::{Component, Func, Instance, Linker, Val};
-use wasmtime::{Engine, Result, Store, format_err};
+use wasmtime::{Engine, Result, Store};
 
 /// Components, and functions of the host, that others can import.
 pub struct Host {
     engine: Engine,
     /// Functions that the host provides itself.
     pub linker: Linker<()>,
-    components: Vec<(String, Component)>,
+    /// Runs what the host provides while components wait for it.
+    pub runtime: Runtime,
+    components: Vec<(String, Vec<u8>)>,
+    /// All of them as one.
+    joined: Option<Component>,
     /// Components that make the host's functions callable, by interface.
     forwarders: HashMap<String, Component>,
 }
 
-/// Instances of all components. A trap in one makes Wasmtime disable them all, and then
+/// An instance of all components. A trap in one makes Wasmtime disable them all, and then
 /// they must be started again.
 pub struct Running {
     pub store: Store<()>,
-    /// Has everything that a component can import.
-    pub linker: Linker<()>,
-    instances: Vec<(Component, Instance)>,
+    instance: Option<Instance>,
     found: HashMap<Import, (Func, Arc<Signature>)>,
 }
 
@@ -52,50 +55,68 @@ impl Host {
         Self {
             engine: engine.clone(),
             linker: Linker::new(engine),
+            runtime: Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .expect("time is available"),
             components: Vec::new(),
+            joined: None,
             forwarders: HashMap::new(),
         }
     }
 
     /// Adds a component whose exports can be imported. The name is for messages.
     pub fn add(&mut self, name: &str, bytes: &[u8]) -> Result<()> {
-        let component = Component::new(&self.engine, bytes)?;
-        self.components.push((name.to_owned(), component));
+        check(name, bytes)?;
+        self.components.push((name.to_owned(), bytes.to_owned()));
+        self.joined = None;
         Ok(())
     }
 
-    /// Starts every component, after those that it imports.
-    pub fn start(&self) -> Result<Running> {
+    /// How many components were added. None is ever removed.
+    pub fn count(&self) -> usize {
+        self.components.len()
+    }
+
+    /// A component and all those that can implement its imports, as one.
+    pub fn join(&self, main: &[u8]) -> Result<Component> {
+        Component::new(&self.engine, join(&self.components, Some(main))?)
+    }
+
+    pub fn store(&self) -> Store<()> {
         let mut store = Store::new(&self.engine, ());
         store.set_epoch_deadline(1);
         // This limits how much data one call can copy, to protect hosts of many programs.
         store.set_hostcall_fuel(usize::MAX);
-        let mut linker = self.linker.clone();
-        linker.allow_shadowing(true);
-        let mut running = Running { store, linker, instances: Vec::new(), found: HashMap::new() };
-        let names = |items: &mut dyn Iterator<Item = (&str, _)>| -> BTreeSet<String> {
-            items.map(|(name, _): (&str, ComponentItem)| name.to_owned()).collect()
-        };
-        let mut waiting: Vec<_> = (self.components.iter())
-            .map(|(name, component)| {
-                let ty = component.component_type();
-                let imports = names(&mut ty.imports(&self.engine).map(|(n, i)| (n, i.ty)));
-                let exports = names(&mut ty.exports(&self.engine).map(|(n, i)| (n, i.ty)));
-                (name, component, imports, exports)
-            })
-            .collect();
-        while !waiting.is_empty() {
-            let is_ready = |imports: &BTreeSet<String>| {
-                waiting.iter().all(|(.., exports)| imports.is_disjoint(exports))
-            };
-            let Some(next) = waiting.iter().position(|(_, _, imports, _)| is_ready(imports)) else {
-                let names: Vec<_> = waiting.iter().map(|(name, ..)| format!("`{name}`")).collect();
-                return Err(format_err!("components import each other: {}", names.join(", ")));
-            };
-            let (name, component, ..) = waiting.remove(next);
-            running.add(component).map_err(|e| e.context(format!("starting {name}")))?;
+        store
+    }
+
+    /// Starts all components.
+    pub fn start(&mut self) -> Result<Running> {
+        let mut store = self.store();
+        if self.joined.is_none() && !self.components.is_empty() {
+            self.joined = Some(Component::new(&self.engine, join(&self.components, None)?)?);
         }
-        Ok(running)
+        let instance = match &self.joined {
+            Some(component) => Some(self.instantiate(&mut store, component)?),
+            None => None,
+        };
+        Ok(Running { store, instance, found: HashMap::new() })
+    }
+
+    pub fn instantiate(&self, store: &mut Store<()>, component: &Component) -> Result<Instance> {
+        self.runtime.block_on(self.linker.instantiate_async(store, component))
+    }
+
+    /// Calls a function and waits until it is done.
+    pub fn call(
+        &self,
+        store: &mut Store<()>,
+        func: Func,
+        args: &[Val],
+        results: &mut [Val],
+    ) -> Result<()> {
+        self.runtime.block_on(func.call_async(store, args, results))
     }
 
     /// Finds the function that implements an import.
@@ -109,13 +130,12 @@ impl Host {
             return Ok(found.clone());
         }
         let Import { module, name, .. } = import;
-        let instances = running.instances.clone();
-        let mut func =
-            (instances.iter()).find_map(|(_, instance)| running.function(instance, import));
+        let instance = running.instance;
+        let mut func = instance.and_then(|instance| running.function(&instance, import));
         if func.is_none() && module != ROOT {
             // The host may have it.
             if let Some(forwarder) = self.forwarder(module, packages)
-                && let Ok(instance) = running.linker.instantiate(&mut running.store, &forwarder)
+                && let Ok(instance) = self.instantiate(&mut running.store, &forwarder)
             {
                 func = running.function(&instance, import);
             }
@@ -160,41 +180,11 @@ impl Host {
 }
 
 impl Running {
-    /// Starts a component and makes its exports available to others.
-    fn add(&mut self, component: &Component) -> Result<()> {
-        let instance = self.linker.instantiate(&mut self.store, component)?;
-        let engine = self.store.engine().clone();
-        for (name, item) in component.component_type().exports(&engine) {
-            match item.ty {
-                ComponentItem::ComponentFunc(_) => {
-                    let func = instance.get_func(&mut self.store, name).unwrap();
-                    self.linker.root().func_new(name, call(func))?;
-                }
-                ComponentItem::ComponentInstance(interface) => {
-                    let mut linker = self.linker.instance(name)?;
-                    let index = instance.get_export_index(&mut self.store, None, name);
-                    for (name, item) in interface.exports(&engine) {
-                        if let ComponentItem::ComponentFunc(_) = item.ty {
-                            let index =
-                                instance.get_export_index(&mut self.store, index.as_ref(), name);
-                            let func = instance.get_func(&mut self.store, index.unwrap()).unwrap();
-                            linker.func_new(name, call(func))?;
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-        self.instances.push((component.clone(), instance));
-        Ok(())
-    }
-
     /// Finds a function in the interfaces that the components export.
     pub fn export(&mut self, interface: &str, name: &str) -> Option<Func> {
         let import =
             Import { module: interface.to_owned(), name: name.to_owned(), suspends: false };
-        let instances = self.instances.clone();
-        instances.iter().find_map(|(_, instance)| self.function(instance, &import))
+        self.function(&self.instance?, &import)
     }
 
     fn function(&mut self, instance: &Instance, import: &Import) -> Option<Func> {
@@ -205,19 +195,4 @@ impl Running {
         let index = instance.get_export_index(&mut self.store, Some(&interface), &import.name)?;
         instance.get_func(&mut self.store, index)
     }
-}
-
-/// A host function that calls a function of another component.
-fn call(
-    func: Func,
-) -> impl Fn(
-    wasmtime::StoreContextMut<'_, ()>,
-    wasmtime::component::types::ComponentFunc,
-    &[Val],
-    &mut [Val],
-) -> Result<()>
-+ Send
-+ Sync
-+ 'static {
-    move |mut store, _, args, results| func.call(&mut store, args, results)
 }

@@ -745,6 +745,8 @@ saving what it still needs in a frame of its own:
 - An import has a frame while it is pending, or if it takes its arguments in memory. The
   frame holds them until the import has started, which is when it reads them.
 - A task has one frame, for its result, and one waitable set, made when it first waits.
+- Several tasks can be active in one instance, each with its own frames. They share only
+  top-level values, such as atoms.
 - When everything is done at once, nothing is saved, and no waitable set is made.
 
 To continue, the innermost function is called again with its frame. It skips what comes
@@ -945,6 +947,10 @@ those for other interfaces are generated on first use and cached.
 The session alternates between two phases: running session code, and running the
 component store's event loop until a suspended task can continue. Results are written
 to session memory only when their event is delivered.
+
+The components that a session or a program uses are first joined into one, in which each
+imports from the others directly. The host can't pass calls between them itself, because a
+host function can't enter the event loop again while another call waits.
 
 This lets the REPL load any WIT dependency, including another component. The main
 remaining risk is that the bridge is a second implementation of the canonical ABI and

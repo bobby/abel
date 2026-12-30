@@ -4,6 +4,7 @@ use crate::trap::explain;
 use abel_compiler::State;
 use abel_compiler::emit::Site;
 use abel_syntax::{Diagnostic, Sources};
+use std::sync::Mutex;
 use wasmtime::component::types::ComponentFunc;
 use wasmtime::component::{Component, Func, Val};
 use wasmtime::{Config, Engine, Store};
@@ -14,9 +15,13 @@ pub type Source<'a> = (&'a State, &'a Sources, &'a [Site]);
 /// A component that can be called from the command line and from tests.
 pub struct Program {
     engine: Engine,
+    bytes: Vec<u8>,
+    /// The program's own component, without those that it imports from.
     component: Component,
     /// What the component can import.
     pub host: Host,
+    /// The program with the components that it can import from, and how many those are.
+    joined: Mutex<Option<(usize, Component)>>,
 }
 
 impl Program {
@@ -26,7 +31,7 @@ impl Program {
         let engine = Engine::new(&config)?;
         let component = Component::new(&engine, bytes)?;
         let host = Host::new(&engine);
-        Ok(Self { engine, component, host })
+        Ok(Self { engine, bytes: bytes.to_owned(), component, host, joined: Mutex::default() })
     }
 
     /// Incrementing this engine's epoch from another thread interrupts a call.
@@ -86,20 +91,31 @@ impl Program {
                 None => fail(format!("{e:#}")),
             },
         };
-        let mut running = self.host.start().map_err(|e| fail(format!("{e:#}")))?;
-        let store = &mut running.store;
-        let instance =
-            running.linker.instantiate(&mut *store, &self.component).map_err(explained)?;
+        let joined = self.joined().map_err(|e| fail(format!("{e:#}")))?;
+        let store = &mut self.host.store();
+        let instance = self.host.instantiate(store, &joined).map_err(explained)?;
         let func = self.find(store, &instance, path).map_err(fail)?;
         let ty = func.ty(&*store);
         let args = args(path, &ty)?;
         let mut results = vec![Val::Bool(false); ty.results().len()];
-        let called = match ty.async_() {
-            true => futures::executor::block_on(func.call_async(&mut *store, &args, &mut results)),
-            false => func.call(&mut *store, &args, &mut results),
-        };
-        called.map_err(explained)?;
+        self.host.call(store, func, &args, &mut results).map_err(explained)?;
         Ok(results.pop())
+    }
+
+    fn joined(&self) -> wasmtime::Result<Component> {
+        let count = self.host.count();
+        if count == 0 {
+            return Ok(self.component.clone());
+        }
+        let mut joined = self.joined.lock().unwrap();
+        match &*joined {
+            Some((known, component)) if *known == count => Ok(component.clone()),
+            _ => {
+                let component = self.host.join(&self.bytes)?;
+                *joined = Some((count, component.clone()));
+                Ok(component)
+            }
+        }
     }
 
     fn find(

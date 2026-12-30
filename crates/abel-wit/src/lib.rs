@@ -87,10 +87,18 @@ impl Packages {
             true => Some(resolve.select_world(&ids, world).map_err(|e| format!("{e:#}"))?),
             false => None,
         };
-        for (name, bytes) in components {
+        for (i, (name, bytes)) in components.iter().enumerate() {
             let error = |e| format!("reading the WIT of {name}: {e:?}");
             match wit_component::decode(bytes).map_err(error)? {
-                DecodedWasm::Component(other, _) => resolve.merge(other).map_err(error)?,
+                DecodedWasm::Component(mut other, world) => {
+                    // The packages for the components' own worlds all have the same name.
+                    let package = other.worlds[world].package.expect("a world has a package");
+                    let own = &mut other.packages[package].name;
+                    other.package_names.shift_remove(own);
+                    own.name = format!("component{i}");
+                    other.package_names.insert(own.clone(), package);
+                    resolve.merge(other).map_err(error)?
+                }
                 DecodedWasm::WitPackage(..) => return Err(format!("{name} isn't a component")),
             };
         }

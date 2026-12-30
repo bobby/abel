@@ -4,6 +4,7 @@ mod bridge;
 mod component;
 pub mod heap;
 mod host;
+mod join;
 mod macros;
 mod project;
 mod session;

@@ -163,9 +163,9 @@ fn call_import(
     let (func, signature) = caller.data_mut().with(find)?;
     let args = signature.lift(memory.data(&caller), &params)?;
     let mut values = vec![wasmtime::component::Val::Bool(false); signature.has_result() as usize];
-    caller.data_mut().with(|_, running, _| {
+    caller.data_mut().with(|host, running, _| {
         running.store.set_epoch_deadline(1);
-        func.call(&mut running.store, &args, &mut values).map_err(|e| failed(import, e))
+        host.call(&mut running.store, func, &args, &mut values).map_err(|e| failed(import, e))
     })?;
     let mut guest = Guest { caller: &mut caller, memory, allocate };
     let direct = signature.lower(&mut guest, &params, values.first())?;
