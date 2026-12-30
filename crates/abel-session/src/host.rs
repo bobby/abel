@@ -132,7 +132,7 @@ impl Host {
             callers: HashMap::new(),
             stops,
             flows: HashMap::new(),
-            last_id: 0,
+            last_id: crate::standard::INPUT,
         }
     }
 

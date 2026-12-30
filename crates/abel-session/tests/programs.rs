@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use wasmtime::component::Val;
+use wasmtime::component::{Component, Val};
 use wasmtime_wasi::cli::{IsTerminal, StdinStream, StdoutStream};
 
 /// How a stream treats the program.
@@ -20,6 +20,8 @@ enum Pace {
     Quick,
     /// A few bytes at a time, and each time only after a while.
     Slow,
+    /// Enough for long output.
+    Steady,
     Never,
     Closed,
 }
@@ -54,12 +56,12 @@ impl Stream {
             Pace::Quick => Poll::Ready(usize::MAX),
             Pace::Closed => Poll::Ready(0),
             Pace::Never => Poll::Pending,
-            Pace::Slow => {
+            Pace::Slow | Pace::Steady => {
                 let new = || Box::pin(tokio::time::sleep(Duration::from_micros(300)));
                 let pause = self.pause.get_or_insert_with(new);
                 std::task::ready!(pause.as_mut().poll(cx));
                 self.pause = None;
-                Poll::Ready(3)
+                Poll::Ready(if self.pace == Pace::Slow { 3 } else { 1000 })
             }
         }
     }
@@ -190,90 +192,124 @@ fn blocking_output_waits_for_the_host() {
 #[test]
 fn tasks_print_without_mixing() {
     let text = "
-        (defn say ^(~> unit) [^string name ^bool blocks ^s64 times]
+        (ns user (:require [abel.time :as time]))
+        (defn say ^(~> unit) [^string name ^s64 times]
           (when (> times 0)
-            (if blocks (println name times \"abcdefgh\") (println-async name times \"abcdefgh\"))
-            (recur name blocks (dec times))))
-        (defn ^:export later ^(~> unit) []
+            (println name times \"abcdefgh\")
+            (time/sleep (time/ms 1))
+            (recur name (dec times))))
+        (defn ^:export talk ^(~> unit) []
           (with-scope
-            (let [a (spawn (say \"a\" false 6)) b (spawn (say \"b\" false 6))
-                  c (spawn (say \"c\" false 6))]
-              (join a) (join b) (join c))))
-        (defn ^:export both ^(~> unit) []
-          (with-scope
-            (let [a (spawn (say \"a\" false 6)) b (spawn (say \"b\" true 6))
-                  c (spawn (say \"c\" false 6))]
-              (join a) (join b) (join c))))
+            (let [a (spawn (say \"a\" 6)) b (spawn (say \"b\" 6)) c (spawn (say \"c\" 6))]
+              (join a) (join b) (join c)))
+          (flush))
         (defn ^:export left ^(~> unit) []
           (with-scope
-            (spawn (say \"x\" false 1))
-            (spawn (say \"y\" false 1))
+            (spawn (say \"x\" 9))
+            (spawn (say \"y\" 9))
             ())
-          (println \"after\"))";
+          (println \"after\")
+          (flush))";
     for pace in [Pace::Quick, Pace::Slow] {
-        for name in ["later", "both"] {
-            let app = App::new(text, pace, NONE);
-            app.call(name);
-            let output = app.output.text();
-            let mut lines: Vec<_> = output.lines().collect();
-            for name in ["a", "b", "c"] {
-                let own: Vec<_> = lines.iter().filter(|l| l.starts_with(name)).copied().collect();
-                let expected: Vec<_> =
-                    (1..=6).rev().map(|n| format!("{name} {n} abcdefgh")).collect();
-                assert_eq!(own, expected, "{output}");
-            }
-            lines.sort();
-            assert_eq!(lines.len(), 18, "{output}");
+        let app = App::new(text, pace, NONE);
+        app.call("talk");
+        let output = app.output.text();
+        let lines: Vec<_> = output.lines().collect();
+        for name in ["a", "b", "c"] {
+            let own: Vec<_> = lines.iter().filter(|l| l.starts_with(name)).copied().collect();
+            let expected: Vec<_> = (1..=6).rev().map(|n| format!("{name} {n} abcdefgh")).collect();
+            assert_eq!(own, expected, "{output}");
         }
-        // What cancelled tasks were printing doesn't get in the way.
+        assert_eq!(lines.len(), 18, "{output}");
+        // What cancelled tasks have printed still comes.
         let app = App::new(text, pace, NONE);
         app.call("left");
-        assert!(app.output.text().ends_with("\nafter\n"), "{}", app.output.text());
-        assert!(app.output.text().starts_with("x 1 abcdefgh\ny 1 abc"));
+        assert_eq!(app.output.text(), "x 9 abcdefgh\ny 9 abcdefgh\nafter\n");
     }
 }
 
 #[test]
-fn output_that_cannot_wait_is_dropped() {
+fn slow_output_stops_nothing_until_there_is_much() {
     let text = "
-        (defn ^:export talk ^string [] (println \"one\") (println \"two\") \"done\")
-        (defn ^:export ask ^string [] (or-else (read-line) \"nothing\"))
-        (defn ^:export ask-twice ^(~> string) []
-          (str (or-else (read-line) \"-\") (or-else (read-line) \"-\")))";
-    let app = App::new(text, Pace::Quick, (Pace::Quick, "line\n"));
-    assert_eq!(app.call("talk"), "done");
-    assert_eq!(app.output.text(), "one\ntwo\n");
-    assert_eq!(app.call("ask"), "line");
+        (ns user (:require [abel.time :as time] [abel.string :as string]))
+        (defn ^:export talk ^(~> string) []
+          (println \"one\")
+          (atomic (println \"two\"))
+          (time/sleep (time/ms 1))
+          (println \"three\")
+          \"done\")
+        (def line (string/join \"\" (repeat 1000 \"0123456789\")))
+        (defn lines ^unit [^s64 n] (when (> n 0) (println n line) (recur (dec n))))
+        (defn ^:export much ^(~> string) [] (lines 30) \"done\")
+        (defn ^:main start [] (lines 30))";
     for pace in [Pace::Never, Pace::Closed] {
         let app = App::new(text, pace, NONE);
         assert_eq!(app.call("talk"), "done");
         assert_eq!(app.output.text(), "");
     }
-    let app = App::new(text, Pace::Slow, NONE);
-    assert_eq!(app.call("talk"), "done");
-    assert!("one\n".starts_with(&app.output.text()));
-    let app = App::new(text, Pace::Quick, (Pace::Slow, "line\nmore\n"));
-    assert!(app.call("ask").contains("unreachable"), "{}", app.call("ask"));
-    assert_eq!(app.call("ask-twice"), "linemore");
+    let app = App::new(text, Pace::Steady, NONE);
+    assert_eq!(app.call("much"), "done");
+    // A program ends only after all of it.
+    let app = App::new(text, Pace::Steady, NONE);
+    assert_eq!(app.program.main(None).unwrap(), 0);
+    let line = "0123456789".repeat(1000);
+    let expected: String = (1..=30).rev().map(|n| format!("{n} {line}\n")).collect();
+    assert!(app.output.text() == expected);
+}
+
+/// An export that isn't async can't wait, and nothing goes on after it.
+#[test]
+fn exports_that_cannot_wait() {
+    let text = "
+        (ns user (:require [abel.string :as string]))
+        (def line (string/join \"\" (repeat 3000 \"0123456789\")))
+        (defn ^:export talk ^unit [^s64 n] (println n line))
+        (defn ^:export little ^unit [] (println \"little\") (flush))
+        (defn ^:export later ^(~> unit) [] (println \"later\") (flush))";
+    let app = App::new(text, Pace::Steady, NONE);
+    let host = &app.program.host;
+    let mut store = host.store();
+    let component = Component::new(app.program.engine(), app.program.bytes()).unwrap();
+    let instance = host.instantiate(&mut store, &component).unwrap();
+    let find = |store: &mut _, name: &str| instance.get_func(store, name).unwrap();
+    let talk = find(&mut store, "talk");
+    // The host has the first. There is room for the next two, but not for the others.
+    for n in 1..=5 {
+        let args = [Val::S64(n)];
+        host.runtime.block_on(async { talk.call_async(&mut store, &args, &mut []).await }).unwrap();
+    }
+    let little = find(&mut store, "little");
+    host.runtime.block_on(async { little.call_async(&mut store, &[], &mut []).await }).unwrap();
+    let later = find(&mut store, "later");
+    host.runtime.block_on(async { later.call_async(&mut store, &[], &mut []).await }).unwrap();
+    let line = "0123456789".repeat(3000);
+    let output = app.output.text();
+    let short = output.replace(&line, "...");
+    assert_eq!(short, "1 ...\n2 ...\n3 ...\n[60006 bytes of output were lost]\nlittle\nlater\n");
 }
 
 #[test]
 fn input_is_read_by_lines() {
     let text = "
-        (defn lines ^(~> (Vec string)) [^bool blocks ^(Vec string) found]
-          (match (if blocks (read-line) (read-line-async))
-            (some line) (recur blocks (conj found line))
+        (ns user (:require [abel.time :as time]))
+        (defn lines ^(~> (Vec string)) [^(Vec string) found]
+          (match (read-line)
+            (some line) (recur (conj found line))
             (none) found))
-        (defn ^:export here ^(~> string) [] (pr-str (lines true [])))
-        (defn ^:export later ^(~> string) [] (pr-str (lines false [])))
+        (defn ^:export all ^(~> string) [] (pr-str (lines [])))
         (defn ^:export shared ^(~> string) []
           (with-scope
-            (let [a (spawn (lines false [])) b (spawn (lines true [])) c (spawn (lines false []))]
+            (let [a (spawn (lines [])) b (spawn (lines [])) c (spawn (lines []))]
               (str (+ (count (join a)) (+ (count (join b)) (count (join c))))))))
         ;; A cancelled read loses nothing.
         (defn ^:export cancelled ^(~> string) []
-          (with-scope (spawn (read-line-async)) ())
-          (pr-str (lines true [])))";
+          (with-scope (spawn (read-line)) ())
+          (pr-str (lines [])))
+        ;; Others go on while one waits.
+        (defn ^:export patient ^(~> string) []
+          (select
+            [_ (read-line)] \"a line\"
+            [_ (time/sleep (time/ms 5))] \"slept\"))";
     let long = "x".repeat(10_000);
     let input = format!("one\r\n\ntwo é\n{long}\nlast");
     let expected = format!("[\"one\" \"\" \"two é\" \"{long}\" \"last\"]");
@@ -284,10 +320,8 @@ fn input_is_read_by_lines() {
             Pace::Quick => &*expected,
             _ => "[\"one\" \"\" \"two é\" \"last\"]",
         };
-        for name in ["here", "later"] {
-            let app = App::new(text, Pace::Quick, (pace, input));
-            assert_eq!(app.call(name), expected, "{name}");
-        }
+        let app = App::new(text, Pace::Quick, (pace, input));
+        assert_eq!(app.call("all"), expected);
         let app = App::new(text, Pace::Quick, (pace, input));
         let count = expected.matches("\" \"").count() + 1;
         assert_eq!(app.call("shared"), count.to_string());
@@ -295,7 +329,9 @@ fn input_is_read_by_lines() {
     let app = App::new(text, Pace::Quick, (Pace::Slow, short));
     assert_eq!(app.call("cancelled"), "[\"one\" \"\" \"two é\" \"last\"]");
     let app = App::new(text, Pace::Quick, (Pace::Closed, ""));
-    assert_eq!(app.call("here"), "[]");
+    assert_eq!(app.call("all"), "[]");
+    let app = App::new(text, Pace::Quick, (Pace::Never, ""));
+    assert_eq!(app.call("patient"), "slept");
 }
 
 #[test]
@@ -340,7 +376,8 @@ fn mistakes() {
         ("(def x (do (println \"a\") 1))", "the value of `x` can't print"),
         ("(def x (or-else (read-line) \"\"))", "the value of `x` can't read standard input"),
         ("(defmacro m [a] (println \"a\") (ok a))", "the macro `m` can't print"),
-        ("(defn f [] (atomic (println-async 1)))", "suspend"),
+        ("(defn f [] (atomic (read-line)))", "suspend"),
+        ("(defn ^:export f ^string [] (or-else (read-line) \"\"))", "suspend"),
         ("(defn ^{:export \"wasi:cli/run#walk\"} f [] ())", "has no function `walk`"),
     ];
     for (text, expected) in errors {
@@ -394,11 +431,11 @@ fn sessions_print_and_read() {
     };
     let both = |printed: &str, value: &str| (printed.to_owned(), value.to_owned());
     assert_eq!(eval("(println \"a\" 1)"), both("a 1\n", "() : unit"));
-    assert_eq!(eval("(println-async \"a\") (prn \"b\")"), both("a\n\"b\"\n", "() : unit"));
+    assert_eq!(eval("(println \"a\") (flush) (prn \"b\")"), both("a\n\"b\"\n", "() : unit"));
     assert_eq!(eval("(map println [1 2])").0, "1\n2\n");
     assert_eq!(eval("(atomic (println 1) 2)"), both("1\n", "2 : s64"));
     assert_eq!(eval("(read-line)"), both("", "(some \"one\") : (Option string)"));
-    assert_eq!(eval("(def x (do (println \"in\") (read-line-async)))").0, "in\n");
+    assert_eq!(eval("(def x (do (println \"in\") (read-line)))").0, "in\n");
     assert_eq!(
         eval("[x (read-line) (read-line)]").1,
         "[(some \"two\") (some \"three\") (none)] : (Vec (Option string))"

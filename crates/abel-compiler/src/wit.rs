@@ -146,7 +146,7 @@ impl State {
         let is = |name: &str| self.core_def(name) == Some(id);
         match () {
             () if is("start-output") => OUTPUT,
-            () if is("start-input") => INPUT,
+            () if is("read-input") => INPUT,
             () => &[],
         }
     }

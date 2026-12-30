@@ -54,8 +54,6 @@
     (func $bytes_new (result i64)))
   (import "wasi:cli/stdout@0.3.0" "[async-lower][stream-write-0]write-via-stream"
     (func $bytes_write (param i32 i32 i32) (result i32)))
-  (import "wasi:cli/stdout@0.3.0" "[stream-cancel-write-0]write-via-stream"
-    (func $bytes_cancel_write (param i32) (result i32)))
   (import "wasi:cli/stdout@0.3.0" "[stream-drop-writable-0]write-via-stream"
     (func $bytes_drop_writer (param i32)))
   (import "wasi:cli/stdout@0.3.0" "[future-drop-readable-1]write-via-stream"
@@ -1172,9 +1170,6 @@
   (func (export "output_write") (param $items i32) (param $count i32) (param $writer i32)
     (result i32)
     (call $bytes_write (local.get $writer) (local.get $items) (local.get $count)))
-
-  (func (export "output_cancel") (param $writer i32) (result i32)
-    (call $bytes_cancel_write (local.get $writer)))
 
   (func (export "output_close") (param $writer i32)
     (call $bytes_drop_writer (local.get $writer)))

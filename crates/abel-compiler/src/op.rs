@@ -210,8 +210,6 @@ pub enum Unable {
     Undelivered,
     /// Something that needs a task to go on after the function is done.
     NoTask,
-    /// Input that isn't there yet, where nothing can wait for it.
-    NoInput,
 }
 
 /// Operations on the standard streams of WASI. Streams are given by their numbers, and what
@@ -221,7 +219,6 @@ pub enum Standard {
     /// Opens standard error if its operand is true, and otherwise standard output.
     OpenOutput,
     Write,
-    CancelWrite,
     CloseOutput,
     OpenInput,
     /// Reads into an array that has room for a number of bytes.
@@ -241,7 +238,6 @@ impl Standard {
         match self {
             Standard::OpenOutput => "output_open",
             Standard::Write => "output_write",
-            Standard::CancelWrite => "output_cancel",
             Standard::CloseOutput => "output_close",
             Standard::OpenInput => "input_open",
             Standard::Read => "input_read",
@@ -416,10 +412,6 @@ pub const BUILTINS: &[(&str, Builtin)] = {
         ("println", Print("write-out", Printed::Line)),
         ("prn", Print("write-out", Printed::Source)),
         ("eprintln", Print("write-err", Printed::Line)),
-        ("print-async", Print("write-out-async", Printed::Text)),
-        ("println-async", Print("write-out-async", Printed::Line)),
-        ("prn-async", Print("write-out-async", Printed::Source)),
-        ("eprintln-async", Print("write-err-async", Printed::Line)),
         ("byte-count", Exact(Op::ByteCount, 1)),
         ("bytes", Exact(Op::StringBytes, 1)),
         ("chars", Exact(Op::StringChars, 1)),
@@ -509,7 +501,6 @@ const INTERNAL: &[(&str, Builtin)] = &[
     ("task-wait-for", Builtin::Exact(Op::TaskWaitFor, 1)),
     ("output-open", Builtin::Exact(Op::Standard(Standard::OpenOutput), 1)),
     ("output-write", Builtin::Exact(Op::Standard(Standard::Write), 2)),
-    ("output-cancel", Builtin::Exact(Op::Standard(Standard::CancelWrite), 1)),
     ("output-close", Builtin::Exact(Op::Standard(Standard::CloseOutput), 1)),
     ("input-open", Builtin::Exact(Op::Standard(Standard::OpenInput), 0)),
     ("input-read", Builtin::Exact(Op::Standard(Standard::Read), 3)),
@@ -517,7 +508,6 @@ const INTERNAL: &[(&str, Builtin)] = &[
     ("wait-here", Builtin::Exact(Op::Standard(Standard::Wait), 1)),
     ("poll-here", Builtin::Exact(Op::Standard(Standard::Poll), 1)),
     ("can-wait-here?", Builtin::Exact(Op::Standard(Standard::CanWait), 0)),
-    ("fail-no-input", Builtin::Exact(Op::Fail(Unable::NoInput), 0)),
     ("may-wait?", Builtin::Exact(Op::MayWait, 1)),
     ("recoveries", Builtin::Exact(Op::Recoveries, 0)),
     ("scope-open", Builtin::Exact(Op::ScopeOpen, 0)),
@@ -753,9 +743,7 @@ impl Op {
                 Standard::Write => (&[BYTES, TASK], TASK),
                 Standard::OpenInput => (&[], TASK),
                 Standard::Read => (&[BYTES, INDEX, TASK], TASK),
-                Standard::CancelWrite | Standard::CancelRead | Standard::Wait | Standard::Poll => {
-                    (&[TASK], TASK)
-                }
+                Standard::CancelRead | Standard::Wait | Standard::Poll => (&[TASK], TASK),
                 Standard::CloseOutput => (&[TASK], UNIT),
                 Standard::CanWait => (&[], BOOL),
             },

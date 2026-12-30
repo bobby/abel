@@ -82,10 +82,6 @@ pub fn explain<'a>(
                 "what this gives away needs a task to finish it, and only async exports have one"
                     .to_owned()
             }
-            Trap::Unable(Unable::NoInput) => {
-                "`read-line` has to wait for input, which is only possible in async exports"
-                    .to_owned()
-            }
             Trap::Inside => unreachable!("a call doesn't trap itself"),
             Trap::Suspends(id) => {
                 let name = &state.def(id).name;

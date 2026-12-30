@@ -1055,35 +1055,43 @@ It has the names of `clojure.string`, such as `split`, `join`, `trim`, `replace`
 `Option`, and `(env)` a map. A function such as `exit`, whose result can have any type and
 therefore never comes, fits wherever something else is expected, or nothing.
 
-`print`, `println`, `prn`, `eprintln` and `read-line` are in `abel.core`. WASI only has
-asynchronous output, so each exists in two versions:
+`print`, `println`, `prn`, `eprintln`, `flush` and `read-line` are in `abel.core`. WASI only
+has asynchronous streams. **Printing doesn't suspend, and reading does**, because the host
+takes output almost at once, but input can depend on a person.
 
-- **The plain one blocks.** It doesn't count as suspending, so it can be used anywhere, also in
-  `atomic`. While it waits, every task of the program waits.
-- **The one that ends in `-async`,** such as `println-async`, suspends, so that other tasks go
-  on.
-- An export that isn't `async` can't block in WASI, and can't withdraw a write either. If the
-  host doesn't take output at once, the write stays open, and what is printed until the host has
-  taken it is dropped: a message shouldn't end the program or fill its memory. `read-line` traps
-  if it would have to wait.
-- What different tasks print is never mixed within one call. A call that blocks also finishes
-  what a waiting task was printing. What a cancelled task was printing can still appear, with the
-  next output. If the output is closed, printing does nothing.
-- `read-line` returns `none` at the end. What isn't UTF-8 becomes U+FFFD.
+- **Printing** offers its text to the host at once. What the host doesn't take yet is kept, and
+  a task of its own hands it over. So printing can be used anywhere, also in `atomic` and in
+  exports that aren't `async`, and other tasks go on.
+- Printing waits only when more than 64 KB is left. The whole program then stops until less is.
+  An export that isn't `async` can't wait in WASI. It loses such text, and the output says how
+  many bytes were lost.
+- `(flush)` waits until everything has been taken. A program marked `^:main` does that at its
+  end, and `exit` does too. Text that is left when another export that isn't `async` returns
+  comes with the next output.
+- A program that traps can lose what the host hadn't taken yet. In `wasmtime run`, a terminal,
+  a file and a pipe take everything at once.
+- What different tasks print is never mixed within one call. If the output is closed, printing
+  does nothing.
+- **`read-line` suspends**, so other tasks go on, and an export that uses it must be `async`.
+  It returns `none` at the end. What isn't UTF-8 becomes U+FFFD. A cancelled one loses nothing.
 - Several values are separated by spaces, and written as `str` does. `prn` uses `pr-str`.
-- The value of a `def` in a file and macros can't print, since both run where nothing can be
-  imported.
+- The value of a `def` in a file and macros can't print or read, since both run where nothing
+  can be imported.
 - A project whose world is named must import `wasi:cli/stdout` and `wasi:cli/stderr` itself, or
   `wasi:cli/stdin`. Inferred worlds import what is used.
-- In a session these functions use the streams of `abel` directly, so the `-async` versions never
-  let other tasks go on. `abel.cli/exit` ends only the form.
+- In a session, printing uses the streams of `abel` directly, and nothing is ever left. While
+  the prompt waits for a form, what is typed belongs to the prompt, and a task that reads goes
+  on once a form runs. `abel.cli/exit` ends only the form.
 
-These are the only functions with two versions. Whatever else waits, such as `sleep`, HTTP and
-files, suspends.
+Two alternatives were rejected. If printing suspended, it couldn't be used in `atomic`, in
+exports that aren't `async`, or for cleaning up, and what was printed before a trap would be
+lost more often. A separate function for debugging would need an import that only Abel's own
+host has. Earlier, each function had a version that blocks and one that suspends; those had to
+take over each other's operations, and blocking stopped all tasks for every slow write.
 
-Blocking works by starting the operation and calling `waitable-set.wait`, which Wasmtime 52
-allows by default in async exports. The synchronous form of `stream.write` needs a feature
-that is off by default. Both were tried with components written by hand.
+Waiting without suspending works by starting the operation and calling `waitable-set.wait`,
+which Wasmtime 52 allows by default in async exports. The synchronous form of `stream.write`
+needs a feature that is off by default.
 
 #### Time and random values: `abel.time` and `abel.random`
 
