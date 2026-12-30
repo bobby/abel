@@ -601,6 +601,11 @@ intermediate representation:
 3. Removes matching pairs and turns final uses into moves.
 4. Adds in-place update paths, guarded by a check that the count is one.
 
+Owned values are counted at run time too: a function that borrows one holds a reference
+of its own while it runs. Calls therefore work the same way for all values, and the rules
+in section 4.3 are only a check. The count of an owned value is one whenever its owner is
+the only one that uses it, which is what lets `freeze` keep a buffer's memory.
+
 Drop code is generated per layout. Dropping long structures must not recurse
 without a bound, so recursive layouts use a work list: blocks that are waiting to be
 freed are linked to each other.
@@ -610,12 +615,29 @@ compiler flag, so tests can compare it with the optimized form.
 
 ### 4.3 Owned values
 
-Ownership is visible in one place: using an owned value after it has been consumed is
-a compile error.
+Ownership is visible in one place: using an owned value after it has been given away
+is a compile error, which shows where that happened.
 
+- `^:owned` before the name of a record or variant gives each of its values one owner:
+  `(defrecord ^:owned Ticket [^s64 number])`.
 - A record, variant or tuple containing an owned value is itself owned.
-- Persistent collections and ordinary closures can't hold owned values. `par` and
-  `spawn` bodies can capture them, because those bodies run once.
+- A function takes over an argument if it gives it away in turn: by returning it, putting
+  it into another value or passing it to something that takes it over. Otherwise the
+  function only borrows it, and its caller can go on using it. This is inferred. It isn't
+  part of the function's type, so when a session redefines a function that borrowed an
+  argument as one that takes it over, callers that rely on that are reported as broken.
+  A call through a function value takes over all of its arguments.
+- `let` gives a value another name. A `match` or a field access can take a part out,
+  after which the other parts can still be used.
+- A value that is given away in a loop must be new each time, or be what `recur` passes on.
+- Persistent collections, arrays, atoms, lazy values and ordinary closures can't hold owned
+  values. `par` and `spawn` bodies can capture them, because those bodies run once, and
+  take them over. The body of `with-scope` can borrow them. A task whose result is owned is
+  itself owned, and `join` takes it over.
+- The value of a `def` can be borrowed but not given away.
+- A generic function can be used with owned values if its code treats them correctly. This
+  is checked for each type it is used with.
+- An owned value is dropped straight after its last use, like any other.
 - `(share handle)` converts an owned resource into a counted one. It can be borrowed
   for calls but never given away, and is dropped with its last reference.
 

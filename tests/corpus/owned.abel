@@ -1,0 +1,88 @@
+; Values with one owner. What isn't allowed is in `tests/diagnostics/owned.abel`.
+(defrecord ^:owned Token [^s64 id ^string name])
+(defn token [id] (->Token id (str "t" id)))
+(defn show [^Token t] (str (:name t) "/" (:id t)))
+(defn close ^Token [^Token t] t)
+
+; What only looks at a value borrows it.
+(let [t (token 1)] [(show t) (show t) (:name (close t))])
+;=> ["t1/1" "t1/1" "t1"] : (Vec string)
+(let [t (token 1) u t] [(show u) (show t) (show (close u))])
+;=> ["t1/1" "t1/1" "t1/1"] : (Vec string)
+(token 1)
+;=> (->Token 1 "t1") : Token
+(let [t (token 1)] [(= t t) (= t (token 1)) (= t (token 2))])
+;=> [true true false] : (Vec bool)
+(let [t (token 1)] (str t t))
+;=> "(->Token 1 \"t1\")(->Token 1 \"t1\")" : string
+
+; Branches that give it away, or not
+(defn maybe-close [^Token t close?] (if close? (:id (close t)) 0))
+[(maybe-close (token 5) true) (maybe-close (token 5) false)]
+;=> [5 0] : (Vec s64)
+(let [t (token 3)]
+  (if (= (:id t) 3) (show (close t)) (str (show t) (show (close t)))))
+;=> "t3/3" : string
+(defn early ^(Result string string) [^Token t ^(Result s64 string) r]
+  (let [n (? r)] (ok (str n (show (close t))))))
+[(early (token 1) (ok 2)) (early (token 1) (err "no"))]
+;=> [(ok "2t1/1") (err "no")] : (Vec (Result string string))
+
+; Loops
+(loop [t (token 0) i 0]
+  (if (= i 3) (show t) (recur (->Token (+ (:id (close t)) i) "n") (inc i))))
+;=> "n/3" : string
+(let [t (token 7)]
+  (loop [all [] i 0] (if (= i 2) all (recur (conj all (show t)) (inc i)))))
+;=> ["t7/7" "t7/7"] : (Vec string)
+(defn times [^Token t n total] (if (= n 0) total (recur t (dec n) (+ total (:id t)))))
+(let [t (token 7)] [(times t 3 0) (times t 2 0)])
+;=> [21 14] : (Vec s64)
+(let [t (token 7)]
+  [(loop [u t i 0] (if (= i 2) (show u) (recur u (inc i)))) (show t)])
+;=> ["t7/7" "t7/7"] : (Vec string)
+(let [t (token 7)]
+  (loop [i 0]
+    (if (= i 2) (show (close t)) (recur (inc i)))))
+;=> "t7/7" : string
+(loop [i 0]
+  (let [t (token i) u (close t)] (if (= i 2) (show u) (recur (inc i)))))
+;=> "t2/2" : string
+
+; Values that have one are owned too, and their parts can be taken apart.
+(defrecord Two [^Token a ^Token b ^string note])
+(defvariant Slot (empty) (full [^Token t]))
+(let [two (->Two (token 1) (token 2) "n") a (close (:a two))]
+  [(show a) (show (:b two)) (:note two) (show (close (:b two))) (:note two)])
+;=> ["t1/1" "t2/2" "n" "t2/2" "n"] : (Vec string)
+(match (tuple (token 1) (token 2)) (tuple a b) (str (show (close b)) (show (close a))))
+;=> "t2/2t1/1" : string
+(defn slot-id [s] (match s (empty) 0 (full t) (:id t)))
+(let [s (full (token 4))] [(slot-id s) (slot-id s) (slot-id (empty))])
+;=> [4 4 0] : (Vec s64)
+(let [o (some (token 1))] (match o (some t) (show (close t)) (none) ""))
+;=> "t1/1" : string
+
+; Functions for any type
+(defn same [x] x)
+(defn both [x] (tuple x x))
+(show (same (token 1)))
+;=> "t1/1" : string
+(both 1)
+;=> (tuple 1 1) : (Tuple s64 s64)
+(reduce (fn [^Token t n] (->Token (+ n (:id t)) (:name t))) (token 1) [1 2 3])
+;=> (->Token 7 "t1") : Token
+(let [f (fn [^Token t] (show t))] (f (token 1)))
+;=> "t1/1" : string
+
+; Bodies that run once can hold them.
+(let [t (token 1)] [(with-scope (show t)) (show t)])
+;=> ["t1/1" "t1/1"] : (Vec string)
+(let [t (token 1)] (join (spawn (show t))))
+;=> "t1/1" : string
+(let [task (spawn (token 1))] (show (join task)))
+;=> "t1/1" : string
+(let [t (token 1) u (token 2)] (par [a (show t) b (close u)] (str a (show b))))
+;=> "t1/1t2/2" : string
+(let [t (token 1)] (try-join (spawn (close t))))
+;=> (some (->Token 1 "t1")) : (Option Token)

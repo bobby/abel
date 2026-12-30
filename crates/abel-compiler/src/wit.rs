@@ -243,7 +243,13 @@ impl Compiler {
             let kind_of_def = DefKind::Type(type_id);
             let name = item.name.clone();
             let def = self.add_wit_def(&full, item.name, at, item.docs, kind_of_def, Vec::new());
-            self.state.types.push(Arc::new(TypeDef { name, def, params: 0, kind }));
+            self.state.types.push(Arc::new(TypeDef {
+                name,
+                def,
+                params: 0,
+                is_owned: false,
+                kind,
+            }));
             self.add_cases(&full, def);
         }
         Ok(full)
@@ -290,7 +296,7 @@ impl Compiler {
             suspends: false,
             body: Expr::new(ty.clone(), span, ExprKind::Make(0, Vec::new())),
         };
-        let code = Arc::new(Code { functions: vec![none], locals: Vec::new() });
+        let code = Arc::new(Code { functions: vec![none], locals: Vec::new(), names: Vec::new() });
         let kind = DefKind::Value { ty, global: self.new_global(), code, order: 0 };
         let form = Form::new(Kind::Vector(Vec::new()), span);
         let def = Def { kind: Some(kind), ..Def::new(&namespace, &name, span, form, Class::Value) };
@@ -444,5 +450,5 @@ fn import_code(import: Import, signature: &Signature, span: Span) -> Code {
         suspends: import.suspends,
         body: Expr::new(ret, span, ExprKind::Import(Arc::new(import))),
     };
-    Code { functions: vec![function], locals: signature.params.clone() }
+    Code { functions: vec![function], locals: signature.params.clone(), names: Vec::new() }
 }

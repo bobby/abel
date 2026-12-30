@@ -1,0 +1,76 @@
+(ns owned)
+
+(defrecord ^:owned Token [^s64 id])
+(defrecord Two [^Token a ^Token b])
+(defn show ^s64 [^Token t] (:id t))
+(defn close ^Token [^Token t] t)
+(defn shut [t] (show (close t)))
+(defn wrap [x] (tuple x x))
+
+(defn twice [^Token t]
+  (tuple (close t) (close t)))
+
+(defn after [^Token t]
+  (let [u (close t)] (+ (show u) (show t))))
+
+(defn through-functions [^Token t]
+  (shut t)
+  (show t))
+
+(defn in-a-branch [^Token t early]
+  (when early (shut t) ())
+  (show t))
+
+(defn while-borrowed [^Token t]
+  (= t (close t)))
+
+(defn in-a-loop [^Token t]
+  (loop [i 0]
+    (when (< i 3)
+      (shut t)
+      (recur (inc i)))))
+
+(defn again-and-again [^Token t n]
+  (if (= (shut t) n) 0 (recur t n)))
+
+(defn other-name [^Token t]
+  (let [u t] (shut u) (show t)))
+
+(defn part [^Two two]
+  (shut (:a two))
+  (shut (:b two))
+  two)
+
+(defn in-a-vector [^Token t]
+  [t])
+
+(defn in-an-atom [^Token t]
+  (atom (some t)))
+
+(defn all-of-them [^(Vec s64) ids]
+  (count (map ->Token ids)))
+
+(defn captured [^Token t]
+  (map (fn [n] (+ n (show t))) [1 2]))
+
+(defn in-a-task [^Token t]
+  (let [task (spawn (show t))]
+    (+ (show t) (join task))))
+
+(defn joined-twice []
+  (let [task (spawn (->Token 1))]
+    (+ (show (join task)) (show (join task)))))
+
+(defn for-any-type []
+  (wrap (->Token 1)))
+
+(defn unknown [^(Fn [Token] s64) f ^Token t]
+  (+ (f t) (f t)))
+
+(def global (->Token 1))
+(def looked (show global))
+(defn given [] (close global))
+(def other global)
+(deflazy later (->Token 1))
+(defn use-later [] (close later))
+(defn takes-any [^Token t x f] (f x) (close t) (str x (show t)))

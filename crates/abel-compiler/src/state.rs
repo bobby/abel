@@ -38,6 +38,8 @@ pub struct TypeDef {
     pub def: DefId,
     /// How many type parameters it has. They are variables in the types of its fields.
     pub params: usize,
+    /// Whether `^:owned` marks it: each value has one owner.
+    pub is_owned: bool,
     pub kind: TypeKind,
 }
 
@@ -113,6 +115,8 @@ pub struct Def {
     /// Why it may suspend: the first such call, why its callee may, and so on.
     pub(crate) suspension: Arc<[(Span, String)]>,
     pub(crate) instance: Option<Instance>,
+    /// What it does with values that have one owner.
+    pub(crate) ownership: crate::owned::Ownership,
     /// What it is a part of, if it isn't a definition of its own.
     pub(crate) part: Option<Part>,
     /// Present for macros.
@@ -176,6 +180,7 @@ impl Def {
             broken: None,
             suspension: Arc::new([]),
             instance: None,
+            ownership: Default::default(),
             part: None,
             macro_params: None,
             expanded: false,

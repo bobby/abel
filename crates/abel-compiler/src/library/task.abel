@@ -18,7 +18,7 @@
       (task-wake (nth waiting i))
       (recur (inc i)))))
 
-(defn ^:private end-task ^unit [^(Atom (TaskState a)) state ^(TaskState a) end]
+(defn ^:private ^:trusted end-task ^unit [^(Atom (TaskState a)) state ^(TaskState a) end]
   (match (deref state)
     (task-running _ waiting) (do (reset! state end) (wake-all waiting))
     _ ()))
@@ -31,7 +31,7 @@
       :else (recur (inc i)))))
 
 ;; What `spawn` stands for.
-(defn ^:private spawn* ^(~> (Task a)) [^(Fn [] (~> a)) body]
+(defn ^:private ^:trusted spawn* ^(~> (Task a)) [^(Fn [] (~> a)) body]
   (let [state (atom (task-running 0 (array)))]
     (task-start
       (fn []
@@ -46,7 +46,7 @@
   (let [scope (scope-open)]
     (finally body (fn [] (scope-close scope)))))
 
-(defn try-join
+(defn ^:trusted ^:takes try-join
   "Waits until a task is done and returns its result, or `none` if it was cancelled."
   ^(~> (Option a)) [^(Task a) task]
   (let [state (:state task)]
@@ -73,7 +73,7 @@
     (some value) value
     (none) (fail-cancelled)))
 
-(defn cancel
+(defn ^:trusted cancel
   "Cancels a task unless it is done. One that is running, such as the one that calls this,
   goes on until it has to wait."
   ^(~> unit) [^(Task a) task]
@@ -151,7 +151,7 @@
   (let [waiting @(:waiting group)]
     (when (not= waiting 0) (task-wake waiting))))
 
-(defn ^:private par-start ^(~> (Task a)) [^ParGroup group ^(Fn [] (~> a)) body]
+(defn ^:private ^:trusted par-start ^(~> (Task a)) [^ParGroup group ^(Fn [] (~> a)) body]
   (let [ended (atom false)]
     (spawn*
       (fn []
@@ -163,7 +163,7 @@
             (par-end group)))))))
 
 ;; The same for one that `?` can leave.
-(defn ^:private par-try
+(defn ^:private ^:trusted par-try
   ^(~> (Task (Result a b))) [^ParGroup group ^(Fn [] (~> (Result a b))) body]
   (par-start group
     (fn []
@@ -180,12 +180,12 @@
     (finally (fn [] (task-wait)) (fn [] (reset! (:waiting group) 0) ()))
     (recur group)))
 
-(defn ^:private par-check ^unit [^(Task a) task]
+(defn ^:private ^:trusted par-check ^unit [^(Task a) task]
   (match (deref (:state task))
     (task-cancelled) (fail-cancelled)
     _ ()))
 
-(defn ^:private par-failed? ^bool [^(Task (Result a b)) task]
+(defn ^:private ^:trusted par-failed? ^bool [^(Task (Result a b)) task]
   (match (deref (:state task))
     (task-finished (err _)) true
     _ false))

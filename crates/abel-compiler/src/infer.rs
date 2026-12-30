@@ -211,7 +211,7 @@ struct Engine<'a> {
 impl Output {
     /// What stands for a function that can't be compiled.
     pub fn broken(signature: Signature) -> Self {
-        let code = ir::Code { functions: Vec::new(), locals: Vec::new() };
+        let code = ir::Code { functions: Vec::new(), locals: Vec::new(), names: Vec::new() };
         Self { signature, code, suspension: Vec::new() }
     }
 }
@@ -2072,7 +2072,11 @@ impl<'a> Engine<'a> {
                 ret,
             });
         }
-        let mut code = ir::Code { functions, locals: std::mem::take(&mut self.locals) };
+        let mut code = ir::Code {
+            functions,
+            locals: std::mem::take(&mut self.locals),
+            names: body.locals.iter().map(|local| local.name.clone()).collect(),
+        };
         if self.diagnostics.is_empty() {
             own::own(Layouts::new(self.state), &mut code);
             crate::suspend::plan(&mut code);
