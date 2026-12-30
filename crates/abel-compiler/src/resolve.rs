@@ -269,6 +269,19 @@ pub fn parse_type(
     deps: &mut BTreeSet<DefId>,
     vars: &mut Vars,
 ) -> Result<Type, Diagnostic> {
+    parse_part(state, ns, form, deps, vars, None)
+}
+
+/// Reads a type in the definition of the type `own`, whose name alone stands for the type
+/// with its own parameters there.
+pub fn parse_part(
+    state: &State,
+    ns: &str,
+    form: &Form,
+    deps: &mut BTreeSet<DefId>,
+    vars: &mut Vars,
+    own: Option<DefId>,
+) -> Result<Type, Diagnostic> {
     if let Some(name) = form.name().filter(|name| is_type_variable(name)) {
         let known = vars.iter().position(|(known, _)| known == name);
         let index = known.unwrap_or_else(|| {
@@ -288,7 +301,7 @@ pub fn parse_type(
                 deps.insert(id);
                 let ty = state.type_of_def(id);
                 let Type::Con(_, params) = &ty else { unreachable!() };
-                if !params.is_empty() {
+                if !params.is_empty() && own != Some(id) {
                     let message =
                         format!("`{symbol}` needs {}", count(params.len(), "type argument"));
                     return Err(Diagnostic::at(form.span, message, "")
@@ -327,7 +340,7 @@ pub fn parse_type(
             deps.insert(id);
             defined = Some(state.type_of_def(id));
         }
-        let parse = |form: &Form| parse_type(state, ns, form, deps, vars);
+        let parse = |form: &Form| parse_part(state, ns, form, deps, vars, own);
         let (con, arity) = match head.name() {
             _ if let Some(Type::Con(con, params)) = &defined => (con.clone(), params.len()),
             Some("Fn") => {
@@ -893,8 +906,11 @@ impl<'a> Resolver<'a> {
                     Some(arity) if arity != args.len() => {
                         let mut diagnostic =
                             arity_error(form.span, &head.to_string(), arity, args.len());
-                        if let Maker::Case(id, _) = maker {
-                            diagnostic = diagnostic.label(self.state.def(id).span, "defined here");
+                        if let Maker::Case(id, case) = maker {
+                            let ty = self.state.type_of_def(id).named().unwrap().id;
+                            diagnostic = diagnostic
+                                .label(self.state.def(id).span, "defined here")
+                                .note(self.state.case_example(ty, case, &head.to_string()));
                         }
                         self.report(diagnostic)
                     }

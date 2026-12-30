@@ -32,8 +32,8 @@ error: this case can't be reached
 
 error: expected `s64`, found `string`
  --> data.abel:9:46
-2 | (defvariant Discount (no-discount) (percent s64) (fixed s64))
-  |                                     ------- this is `s64`
+2 | (defvariant Discount (no-discount) (percent [^s64 amount]) (fixed [^s64 cents]))
+  |                                                   ------ this is `s64`
   ...
 9 | (defn arm-types [d] (match d (percent p) p _ "none"))
   |                                              ^^^^^^ this is `string`
@@ -53,8 +53,8 @@ error: expected `s64`, found `(Result _ string)`
 
 error: expected `s64`, found `string`
   --> data.abel:13:28
- 2 | (defvariant Discount (no-discount) (percent s64) (fixed s64))
-   |                                     ------- `percent` takes `s64` here
+ 2 | (defvariant Discount (no-discount) (percent [^s64 amount]) (fixed [^s64 cents]))
+   |                                                   ------ `percent` takes `s64` here
    ...
 13 | (defn argument [] (percent "ten"))
    |                            ^^^^^ this is `string`

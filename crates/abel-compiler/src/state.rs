@@ -49,7 +49,7 @@ pub struct Field {
 #[derive(Clone, Debug)]
 pub struct Case {
     pub name: String,
-    pub fields: Vec<Type>,
+    pub fields: Vec<Field>,
     pub span: Span,
 }
 
@@ -284,6 +284,16 @@ impl State {
         (0..self.case_count(con)).find(|i| self.case_name(con, *i) == name)
     }
 
+    /// How a case of a record or variant is written with its fields, for messages.
+    pub(crate) fn case_example(&self, ty: TypeId, case: usize, name: &str) -> String {
+        let fields = match &self.type_def(ty).kind {
+            TypeKind::Record(fields) => fields,
+            TypeKind::Variant(cases) => &cases[case].fields,
+        };
+        let fields: String = fields.iter().map(|field| format!(" {}", field.name)).collect();
+        format!("write it as in `({name}{fields})`")
+    }
+
     pub(crate) fn case_count(&self, con: &Con) -> usize {
         match con {
             Con::Named(named) => match &self.type_def(named.id).kind {
@@ -319,8 +329,8 @@ impl State {
                 fields.iter_mut().for_each(|field| field.ty = field.ty.substitute(args));
             }
             TypeKind::Variant(cases) => {
-                for ty in cases.iter_mut().flat_map(|case| &mut case.fields) {
-                    *ty = ty.substitute(args);
+                for field in cases.iter_mut().flat_map(|case| &mut case.fields) {
+                    field.ty = field.ty.substitute(args);
                 }
             }
         }

@@ -583,7 +583,7 @@ fn inferred(packages: Packages, text: &str, call: &str) -> Result<String, String
 fn a_program_without_a_world_can_export_data() {
     let text = "
 (defrecord LineItem [^string name ^(Option s64) cents])
-(defvariant Discount (none-off) (fixed s64 string))
+(defvariant Discount (none-off) (fixed [^s64 cents ^string why]))
 (defvariant Direction (left) (right))
 (defn ^:export item [name] (->LineItem name (some 5)))
 (defn ^:export names [^(Array LineItem) all] (array (:name (nth all 1))))
@@ -598,7 +598,10 @@ fn a_program_without_a_world_can_export_data() {
     assert_eq!(run("fix(none-off, left)"), "(fixed((1, \"new\")), left)");
     for (text, message) in [
         ("(defn ^:export f [] (fn [^s64 x] x))", "functions can't be passed"),
-        ("(defvariant L (nil) (cons s64 L)) (defn ^:export f ^L [] (nil))", "`L` contains itself"),
+        (
+            "(defvariant L (nil) (cons [^s64 first ^L rest])) (defn ^:export f ^L [] (nil))",
+            "`L` contains itself",
+        ),
         (
             "(defrecord A [^s64 ok?]) (defn ^:export f ^s64 [^A a] 1)",
             "`ok?` isn't a valid WIT name",

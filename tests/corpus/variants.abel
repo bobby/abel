@@ -1,6 +1,6 @@
 ; Variants and `match`.
 
-(defvariant Discount (none-off) (percent s64) (fixed s64 string))
+(defvariant Discount (none-off) (percent [^s64 amount]) (fixed [^s64 amount ^string why]))
 
 (percent 10)
 ;=> (percent 10) : Discount
@@ -24,7 +24,7 @@
 ;=> 0 : s64
 
 ; Payloads of different types share space.
-(defvariant Shared (int s64) (float f64) (small f32) (text string) (pair s32 f32) (nothing))
+(defvariant Shared (int [^s64 n]) (float [^f64 x]) (small [^f32 x]) (text [^string s]) (pair [^s32 a ^f32 b]) (nothing))
 
 (array (int -1) (float 1.5) (small 2.5) (text "t") (pair -3 4.5) (nothing))
 ;=> (array (int -1) (float 1.5) (small 2.5) (text "t") (pair -3 4.5) (nothing)) : (Array Shared)
@@ -46,7 +46,7 @@
 ;=> (array "just t" "u" "pair" "nothing") : (Array string)
 
 ; Recursive variants.
-(defvariant Expr (num s64) (add Expr Expr) (mul Expr Expr) (neg Expr))
+(defvariant Expr (num [^s64 n]) (add [^Expr a ^Expr b]) (mul [^Expr a ^Expr b]) (neg [^Expr a]))
 
 (defn evaluate ^s64 [e]
   (match e
@@ -77,7 +77,7 @@
 (= (num 1) (neg (num 1)))
 ;=> false : bool
 
-(defvariant List (empty) (cons s64 List))
+(defvariant List (empty) (cons [^s64 first ^List rest]))
 
 (defn build ^List [^s64 n ^List list] (if (zero? n) list (build (dec n) (cons n list))))
 (defn sum [^List list ^s64 total] (match list (empty) total (cons n rest) (sum rest (+ total n))))
@@ -150,10 +150,22 @@
 ;=> error: expected `s64`, found `string`
 (match (tuple 1 2) (tuple a a) a)
 ;=> error: this pattern binds `a` twice
-(defvariant Other (percent s64))
+(defvariant Other (percent [^s64 amount]))
 ;=> error: `percent` is already a case of `Discount`
-(defvariant Twice (a) (a s64))
+(defvariant Twice (a) (a [^s64 n]))
 ;=> error: duplicate case `a`
+(defvariant Bad (one s64))
+;=> error: the fields of `one` go in one vector
+(defvariant Bad (one [^s64 x] [^s64 y]))
+;=> error: the fields of `one` go in one vector
+(defvariant Bad (one []))
+;=> error: `one` has no fields
+(defvariant Bad (one [x]))
+;=> error: the field `x` needs a type
+(defvariant Bad (one [^s64 x ^s64 x]))
+;=> error: duplicate field `x`
+(defvariant Bad one)
+;=> error: expected a case
 (defn percent [x] x)
 ;=> error: `percent` is already a case of `Discount`
 (percent 1 2)

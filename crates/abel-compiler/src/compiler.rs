@@ -4,7 +4,7 @@ use crate::ir::Code;
 use crate::layout::Layouts;
 use crate::protocol::{Extended, Part, check_methods, method_names};
 use crate::resolve::{
-    FnSyntax, Resolver, SPECIAL, Vars, annotation_form, fn_syntax, is_type_variable, parse_type,
+    FnSyntax, Resolver, SPECIAL, Vars, annotation_form, fn_syntax, is_type_variable, parse_part,
     type_variables,
 };
 use crate::state::{
@@ -110,25 +110,48 @@ enum Content<'f> {
 enum TypeSyntax<'f> {
     /// The names of the fields, with their types as metadata.
     Record(&'f [Form]),
-    /// Lists that start with a name.
+    /// Lists of a name and, unless there are none, a vector of fields.
     Variant(&'f [Form]),
+}
+
+/// The fields of a variant's case.
+fn case_fields(case: &Form) -> &[Form] {
+    match case.list() {
+        Some([_, Form { kind: Kind::Vector(fields), .. }]) => fields,
+        _ => &[],
+    }
+}
+
+/// Checks that a variant's case is `(name)` or `(name [^type field ...])`.
+fn check_case(case: &Form) -> std::result::Result<(), Diagnostic> {
+    let example = "such as `(none)` or `(some [^s64 value])`";
+    let error = |span, message: String| Err(Diagnostic::at(span, message, example));
+    let Some(name) = head(case) else {
+        return error(case.span, "expected a case".into());
+    };
+    match &case.list().unwrap()[1..] {
+        [] => Ok(()),
+        [Form { kind: Kind::Vector(fields), .. }] if !fields.is_empty() => Ok(()),
+        [Form { kind: Kind::Vector(_), span, .. }] => Err(Diagnostic::at(
+            *span,
+            format!("`{name}` has no fields"),
+            format!("write `({name})`"),
+        )),
+        [first, ..] => error(first.span, format!("the fields of `{name}` go in one vector")),
+    }
 }
 
 impl TypeSyntax<'_> {
     fn variables(&self) -> Vars {
         let mut vars = Vec::new();
-        match self {
-            TypeSyntax::Record(fields) => {
-                for field in *fields {
-                    // Any mistake in it is reported when the type is read.
-                    if let Ok(Some(ty)) = annotation_form(field) {
-                        type_variables(ty, &mut vars);
-                    }
-                }
-            }
-            TypeSyntax::Variant(cases) => {
-                let types = cases.iter().flat_map(|case| &case.list().unwrap()[1..]);
-                types.for_each(|ty| type_variables(ty, &mut vars));
+        let fields: Vec<_> = match self {
+            TypeSyntax::Record(fields) => fields.iter().collect(),
+            TypeSyntax::Variant(cases) => cases.iter().flat_map(case_fields).collect(),
+        };
+        for field in fields {
+            // Any mistake in it is reported when the type is read.
+            if let Ok(Some(ty)) = annotation_form(field) {
+                type_variables(ty, &mut vars);
             }
         }
         vars
@@ -237,10 +260,7 @@ fn def_syntax(form: &Form) -> std::result::Result<DefSyntax<'_>, Diagnostic> {
         Content::Type(TypeSyntax::Record(fields))
     } else if keyword == "defvariant" {
         for case in rest {
-            if head(case).is_none() {
-                let example = "such as `(none)` or `(some s64)`";
-                return Err(Diagnostic::at(case.span, "expected a case", example));
-            }
+            check_case(case)?;
         }
         if rest.is_empty() {
             return Err(Diagnostic::at(form.span, format!("`{name}` has no cases"), ""));
@@ -904,55 +924,47 @@ impl Compiler {
         };
         let (mut deps, mut diagnostics) = (BTreeSet::new(), Vec::new());
         let mut vars = params.clone();
-        let mut parse = |form: &Form| {
-            parse_type(&self.state, &ns, form, &mut deps, &mut vars).unwrap_or_else(|diagnostic| {
-                diagnostics.push(diagnostic);
-                Type::UNIT
-            })
+        let mut read = |forms: &[Form]| {
+            let mut fields: Vec<Field> = Vec::new();
+            for form in forms {
+                let Some(name) = form.name() else {
+                    let label = format!("this is {}", form.describe());
+                    diagnostics.push(Diagnostic::at(form.span, "expected a field's name", label));
+                    continue;
+                };
+                if let Some(first) = fields.iter().find(|f| f.name == name) {
+                    let message = format!("duplicate field `{name}`");
+                    diagnostics.push(
+                        Diagnostic::at(form.span, message, "")
+                            .label(first.span, "first defined here"),
+                    );
+                }
+                let ty = match annotation_form(form) {
+                    Ok(Some(ty)) => {
+                        parse_part(&self.state, &ns, ty, &mut deps, &mut vars, Some(id))
+                    }
+                    Ok(None) => {
+                        let message = format!("the field `{name}` needs a type");
+                        Err(Diagnostic::at(form.span, message, "")
+                            .note(format!("such as `^s64 {name}`, or `^a {name}` for any type")))
+                    }
+                    Err(diagnostic) => Err(diagnostic),
+                };
+                let ty = ty.unwrap_or_else(|diagnostic| {
+                    diagnostics.push(diagnostic);
+                    Type::UNIT
+                });
+                fields.push(Field { name: name.to_owned(), ty, span: form.span });
+            }
+            fields
         };
         let kind = match syntax {
-            TypeSyntax::Record(forms) => {
-                let mut fields: Vec<Field> = Vec::new();
-                let mut errors = Vec::new();
-                for form in forms {
-                    let Some(name) = form.name() else {
-                        let label = format!("this is {}", form.describe());
-                        errors.push(Diagnostic::at(form.span, "expected a field's name", label));
-                        continue;
-                    };
-                    if let Some(first) = fields.iter().find(|f| f.name == name) {
-                        let message = format!("duplicate field `{name}`");
-                        errors.push(
-                            Diagnostic::at(form.span, message, "")
-                                .label(first.span, "first defined here"),
-                        );
-                    }
-                    let ty = match annotation_form(form) {
-                        Ok(Some(ty)) => parse(ty),
-                        Ok(None) => {
-                            let message = format!("the field `{name}` needs a type");
-                            errors.push(
-                                Diagnostic::at(form.span, message, "")
-                                    .note(format!("such as `^s64 {name}`")),
-                            );
-                            Type::UNIT
-                        }
-                        Err(diagnostic) => {
-                            errors.push(diagnostic);
-                            Type::UNIT
-                        }
-                    };
-                    fields.push(Field { name: name.to_owned(), ty, span: form.span });
-                }
-                diagnostics.extend(errors);
-                TypeKind::Record(fields)
-            }
+            TypeSyntax::Record(forms) => TypeKind::Record(read(forms)),
             TypeSyntax::Variant(forms) => {
                 let case = |form: &Form| {
-                    let items = form.list().unwrap();
-                    let fields = items[1..].iter().map(&mut parse).collect();
-                    let name = items[0].name().unwrap().to_owned();
-                    Case { name, fields, span: items[0].span }
+                    let name = &form.list().unwrap()[0];
+                    let fields = read(case_fields(form));
+                    Case { name: name.name().unwrap().to_owned(), fields, span: name.span }
                 };
                 TypeKind::Variant(forms.iter().map(case).collect())
             }
@@ -992,19 +1004,18 @@ impl Compiler {
             Type::new(con, parts.iter().map(|part| rename(part, from, to)))
         }
         let params = self.state.type_def(new_id).params;
+        let same_fields = |old: &[Field], new: &[Field]| {
+            old.len() == new.len()
+                && (old.iter().zip(new))
+                    .all(|(o, n)| o.name == n.name && o.ty == rename(&n.ty, new_id, old_id))
+        };
         let same = match (&self.state.type_def(old_id).kind, &self.state.type_def(new_id).kind) {
             _ if params != self.state.type_def(old_id).params => false,
-            (TypeKind::Record(old), TypeKind::Record(new)) => {
-                old.len() == new.len()
-                    && (old.iter().zip(new))
-                        .all(|(o, n)| o.name == n.name && o.ty == rename(&n.ty, new_id, old_id))
-            }
+            (TypeKind::Record(old), TypeKind::Record(new)) => same_fields(old, new),
             (TypeKind::Variant(old), TypeKind::Variant(new)) => {
                 old.len() == new.len()
-                    && old.iter().zip(new).all(|(o, n)| {
-                        let fields = n.fields.iter().map(|ty| rename(ty, new_id, old_id));
-                        o.name == n.name && o.fields.iter().cloned().eq(fields)
-                    })
+                    && (old.iter().zip(new))
+                        .all(|(o, n)| o.name == n.name && same_fields(&o.fields, &n.fields))
             }
             _ => false,
         };
@@ -1016,8 +1027,8 @@ impl Compiler {
                     fields.iter_mut().for_each(|f| f.ty = rename(&f.ty, new_id, old_id));
                 }
                 TypeKind::Variant(cases) => {
-                    for ty in cases.iter_mut().flat_map(|c| &mut c.fields) {
-                        *ty = rename(ty, new_id, old_id);
+                    for field in cases.iter_mut().flat_map(|c| &mut c.fields) {
+                        field.ty = rename(&field.ty, new_id, old_id);
                     }
                 }
             }

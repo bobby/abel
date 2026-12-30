@@ -1,5 +1,5 @@
 (defrecord Item [^string name ^s64 cents])
-(defvariant Discount (no-discount) (percent s64) (fixed s64))
+(defvariant Discount (no-discount) (percent [^s64 amount]) (fixed [^s64 cents]))
 
 (defn unknown-field [^Item item] (:cent item))
 (defn wrong-field-type [] (->Item "pen" "120"))

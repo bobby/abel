@@ -184,8 +184,12 @@ impl Compiler {
                             true => format!("{}.{name}", item.name),
                             false => name,
                         };
-                        let fields = ty.iter().map(|ty| self.wit_type(ty, span));
-                        let fields = fields.collect::<Result<_, Vec<Diagnostic>>>()?;
+                        let field = |ty: &WitType| {
+                            let ty = self.wit_type(ty, span)?;
+                            // WIT has no name for it.
+                            Ok::<_, Vec<Diagnostic>>(Field { name: "value".into(), ty, span: at })
+                        };
+                        let fields = ty.iter().map(field).collect::<Result<_, _>>()?;
                         Ok::<_, Vec<Diagnostic>>(Case { name, fields, span: at })
                     };
                     TypeKind::Variant(cases.into_iter().map(case).collect::<Result<_, _>>()?)

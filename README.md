@@ -30,7 +30,7 @@ Records and variants are checked, and pass to other components as they are:
 ```clojure
 ; shop.abel
 (defrecord Item [^string name ^s64 cents])
-(defvariant Discount (full-price) (percent s64))
+(defvariant Discount (full-price) (percent [^s64 amount]))
 
 (defn ^:export price [^Item item ^Discount discount]
   (match discount

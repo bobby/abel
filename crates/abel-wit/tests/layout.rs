@@ -79,11 +79,11 @@ fn layouts_match_the_canonical_abi() {
                         // Several fields are laid out as a tuple.
                         1 => {
                             let (c, d) = random.ty(index, 1);
-                            write!(abel, "(c{index}-{i} {a} {c}) ").unwrap();
+                            write!(abel, "(c{index}-{i} [^{a} x ^{c} y]) ").unwrap();
                             write!(wit, "c{i}(tuple<{b}, {d}>), ").unwrap();
                         }
                         _ => {
-                            write!(abel, "(c{index}-{i} {a}) ").unwrap();
+                            write!(abel, "(c{index}-{i} [^{a} x]) ").unwrap();
                             write!(wit, "c{i}({b}), ").unwrap();
                         }
                     }

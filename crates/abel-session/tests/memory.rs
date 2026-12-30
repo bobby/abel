@@ -9,7 +9,7 @@ use abel_wit::Packages;
 
 const TYPES: &str = "
 (defrecord Item [^string name ^s64 cents])
-(defvariant List (empty) (cons s64 List))
+(defvariant List (empty) (cons [^s64 first ^List rest]))
 (defrecord Tree [^s64 value ^(Array Tree) children])
 (defrecord Link [^string name ^(Option Link) next])
 (defn build ^List [^s64 n ^List list] (if (zero? n) list (build (dec n) (cons n list))))
