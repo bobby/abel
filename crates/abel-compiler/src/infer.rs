@@ -19,7 +19,8 @@ use crate::resolve::{
 };
 use crate::state::{DefKind, Field, State, TypeKind};
 use crate::types::{
-    Collections, Con, Generic, Limits, Mask, Named, Need, Prim, ProtocolName, Signature, Type,
+    Collection, Collections, Con, Generic, Limits, Mask, Named, Need, Prim, ProtocolName,
+    Signature, Type,
 };
 use crate::{DefId, LocalId};
 use crate::{matching, own};
@@ -168,7 +169,7 @@ struct Types {
 #[derive(Clone)]
 enum Pending<'a> {
     /// The type is a record with this field, whose type is `result`.
-    Field { record: Ty, record_span: Span, name: &'a str, span: Span, result: Ty },
+    Field { record: Ty, record_span: Span, name: &'a str, span: Span, result: Ty, is_update: bool },
     /// Numbers may have to be converted.
     Join(convert::Join<'a>),
     /// The case names a pattern uses belong to the type of what is matched.
@@ -802,26 +803,52 @@ impl<'a> Engine<'a> {
                 self.arguments(args, &declared, &vars, &tys);
                 ty
             }
-            ExprKind::Array(items) | ExprKind::Vector(items) => {
+            ExprKind::Array(items) | ExprKind::Vector(items) | ExprKind::Set(items) => {
                 let item = self.any();
-                for (i, expr) in items.iter().enumerate() {
-                    let ty = self.expr(expr);
-                    if i == 1 {
-                        self.explain(item, result_span(&items[0]), "the first element is");
-                    }
-                    self.unify(ty, item, result_span(expr));
-                }
+                self.items(items.iter(), item, "element");
                 let con = match &expr.kind {
                     ExprKind::Vector(_) => self.state.core_con("Vec"),
+                    ExprKind::Set(_) => self.state.core_con("Set"),
                     _ => Con::Array,
                 };
+                if let ExprKind::Set(_) = &expr.kind {
+                    let (op, name, head) = (Op::Eq, "#{}", expr.span);
+                    let span = items.first().map_or(expr.span, result_span);
+                    self.require(Pending::Compare { ty: item, op, name, head, span });
+                }
                 self.new_type(Shape::Con(con, vec![item]), None)
+            }
+            ExprKind::Map(entries) => {
+                let (key, value) = (self.any(), self.any());
+                self.items(entries.iter().step_by(2), key, "key");
+                let known = self.diagnostics.len();
+                self.items(entries.iter().skip(1).step_by(2), value, "value");
+                if let Some(diagnostic) = self.diagnostics.get_mut(known) {
+                    let note = "all values of a map have one type; \
+                                use a record for fields of different types";
+                    *diagnostic = diagnostic.clone().note(note);
+                }
+                let (op, name, head) = (Op::Eq, "{}", expr.span);
+                let span = entries.first().map_or(expr.span, result_span);
+                self.require(Pending::Compare { ty: key, op, name, head, span });
+                self.new_type(Shape::Con(self.state.core_con("Map"), vec![key, value]), None)
+            }
+            ExprKind::Keyword(_) => {
+                let con = self.state.core_con("Keyword");
+                self.new_type(Shape::Con(con, Vec::new()), None)
             }
             ExprKind::Field(record, name, span) => {
                 let ty = self.expr(record);
                 let result = self.any();
                 let record_span = result_span(record);
-                self.require(Pending::Field { record: ty, record_span, name, span: *span, result });
+                self.require(Pending::Field {
+                    record: ty,
+                    record_span,
+                    name,
+                    span: *span,
+                    result,
+                    is_update: false,
+                });
                 result
             }
             ExprKind::Update(record, fields) => {
@@ -829,8 +856,14 @@ impl<'a> Engine<'a> {
                 let record_span = result_span(record);
                 for (name, span, value) in fields {
                     let result = self.any();
-                    let field =
-                        Pending::Field { record: ty, record_span, name, span: *span, result };
+                    let field = Pending::Field {
+                        record: ty,
+                        record_span,
+                        name,
+                        span: *span,
+                        result,
+                        is_update: true,
+                    };
                     self.require(field);
                     self.expect(value, result);
                 }
@@ -1085,6 +1118,7 @@ impl<'a> Engine<'a> {
                         name,
                         span: *span,
                         result,
+                        is_update: false,
                     });
                     self.pattern(inner, result);
                 }
@@ -1092,6 +1126,19 @@ impl<'a> Engine<'a> {
             }
         };
         self.unify(literal, ty, span);
+    }
+
+    /// Requires that all parts of a literal have one type.
+    fn items(&mut self, items: impl Iterator<Item = &'a Expr>, ty: Ty, what: &str) {
+        let mut first = None;
+        for (i, expr) in items.enumerate() {
+            let found = self.expr(expr);
+            let first = *first.get_or_insert(result_span(expr));
+            if i == 1 {
+                self.explain(ty, first, &format!("the first {what} is"));
+            }
+            self.unify(found, ty, result_span(expr));
+        }
     }
 
     /// Checks a requirement now if possible, and otherwise later.
@@ -1119,10 +1166,30 @@ impl<'a> Engine<'a> {
     fn try_solve(&mut self, pending: &Pending<'a>) -> bool {
         match *pending {
             Pending::Join(ref join) => self.try_join(join),
-            Pending::Field { record, record_span, name, span, result } => {
+            Pending::Field { record, record_span, name, span, result, is_update } => {
                 let shape = self.shape(record).clone();
                 if shape == Shape::Any {
                     return false;
+                }
+                if let (true, Shape::Items(kinds, _)) = (is_update, &shape)
+                    && kinds.contains(Collection::Map)
+                {
+                    // Of the collections, only a map has keywords as keys.
+                    let parts = vec![self.any(), self.any()];
+                    let map = Shape::Con(self.state.collection_con(Collection::Map), parts);
+                    let map = self.new_type(map, None);
+                    self.unify(record, map, record_span);
+                    return self.try_solve(pending);
+                }
+                if let (true, Shape::Con(con, parts)) = (is_update, &shape)
+                    && self.state.collection(con) == Some(Collection::Map)
+                {
+                    let keyword = Shape::Con(self.state.core_con("Keyword"), Vec::new());
+                    let keyword = self.new_type(keyword, None);
+                    let (key, value) = (parts[0], parts[1]);
+                    self.unify(keyword, key, span);
+                    self.unify(value, result, span);
+                    return true;
                 }
                 let found = match &shape {
                     Shape::Con(Con::Named(named), args) if !self.is_hidden(named) => {
@@ -1139,6 +1206,12 @@ impl<'a> Engine<'a> {
                     let message = format!("expected a record, found {found}");
                     let mut diagnostic =
                         Diagnostic::at(record_span, message, format!("this is {found}"));
+                    if let Shape::Con(con, _) = &shape
+                        && self.state.collection(con) == Some(Collection::Map)
+                    {
+                        let note = format!("find the value of a key with `(get map :{name})`");
+                        diagnostic = diagnostic.note(note);
+                    }
                     if span != record_span {
                         diagnostic = diagnostic.label(span, "this names a field of a record");
                     }
@@ -1335,7 +1408,12 @@ impl<'a> Engine<'a> {
                 self.expect(arg, param);
             }
         }
-        if let (true, Some(ty)) = (op.finds(), var.parts.map(|[key, ..]| key)) {
+        let compared = match op {
+            Op::Hash | Op::SameKey => var.any,
+            _ if op.finds() => var.parts.map(|[key, ..]| key),
+            _ => None,
+        };
+        if let Some(ty) = compared {
             let span = result_span(args.get(1).unwrap_or(&args[0]));
             self.require(Pending::Compare { ty, op: Op::Eq, name, head, span });
         }
@@ -1981,6 +2059,31 @@ impl<'a> Engine<'a> {
                 ir::ExprKind::Make(case, self.lower_all(args))
             }
             ExprKind::Array(items) => ir::ExprKind::Array(self.lower_all(items)),
+            ExprKind::Set(items) => {
+                let Type::Con(_, parts) = &ty else { unreachable!() };
+                let array_ty = Type::new(Con::Array, parts.iter().cloned());
+                let array = ir::ExprKind::Array(self.lower_all(items));
+                let array = ir::Expr::new(array_ty, span, array);
+                return self.library_call("set-of", vec![array], ty, span);
+            }
+            ExprKind::Map(entries) => {
+                let Type::Con(_, parts) = &ty else { unreachable!() };
+                let entry = Type::new(Con::Tuple, parts.iter().cloned());
+                let entries = (entries.chunks(2))
+                    .map(|pair| {
+                        let pair = self.lower_all(pair);
+                        ir::Expr::new(entry.clone(), span, ir::ExprKind::Make(0, pair))
+                    })
+                    .collect();
+                let array_ty = Type::new(Con::Array, [entry]);
+                let array = ir::Expr::new(array_ty, span, ir::ExprKind::Array(entries));
+                return self.library_call("map-of", vec![array], ty, span);
+            }
+            ExprKind::Keyword(name) => {
+                let name = ir::ExprKind::String(name.as_str().into());
+                let name = ir::Expr::new(Type::new(Con::String, []), span, name);
+                ir::ExprKind::Make(0, vec![name])
+            }
             ExprKind::Field(record, name, _) => self.with_local(record, |this, local| {
                 let record = &this.locals[local.0 as usize];
                 let fields = this.state.record(record).unwrap();
@@ -1989,6 +2092,18 @@ impl<'a> Engine<'a> {
                     ir::Place { local, path: vec![(0, index)], last: false, borrowed: false };
                 ir::Expr::new(ty.clone(), span, ir::ExprKind::Project(place))
             }),
+            ExprKind::Update(map, updates) if self.is_map(&ty) => {
+                let mut map = self.lower(map);
+                for (name, key_span, value) in updates {
+                    let key = ir::ExprKind::String(name.as_str().into());
+                    let key = ir::Expr::new(Type::new(Con::String, []), *key_span, key);
+                    let keyword = Type::new(self.state.core_con("Keyword"), []);
+                    let key = ir::Expr::new(keyword, *key_span, ir::ExprKind::Make(0, vec![key]));
+                    let args = vec![map, key, self.lower(value)];
+                    map = self.library_call("map-assoc", args, ty.clone(), span);
+                }
+                return map;
+            }
             ExprKind::Update(record, updates) => self.with_local(record, |this, local| {
                 let state = this.state;
                 let fields = state.record(&ty).unwrap();

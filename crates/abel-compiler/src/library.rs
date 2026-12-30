@@ -92,7 +92,9 @@ impl State {
 
     /// Whether what a type consists of is hidden outside of the library.
     pub fn is_opaque(&self, named: &Named) -> bool {
-        self.collection(&Con::Named(named.clone().into())).is_some()
+        let def = self.type_def(named.id).def;
+        let hidden = ["Vec", "Map", "Set", "MapNode", "Keyword"];
+        hidden.into_iter().any(|name| self.core_def(name) == Some(def))
     }
 
     pub(crate) fn collection_con(&self, kind: Collection) -> Con {

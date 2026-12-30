@@ -320,6 +320,26 @@ joined with `str`, which takes only strings, and cut with `subs`, whose position
 bytes and must be between characters. `chars` and `bytes` turn a string into an array;
 `(bytes->string b)` returns an `Option`, because not all bytes are valid text.
 
+A map is a tree that the hashes of its keys lead through, five bits at a time (a CHAMP
+trie). A node holds an array of entries and one of children, with a bit for each, and a
+child has at least two entries below it. Equal maps therefore have trees of the same shape,
+so `=` compares nodes, and only looks for entries in any order where whole hashes collide.
+A set is a map from its items to `()`, which takes no memory. `dissoc`, `disj`, `keys`,
+`vals`, `vec`, `set` and `into-array` complete the operations above. The order of entries
+follows from the hashes: it is the same in every run, but means nothing.
+
+Every type that works with `=` can be a key, and `(hash x)` returns a `u32` that is the
+same for equal values. It is derived for each type like `=` itself. There is no protocol
+to implement for either, so the two can't disagree. As keys, all NaNs are the same, unlike
+with `=`, because they could never be found otherwise. `-0.0` and `0.0` are the same key,
+as they are equal. An atom hashes by its identity. Hashes have no secret, so someone who
+chooses a program's keys can make its maps slow.
+
+A keyword such as `:name` is a value of the type `Keyword`, which has a name and works
+with `=`. `(assoc m :name value)` sets a field of a record or the value of a keyword in a
+map, depending on the type of `m`. `(:name m)` only reads fields of records, which are
+always there; `(get m :name)` finds a key, which may not be.
+
 Maps are homogeneous: every value has the same type. Data with a fixed set of
 differently typed fields is a record, not a keyword map. This is the largest change
 in habit for Clojure programmers.

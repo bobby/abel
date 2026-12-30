@@ -127,6 +127,10 @@ impl<'a> Engine<'a> {
         }
     }
 
+    pub(super) fn is_map(&self, ty: &Type) -> bool {
+        matches!(ty, Type::Con(con, _) if self.state.collection(con) == Some(Collection::Map))
+    }
+
     /// Whether only the library can see what a type consists of.
     pub(super) fn is_hidden(&self, named: &Named) -> bool {
         let is_own = |id| self.state.is_library(id);

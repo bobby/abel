@@ -88,6 +88,14 @@ pub enum Op {
     CheckRange,
     /// Traps if the operand, which it returns, is zero.
     CheckItems,
+    /// A number that is the same for equal values.
+    Hash,
+    /// Equality of keys. Unlike `=`, it holds for a value and itself if that has a NaN.
+    SameKey,
+    /// How many bits are set.
+    BitCount,
+    /// The nodes of a set as those of its items, which are laid out the same.
+    SetNodes,
     ArrayCount,
     /// Traps if the index is out of range.
     ArrayNth,
@@ -98,6 +106,9 @@ pub enum Op {
     ArrayConcat,
     ArraySlice,
     ArrayPop,
+    /// Moves the items from an index on to make room for another.
+    ArrayInsert,
+    ArrayRemove,
     /// Moves an item out, leaving another in its place.
     ArrayTake,
     /// Makes an atom. Lowering replaces it by constructors.
@@ -262,6 +273,7 @@ pub const BUILTINS: &[(&str, Builtin)] = {
         ("slice", Exact(Op::Slice, 3)),
         ("pop", Exact(Op::Pop, 1)),
         ("empty", Exact(Op::Empty, 1)),
+        ("hash", Exact(Op::Hash, 1)),
         ("atom", Exact(Op::Atom, 1)),
         ("deref", Exact(Op::AtomGet, 1)),
         ("reset!", Exact(Op::AtomReset, 2)),
@@ -273,6 +285,7 @@ pub const BUILTINS: &[(&str, Builtin)] = {
 /// Operations that only the library can name.
 const INTERNAL: &[(&str, Builtin)] = &[
     ("chunks", Builtin::Exact(Op::Chunks, 1)),
+    ("array-get", Builtin::Exact(Op::ArrayGet, 2)),
     ("array-count", Builtin::Exact(Op::ArrayCount, 1)),
     ("array-nth", Builtin::Exact(Op::ArrayNth, 2)),
     ("array-conj", Builtin::Exact(Op::ArrayConj, 2)),
@@ -281,6 +294,11 @@ const INTERNAL: &[(&str, Builtin)] = &[
     ("array-slice", Builtin::Exact(Op::ArraySlice, 3)),
     ("array-pop", Builtin::Exact(Op::ArrayPop, 1)),
     ("array-take", Builtin::Exact(Op::ArrayTake, 3)),
+    ("array-insert", Builtin::Exact(Op::ArrayInsert, 3)),
+    ("array-remove", Builtin::Exact(Op::ArrayRemove, 2)),
+    ("same-key?", Builtin::Exact(Op::SameKey, 2)),
+    ("bit-count", Builtin::Exact(Op::BitCount, 1)),
+    ("set-nodes", Builtin::Exact(Op::SetNodes, 1)),
 ];
 
 pub(crate) fn internal(name: &str) -> Option<Builtin> {
@@ -335,6 +353,8 @@ impl Op {
                     | Op::ArrayNth
                     | Op::ArrayGet
                     | Op::ArraySlice
+                    | Op::Hash
+                    | Op::SameKey
             )
     }
 
@@ -392,6 +412,15 @@ impl Op {
             Op::ArrayConcat => (&[ARRAY, ARRAY], ARRAY),
             Op::ArraySlice => (&[ARRAY, INDEX, INDEX], ARRAY),
             Op::ArrayPop => (&[ARRAY], ARRAY),
+            Op::ArrayInsert => (&[ARRAY, INDEX, Any], ARRAY),
+            Op::ArrayRemove => (&[ARRAY, INDEX], ARRAY),
+            Op::Hash => (&[Any], Prim(crate::types::Prim::U32)),
+            Op::SameKey => (&[Any, Any], Prim(crate::types::Prim::Bool)),
+            Op::BitCount => (&[Prim(crate::types::Prim::U32)], INDEX),
+            Op::SetNodes => (
+                &[Library("MapNode", &Pair(&Any, &Prim(crate::types::Prim::Unit)))],
+                Library("MapNode", &Any),
+            ),
             Op::ArrayTake => (&[ARRAY, INDEX, Any], Pair(&ARRAY, &Any)),
             Op::Count => (&[Collection(Collections::ANY)], INDEX),
             Op::Nth => (&[ORDERED, INDEX], Item),

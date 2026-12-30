@@ -61,6 +61,10 @@ impl Emitter<'_> {
                     body.push(I::I32WrapI64);
                 }
             }
+            Op::BitCount => {
+                self.args(body, args);
+                body.extend([I::I32Popcnt, I::I64ExtendI32U]);
+            }
             Op::CheckIndex | Op::CheckRange | Op::CheckItems => {
                 self.args(body, args);
                 let types = vec![ValType::I64; args.len()];

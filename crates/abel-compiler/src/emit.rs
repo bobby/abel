@@ -14,6 +14,7 @@ mod wit;
 
 use crate::ir::{Callee, Code, Expr, ExprKind, LoopId, Use};
 use crate::layout::Layouts;
+use crate::op::Op;
 use crate::runtime::{self, Runtime};
 use crate::state::{DefKind, State};
 use crate::suspend::waits;
@@ -243,7 +244,12 @@ enum Key {
     Append(Type),
     /// Returns an array with the same items that nothing else refers to.
     Unique(Type),
-    Equal(Type),
+    /// Whether two values are equal, and with `true`, whether they are the same key.
+    Equal(Type, bool),
+    /// Whether two arrays of a map's entries are equal, in any order if so told.
+    EqualEntries(Type, bool),
+    /// Adds a value to a hash.
+    Hash(Type),
     /// A function that can be called through a value: a local function of a definition
     /// or of the entry, or a definition itself.
     Wrapper(Option<DefId>, Option<usize>),
@@ -802,7 +808,9 @@ impl<'a> Emitter<'a> {
             Key::Conj(ty) => helper("conj", ty),
             Key::Append(ty) => helper("append", ty),
             Key::Unique(ty) => helper("unique", ty),
-            Key::Equal(ty) => helper("equal", ty),
+            Key::Equal(ty, _) => helper("equal", ty),
+            Key::EqualEntries(ty, _) => helper("equal-entries", ty),
+            Key::Hash(ty) => helper("hash", ty),
             Key::Wrapper(owner, local) => match (owner, local) {
                 (Some(id), None) => self.state.def(*id).name.clone(),
                 (owner, local) => code(&self.owner_code(*owner), local.unwrap()),
@@ -919,7 +927,7 @@ impl<'a> Emitter<'a> {
             ExprKind::Op(op, args) => {
                 let on_data = args.first().is_none_or(|a| !matches!(a.ty, Type::Prim(_)));
                 let on_unit = args.first().is_some_and(|a| a.ty == Type::UNIT);
-                if on_data || on_unit {
+                if on_data || on_unit || matches!(op, Op::Hash | Op::SameKey) {
                     self.data_op(body, *op, args, expr);
                 } else {
                     self.scalar_op(body, *op, args, expr);

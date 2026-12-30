@@ -6,6 +6,7 @@ use abel_compiler::emit::Options;
 use abel_session::Session;
 use abel_syntax::read_all;
 use abel_wit::Packages;
+use std::collections::BTreeMap;
 
 struct Random(u64);
 
@@ -151,4 +152,135 @@ fn random_vectors_of_numbers_2() {
 #[test]
 fn random_vectors_of_records() {
     vectors(3, RECORDS, 150);
+}
+
+const MAPS: &str = "
+(defn put-all [m keys mark]
+  (loop [m m i 0]
+    (if (= i (count keys)) m (recur (assoc m (nth keys i) (value (+ mark i))) (inc i)))))
+(defn drop-all [m keys]
+  (loop [m m i 0] (if (= i (count keys)) m (recur (dissoc m (nth keys i)) (inc i)))))
+(defn put-each [m keys values]
+  (loop [m m i 0]
+    (if (= i (count keys)) m (recur (assoc m (nth keys i) (value (nth values i))) (inc i)))))
+(defn check-map [m keys values others]
+  (let [again (put-each {} keys values)]
+    (tuple (count m)
+           (loop [i 0]
+             (cond (= i (count keys)) true
+                   (= (get m (nth keys i)) (some (value (nth values i)))) (recur (inc i))
+                   :else false))
+           (loop [i 0]
+             (cond (= i (count others)) true
+                   (contains? m (nth others i)) false
+                   :else (recur (inc i))))
+           (= m again)
+           (= (hash m) (hash again))
+           (= (count (vec m)) (count m))
+           (= (set (vec m)) (set (into-array again))))))
+";
+
+/// A number with a certain hash: the inverse of the runtime's `mix`.
+fn with_hash(hash: u32, which: u32) -> i64 {
+    const FACTOR: u64 = 0x9e37_79b9_7f4a_7c15;
+    // Newton's method doubles the number of right bits.
+    let inverse = (0..6).fold(FACTOR, |inverse: u64, _| {
+        inverse.wrapping_mul(2u64.wrapping_sub(FACTOR.wrapping_mul(inverse)))
+    });
+    let product = u64::from(which) << 32 | u64::from(which ^ hash);
+    product.wrapping_mul(inverse) as i64
+}
+
+/// Few hashes, some of which only differ in the last bits that a map looks at.
+fn colliding_keys() -> Vec<i64> {
+    let hashes = [0, 1, 1 << 5, 1 << 30, 3 << 30, 0x1234_5678, 0x5234_5678];
+    let keys = |which| hashes.into_iter().map(move |hash| with_hash(hash, which));
+    (1..7).flat_map(keys).chain(0..30).collect()
+}
+
+/// Random operations on maps from the given keys, which are written as Abel code.
+fn maps(seed: u64, keys: &[String], values: &str, steps: usize) {
+    let random = &mut Random::new(seed);
+    let s = &mut session();
+    eval(s, values);
+    eval(s, MAPS);
+    let mut versions: Vec<BTreeMap<usize, usize>> = vec![BTreeMap::new()];
+    eval(s, &format!("(def m0 (dissoc {{{} (value 0)}} {}))", keys[0], keys[0]));
+    let array = |keys: Vec<&String>| {
+        let keys: Vec<_> = keys.into_iter().map(|key| &**key).collect();
+        format!("(array {})", keys.join(" "))
+    };
+    for step in 1..=steps {
+        let recent = versions.len().min(3);
+        let from = match random.below(4) {
+            0 => random.below(versions.len()),
+            _ => versions.len() - 1 - random.below(recent),
+        };
+        let mut model = versions[from].clone();
+        let changed: Vec<_> = (0..1 + random.below(20)).map(|_| random.below(keys.len())).collect();
+        let list = array(changed.iter().map(|key| &keys[*key]).collect());
+        let code = match random.below(2) {
+            0 => {
+                model.extend(changed.iter().enumerate().map(|(i, key)| (*key, step + i)));
+                format!("(put-all m{from} {list} {step})")
+            }
+            _ => {
+                changed.iter().for_each(|key| _ = model.remove(key));
+                format!("(drop-all m{from} {list})")
+            }
+        };
+        eval(s, &format!("(def m{step} {code})"));
+        versions.push(model);
+        for index in [step, from, random.below(versions.len())] {
+            let model = &versions[index];
+            // Build the same map in another order.
+            let mut order: Vec<_> = model.iter().collect();
+            (1..order.len()).for_each(|i| order.swap(i, random.below(i + 1)));
+            // An empty array has no type.
+            if order.is_empty() {
+                assert_eq!(eval(s, &format!("(count m{index})")), "0 : s64");
+                assert_eq!(eval(s, &format!("(= m{index} m0)")), "true : bool");
+                continue;
+            }
+            let present = array(order.iter().map(|(key, _)| &keys[**key]).collect());
+            let values: Vec<_> = order.iter().map(|(_, value)| value.to_string()).collect();
+            let absent = (0..keys.len()).filter(|key| !model.contains_key(key));
+            let absent = array(absent.map(|key| &keys[key]).collect());
+            let found = eval(
+                s,
+                &format!("(check-map m{index} {present} (array {}) {absent})", values.join(" ")),
+            );
+            let expected = format!("(tuple {} true true true true true true)", model.len());
+            assert!(found.starts_with(&expected), "m{index} after {code}: {found}");
+        }
+        s.check_memory().unwrap_or_else(|e| panic!("{code}: {e}"));
+    }
+}
+
+const TEXT_VALUES: &str =
+    "(defn value ^string [^s64 n] (if (zero? (rem n 2)) \"even\" (str \"o\" \"dd\")))";
+const NUMBER_VALUES: &str = "(defn value ^s64 [^s64 n] n)";
+
+#[test]
+fn random_maps_with_colliding_hashes() {
+    let keys: Vec<_> = colliding_keys().iter().map(i64::to_string).collect();
+    let s = &mut session();
+    // Otherwise this tests nothing.
+    let hashes = [0, 1, 5].map(|i| with_hash(0x1234_5678, i));
+    for key in hashes {
+        assert_eq!(eval(s, &format!("(hash {key})")), format!("{} : u32", 0x1234_5678));
+    }
+    maps(1, &keys, NUMBER_VALUES, 45);
+}
+
+#[test]
+fn random_maps_with_colliding_hashes_2() {
+    let keys: Vec<_> = colliding_keys().iter().map(i64::to_string).collect();
+    maps(2, &keys, TEXT_VALUES, 45);
+}
+
+#[test]
+fn random_maps_of_text() {
+    let keys: Vec<_> = (0..80).map(|i| format!("(str \"key\" \"{i}\")")).collect();
+    maps(3, &keys, TEXT_VALUES, 45);
 }

@@ -134,6 +134,10 @@ pub enum ExprKind {
     Make(Maker, String, Vec<Expr>),
     Array(Vec<Expr>),
     Vector(Vec<Expr>),
+    /// Keys and values take turns.
+    Map(Vec<Expr>),
+    Set(Vec<Expr>),
+    Keyword(String),
     /// The value of a record's field.
     Field(Box<Expr>, String, Span),
     /// A record with some fields replaced.
@@ -398,7 +402,7 @@ fn unknown_type(form: &Form, head: &Form) -> Diagnostic {
     match head.name() {
         Some("~>") => Diagnostic::at(form.span, "`~>` marks the result of a function", "")
             .note("such as `(defn f ^(~> s64) [x] ...)` or `(Fn [s64] (~> s64))`"),
-        Some("Map" | "Set" | "Dyn") => {
+        Some("Dyn") => {
             Diagnostic::at(form.span, format!("the type `{form}` isn't supported yet"), "")
         }
         Some(SELF) => diagnostic.note("`Self` is only for the methods of a protocol"),
@@ -407,9 +411,10 @@ fn unknown_type(form: &Form, head: &Form) -> Diagnostic {
         }
         Some("double" | "float") => diagnostic.note("Abel's decimal types are `f64` and `f32`"),
         Some("String" | "str") => diagnostic.note("did you mean `string`?"),
-        Some(name @ ("Option" | "Result" | "Vec" | "Array" | "Atom" | "Tuple" | "Fn")) => {
-            diagnostic.note(format!("`{name}` is applied to types, as in `({name} ...)`"))
-        }
+        Some(
+            name
+            @ ("Option" | "Result" | "Vec" | "Map" | "Set" | "Array" | "Atom" | "Tuple" | "Fn"),
+        ) => diagnostic.note(format!("`{name}` is applied to types, as in `({name} ...)`")),
         _ => diagnostic,
     }
 }
@@ -738,23 +743,26 @@ impl<'a> Resolver<'a> {
     }
 
     fn kind(&mut self, form: &Form, target: Option<&Target>) -> ExprKind {
-        let unsupported =
-            |what: &str| Diagnostic::at(form.span, format!("{what} aren't supported yet"), "");
         match &form.kind {
             Kind::Bool(value) => ExprKind::Bool(*value),
             Kind::Int(value) => ExprKind::Int(*value),
             Kind::Float(text) => ExprKind::Float(text.clone()),
             Kind::Char(c) => ExprKind::Char(*c),
             Kind::String(text) => ExprKind::String((&**text).into()),
-            Kind::Keyword(_) => self.report(
-                Diagnostic::at(form.span, "a keyword isn't a value", "")
-                    .note("keywords name the fields of records, as in `(:name item)`"),
-            ),
+            Kind::Keyword(name) => ExprKind::Keyword(name.to_string()),
             Kind::Vector(items) => {
                 self.uses_collections();
                 ExprKind::Vector(self.args(items))
             }
-            Kind::Map(_) | Kind::Set(_) => self.report(unsupported("maps and sets")),
+            // The reader has rejected duplicate keys.
+            Kind::Map(entries) => {
+                self.uses_collections();
+                ExprKind::Map(self.args(entries))
+            }
+            Kind::Set(items) => {
+                self.uses_collections();
+                ExprKind::Set(self.args(items))
+            }
             Kind::Symbol(_) => match self.lookup(form) {
                 Ok(Found::Local(local)) => {
                     self.capture(local);

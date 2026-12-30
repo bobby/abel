@@ -3,7 +3,7 @@
 //! What a type needs is generated once per module, as helper functions that are named
 //! by a [`Key`]. Helpers take values in their flat form.
 
-use super::{Body, Emitter, Key, Trap};
+use super::{Body, Emitter, Key, Trap, val_type};
 use crate::DefId;
 use crate::ir::{Callee, Expr, ExprKind, Pattern, Place, Use};
 use crate::layout::{Cases, align_to};
@@ -24,6 +24,15 @@ pub(super) enum At {
     Slots(Slots),
     /// An offset from an address in a local.
     Memory(u32, u32),
+}
+
+/// How to compare two values.
+#[derive(Clone, Copy)]
+struct Equality {
+    /// Whether NaN is equal to itself, as it is for keys.
+    as_keys: bool,
+    /// Whether nothing is left to do after it.
+    tail: bool,
 }
 
 /// The address that stands for every empty string, array and environment.
@@ -207,6 +216,13 @@ impl Emitter<'_> {
         body.push(I::LocalSet(address));
         self.check(body, I::LocalGet(address));
         At::Memory(address, 0)
+    }
+
+    /// Pushes an index of an array with so many items, or traps.
+    fn index(&mut self, body: &mut Body, index: &I<'static>, count: u32, span: Span) {
+        body.extend([index.clone(), I::LocalGet(count), I::I64ExtendI32U, I::I64GeU]);
+        body.trap_if(span, Trap::Index);
+        body.extend([index.clone(), I::I32WrapI64]);
     }
 
     /// Pushes the address that a boxed field holds.
@@ -711,7 +727,8 @@ impl Emitter<'_> {
     }
 
     /// Pushes whether two values are equal, or calls the function that decides it.
-    fn equal(&mut self, body: &mut Body, a: &At, b: &At, ty: &Type, tail: bool) {
+    fn equal(&mut self, body: &mut Body, a: &At, b: &At, ty: &Type, how: Equality) {
+        let Equality { as_keys, tail } = how;
         match ty {
             Type::Prim(Prim::Unit) => body.push(I::I32Const(1)),
             Type::Con(Con::Atom, _) => {
@@ -722,18 +739,76 @@ impl Emitter<'_> {
             Type::Prim(prim) => {
                 self.load(body, a, ty);
                 self.load(body, b, ty);
+                if as_keys && prim.is_float() {
+                    let flat = self.flat(ty);
+                    let (b, a) = (body.pop(&flat), body.pop(&flat));
+                    let ne = super::scalar::compare(Op::Ne, *prim);
+                    body.extend([a[0].0.clone(), b[0].0.clone()]);
+                    body.push(super::scalar::compare(Op::Eq, *prim));
+                    body.extend([a[0].0.clone(), a[0].0.clone(), ne.clone()]);
+                    body.extend([b[0].0.clone(), b[0].0.clone(), ne, I::I32And, I::I32Or]);
+                    body.free_slots(a);
+                    body.free_slots(b);
+                    return;
+                }
                 body.push(super::scalar::compare(Op::Eq, *prim));
             }
             _ => {
                 self.load(body, a, ty);
                 self.load(body, b, ty);
+                let as_keys = as_keys && self.has_floats(ty);
                 let index = match ty {
                     Type::Con(Con::String, _) => self.runtime_function("bytes_equal"),
-                    _ => self.function(Key::Equal(ty.clone())),
+                    _ => self.function(Key::Equal(ty.clone(), as_keys)),
                 };
                 body.push(if tail { I::ReturnCall(index) } else { I::Call(index) });
             }
         }
+    }
+
+    /// Adds a value to the hash on the stack. Equal values, even as keys, change it alike.
+    fn hash(&mut self, body: &mut Body, at: &At, ty: &Type, tail: bool) {
+        if *ty == Type::UNIT {
+            return;
+        }
+        self.load(body, at, ty);
+        let index = match ty {
+            Type::Prim(prim) => {
+                match val_type(*prim).unwrap() {
+                    ValType::I32 => body.push(I::I64ExtendI32U),
+                    ValType::I64 => {}
+                    float => {
+                        // All NaNs are the same key, as are both zeros.
+                        if float == ValType::F32 {
+                            body.push(I::F64PromoteF32);
+                        }
+                        let value = body.temp(ValType::F64);
+                        body.extend([I::F64Const(0.0.into()), I::F64Add, I::LocalTee(value)]);
+                        body.push(I::I64ReinterpretF64);
+                        body.extend([I::I64Const(f64::NAN.to_bits() as i64), I::LocalGet(value)]);
+                        body.extend([I::LocalGet(value), I::F64Eq, I::Select]);
+                        body.free.push((ValType::F64, value));
+                    }
+                }
+                self.runtime_function("mix")
+            }
+            Type::Con(Con::Atom, _) => {
+                body.push(I::I64ExtendI32U);
+                self.runtime_function("mix")
+            }
+            Type::Con(Con::String, _) => self.runtime_function("mix_bytes"),
+            _ => self.function(Key::Hash(ty.clone())),
+        };
+        body.push(if tail { I::ReturnCall(index) } else { I::Call(index) });
+    }
+
+    fn has_floats(&self, ty: &Type) -> bool {
+        [Prim::F32, Prim::F64].into_iter().any(|float| self.reaches(ty, &float.into()))
+    }
+
+    fn is_map_node(&self, ty: &Type) -> bool {
+        matches!(ty, Type::Con(Con::Named(named), _)
+            if self.state.core_def("MapNode") == Some(self.state.type_def(named.id).def))
     }
 
     /// Returns from a function whether the fields of a case are equal, except for one that
@@ -744,14 +819,14 @@ impl Emitter<'_> {
         (a, b): (&At, &At),
         cases: &Cases,
         case: usize,
-        ignored: Option<usize>,
+        (ignored, as_keys): (Option<usize>, bool),
     ) {
         let mut temps = Vec::new();
         let fields = &cases.cases[case];
         for (index, slot) in fields.iter().enumerate().filter(|(i, _)| Some(*i) != ignored) {
             let [a, b] = [a, b].map(|at| self.field(body, at, cases, (case, index), &mut temps));
             let last = index + 1 == fields.len();
-            self.equal(body, &a, &b, &slot.ty, last);
+            self.equal(body, &a, &b, &slot.ty, Equality { as_keys, tail: last });
             if !last {
                 body.extend([
                     I::I32Eqz,
@@ -787,9 +862,18 @@ impl Emitter<'_> {
         let item = args.iter().find_map(|arg| is_array(&arg.ty)).cloned();
         let item_size = item.as_ref().map_or(1, |item| self.layouts().size_align(item).0);
         match op {
-            Op::Eq | Op::Ne => {
+            Op::Hash => {
+                body.push(I::I64Const(0));
+                self.hash(body, &At::Slots(slots[0].clone()), &args[0].ty, false);
+                body.push(I::I32WrapI64);
+            }
+            Op::SetNodes => slots[0]
+                .iter()
+                .for_each(|slot| body.push_slots(std::slice::from_ref(slot), &[ValType::I32])),
+            Op::Eq | Op::Ne | Op::SameKey => {
                 let [a, b] = [0, 1].map(|i: usize| At::Slots(slots[i].clone()));
-                self.equal(body, &a, &b, &args[0].ty, false);
+                let how = Equality { as_keys: op == Op::SameKey, tail: false };
+                self.equal(body, &a, &b, &args[0].ty, how);
                 if op == Op::Ne {
                     body.push(I::I32Eqz);
                 }
@@ -959,6 +1043,57 @@ impl Emitter<'_> {
             Op::ArrayConcat => {
                 slots[0].iter().chain(slots[1]).for_each(|slot| word(body, slot));
                 self.call(body, Key::Append(args[0].ty.clone()));
+            }
+            Op::ArrayInsert => {
+                let item = item.as_ref().unwrap();
+                slots[0].iter().for_each(|slot| word(body, slot));
+                body.push_slots(slots[2], &self.flat(item));
+                self.call(body, Key::Conj(args[0].ty.clone()));
+                let (array, count) = (body.temp(ValType::I32), body.temp(ValType::I32));
+                let (index, address) = (body.temp(ValType::I32), body.temp(ValType::I32));
+                body.extend([I::LocalSet(count), I::LocalSet(array)]);
+                self.index(body, &slots[1][0].0, count, span);
+                body.push(I::LocalSet(index));
+                // The new item is at the end now. What is there is written again in its
+                // place, after the others have moved.
+                body.item_address(array, index, item_size);
+                body.extend([I::LocalTee(address), I::I32Const(item_size as i32), I::I32Add]);
+                body.extend([I::LocalGet(address), I::LocalGet(count), I::LocalGet(index)]);
+                body.extend([I::I32Sub, I::I32Const(1), I::I32Sub]);
+                body.extend([I::I32Const(item_size as i32), I::I32Mul]);
+                body.push(I::MemoryCopy { src_mem: 0, dst_mem: 0 });
+                self.store(body, (address, 0), slots[2], item);
+                body.extend([I::LocalGet(array), I::LocalGet(count)]);
+                [array, count, index, address].into_iter().for_each(|temp| body.free_word(temp));
+            }
+            Op::ArrayRemove => {
+                let item = item.as_ref().unwrap();
+                slots[0].iter().for_each(|slot| word(body, slot));
+                self.call(body, Key::Unique(args[0].ty.clone()));
+                let (array, count) = (body.temp(ValType::I32), body.temp(ValType::I32));
+                let address = body.temp(ValType::I32);
+                body.push(I::LocalSet(array));
+                word(body, &slots[0][1]);
+                body.push(I::LocalSet(count));
+                self.index(body, &slots[1][0].0, count, span);
+                body.push(I::LocalSet(address));
+                body.item_address(array, address, item_size);
+                body.push(I::LocalSet(address));
+                if self.layouts().is_counted(item) {
+                    self.load(body, &At::Memory(address, 0), item);
+                    let old = body.pop(&self.flat(item));
+                    self.drop(body, &old, item);
+                    body.free_slots(old);
+                }
+                let size = I::I32Const(item_size as i32);
+                body.extend([I::LocalGet(count), I::I32Const(1), I::I32Sub, I::LocalSet(count)]);
+                body.extend([I::LocalGet(address), I::LocalGet(address), size, I::I32Add]);
+                // From there to the end.
+                body.item_address(array, count, item_size);
+                body.extend([I::LocalGet(address), I::I32Sub]);
+                body.push(I::MemoryCopy { src_mem: 0, dst_mem: 0 });
+                body.extend([I::LocalGet(array), I::LocalGet(count)]);
+                [array, count, address].into_iter().for_each(|temp| body.free_word(temp));
             }
             Op::ArrayPop => {
                 let item = item.as_ref().unwrap();
@@ -1336,22 +1471,147 @@ impl Emitter<'_> {
                 body.extend([I::End, I::LocalGet(0)]);
                 (index, body)
             }
-            Key::Equal(ty) => {
+            Key::Hash(ty) => {
+                let flat = self.flat(ty);
+                let params = [ValType::I64].into_iter().chain(flat.iter().copied()).collect();
+                let (index, mut body) = self.new_function(params, vec![ValType::I64]);
+                if let Some(item) = is_array(ty) {
+                    let size = self.layouts().size_align(item).0;
+                    body.extend([I::LocalGet(0), I::LocalGet(2), I::I64ExtendI32U]);
+                    self.runtime_call(&mut body, "mix");
+                    body.push(I::LocalSet(0));
+                    self.each_item(&mut body, (1, 2, size), |this, body, address| {
+                        body.push(I::LocalGet(0));
+                        this.hash(body, &At::Memory(address, 0), item, false);
+                        body.push(I::LocalSet(0));
+                    });
+                    body.push(I::LocalGet(0));
+                    return (index, body);
+                }
+                let cases = self.layouts().cases(ty).unwrap();
+                let at = At::Slots(parameters(&flat, 1));
+                if self.is_map_node(ty) {
+                    // The order of entries whose keys have the same hash doesn't matter.
+                    let item = is_array(&cases.cases[0][2].ty).unwrap().clone();
+                    let size = self.layouts().size_align(&item).0;
+                    let sum = body.new_local(ValType::I64);
+                    body.extend([I::LocalGet(1), I::LocalGet(2), I::I32Or, I::I32Eqz]);
+                    body.push(I::If(BlockType::Empty));
+                    self.each_item(&mut body, (3, 4, size), |this, body, address| {
+                        body.extend([I::LocalGet(sum), I::I64Const(0)]);
+                        this.hash(body, &At::Memory(address, 0), &item, false);
+                        body.extend([I::I64Add, I::LocalSet(sum)]);
+                    });
+                    body.extend([I::LocalGet(0), I::LocalGet(sum)]);
+                    self.runtime_call(&mut body, "mix");
+                    body.extend([I::Return, I::End]);
+                }
+                if cases.tag != 0 {
+                    body.extend([I::LocalGet(0), I::LocalGet(1), I::I64ExtendI32U]);
+                    self.runtime_call(&mut body, "mix");
+                    body.push(I::LocalSet(0));
+                }
+                let ignored = self.state.is_syntax(ty).then_some(SPAN_FIELD);
+                let hash_fields = |this: &mut Self, body: &mut Body, case: usize| {
+                    let mut temps = Vec::new();
+                    let fields = &cases.cases[case];
+                    body.push(I::LocalGet(0));
+                    for (i, slot) in fields.iter().enumerate().filter(|(i, _)| Some(*i) != ignored)
+                    {
+                        // The hash so far is on the stack.
+                        body.push(I::LocalSet(0));
+                        let at = this.field(body, &at, &cases, (case, i), &mut temps);
+                        body.push(I::LocalGet(0));
+                        this.hash(body, &at, &slot.ty, i + 1 == fields.len());
+                    }
+                    body.push(I::Return);
+                    temps.into_iter().for_each(|temp| body.free_word(temp));
+                };
+                if cases.tag == 0 {
+                    hash_fields(self, &mut body, 0);
+                    // Nothing comes here, but the function needs a result.
+                    body.push(I::Unreachable);
+                    return (index, body);
+                }
+                let has_fields = |_: &Self, case: usize| !cases.cases[case].is_empty();
+                self.each_case(&mut body, 1, &cases, has_fields, hash_fields);
+                body.push(I::LocalGet(0));
+                (index, body)
+            }
+            Key::EqualEntries(item, as_keys) => {
+                let (index, mut body) = self.new_function(vec![word; 5], vec![word]);
+                let size = self.layouts().size_align(item).0;
+                let cases = self.layouts().cases(item).unwrap();
+                body.extend([I::LocalGet(1), I::LocalGet(3), I::I32Ne, I::If(BlockType::Empty)]);
+                body.extend([I::I32Const(0), I::Return, I::End]);
+                if *as_keys || !self.has_floats(item) {
+                    body.extend([I::LocalGet(0), I::LocalGet(2), I::I32Eq]);
+                    body.extend([I::If(BlockType::Empty), I::I32Const(1), I::Return, I::End]);
+                }
+                let other = body.new_local(word);
+                self.each_item(&mut body, (0, 1, size), |this, body, address| {
+                    // Look at the entry in the same place, or at all of them.
+                    body.extend([I::LocalGet(4), I::If(BlockType::Result(word)), I::LocalGet(2)]);
+                    body.extend([I::Else, I::LocalGet(address), I::LocalGet(0), I::I32Sub]);
+                    body.extend([I::LocalGet(2), I::I32Add, I::End, I::LocalSet(other)]);
+                    body.extend([I::Block(BlockType::Empty), I::Loop(BlockType::Empty)]);
+                    for (i, slot) in cases.cases[0].iter().enumerate() {
+                        let mut temps = Vec::new();
+                        let [a, b] = [address, other].map(|at| {
+                            this.field(body, &At::Memory(at, 0), &cases, (0, i), &mut temps)
+                        });
+                        let how = Equality { as_keys: *as_keys || i == 0, tail: false };
+                        this.equal(body, &a, &b, &slot.ty, how);
+                        temps.into_iter().for_each(|temp| body.free_word(temp));
+                        if i == 0 {
+                            body.push(I::If(BlockType::Result(word)));
+                        }
+                    }
+                    body.extend([I::Else, I::I32Const(0), I::End, I::BrIf(1)]);
+                    body.extend([I::LocalGet(other), I::I32Const(size as i32), I::I32Add]);
+                    body.extend([I::LocalTee(other), I::LocalGet(2), I::LocalGet(3)]);
+                    body.extend([I::I32Const(size as i32), I::I32Mul, I::I32Add, I::I32LtU]);
+                    body.extend([I::LocalGet(4), I::I32And, I::BrIf(0)]);
+                    body.extend([I::I32Const(0), I::Return, I::End, I::End]);
+                });
+                body.push(I::I32Const(1));
+                (index, body)
+            }
+            Key::Equal(ty, as_keys) => {
+                let as_keys = *as_keys;
                 let flat = self.flat(ty);
                 let params = flat.iter().chain(&flat).copied().collect();
                 let (index, mut body) = self.new_function(params, vec![word]);
                 let count = flat.len() as u32;
                 if let Some(item) = is_array(ty) {
-                    self.equal_arrays(&mut body, item);
+                    self.equal_arrays(&mut body, item, as_keys);
                     return (index, body);
                 }
                 let cases = self.layouts().cases(ty).unwrap();
                 let a = At::Slots(parameters(&flat, 0));
                 let b = At::Slots(parameters(&flat, count));
+                if self.is_map_node(ty) {
+                    // Entries whose keys have the same hash are in any order.
+                    for field in [0, 1] {
+                        body.extend([I::LocalGet(field), I::LocalGet(count + field), I::I32Ne]);
+                        body.extend([I::If(BlockType::Empty), I::I32Const(0), I::Return, I::End]);
+                    }
+                    body.extend([2, 3, count + 2, count + 3].map(I::LocalGet));
+                    body.extend([I::LocalGet(0), I::LocalGet(1), I::I32Or, I::I32Eqz]);
+                    let item = is_array(&cases.cases[0][2].ty).unwrap().clone();
+                    self.call(&mut body, Key::EqualEntries(item, as_keys));
+                    body.extend([I::I32Eqz, I::If(BlockType::Empty), I::I32Const(0)]);
+                    body.extend([I::Return, I::End]);
+                    let children = &cases.cases[0][3];
+                    let [a, b] = [&a, &b]
+                        .map(|at| self.field(&mut body, at, &cases, (0, 3), &mut Vec::new()));
+                    self.equal(&mut body, &a, &b, &children.ty, Equality { as_keys, tail: true });
+                    return (index, body);
+                }
                 if cases.tag == 0 {
                     // Source that is written the same is equal, wherever it is.
                     let ignored = self.state.is_syntax(ty).then_some(SPAN_FIELD);
-                    self.equal_fields(&mut body, (&a, &b), &cases, 0, ignored);
+                    self.equal_fields(&mut body, (&a, &b), &cases, 0, (ignored, as_keys));
                     // Nothing comes here, but the function needs a result.
                     body.push(I::Unreachable);
                     return (index, body);
@@ -1360,7 +1620,7 @@ impl Emitter<'_> {
                 body.extend([I::I32Ne, I::If(BlockType::Empty), I::I32Const(0), I::Return, I::End]);
                 let has_fields = |_: &Self, case: usize| !cases.cases[case].is_empty();
                 self.each_case(&mut body, 0, &cases, has_fields, |this, body, case| {
-                    this.equal_fields(body, (&a, &b), &cases, case, None);
+                    this.equal_fields(body, (&a, &b), &cases, case, (None, as_keys));
                 });
                 body.push(I::I32Const(1));
                 (index, body)
@@ -1482,11 +1742,11 @@ impl Emitter<'_> {
         (index, body)
     }
 
-    fn equal_arrays(&mut self, body: &mut Body, item: &Type) {
+    fn equal_arrays(&mut self, body: &mut Body, item: &Type, as_keys: bool) {
         let size = self.layouts().size_align(item).0;
         body.extend([I::LocalGet(1), I::LocalGet(3), I::I32Ne, I::If(BlockType::Empty)]);
         body.extend([I::I32Const(0), I::Return, I::End]);
-        if ![Prim::F32, Prim::F64].into_iter().any(|float| self.reaches(item, &float.into())) {
+        if as_keys || !self.has_floats(item) {
             // Trees share most of their nodes.
             body.extend([I::LocalGet(0), I::LocalGet(2), I::I32Eq, I::If(BlockType::Empty)]);
             body.extend([I::I32Const(1), I::Return, I::End]);
@@ -1506,7 +1766,13 @@ impl Emitter<'_> {
             let other = body.new_local(ValType::I32);
             body.extend([I::LocalGet(address), I::LocalGet(0), I::I32Sub, I::LocalGet(2)]);
             body.extend([I::I32Add, I::LocalSet(other)]);
-            this.equal(body, &At::Memory(address, 0), &At::Memory(other, 0), item, false);
+            this.equal(
+                body,
+                &At::Memory(address, 0),
+                &At::Memory(other, 0),
+                item,
+                Equality { as_keys, tail: false },
+            );
             body.extend([I::I32Eqz, I::If(BlockType::Empty), I::I32Const(0), I::Return, I::End]);
         });
         body.push(I::I32Const(1));

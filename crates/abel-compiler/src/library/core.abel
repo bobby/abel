@@ -179,6 +179,222 @@
         all
         (recur (vec-append all (vec-leaf b at)) (+ at 32))))))
 
+;;; Maps
+;;;
+;;; A tree that the hashes of keys lead through, five bits at a time. A node has a bit for
+;;; each entry and each child, and holds only those. A child has at least two entries below
+;;; it, so equal maps have trees of the same shape, whatever happened to them before.
+;;; Below the last bits of the hash, a node has entries whose keys have the same hash, in
+;;; any order, and no bits.
+;;;
+;;; The compiler knows this type, to compare the keys as keys, and such nodes in any order.
+
+(defrecord MapNode
+  "A part of a map's tree. The entries are tuples of a key and a value."
+  [^u32 data ^u32 nodes ^(Array a) entries ^(Array (MapNode a)) children])
+
+(defrecord Map
+  "An immutable map from keys to values. All keys have one type, and all values have one
+  type. The order of its entries depends on the hashes of the keys."
+  [^u32 size ^(MapNode (Tuple k v)) root])
+
+(defrecord Set
+  "An immutable set of items of one type. Their order depends on their hashes."
+  [^(Map a unit) items])
+
+(defn ^:private no-node ^(MapNode a) []
+  (->MapNode 0 0 (array) (array)))
+
+(defn ^:private hash-bit
+  "The bit for a hash in a node that is this many bits deep."
+  ^u32 [^u32 hash ^s64 depth]
+  (bit-shift-left 1 (bit-and (bit-shift-right hash depth) 31)))
+
+(defn ^:private bits-below
+  "How many of the bits are below one of them."
+  ^s64 [^u32 bits ^u32 bit]
+  (bit-count (bit-and bits (- bit 1))))
+
+(defn ^:private key-index
+  "Where the entry with a key is, or the number of entries."
+  ^s64 [^(Array (Tuple k v)) entries ^k key]
+  (loop [i 0]
+    (if (= i (array-count entries))
+      i
+      (match (array-nth entries i)
+        (tuple other _) (if (same-key? other key) i (recur (+ i 1)))))))
+
+(defn ^:private map-count ^s64 [^(Map k v) m]
+  (s64 (:size m)))
+
+(defn ^:private map-empty ^(Map k v) [^(Map k v) m]
+  (->Map 0 (no-node)))
+
+(defn ^:private node-get
+  ^(Option v) [^(MapNode (Tuple k v)) node ^s64 depth ^u32 hash ^k key]
+  (match node
+    {:data data :nodes nodes :entries entries :children children}
+    (if (>= depth 35)
+      (match (array-get entries (key-index entries key))
+        (some (tuple _ value)) (some value)
+        (none) (none))
+      (let [bit (hash-bit hash depth)]
+        (cond
+          (not= (bit-and data bit) 0)
+          (match (array-nth entries (bits-below data bit))
+            (tuple other value) (if (same-key? other key) (some value) (none)))
+          (not= (bit-and nodes bit) 0)
+          (recur (array-nth children (bits-below nodes bit)) (+ depth 5) hash key)
+          :else (none))))))
+
+(defn ^:private map-get ^(Option v) [^(Map k v) m ^k key]
+  (node-get (:root m) 0 (hash key) key))
+
+(defn ^:private map-contains ^bool [^(Map k v) m ^k key]
+  (match (map-get m key) (some _) true (none) false))
+
+(defn ^:private node-pair
+  "A node with two entries whose keys differ."
+  ^(MapNode (Tuple k v))
+  [^s64 depth ^u32 a-hash ^(Tuple k v) a ^u32 b-hash ^(Tuple k v) b]
+  (if (>= depth 35)
+    (->MapNode 0 0 (array a b) (array))
+    (let [a-bit (hash-bit a-hash depth)
+          b-bit (hash-bit b-hash depth)]
+      (cond
+        (= a-bit b-bit)
+        (->MapNode 0 a-bit (array) (array (node-pair (+ depth 5) a-hash a b-hash b)))
+        (< a-bit b-bit) (->MapNode (bit-or a-bit b-bit) 0 (array a b) (array))
+        :else (->MapNode (bit-or a-bit b-bit) 0 (array b a) (array))))))
+
+(defn ^:private node-assoc
+  "Returns whether the key is new, too."
+  ^(Tuple (MapNode (Tuple k v)) bool)
+  [^(MapNode (Tuple k v)) node ^s64 depth ^u32 hash ^k key ^v value]
+  (match node
+    {:data data :nodes nodes :entries entries :children children}
+    (if (>= depth 35)
+      (let [at (key-index entries key)]
+        (if (= at (array-count entries))
+          (tuple (->MapNode 0 0 (array-conj entries (tuple key value)) children) true)
+          (tuple (->MapNode 0 0 (array-assoc entries at (tuple key value)) children) false)))
+      (let [bit (hash-bit hash depth)
+            at (bits-below data bit)
+            child-at (bits-below nodes bit)]
+        (cond
+          (not= (bit-and data bit) 0)
+          (let [old (array-nth entries at)]
+            (match old
+              (tuple other _)
+              (if (same-key? other key)
+                (tuple (->MapNode data nodes (array-assoc entries at (tuple key value)) children)
+                       false)
+                (let [child (node-pair (+ depth 5) (key-hash other) old hash (tuple key value))]
+                  (tuple (->MapNode (bit-xor data bit)
+                                    (bit-or nodes bit)
+                                    (array-remove entries at)
+                                    (array-insert children child-at child))
+                         true)))))
+          (not= (bit-and nodes bit) 0)
+          (match (array-take children child-at (no-node))
+            (tuple children child)
+            (match (node-assoc child (+ depth 5) hash key value)
+              (tuple child is-new)
+              (tuple (->MapNode data nodes entries (array-assoc children child-at child))
+                     is-new)))
+          :else
+          (tuple (->MapNode (bit-or data bit)
+                            nodes
+                            (array-insert entries at (tuple key value))
+                            children)
+                 true))))))
+
+(defn ^:private key-hash ^u32 [^k key]
+  (hash key))
+
+(defn ^:private map-assoc ^(Map k v) [^(Map k v) m ^k key ^v value]
+  (match m
+    {:size size :root root}
+    (match (node-assoc root 0 (hash key) key value)
+      (tuple root is-new) (->Map (if is-new (+ size 1) size) root))))
+
+(defn ^:private node-dissoc
+  "Removes a key that is there."
+  ^(MapNode (Tuple k v)) [^(MapNode (Tuple k v)) node ^s64 depth ^u32 hash ^k key]
+  (match node
+    {:data data :nodes nodes :entries entries :children children}
+    (if (>= depth 35)
+      (->MapNode 0 0 (array-remove entries (key-index entries key)) children)
+      (let [bit (hash-bit hash depth)
+            at (bits-below data bit)
+            child-at (bits-below nodes bit)]
+        (if (not= (bit-and data bit) 0)
+          (->MapNode (bit-xor data bit) nodes (array-remove entries at) children)
+          (match (array-take children child-at (no-node))
+            (tuple children child)
+            (let [child (node-dissoc child (+ depth 5) hash key)]
+              (if (and (= (array-count (:entries child)) 1)
+                       (= (array-count (:children child)) 0))
+                ;; A child needs two entries.
+                (->MapNode (bit-or data bit)
+                           (bit-xor nodes bit)
+                           (array-insert entries at (array-nth (:entries child) 0))
+                           (array-remove children child-at))
+                (->MapNode data nodes entries (array-assoc children child-at child))))))))))
+
+(defn dissoc
+  "The map without a key."
+  ^(Map k v) [^(Map k v) m ^k key]
+  (if (map-contains m key)
+    (match m
+      {:size size :root root} (->Map (- size 1) (node-dissoc root 0 (hash key) key)))
+    m))
+
+(defn ^:private map-conj ^(Map k v) [^(Map k v) m ^(Tuple k v) entry]
+  (match entry (tuple key value) (map-assoc m key value)))
+
+(defn ^:private map-of ^(Map k v) [^(Array (Tuple k v)) entries]
+  (loop [m (->Map 0 (no-node))
+         i 0]
+    (if (= i (array-count entries))
+      m
+      (recur (map-conj m (array-nth entries i)) (+ i 1)))))
+
+;;; Sets
+
+(defn ^:private set-count ^s64 [^(Set a) s]
+  (map-count (:items s)))
+
+(defn ^:private set-empty ^(Set a) [^(Set a) s]
+  (->Set (->Map 0 (no-node))))
+
+(defn ^:private set-contains ^bool [^(Set a) s ^a item]
+  (map-contains (:items s) item))
+
+(defn ^:private set-get ^(Option a) [^(Set a) s ^a item]
+  (if (set-contains s item) (some item) (none)))
+
+(defn ^:private set-conj ^(Set a) [^(Set a) s ^a item]
+  (match s {:items items} (->Set (map-assoc items item ()))))
+
+(defn disj
+  "The set without an item."
+  ^(Set a) [^(Set a) s ^a item]
+  (match s {:items items} (->Set (dissoc items item))))
+
+(defn ^:private set-of ^(Set a) [^(Array a) items]
+  (loop [s (->Set (->Map 0 (no-node)))
+         i 0]
+    (if (= i (array-count items))
+      s
+      (recur (set-conj s (array-nth items i)) (+ i 1)))))
+
+;;; Keywords
+
+(defrecord Keyword
+  "A name that stands for itself, such as `:name`."
+  [^string name])
+
 ;;; Arrays
 
 (defn ^:private array-contains ^bool [^(Array a) items ^s64 at]
@@ -193,7 +409,9 @@
   "What is left of a traversal."
   (finished)
   (one-array [^(Array a) items])
-  (vec-leaves [^(Vec a) items ^s64 next]))
+  (vec-leaves [^(Vec a) items ^s64 next])
+  ;; The last node is next.
+  (map-nodes [^(Array (MapNode a)) nodes]))
 
 (defn ^:private array-chunks ^(Chunks a) [^(Array a) items]
   (if (= (array-count items) 0) (finished) (one-array items)))
@@ -204,6 +422,21 @@
 (defn ^:private vec-chunks ^(Chunks a) [^(Vec a) v]
   (leaves-from v 0))
 
+(defn ^:private map-chunks ^(Chunks (Tuple k v)) [^(Map k v) m]
+  (map-nodes (array (:root m))))
+
+(defn ^:private set-chunks ^(Chunks a) [^(Set a) s]
+  (map-nodes (array (set-nodes (:root (:items s))))))
+
+(defn ^:private push-children
+  "Adds nodes to those that are left, so that the first is next."
+  ^(Array (MapNode a)) [^(Array (MapNode a)) nodes ^(Array (MapNode a)) children]
+  (loop [nodes nodes
+         i (array-count children)]
+    (if (= i 0)
+      nodes
+      (recur (array-conj nodes (array-nth children (- i 1))) (- i 1)))))
+
 (defn ^:private next-chunk
   "The next items, of which there is at least one, and what follows them."
   ^(Option (Tuple (Array a) (Chunks a))) [^(Chunks a) chunks]
@@ -211,7 +444,16 @@
     (finished) (none)
     (one-array items) (some (tuple items (finished)))
     (vec-leaves v next)
-    (some (tuple (vec-leaf v next) (leaves-from v (+ next 32))))))
+    (some (tuple (vec-leaf v next) (leaves-from v (+ next 32))))
+    (map-nodes nodes)
+    (if (= (array-count nodes) 0)
+      (none)
+      (match (array-nth nodes (- (array-count nodes) 1))
+        {:entries entries :children children}
+        (let [rest (map-nodes (push-children (array-pop nodes) children))]
+          (if (= (array-count entries) 0)
+            (next-chunk rest)
+            (some (tuple entries rest))))))))
 
 ;;; Conversion
 
@@ -232,3 +474,50 @@
     (match (next-chunk chunks)
       (none) all
       (some (tuple items rest)) (recur (array-concat all items) rest))))
+
+(defn set
+  "The set of the items of a collection."
+  [items]
+  (loop [all (set-of (array))
+         chunks (chunks items)]
+    (match (next-chunk chunks)
+      (none) all
+      (some (tuple items rest))
+      (recur (loop [all all
+                    i 0]
+               (if (= i (array-count items))
+                 all
+                 (recur (set-conj all (array-nth items i)) (+ i 1))))
+             rest))))
+
+(defn keys
+  "The keys of a map, in the order of its entries."
+  ^(Vec k) [^(Map k v) m]
+  (loop [all (vec-of (array))
+         chunks (map-chunks m)]
+    (match (next-chunk chunks)
+      (none) all
+      (some (tuple entries rest))
+      (recur (loop [all all
+                    i 0]
+               (if (= i (array-count entries))
+                 all
+                 (match (array-nth entries i)
+                   (tuple key _) (recur (vec-conj all key) (+ i 1)))))
+             rest))))
+
+(defn vals
+  "The values of a map, in the order of its entries."
+  ^(Vec v) [^(Map k v) m]
+  (loop [all (vec-of (array))
+         chunks (map-chunks m)]
+    (match (next-chunk chunks)
+      (none) all
+      (some (tuple entries rest))
+      (recur (loop [all all
+                    i 0]
+               (if (= i (array-count entries))
+                 all
+                 (match (array-nth entries i)
+                   (tuple _ value) (recur (vec-conj all value) (+ i 1)))))
+             rest))))

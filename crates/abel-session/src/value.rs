@@ -30,6 +30,9 @@ enum Data {
     Call(String, Vec<Data>, usize),
     /// The items of a collection between brackets, and how many were left out.
     Items(&'static str, Vec<Data>, &'static str, usize),
+    /// The keys and values of a map in turns, and how many were left out.
+    Entries(Vec<Vec<Data>>, usize),
+    Keyword(String),
     Function,
     /// An atom whose value is lost.
     Interrupted,
@@ -203,6 +206,7 @@ impl Reader<'_> {
         for (slot, offset) in cases.cases[0].iter().zip(layouts.offsets(&cases, 0)) {
             let at = at + offset;
             match &slot.ty {
+                Type::Con(Con::Named(_), _) => bits.extend(self.record_bits(&slot.ty, at)),
                 Type::Prim(_) => bits.push(number(self.memory, at, layouts.size_align(&slot.ty).0)),
                 _ => bits.extend([at, at + 4].map(|at| number(self.memory, at, 4))),
             }
@@ -212,7 +216,9 @@ impl Reader<'_> {
 
     /// Reads a collection of the library from the flat form of its record.
     fn collection(&mut self, kind: Collection, ty: &Type, bits: &[u64], depth: usize) -> Data {
-        let Collection::Vec = kind else { unreachable!("no other is defined yet") };
+        if let Collection::Map | Collection::Set = kind {
+            return self.map(kind, ty, bits, depth);
+        }
         let &[size, _, root, nodes, tail, rest] = bits else { unreachable!("it is a vector") };
         let fields = self.state.record(ty).expect("it is a record");
         let mut items = Vec::new();
@@ -220,6 +226,45 @@ impl Reader<'_> {
         self.items(&fields[3].ty, tail as u32, rest as u32, depth, &mut items);
         let hidden = size as usize - items.len();
         Data::Items("[", items, "]", hidden)
+    }
+
+    /// Reads a map, or a set, which is a map from its items to nothing.
+    fn map(&mut self, kind: Collection, ty: &Type, bits: &[u64], depth: usize) -> Data {
+        let mut fields = self.state.record(ty).expect("it is a record");
+        if kind == Collection::Set {
+            fields = self.state.record(&fields[0].ty).expect("it is a map");
+        }
+        let node = self.state.record(&fields[1].ty).expect("it is a node");
+        let (entries, nodes) = (&node[2].ty, &node[3].ty);
+        let &[size, _, _, first, count, children, others] = bits else {
+            unreachable!("it is a map")
+        };
+        let mut open = vec![[first, count, children, others].map(|word| word as u32)];
+        let mut items = Vec::new();
+        let Type::Con(_, parts) = nodes else { unreachable!() };
+        let (node_size, _) = self.layouts().size_align(&parts[0]);
+        while let Some([first, count, children, others]) = open.pop() {
+            self.items(entries, first, count, depth, &mut items);
+            if self.left == 0 || items.len() == MAX_ITEMS {
+                break;
+            }
+            for i in (0..others).rev() {
+                let bits = self.record_bits(&parts[0], children + i * node_size);
+                open.push([2, 3, 4, 5].map(|i| bits[i] as u32));
+            }
+        }
+        let hidden = size as usize - items.len();
+        let parts = |item| match item {
+            Data::Call(_, parts, _) => parts,
+            hidden => vec![hidden],
+        };
+        match kind {
+            Collection::Set => {
+                let items = items.into_iter().map(|item| parts(item).swap_remove(0)).collect();
+                Data::Items("#{", items, "}", hidden)
+            }
+            _ => Data::Entries(items.into_iter().map(parts).collect(), hidden),
+        }
     }
 
     /// Reads the items below an array of nodes.
@@ -258,6 +303,11 @@ impl Reader<'_> {
                 true => Data::Interrupted,
                 false => Data::Call("atom".into(), held.clone(), 0),
             };
+        }
+        if let (Con::Named(named), [Data::String(name, 0)]) = (con, &args[..])
+            && self.state.is_opaque(named)
+        {
+            return Data::Keyword(name.clone());
         }
         // A constructor around nothing that is shown says little.
         if !args.is_empty() && args.iter().all(|arg| matches!(arg, Data::Hidden)) {
@@ -336,6 +386,16 @@ impl fmt::Display for Data {
                 }
                 write!(f, "{open}{}{close}", all.join(" "))
             }
+            Data::Entries(entries, hidden) => {
+                let entry =
+                    |parts: &Vec<Data>| parts.iter().map(Data::to_string).collect::<Vec<_>>();
+                let mut all: Vec<_> = entries.iter().map(|e| entry(e).join(" ")).collect();
+                if *hidden > 0 {
+                    all.push(format!("... {hidden} more"));
+                }
+                write!(f, "{{{}}}", all.join(", "))
+            }
+            Data::Keyword(name) => write!(f, ":{name}"),
             Data::Function => f.write_str("#<function>"),
             Data::Interrupted => f.write_str("#<interrupted atom>"),
             Data::Syntax(form) => write!(f, "'{form}"),

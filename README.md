@@ -1,9 +1,9 @@
 # Abel
 
 A small, statically typed Lisp that compiles to WebAssembly components. So far it has
-records, variants, strings, vectors, arrays, atoms, generic functions and types, protocols,
+records, variants, strings, vectors, maps, sets, arrays, atoms, generic functions and types, protocols,
 macros, and calls to other components through WIT. [DESIGN.md](DESIGN.md) describes
-where it is going, including persistent maps and WASI 0.3.
+where it is going, including WASI 0.3.
 
 ## Use
 
@@ -61,6 +61,16 @@ functions:
 (defn ends [xs] (tuple (nth xs 0) (nth xs (dec (count xs)))))
 (ends ["a" "b"])                                ;=> (tuple "a" "b")
 (ends (array 1 2 3))                            ;=> (tuple 1 3)
+```
+
+So are maps and sets. All values of a map have one type; a record holds fields of different
+types. Anything that can be compared can be a key:
+
+```clojure
+(let [m {:tea 450 :milk 120}] [(assoc m :tea 500) (dissoc m :milk)])
+(get {"tea" 450} "tea")                         ;=> (some 450)
+(get {"tea" 450} "milk" 0)                      ;=> 0
+(contains? (conj #{1 2} 3) 3)                   ;=> true
 ```
 
 Whether a function may suspend is inferred too, starting from async functions in WIT. The
