@@ -7,6 +7,7 @@ use crate::infer::{Inferred, Input, Output, Request, Solved, infer, specialize};
 use crate::ir::{self, Code};
 use crate::layout::Layouts;
 use crate::library::{BUNDLED, LAST, Library, always_visible};
+use crate::owned::{Checker, OWNED, has_mark};
 use crate::protocol::{Extended, Part, check_methods, method_names};
 use crate::resolve::{
     FnSyntax, Resolver, SPECIAL, Vars, annotation_form, fn_syntax, is_type_variable, parse_part,
@@ -16,7 +17,7 @@ use crate::state::{
     Broken, Case, Class, Def, DefKind, Export, Field, Instance, Namespace, Scope, State, TypeDef,
     TypeKind,
 };
-use crate::types::{Con, Generic, Prim, Type, TypeId};
+use crate::types::{Con, Generic, Limits, Prim, Type, TypeId};
 use crate::wit::{NoWit, Wit};
 use abel_syntax::{Diagnostic, Form, Kind, Sources, Span, read_all};
 use std::cell::Cell;
@@ -83,6 +84,8 @@ pub struct Compiler {
     pub(crate) order: u32,
     /// Specialized functions that must be compiled.
     unfinished: Vec<DefId>,
+    /// Code whose owned values haven't been checked.
+    unchecked: BTreeSet<DefId>,
     /// Whether everything that uses what changed is being compiled again.
     rechecking: bool,
     /// The types that names stood for before the current change.
@@ -118,6 +121,8 @@ struct DefSyntax<'f> {
 enum Content<'f> {
     Function(FnSyntax<'f>),
     Value(Option<&'f Form>, &'f Form),
+    /// A value that is computed when it is first needed.
+    Lazy(Option<&'f Form>, &'f Form),
     Type(TypeSyntax<'f>),
     /// The methods.
     Protocol(&'f [Form]),
@@ -175,7 +180,8 @@ impl TypeSyntax<'_> {
 }
 
 /// The forms that define something.
-const DEFINING: &[&str] = &["def", "defn", "defrecord", "defvariant", "defprotocol", "defmacro"];
+const DEFINING: &[&str] =
+    &["def", "deflazy", "defn", "defrecord", "defvariant", "defprotocol", "defmacro"];
 
 pub(crate) fn is_definition(form: &Form) -> bool {
     head(form).is_some_and(|name| DEFINING.contains(&name))
@@ -234,13 +240,6 @@ fn documentation(form: &Form) -> Option<Arc<str>> {
         Kind::String(text) if items.len() > 3 => Some((&**text).into()),
         _ => None,
     }
-}
-
-/// Whether `^:private` marks the name of a definition.
-fn is_private(form: &Form) -> bool {
-    let name = form.list().and_then(|items| items.get(1));
-    let is_mark = |meta: &Form| matches!(&meta.kind, Kind::Keyword(k) if *k.name == *"private");
-    name.is_some_and(|name| name.meta.iter().any(is_mark))
 }
 
 /// The mark that makes a definition a test.
@@ -313,6 +312,7 @@ fn def_syntax(form: &Form) -> std::result::Result<DefSyntax<'_>, Diagnostic> {
         Content::Function(fn_syntax(form.span, rest)?)
     } else {
         match rest {
+            [init] if keyword == "deflazy" => Content::Lazy(ty, init),
             [init] if head(init) == Some("fn") => {
                 let mut rest = &init.list().unwrap()[1..];
                 // `(fn name [..] ..)` may call itself by either name.
@@ -324,7 +324,11 @@ fn def_syntax(form: &Form) -> std::result::Result<DefSyntax<'_>, Diagnostic> {
             [init] => Content::Value(ty, init),
             [] => return Err(Diagnostic::at(form.span, format!("`{name}` has no value"), "")),
             [_, extra, ..] => {
-                return Err(Diagnostic::at(extra.span, "`def` takes one value", "unexpected"));
+                return Err(Diagnostic::at(
+                    extra.span,
+                    format!("`{keyword}` takes one value"),
+                    "unexpected",
+                ));
             }
         }
     };
@@ -341,9 +345,11 @@ fn def_syntax(form: &Form) -> std::result::Result<DefSyntax<'_>, Diagnostic> {
         (Content::Protocol(_), _, Some(ty)) => {
             Err(Diagnostic::at(ty.span, "a protocol has no type", ""))
         }
-        (Content::Value(..) | Content::Type(_) | Content::Protocol(_), Some(export), _) => {
-            Err(Diagnostic::at(export.span, "only functions can be exported", ""))
-        }
+        (
+            Content::Value(..) | Content::Lazy(..) | Content::Type(_) | Content::Protocol(_),
+            Some(export),
+            _,
+        ) => Err(Diagnostic::at(export.span, "only functions can be exported", "")),
         _ => {
             let params = match &content {
                 Content::Type(syntax) => syntax.variables(),
@@ -379,6 +385,7 @@ impl Compiler {
             globals: 0,
             order: 0,
             unfinished: Vec::new(),
+            unchecked: BTreeSet::new(),
             rechecking: false,
             previous: HashMap::new(),
             macros: Box::new(NoMacros),
@@ -439,6 +446,7 @@ impl Compiler {
         };
         self.previous = self.state.defs().filter_map(current).collect();
         self.unfinished.clear();
+        self.unchecked.clear();
         self.expansions.clear();
         self.stale.clear();
         match change(self) {
@@ -489,7 +497,8 @@ impl Compiler {
             ret: ret.clone(),
             body: ir::Expr::new(ret.clone(), def.span, call),
         };
-        let code = Arc::new(ir::Code { functions: vec![function], locals: Vec::new() });
+        let code =
+            Arc::new(ir::Code { functions: vec![function], locals: Vec::new(), names: Vec::new() });
         self.change(|c| {
             c.unit.entry = Some((ret, code));
             Ok(())
@@ -602,6 +611,7 @@ impl Compiler {
                     }
                 }
                 c.finish_instances(false)?;
+                c.check_owned(false)?;
             }
         }
         Ok(())
@@ -764,7 +774,9 @@ impl Compiler {
                 if !errors.is_empty() {
                     return Err(errors);
                 }
-                let values = others.iter().filter(|id| !self.state.is_function(**id));
+                let values = others
+                    .iter()
+                    .filter(|id| !self.state.is_function(**id) && !self.state.def(**id).is_lazy());
                 let mut errors: Vec<_> =
                     values.filter_map(|id| self.check_initializer(*id)).collect();
                 errors.extend(self.check_macros(&others));
@@ -971,11 +983,13 @@ impl Compiler {
                 Kind::Vector(params) => params.iter().map(|p| p.span).collect(),
                 _ => unreachable!(),
             },
-            Content::Value(..) | Content::Type(_) | Content::Protocol(_) => Vec::new(),
+            Content::Value(..) | Content::Lazy(..) | Content::Type(_) | Content::Protocol(_) => {
+                Vec::new()
+            }
         };
         let class = match &syntax.content {
             Content::Function(_) => Class::Function,
-            Content::Value(..) => Class::Value,
+            Content::Value(..) | Content::Lazy(..) => Class::Value,
             Content::Type(_) => Class::Type,
             Content::Protocol(_) => Class::Protocol,
         };
@@ -983,9 +997,10 @@ impl Compiler {
             param_spans,
             export: syntax.export,
             kind: old.and_then(|old| self.state.def(old).kind.clone()),
+            ownership: old.map(|old| self.state.def(old).ownership.clone()).unwrap_or_default(),
             macro_params,
             expanded: scope.expanded,
-            is_private: is_private(form),
+            is_private: has_mark(form, "private"),
             is_test: test.is_some(),
             docs: documentation(form),
             ..Def::new(ns, syntax.name, syntax.span, form.clone(), class)
@@ -1053,6 +1068,7 @@ impl Compiler {
     ) -> std::result::Result<(), Diagnostic> {
         let def = self.state.def(id);
         let (name, ns) = (def.name.clone(), def.namespace.clone());
+        let is_owned = has_mark(&def.form, OWNED);
         let kind = match syntax {
             TypeSyntax::Record(_) => TypeKind::Record(Vec::new()),
             TypeSyntax::Variant(forms) => {
@@ -1089,7 +1105,7 @@ impl Compiler {
             self.unit.replaced.push((*global, ty.clone()));
         }
         let type_id = TypeId(self.state.types.len() as u32);
-        self.state.types.push(Arc::new(TypeDef { name, def: id, params, kind }));
+        self.state.types.push(Arc::new(TypeDef { name, def: id, params, is_owned, kind }));
         self.state.def_mut(id).kind = Some(DefKind::Type(type_id));
         Ok(())
     }
@@ -1203,8 +1219,9 @@ impl Compiler {
         def.deps = deps;
         let Some(DefKind::Type(type_id)) = def.kind else { unreachable!() };
         let name = def.name.clone();
-        let params = params.len();
-        self.state.types[type_id.0 as usize] = Arc::new(TypeDef { name, def: id, params, kind });
+        let (params, is_owned) = (params.len(), has_mark(&def.form, OWNED));
+        self.state.types[type_id.0 as usize] =
+            Arc::new(TypeDef { name, def: id, params, is_owned, kind });
         Ok(())
     }
 
@@ -1231,6 +1248,7 @@ impl Compiler {
             Type::new(con, parts.iter().map(|part| rename(part, from, to)))
         }
         let params = self.state.type_def(new_id).params;
+        let is_owned = self.state.type_def(new_id).is_owned;
         let same_fields = |old: &[Field], new: &[Field]| {
             old.len() == new.len()
                 && (old.iter().zip(new))
@@ -1238,6 +1256,7 @@ impl Compiler {
         };
         let same = match (&self.state.type_def(old_id).kind, &self.state.type_def(new_id).kind) {
             _ if params != self.state.type_def(old_id).params => false,
+            _ if is_owned != self.state.type_def(old_id).is_owned => false,
             (TypeKind::Record(old), TypeKind::Record(new)) => same_fields(old, new),
             (TypeKind::Variant(old), TypeKind::Variant(new)) => {
                 old.len() == new.len()
@@ -1260,7 +1279,8 @@ impl Compiler {
                 }
             }
             let name = self.state.def(id).name.clone();
-            self.state.types[old_id.0 as usize] = Arc::new(TypeDef { name, def: id, params, kind });
+            self.state.types[old_id.0 as usize] =
+                Arc::new(TypeDef { name, def: id, params, is_owned, kind });
             self.state.types.pop();
             self.state.def_mut(id).kind = Some(DefKind::Type(old_id));
         }
@@ -1285,6 +1305,7 @@ impl Compiler {
         let body = match &syntax.content {
             Content::Function(function) => resolver.function(&name, function)?,
             Content::Value(ty, init) => resolver.value(&name, *ty, init)?,
+            Content::Lazy(ty, init) => resolver.lazy(&name, *ty, init)?,
             Content::Type(_) | Content::Protocol(_) => {
                 unreachable!("these are defined before functions")
             }
@@ -1397,7 +1418,15 @@ impl Compiler {
             }
         }
         if diagnostics.is_empty() {
+            let samples = inferred.iter().filter_map(|id| self.sample(*id)).collect();
+            self.add_instances(samples, None)?;
             self.finish_instances(recheck)?;
+            for id in &inferred {
+                if self.state.def(*id).export.is_some() && self.state.def(*id).broken.is_none() {
+                    self.add_channels(&self.state.signature(*id).clone())?;
+                }
+            }
+            changed.extend(self.check_owned(recheck)?);
             return Ok(changed);
         }
         sort(&mut diagnostics);
@@ -1405,7 +1434,11 @@ impl Compiler {
     }
 
     /// Adds the specialized functions that new code refers to.
-    fn add_instances(&mut self, requests: Vec<Request>, parent: Option<DefId>) -> Result<()> {
+    pub(crate) fn add_instances(
+        &mut self,
+        requests: Vec<Request>,
+        parent: Option<DefId>,
+    ) -> Result<()> {
         for Request { generic, args } in requests {
             let id = DefId(self.state.defs.len() as u32);
             // A program can't use a function for endlessly many types, but redefining a
@@ -1437,7 +1470,7 @@ impl Compiler {
     }
 
     /// Compiles specialized functions, and those that they need in turn.
-    fn finish_instances(&mut self, recheck: bool) -> Result<()> {
+    pub(crate) fn finish_instances(&mut self, recheck: bool) -> Result<()> {
         while let Some(id) = self.unfinished.pop() {
             let Instance { generic: origin, args, .. } =
                 self.state.def(id).instance.clone().unwrap();
@@ -1474,6 +1507,51 @@ impl Compiler {
             }
         }
         Ok(())
+    }
+
+    /// A version of a generic function that has owned arguments, so that mistakes with these
+    /// are found before something calls it.
+    fn sample(&self, id: DefId) -> Option<Request> {
+        let Some(DefKind::Generic { generic, .. }) = &self.state.def(id).kind else { return None };
+        let has_owned = generic.signature.params.iter().any(|ty| self.state.is_owned(ty));
+        if self.state.is_library(id) || !has_owned || !generic.needs.is_empty() {
+            return None;
+        }
+        let args: Option<Arc<[Type]>> = generic.vars.iter().map(Limits::sample).collect();
+        let args = args.filter(|args| !self.state.instances.contains_key(&(id, args.clone())))?;
+        Some(Request { generic: id, args })
+    }
+
+    /// Checks the owned values in new code. Returns the functions that now do something else
+    /// with them, so that what is in the code that uses these must be checked too.
+    fn check_owned(&mut self, recheck: bool) -> Result<Vec<DefId>> {
+        let ids = std::mem::take(&mut self.unchecked);
+        let (new, mistakes) = Checker::new(&self.state).settle(&ids);
+        let mut changed = Vec::new();
+        for (id, ownership) in new {
+            self.state.def_mut(id).ownership = ownership;
+            changed.push(self.state.origin(id));
+        }
+        let mut diagnostics = Vec::new();
+        for (id, errors) in mistakes {
+            match recheck {
+                true if self.state.def(id).instance.is_some() => {
+                    self.mark_instance_broken(id, Arc::new(errors));
+                }
+                true => self.mark_broken(&[id], errors),
+                false => diagnostics.extend(errors),
+            }
+        }
+        if let Some((_, code)) = &self.unit.entry {
+            diagnostics.extend(Checker::new(&self.state).entry(code));
+        }
+        if diagnostics.is_empty() {
+            return Ok(changed);
+        }
+        sort(&mut diagnostics);
+        // Versions of a function for several types can have the same mistake.
+        diagnostics.dedup_by(|a, b| a.message == b.message && a.labels[0].span == b.labels[0].span);
+        Err(diagnostics)
     }
 
     /// The specialized versions of a function, in the order they were made.
@@ -1563,6 +1641,7 @@ impl Compiler {
     /// Stores compiled code. Returns whether the definition's type changed.
     pub(crate) fn install(&mut self, id: DefId, output: Output) -> bool {
         let code = Arc::new(output.code);
+        self.unchecked.insert(id);
         self.unit.broken.retain(|broken| *broken != id);
         let def = self.state.def_mut(id);
         let old = def.kind.take();

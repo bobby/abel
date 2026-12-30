@@ -1,0 +1,435 @@
+;;; Streams and futures
+
+;; Where the other end of a stream is, if it isn't in this program: another component writes
+;; what this one reads, or the other way round. The number names this program's end.
+(defvariant ^:private Link
+  (link-none)
+  (link-in [^u32 handle])
+  (link-out [^u32 handle]))
+
+;; What the two ends of a stream or future share.
+(defrecord ^:private Flow
+  [;; Whether it is a future, which has at most one item.
+   ^bool single
+   ;; What is written but not yet read. It includes what a cancelled read has received.
+   ^(Atom (Array a)) items
+   ;; Room for a read that another component fills.
+   ^(Atom (Array a)) room
+   ;; Whether a part of what is being written has been read.
+   ^(Atom bool) begun
+   ;; Whether some of it never will be.
+   ^(Atom bool) lost
+   ;; Whether each end is still there, and the task that waits at it, or zero.
+   ^(Atom bool) reads
+   ^(Atom bool) writes
+   ^(Atom u32) reader
+   ^(Atom u32) writer
+   ^(Atom Link) link])
+
+;; One end. What it holds is dropped with the last reference to the end, not with those of
+;; functions that borrow it, and dropping the function calls what is in it.
+(defrecord ^:private End [^(Flow a) flow ^(Fn [] unit) closes])
+
+(defrecord ^:owned Reader
+  "The end of a stream of values of type `a` that `read!` reads from."
+  [^(Atom (End a)) end])
+
+(defrecord ^:owned Writer
+  "The end of a stream of values of type `a` that `write!` writes to. The stream ends once
+  nothing uses this any more."
+  [^(Atom (End a)) end])
+
+(defrecord ^:owned Future
+  "A value of type `a` that arrives later."
+  [^(Atom (End a)) end])
+
+(defrecord ^:owned Promise
+  "What `deliver` gives the value of a future to."
+  [^(Atom (End a)) end])
+
+(defn ^:private wake-one ^unit [^(Atom u32) task]
+  (when (not= @task 0) (task-wake @task)))
+
+;; Waits until another task calls `wake-one`.
+(defn ^:private wait-at ^(~> unit) [^(Atom u32) place]
+  (when (not= @place 0) ^unit (fail-busy))
+  (reset! place (task-current))
+  (finally (fn [] (task-wait)) (fn [] (reset! place 0) ())))
+
+(defn ^:private ^:trusted new-flow [^bool single ^Link link]
+  (->Flow single (atom (array)) (atom (array)) (atom false) (atom false) (atom true) (atom true)
+    (atom 0) (atom 0) (atom link)))
+
+(defn ^:private ^:trusted has-items? ^bool [^(Flow a) flow]
+  (not= (array-count @(:items flow)) 0))
+
+(defn ^:private ^:trusted no-items ^unit [^(Flow a) flow]
+  (reset! (:items flow) (array))
+  ())
+
+;; What happens when nothing uses the reading end any more.
+(defn ^:private ^:trusted close-reader ^unit [^(Flow a) flow]
+  (match @(:link flow)
+    (link-out _) ()
+    (link-in handle) (channel-drop-reader @(:items flow) (:single flow) handle)
+    (link-none)
+      (do
+        (reset! (:reads flow) false)
+        (when (has-items? flow) (reset! (:lost flow) true) ())
+        (no-items flow)
+        (wake-one (:writer flow)))))
+
+(defn ^:private ^:trusted close-writer ^unit [^(Flow a) flow]
+  (reset! (:writes flow) false)
+  (match @(:link flow)
+    (link-out handle)
+      (cond
+        ;; The task that sends the value goes on.
+        (and (:single flow) (has-items? flow)) ()
+        ;; A program that forgets the value is wrong, but one that is cancelled isn't. There
+        ;; is no way to tell the other component, so this end stays.
+        (and (:single flow) @(:reads flow)) (when (not= (task-current) 0) ^unit (fail-undelivered))
+        :else (channel-drop-writer @(:items flow) (:single flow) handle))
+    _ (wake-one (:reader flow))))
+
+(defn ^:private ^:trusted reading-end ^(Atom (End a)) [^(Flow a) flow]
+  (atom (->End flow (on-drop (fn [] (close-reader flow))))))
+
+(defn ^:private ^:trusted writing-end ^(Atom (End a)) [^(Flow a) flow]
+  (atom (->End flow (on-drop (fn [] (close-writer flow))))))
+
+;; An end is dropped after its last use, which must therefore come after what is done with it.
+(defn ^:private ^:trusted keep-end ^unit [end] ())
+
+(defn ^:private ^:trusted flow-of ^(Flow a) [^(Atom (End a)) end] (:flow @end))
+
+(defn ^:trusted stream
+  "Makes a stream: a tuple of the end that is written to and the one that is read from."
+  ^(Tuple (Writer a) (Reader a)) []
+  (let [flow (new-flow false (link-none))]
+    (tuple (->Writer (writing-end flow)) (->Reader (reading-end flow)))))
+
+(defn ^:trusted promise
+  "Makes a tuple of a promise and the future whose value `deliver` gives it."
+  ^(Tuple (Promise a) (Future a)) []
+  (let [flow (new-flow true (link-none))]
+    (tuple (->Promise (writing-end flow)) (->Future (reading-end flow)))))
+
+;; The result of an operation of another component's stream that can't be done yet.
+(defn ^:private blocked ^u32 [] 0xffffffff)
+
+;; Waits for such an operation. `event` has the current task and the result.
+(defn ^:private await-event ^(~> unit) [^(Array u32) event]
+  (when (= (array-nth event 1) (blocked))
+    (task-wait)
+    (recur event)))
+
+;; Takes note of the result of a read: how many items there are, and whether there will be
+;; more.
+(defn ^:private ^:trusted end-read ^unit [^(Flow a) flow ^u32 result]
+  (let [status (bit-and result 15)
+        count (if (:single flow) (if (= status 0) 1 0) (s64 (quot result 16)))
+        room @(:room flow)]
+    (reset! (:room flow) (array))
+    (when (> count 0) (reset! (:items flow) (array-filled room count)) ())
+    (when (or (= status 1) (:single flow)) (reset! (:writes flow) (= status 2)) ())))
+
+;; Reads up to `max` items from another component.
+(defn ^:private ^:trusted receive ^(~> unit) [^(Flow a) flow ^u32 handle ^s64 max]
+  (let [max (if (:single flow) 1 (min max (array-fits @(:items flow) 65536)))]
+    (reset! (:room flow) (array-room @(:items flow) max))
+    (let [single (:single flow)
+          result (channel-read @(:room flow) single handle max)]
+      (if (not= result (blocked))
+        (end-read flow result)
+        (let [event (array (task-current) (blocked))]
+          (when (not= @(:reader flow) 0) ^unit (fail-busy))
+          (reset! (:reader flow) (task-current))
+          (waitable-watch event handle)
+          (finally
+            (fn [] (await-event event))
+            (fn []
+              (reset! (:reader flow) 0)
+              (end-read flow
+                (if (= (array-nth event 1) (blocked))
+                  (do
+                    (waitable-forget handle)
+                    (channel-cancel-read @(:room flow) single handle))
+                  (array-nth event 1))))))))))
+
+(defn ^:private ^:trusted end-write ^unit [^(Flow a) flow ^u32 result]
+  (let [status (bit-and result 15)
+        items @(:items flow)
+        all (array-count items)
+        count (if (:single flow) (if (= status 0) 1 0) (s64 (quot result 16)))]
+    (when (> count 0)
+      (reset! (:begun flow) true)
+      (reset! (:items flow) (array-slice items count all))
+      ())
+    (when (= status 1)
+      (reset! (:reads flow) false)
+      (when (< count all) (reset! (:lost flow) true) ())
+      (no-items flow))))
+
+;; Offers the items to another component.
+(defn ^:private ^:trusted send ^(~> unit) [^(Flow a) flow ^u32 handle]
+  (let [single (:single flow)
+        result (channel-write @(:items flow) single handle)]
+    (if (not= result (blocked))
+      (end-write flow result)
+      (let [event (array (task-current) (blocked))]
+        (reset! (:writer flow) (task-current))
+        (waitable-watch event handle)
+        (finally
+          (fn [] (await-event event))
+          (fn []
+            (reset! (:writer flow) 0)
+            (end-write flow
+              (if (= (array-nth event 1) (blocked))
+                (do
+                  (waitable-forget handle)
+                  (channel-cancel-write @(:items flow) single handle))
+                (array-nth event 1)))))))))
+
+;; Waits until all items are read, or never will be.
+(defn ^:private ^:trusted settle ^(~> unit) [^(Flow a) flow]
+  (when (has-items? flow)
+    (when (not= @(:writer flow) 0) ^unit (fail-busy))
+    (match @(:link flow)
+      (link-out handle) (send flow handle)
+      _ (wait-at (:writer flow)))
+    (recur flow)))
+
+;; Waits for items. Returns whether there are any: otherwise the stream has ended.
+(defn ^:private ^:trusted arrives? ^(~> bool) [^(Flow a) flow ^s64 max]
+  (cond
+    (has-items? flow) true
+    (not @(:writes flow)) false
+    :else
+      (do
+        (match @(:link flow)
+          (link-in handle) (receive flow handle max)
+          _ (wait-at (:reader flow)))
+        (recur flow max))))
+
+(defn ^:trusted read!
+  "Waits for the next items of a stream, and returns them, or `none` once it has ended. With
+  a number, there are at most that many."
+  ^(~> (Option (Array a))) [^(Reader a) reader]
+  (let [result (read-up-to (flow-of (:end reader)) 0x7fffffff)]
+    (keep-end reader)
+    result))
+
+(defn ^:private ^:trusted read!*2 ^(~> (Option (Array a))) [^(Reader a) reader ^s64 max]
+  (let [result (read-up-to (flow-of (:end reader)) (check-argument (if (< max 0) 0 max)))]
+    (keep-end reader)
+    result))
+
+(defn ^:private ^:trusted read-up-to ^(~> (Option (Array a))) [^(Flow a) flow ^s64 max]
+  (if (arrives? flow max)
+    (let [all @(:items flow)
+          count (array-count all)]
+      (reset! (:begun flow) true)
+      (if (<= count max)
+        (do
+          (no-items flow)
+          (wake-one (:writer flow))
+          (some all))
+        (do
+          (reset! (:items flow) (array-slice all max count))
+          (some (array-slice all 0 max)))))
+    (none)))
+
+(defn ^:trusted write!
+  "Writes the items of an array to a stream, and waits until all are read. Returns `false` if
+  that will never happen because nothing uses the other end any more. If the write is
+  cancelled before any item was read, none will be; otherwise the others still will."
+  ^(~> bool) [^(Writer a) writer ^(Array a) items]
+  (let [flow (flow-of (:end writer))]
+    (settle flow)
+    (reset! (:begun flow) false)
+    (reset! (:lost flow) false)
+    (when (and @(:reads flow) (not= (array-count items) 0))
+      (reset! (:items flow) items)
+      (wake-one (:reader flow))
+      (finally
+        (fn [] (settle flow))
+        (fn [] (when (not @(:begun flow)) (no-items flow)))))
+    (keep-end writer)
+    (or @(:reads flow) (and @(:begun flow) (not @(:lost flow))))))
+
+(defn ^:trusted ^:takes close!
+  "Ends a stream after everything that was written is read. A stream also ends once nothing
+  uses its writer any more, but that doesn't wait for the rest of a cancelled write."
+  ^(~> unit) [^(Writer a) writer]
+  (settle (flow-of (:end writer)))
+  (keep-end writer))
+
+(defn ^:private start-in-root ^unit [^(Fn [] (~> unit)) body]
+  (when (= (task-current) 0) ^unit (fail-no-task))
+  (task-start-root body))
+
+;; Sends what is left to another component, in a task that nothing cancels: that component
+;; relies on it.
+(defn ^:private ^:trusted send-rest ^unit [^(Flow a) flow ^u32 handle]
+  (start-in-root
+    (fn []
+      (finally
+        (fn [] (settle flow))
+        (fn []
+          ;; A future can't be closed without its value.
+          (when (or (not (:single flow)) (not (has-items? flow)))
+            (reset! (:link flow) (link-none))
+            (channel-drop-writer @(:items flow) (:single flow) handle)))))))
+
+(defn ^:trusted ^:takes deliver
+  "Gives a future its value. Returns whether something can still use that."
+  ^bool [^(Promise a) promise value]
+  (let [flow (flow-of (:end promise))]
+    (when @(:reads flow)
+      (reset! (:items flow) (array value))
+      (match @(:link flow)
+        (link-out handle) (send-rest flow handle)
+        _ (wake-one (:reader flow))))
+    (keep-end promise)
+    @(:reads flow)))
+
+(defn ^:trusted ^:takes-owned try-await
+  "Waits for the value of a future. It is `none` if the promise is gone."
+  ^(~> (Option a)) [^(Future a) future]
+  (let [flow (flow-of (:end future))]
+    (let [result (if (arrives? flow 1) (some (array-nth @(:items flow) 0)) (none))]
+      (keep-end future)
+      result)))
+
+(defn ^:trusted ^:takes-owned await
+  "Waits for the value of a future. If the promise is gone, there will be none, and this traps."
+  ^(~> a) [^(Future a) future]
+  (match (try-await future)
+    (some value) value
+    (none) (fail-undelivered)))
+
+;; Moves the items of a stream to another one.
+(defn ^:private ^:trusted forward ^(~> unit) [^(Reader a) from ^(Writer a) to]
+  (match (read! from)
+    (some items) (when (write! to items) (recur from to))
+    (none) ()))
+
+;; Gives the reading end to another component, as the number that it is returned as.
+(defn ^:private ^:trusted give-flow ^u32 [^(Flow a) flow]
+  (when (and (has-items? flow) (:single flow)) (close-input flow))
+  (when (not @(:writes flow)) (close-input flow))
+  (match @(:link flow)
+    (link-in handle)
+      (if (has-items? flow)
+        (let [local (new-flow false (link-none))
+              from (->Reader (reading-end (new-flow-from flow handle)))
+              to (->Writer (writing-end local))]
+          (start-in-root (fn [] (forward from to)))
+          (give-flow local))
+        (do
+          (reset! (:link flow) (link-none))
+          handle))
+    _ (let [ends (channel-new @(:items flow) (:single flow))
+            reader (wrapping-u32 ends)
+            writer (wrapping-u32 (quot ends 4294967296))]
+        (reset! (:link flow) (link-out writer))
+        (cond
+          @(:writes flow) (wake-one (:writer flow))
+          (has-items? flow) (send-rest flow writer)
+          (:single flow) ^unit (fail-undelivered)
+          :else (channel-drop-writer @(:items flow) false writer))
+        reader)))
+
+;; Lets go of an end that has nothing more to give.
+(defn ^:private ^:trusted close-input ^unit [^(Flow a) flow]
+  (match @(:link flow)
+    (link-in handle)
+      (do
+        (channel-drop-reader @(:items flow) (:single flow) handle)
+        (reset! (:link flow) (link-none))
+        ())
+    _ ()))
+
+;; Takes over what another flow has.
+(defn ^:private ^:trusted new-flow-from ^(Flow a) [^(Flow a) flow ^u32 handle]
+  (let [new (new-flow (:single flow) (link-in handle))]
+    (reset! (:items new) @(:items flow))
+    (reset! (:link flow) (link-none))
+    (no-items flow)
+    new))
+
+(defn ^:private ^:trusted ^:takes give-reader ^u32 [^(Reader a) reader]
+  (let [handle (give-flow (flow-of (:end reader)))]
+    (keep-end reader)
+    handle))
+
+(defn ^:private ^:trusted ^:takes give-future ^u32 [^(Future a) future]
+  (let [handle (give-flow (flow-of (:end future)))]
+    (keep-end future)
+    handle))
+
+(defn ^:private ^:trusted take-reader ^(Reader a) [^u32 handle]
+  (->Reader (reading-end (new-flow false (link-in handle)))))
+
+(defn ^:private ^:trusted take-future ^(Future a) [^u32 handle]
+  (->Future (reading-end (new-flow true (link-in handle)))))
+
+;;; The first of several operations
+
+;; What the tasks of a `select` share: which was done first, or -1 as long as none is, and -2
+;; if one of them trapped. The others are stopped at once, before they can do anything more.
+(defrecord ^:private SelectGroup
+  [^(Atom s64) first ^(Atom (Array u32)) tasks ^(Atom u32) waiting])
+
+;; The result of one.
+(defrecord ^:private SelectCell [^(Atom (Option a)) value])
+
+;; The scope of the tasks.
+(defn ^:private select* ^(~> a) [^(Fn [] (~> a)) body]
+  (let [scope (scope-open)]
+    (finally body (fn [] (scope-close scope)))))
+
+(defn ^:private select-group ^SelectGroup [] (->SelectGroup (atom -1) (atom (array)) (atom 0)))
+
+(defn ^:private ^:trusted select-cell ^(SelectCell a) [] (->SelectCell (atom (none))))
+
+(defn ^:private stop-all ^unit [^(Atom (Array u32)) tasks]
+  (let [all @tasks]
+    (when (not= (array-count all) 0)
+      (reset! tasks (array-pop all))
+      (task-stop (array-nth all (dec (array-count all))))
+      (recur tasks))))
+
+(defn ^:private ^:trusted select-start
+  ^(~> unit) [^SelectGroup group ^s64 index ^(SelectCell a) cell ^(Fn [] (~> a)) body]
+  (when (= @(:first group) -1)
+    (task-start
+      (fn []
+        (let [me (task-current)]
+          (swap! (:tasks group) conj me)
+          (finally
+            (fn []
+              (let [value (body)]
+                (reset! (:value cell) (some value))
+                (reset! (:first group) index)
+                (swap! (:tasks group) without me)
+                (stop-all (:tasks group))))
+            (fn []
+              (when (= @(:first group) -1) (reset! (:first group) -2) ())
+              (swap! (:tasks group) without me)
+              (wake-one (:waiting group)))))))))
+
+;; Waits until one is done.
+(defn ^:private select-wait ^(~> unit) [^SelectGroup group]
+  (cond
+    (= @(:first group) -1) (do (wait-at (:waiting group)) (recur group))
+    (= @(:first group) -2) (fail-cancelled)
+    :else ()))
+
+(defn ^:private select-first ^s64 [^SelectGroup group] @(:first group))
+
+(defn ^:private ^:trusted ^:takes-owned select-take ^a [^(SelectCell a) cell]
+  (match @(:value cell)
+    (some value) value
+    (none) (fail-cancelled)))

@@ -1,0 +1,121 @@
+(ns app (:require ["demo:wait/source" :as source] ["demo:wait/flows" :as flows]))
+
+(defn all ^(~> string) [^(Reader string) reader ^string text]
+  (match (read! reader)
+    (some items) (recur reader (reduce str text items))
+    (none) text))
+
+(defn send ^(~> s64) [^(Writer string) writer texts]
+  (loop [i 0]
+    (if (and (< i (count texts)) (write! writer (nth texts i))) (recur (inc i)) i)))
+
+(defn slowly ^(~> unit) [^(Writer string) writer n]
+  (when (> n 0)
+    (source/pause 1)
+    (when (write! writer (array (str "x" n))) (recur writer (dec n)))))
+
+(defn local []
+  (match (stream)
+    (tuple writer reader)
+      (do (spawn (slowly writer 3)) (source/pause 1) (all reader ""))))
+
+;; Reads all, but stops twice to do something else.
+(defn between ^(~> string) [^(Reader string) reader]
+  (loop [found "" pauses 0]
+    (if (= pauses 2)
+      (all reader found)
+      (select
+        [_ (source/pause 1)] (recur found (inc pauses))
+        [items (read! reader)]
+          (match items (some all) (recur (reduce str found all) pauses) (none) found)))))
+
+;; Whichever comes first, nothing that was written is lost.
+(defn alternates []
+  (match (stream)
+    (tuple writer reader)
+      (do
+        (spawn (slowly writer 3))
+        (between reader))))
+
+(defn feeds []
+  (let [k (str "a" "b")] (all (flows/feed (str k "cd")) "")))
+
+(defn drains [texts]
+  (match (stream)
+    (tuple writer reader)
+      (let [sending (spawn (send writer texts))
+            found (flows/drain reader)]
+        (str found " " (<= (join sending) (count texts))))))
+
+(defn passes [] (flows/drain (flows/feed (str "ab" "cd"))))
+
+;; What was read already goes to the other component first.
+(defn hands-on []
+  (let [reader (flows/feed (str "ab" "c"))]
+    (match (read! reader 1)
+      (some first) (str (nth first 0) (flows/drain reader))
+      (none) "?")))
+
+(defn selects []
+  (between (flows/feed (str "ab" "c"))))
+
+;; A write that is cancelled is done in full or not at all.
+(defn gives-up []
+  (match (stream)
+    (tuple writer reader)
+      (let [draining (spawn (flows/drain reader))
+            sent (select
+                   [sent (write! writer (array (str "p" 1) "q"))] sent
+                   [_ (source/pause 1)] false)]
+        (close! writer)
+        (let [found (join draining)]
+          (if (or (= found "p1q") (and (= found "") (not sent))) "whole" found)))))
+
+(defn waits [] (let [text (flows/later (str "l" 1))] (str (await text) (await text))))
+
+(defn waits-or-not []
+  (select
+    [text (let [future (flows/later (str "l" 1))] (await future))] text
+    [_ (source/pause 1)] "l1"))
+
+(defn replies []
+  (match (promise)
+    (tuple promise future)
+      (let [reply (spawn (flows/reply future))]
+        (source/pause 1)
+        (deliver promise (str "r" 1))
+        (join reply))))
+
+(defn replies-at-once []
+  (match (promise)
+    (tuple promise future) (do (deliver promise (str "r" 1)) (flows/reply future))))
+
+(defn stops []
+  (match (stream)
+    (tuple writer reader)
+      (let [draining (spawn (flows/drain reader))]
+        (spawn (send writer [(array (str "s" 1))]))
+        (source/pause 1)
+        (cancel draining)
+        (match (try-join draining) (some text) "s1" (none) "s1"))))
+
+(defn ignores [] (do (flows/feed (str "a" 1)) (flows/later (str "b" 1)) "ignored"))
+
+(defn ^:export run [n]
+  (cond
+    (= n 0) (local)
+    (= n 1) (alternates)
+    (= n 2) (feeds)
+    (= n 3) (drains [(array (str "a" 1)) (array "b")])
+    (= n 4) (drains [(array (str "a" 1) "b") (array "c" (str "d" 1)) (array "e")])
+    (= n 5) (passes)
+    (= n 6) (hands-on)
+    (= n 7) (selects)
+    (= n 8) (gives-up)
+    (= n 9) (waits)
+    (= n 10) (waits-or-not)
+    (= n 11) (replies)
+    (= n 12) (replies-at-once)
+    (= n 13) (stops)
+    (= n 14) (ignores)
+    :else "?"))

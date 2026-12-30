@@ -1,0 +1,90 @@
+; Mutable items with one owner
+(let [b (buffer)]
+  (conj! b 1) (conj! b 2) (append! b (array 3 4)) (aset b 0 10)
+  (let [n (alength b) x (aget b 3)] (tuple n x (freeze b))))
+;=> (tuple 4 4 (array 10 2 3 4)) : (Tuple s64 s64 (Array s64))
+(freeze (buffer 3 "x"))
+;=> (array "x" "x" "x") : (Array string)
+(freeze (buffer 0 "x"))
+;=> (array) : (Array string)
+(buffer -1 0)
+;=> trap: an argument is out of range
+(let [^(Buffer u8) b (buffer)] (alength b))
+;=> 0 : s64
+
+; What it is made from doesn't change, nor do copies.
+(let [a (array "a" "b") b (buffer a)]
+  (aset b 0 (str "c" 1))
+  (let [copy (aclone b)]
+    (aset b 1 "d")
+    (conj! b "e")
+    (let [part (aclone b 1 3)] (tuple a copy part (freeze b)))))
+;=> (tuple (array "a" "b") (array "c1" "b") (array "d" "e") (array "c1" "d" "e")) : (Tuple (Array string) (Array string) (Array string) (Array string))
+
+; Positions are checked, before anything changes.
+(aget (buffer 2 0) 2)
+;=> trap: the index is out of range
+(aset (buffer 2 0) -1 5)
+;=> trap: the index is out of range
+(aset (buffer) 0 "x")
+;=> trap: the index is out of range
+(truncate! (buffer 2 0) 3)
+;=> trap: the index is out of range
+(aclone (buffer 2 0) 1 3)
+;=> trap: the index is out of range
+
+; Removing and adding again
+(let [b (buffer (array (str "a" 1) (str "b" 2) (str "c" 3)))]
+  (truncate! b 3)
+  (truncate! b 1)
+  (conj! b "d")
+  (let [all (aclone b)] (truncate! b 0) (tuple all (alength b))))
+;=> (tuple (array "a1" "d") 0) : (Tuple (Array string) s64)
+(defn primes [^s64 n]
+  (let [sieve (buffer n true) found (buffer)]
+    (loop [i 2]
+      (when (< i n)
+        (when (aget sieve i)
+          (conj! found i)
+          (loop [k (* i i)] (when (< k n) (aset sieve k false) (recur (+ k i)))))
+        (recur (inc i))))
+    (freeze found)))
+(primes 50)
+;=> (array 2 3 5 7 11 13 17 19 23 29 31 37 41 43 47) : (Array s64)
+(count (primes 10000))
+;=> 1229 : s64
+
+; They print without their items, and are compared by identity.
+(buffer 3 1)
+;=> #<buffer> : (Buffer s64)
+(let [a (buffer 3 1) b (buffer 3 1)] (tuple (str a) (= a a) (= a b)))
+;=> (tuple "#<buffer>" true false) : (Tuple string bool bool)
+^(Result (Buffer s64) ReadError) (read-string "x")
+;=> error: `(Buffer s64)` can't be made from text, because it contains a function, an atom or a task
+
+; One owner
+(let [b (buffer 1 0)] (freeze b) (aget b 0))
+;=> error: `b` is used after it was given away
+[(buffer 1 0)]
+;=> error: a `(Buffer s64)` can't be in something that is shared
+(def kept (buffer 2 "k"))
+(do (aset kept 0 "new") (tuple (aget kept 0) (aclone kept)))
+;=> (tuple "new" (array "new" "k")) : (Tuple string (Array string))
+(freeze kept)
+;=> error: `kept` can't be given away
+
+; Streams
+(defn read-all-of ^(~> (Array s64)) [^(Reader s64) reader]
+  (let [b (buffer)]
+    (loop [] (when (read-into! reader b) (recur)))
+    (freeze b)))
+(match (stream)
+  (tuple writer reader)
+    (do (spawn (write! writer (array 1 2)) (write! writer (array 3))) (read-all-of reader)))
+;=> (array 1 2 3) : (Array s64)
+(match (stream)
+  (tuple writer reader)
+    (let [b (buffer 1 "a")]
+      (spawn (write! writer (array "b" "c")) ())
+      (let [more (read-into! reader b 1)] (tuple more (freeze b)))))
+;=> (tuple true (array "a" "b")) : (Tuple bool (Array string))

@@ -10,7 +10,7 @@ use crate::state::{Class, Field, Scope, State, TypeKind};
 use crate::types::{Con, Prim, Type};
 use crate::{DefId, LocalId};
 use abel_syntax::{Diagnostic, Form, Kind, Span, Symbol};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 /// How deeply expressions can be nested. The reader allows less, so only macros can
@@ -21,6 +21,7 @@ const MAX_DEPTH: usize = 250;
 pub const SPECIAL: &[&str] = &[
     "ns",
     "def",
+    "deflazy",
     "defn",
     "defrecord",
     "defvariant",
@@ -48,7 +49,7 @@ pub const SPECIAL: &[&str] = &[
 ];
 
 /// Forms in the design that aren't implemented yet.
-const PLANNED: &[&str] = &["deflazy", "atomic", "par", "spawn", "with-scope", "defer", "select"];
+const PLANNED: &[&str] = &["defer"];
 
 #[derive(Clone, Debug)]
 pub struct Annotation {
@@ -81,6 +82,9 @@ pub struct Lambda {
     pub ret: Option<Annotation>,
     pub body: Expr,
     pub captures: BTreeSet<LocalId>,
+    /// For the body of a form that `?` can leave, the function that contains the form. The
+    /// result is then a `Result`: the body's value, or what that function returns.
+    pub leaves: Option<usize>,
     /// The span of the parameter vector.
     pub span: Span,
     calls: BTreeSet<usize>,
@@ -90,7 +94,8 @@ impl Lambda {
     /// A definition without local functions.
     pub(crate) fn outermost(name: &str, params: Vec<LocalId>, body: Expr, span: Span) -> Self {
         let (captures, calls) = (BTreeSet::new(), BTreeSet::new());
-        Self { name: name.to_owned(), params, ret: None, body, captures, span, calls }
+        let name = name.to_owned();
+        Self { name, params, ret: None, body, captures, leaves: None, span, calls }
     }
 }
 
@@ -159,6 +164,9 @@ pub enum ExprKind {
     Ascribe(Annotation, Box<Expr>),
     /// An expression that must finish without suspending, because of what is at the span.
     Steady(Box<Expr>, Span, &'static str),
+    /// The value of the body of a form that `?` left or didn't, given the result of the
+    /// function for that body. If it did, the function around the form returns too.
+    Left(Box<Expr>),
     /// Changes what is called instead of an import, which this value holds, and returns
     /// what was before.
     Replace(DefId, Box<Expr>),
@@ -226,6 +234,10 @@ pub struct Resolver<'a> {
     /// The local functions around the current expression, innermost last.
     active: Vec<usize>,
     captures: Vec<(BTreeSet<LocalId>, BTreeSet<usize>)>,
+    /// The local functions that are bodies of forms, and whether `?` leaves them.
+    inner: HashMap<usize, bool>,
+    /// The names that each `par` around this will bind.
+    together: Vec<String>,
     exprs: usize,
     loops: u32,
     used_loops: BTreeSet<LoopId>,
@@ -463,6 +475,8 @@ impl<'a> Resolver<'a> {
             functions: Vec::new(),
             active: Vec::new(),
             captures: Vec::new(),
+            inner: HashMap::new(),
+            together: Vec::new(),
             exprs: 0,
             loops: 0,
             used_loops: BTreeSet::new(),
@@ -501,24 +515,52 @@ impl<'a> Resolver<'a> {
 
     /// Resolves an expression as the body of a function with no parameters.
     pub fn value(
-        mut self,
+        self,
         name: &str,
         ret: Option<&Form>,
         form: &Form,
+    ) -> Result<Body, Vec<Diagnostic>> {
+        self.value_of(name, ret, form.span, |this| this.expr(form, None))
+    }
+
+    /// Resolves the value of `deflazy`, which has a function that computes what the program
+    /// sees.
+    pub fn lazy(self, name: &str, ty: Option<&Form>, form: &Form) -> Result<Body, Vec<Diagnostic>> {
+        self.value_of(name, None, form.span, |this| {
+            let annotation = ty.and_then(|form| this.parse_type(form));
+            let (index, _) = this.inner(name, form.span, |this| {
+                let value = this.expr(form, None);
+                match annotation {
+                    Some(ty) => this.new_expr(form.span, ExprKind::Ascribe(ty, Box::new(value))),
+                    None => value,
+                }
+            });
+            let init = this.new_expr(form.span, ExprKind::LocalFunction(index));
+            this.library_call(form.span, "make-lazy", vec![init])
+        })
+    }
+
+    fn value_of(
+        mut self,
+        name: &str,
+        ret: Option<&Form>,
+        span: Span,
+        body: impl FnOnce(&mut Self) -> Expr,
     ) -> Result<Body, Vec<Diagnostic>> {
         self.is_value = true;
         let ret = ret.and_then(|form| self.parse_type(form));
         self.functions.push(None);
         self.captures.push(Default::default());
         self.active.push(0);
-        let body = self.expr(form, None);
+        let body = body(&mut self);
         self.functions[0] = Some(Lambda {
             name: name.to_owned(),
             params: Vec::new(),
             ret,
             body,
             captures: BTreeSet::new(),
-            span: form.span,
+            leaves: None,
+            span,
             calls: BTreeSet::new(),
         });
         self.finish()
@@ -682,10 +724,57 @@ impl<'a> Resolver<'a> {
             ret,
             body,
             captures: BTreeSet::new(),
+            leaves: None,
             span: syntax.params.span,
             calls: BTreeSet::new(),
         });
         index
+    }
+
+    /// Resolves the body of a form as a function without parameters, returning its index and
+    /// whether `?` leaves it, and the form.
+    fn inner(
+        &mut self,
+        name: &str,
+        span: Span,
+        body: impl FnOnce(&mut Self) -> Expr,
+    ) -> (usize, bool) {
+        let index = self.functions.len();
+        let around = *self.active.last().unwrap();
+        self.functions.push(None);
+        self.captures.push(Default::default());
+        self.inner.insert(index, false);
+        self.active.push(index);
+        let body = body(self);
+        self.active.pop();
+        let is_left = self.inner[&index];
+        self.functions[index] = Some(Lambda {
+            name: name.to_owned(),
+            params: Vec::new(),
+            ret: None,
+            body,
+            captures: BTreeSet::new(),
+            leaves: is_left.then_some(around),
+            span,
+            calls: BTreeSet::new(),
+        });
+        self.captures[around].1.insert(index);
+        (index, is_left)
+    }
+
+    /// Calls a function of the library that a form stands for.
+    fn library_call(&mut self, span: Span, name: &str, args: Vec<Expr>) -> Expr {
+        let id = self.state.core_def(name).unwrap_or_else(|| panic!("the library has `{name}`"));
+        self.deps.insert(id);
+        self.new_expr(span, ExprKind::CallDef(id, args))
+    }
+
+    /// Calls such a function with a body, which `?` can leave.
+    fn call_with_body(&mut self, form: &Form, name: &str, body: &[Form]) -> ExprKind {
+        let (index, is_left) = self.inner(name, form.span, |this| this.body(body, form.span, None));
+        let body = self.new_expr(form.span, ExprKind::LocalFunction(index));
+        let call = self.library_call(form.span, name, vec![body]);
+        if is_left { ExprKind::Left(Box::new(call)) } else { call.kind }
     }
 
     /// A sequence of expressions whose last one is the result.
@@ -791,7 +880,7 @@ impl<'a> Resolver<'a> {
                             self.report(Diagnostic::at(form.span, message, ""))
                         }
                         Class::Function => ExprKind::Function(id),
-                        Class::Value => ExprKind::Value(id),
+                        Class::Value => self.value_def(form.span, id),
                         Class::Type => {
                             let message = format!("`{form}` is a type, not a value");
                             self.report(Diagnostic::at(form.span, message, ""))
@@ -818,6 +907,18 @@ impl<'a> Resolver<'a> {
                 Some((head, args)) => self.list(form, head, args, target),
             },
         }
+    }
+
+    /// Reads a value, computing it first if that is still to be done.
+    fn value_def(&mut self, span: Span, id: DefId) -> ExprKind {
+        if !self.state.def(id).is_lazy() {
+            return ExprKind::Value(id);
+        }
+        let args = ["state", "init"].map(|name| {
+            let lazy = self.new_expr(span, ExprKind::Value(id));
+            self.new_expr(span, ExprKind::Field(Box::new(lazy), name.into(), span))
+        });
+        self.library_call(span, "lazy-value", args.into()).kind
     }
 
     /// Makes a function that only calls a built-in one, so that it can be a value.
@@ -941,6 +1042,10 @@ impl<'a> Resolver<'a> {
                 .note("a function with nothing to return ends with `()`");
         } else if PLANNED.contains(&name) {
             diagnostic = Diagnostic::at(form.span, format!("`{name}` isn't supported yet"), "");
+        } else if self.together.iter().any(|other| other == name) {
+            diagnostic = diagnostic
+                .note("`par` evaluates its values at the same time, so they can't use each other")
+                .note("use `let` for what one needs from another");
         } else if let Some(similar) = self.similar(symbol.namespace.as_deref(), name) {
             diagnostic = diagnostic.note(format!("did you mean `{similar}`?"));
         }
@@ -1050,7 +1155,8 @@ impl<'a> Resolver<'a> {
             Ok(Found::Def(id)) if self.state.is_macro(id) => self.expansion(id, form, target),
             Ok(Found::Def(id)) if self.state.def(id).class == Class::Value => {
                 self.deps.insert(id);
-                let callee = self.new_expr(head.span, ExprKind::Value(id));
+                let callee = self.value_def(head.span, id);
+                let callee = self.new_expr(head.span, callee);
                 ExprKind::CallValue(Box::new(callee), self.args(args))
             }
             Ok(Found::Builtin(builtin)) => self.builtin(form, head, builtin, args, target),
@@ -1388,7 +1494,10 @@ impl<'a> Resolver<'a> {
                         return self.report(Diagnostic::at(form.span, message, ""));
                     }
                 };
-                if self.is_value && self.active.len() == 1 {
+                // It returns from the function around the forms that it is in.
+                let forms = self.active.iter().rev().take_while(|f| self.inner.contains_key(f));
+                let forms: Vec<_> = forms.copied().collect();
+                if self.is_value && self.active.len() == 1 + forms.len() {
                     self.expr(value, None);
                     return self.report(Diagnostic::at(
                         form.span,
@@ -1396,6 +1505,7 @@ impl<'a> Resolver<'a> {
                         "there is nothing to return from",
                     ));
                 }
+                self.inner.extend(forms.into_iter().map(|form| (form, true)));
                 let value = self.expr(value, None);
                 let convert = convert.map(|convert| {
                     let scope = self.scope.len();
@@ -1543,9 +1653,8 @@ impl<'a> Resolver<'a> {
 
     /// A body evaluated for its effects.
     fn then_unit(&mut self, body: &[Form], span: Span, target: Option<&Target>) -> Expr {
-        // `recur` has no value, so it can stay in tail position.
-        let is_recur = |form: &Form| form.list().and_then(|l| l.first()?.name()) == Some("recur");
-        if body.last().is_some_and(is_recur) {
+        // What has no value can stay in tail position.
+        if body.last().is_some_and(has_no_value) {
             return self.body(body, span, target);
         }
         let mut all: Vec<_> = body.iter().map(|form| self.expr(form, None)).collect();
@@ -1588,6 +1697,23 @@ impl<'a> Resolver<'a> {
         }
         if let Builtin::WithRedefs = builtin {
             return self.with_redefs(form, args);
+        }
+        if let Builtin::Spawn = builtin {
+            // Here `?` ends only the task.
+            let params = Form::new(Kind::Vector(Vec::new()), form.span);
+            let index = self.lambda("spawn", None, &FnSyntax { params: &params, body: args });
+            self.captures[*self.active.last().unwrap()].1.insert(index);
+            let body = self.new_expr(form.span, ExprKind::LocalFunction(index));
+            return self.library_call(form.span, "spawn*", vec![body]).kind;
+        }
+        if let Builtin::WithScope = builtin {
+            return self.call_with_body(form, "with-scope*", args);
+        }
+        if let Builtin::Par = builtin {
+            return self.par(form, args, target);
+        }
+        if let Builtin::Select = builtin {
+            return self.select(form, args, target);
         }
         if let Builtin::Assert = builtin {
             // The message is only for whoever reads the source or the explanation of a trap.
@@ -1663,7 +1789,11 @@ impl<'a> Resolver<'a> {
                 | Builtin::Swap
                 | Builtin::Assert
                 | Builtin::WithRedefs
-                | Builtin::Atomic,
+                | Builtin::Atomic
+                | Builtin::Spawn
+                | Builtin::WithScope
+                | Builtin::Par
+                | Builtin::Select,
                 _,
             ) => unreachable!("handled before"),
             (Builtin::Minus, 1) => op(Op::Neg, args),
@@ -1734,6 +1864,214 @@ impl<'a> Resolver<'a> {
 
     /// Resolves `(swap! atom f args...)`. Everything but the call of `f` comes first, since
     /// the atom can't be used while its value is taken out.
+    /// Evaluates several expressions at the same time, each in a task. These belong to a scope
+    /// that ends before the body begins.
+    fn par(&mut self, form: &Form, args: &[Form], target: Option<&Target>) -> ExprKind {
+        let Some((pairs, body)) = self.pairs(form, args, "par") else { return ExprKind::Error };
+        if pairs.is_empty() {
+            return self.body(body, form.span, target).kind;
+        }
+        let before = self.together.len();
+        let mut names = Vec::new();
+        for (binding, _) in &pairs {
+            let Some(name) = self.binding_name(binding) else { return ExprKind::Error };
+            if self.together[before..].iter().any(|other| other == name) {
+                let message = format!("`par` binds `{name}` twice");
+                self.diagnostics.push(Diagnostic::at(binding.span, message, ""));
+            }
+            self.together.push(name.to_owned());
+            names.push((name, binding.span));
+        }
+        let span = form.span;
+        let (index, is_left) = self.inner("par", span, |this| {
+            let group = this.new_local("", span, None);
+            let read = |this: &mut Self, local| this.new_expr(span, ExprKind::Local(local));
+            let count = this.new_expr(span, ExprKind::Int(pairs.len() as i128));
+            let mut bindings = vec![(group, this.library_call(span, "par-group", vec![count]))];
+            let mut tasks = Vec::new();
+            for (binding, value) in &pairs {
+                let (index, can_fail) = this.inner("par", value.span, |this| {
+                    let annotation = this.annotation(binding);
+                    let kind = this.expr(value, None);
+                    match annotation {
+                        Some(ty) => {
+                            this.new_expr(value.span, ExprKind::Ascribe(ty, Box::new(kind)))
+                        }
+                        None => kind,
+                    }
+                });
+                let function = this.new_expr(value.span, ExprKind::LocalFunction(index));
+                let args = vec![read(this, group), function];
+                let name = if can_fail { "par-try" } else { "par-start" };
+                let task = this.new_local("", value.span, None);
+                bindings.push((task, this.library_call(value.span, name, args)));
+                tasks.push((task, can_fail, value.span));
+            }
+            let args = vec![read(this, group)];
+            let mut steps = vec![this.library_call(span, "par-wait", args)];
+            let result = |this: &mut Self, (task, can_fail, span): (LocalId, bool, Span)| {
+                let args = vec![read(this, task)];
+                let value = this.library_call(span, "join*1", args);
+                match can_fail {
+                    true => this.new_expr(span, ExprKind::Left(Box::new(value))),
+                    false => value,
+                }
+            };
+            for (task, _, span) in &tasks {
+                let args = vec![read(this, *task)];
+                steps.push(this.library_call(*span, "par-check", args));
+            }
+            // The first in the source that has failed counts.
+            for task in tasks.iter().filter(|(_, can_fail, _)| *can_fail) {
+                let args = vec![read(this, task.0)];
+                let has_failed = this.library_call(span, "par-failed?", args);
+                let failure = result(this, *task);
+                let units = [0; 2].map(|_| this.new_expr(span, ExprKind::Unit));
+                let [then, other] = units.map(Box::new);
+                let then = this.new_expr(span, ExprKind::Do(vec![failure], then));
+                let check = ExprKind::If(Box::new(has_failed), Box::new(then), other, span);
+                steps.push(this.new_expr(span, check));
+            }
+            let results = tasks.into_iter().map(|task| result(this, task)).collect();
+            let results = ExprKind::Make(Maker::Tuple, "tuple".into(), results);
+            let results = this.new_expr(span, results);
+            let end = this.new_expr(span, ExprKind::Do(steps, Box::new(results)));
+            this.new_expr(span, ExprKind::Let(bindings, Box::new(end)))
+        });
+        self.together.truncate(before);
+        let all = self.new_expr(span, ExprKind::LocalFunction(index));
+        let mut results = self.library_call(span, "par*", vec![all]);
+        if is_left {
+            results = self.new_expr(span, ExprKind::Left(Box::new(results)));
+        }
+        let scope = self.scope.len();
+        let mut parts = Vec::new();
+        for (name, span) in names {
+            let local = self.new_local(name, span, None);
+            self.scope.push((name.to_owned(), Binding::Local(local)));
+            self.exprs += 1;
+            parts.push(Pattern { id: self.exprs - 1, span, kind: PatternKind::Bind(local) });
+        }
+        let kind = PatternKind::Case("tuple".into(), span, Some(Maker::Tuple), parts);
+        let body = self.body(body, span, target);
+        self.scope.truncate(scope);
+        self.exprs += 1;
+        let pattern = Pattern { id: self.exprs - 1, span, kind };
+        ExprKind::Match(Box::new(results), vec![(pattern, body)])
+    }
+
+    /// Evaluates the values of the clauses at the same time until one is done, and then what
+    /// follows that one.
+    fn select(&mut self, form: &Form, args: &[Form], target: Option<&Target>) -> ExprKind {
+        let is_default =
+            |form: &Form| matches!(&form.kind, Kind::Keyword(k) if *k.name == *"default");
+        let (clauses, default) = match args {
+            [clauses @ .., mark, default] if clauses.len() % 2 == 0 && is_default(mark) => {
+                (clauses, Some(default))
+            }
+            _ => (args, None),
+        };
+        if clauses.is_empty() || clauses.len() % 2 != 0 {
+            let message = "`select` needs pairs of an operation and what follows it";
+            return self.report(
+                Diagnostic::at(form.span, message, "")
+                    .note("such as `(select [items (read! reader)] (use items) ...)`"),
+            );
+        }
+        let span = form.span;
+        let read = |this: &mut Self, local| {
+            this.capture(local);
+            this.new_expr(span, ExprKind::Local(local))
+        };
+        let group = self.new_local("", span, None);
+        let mut bindings = vec![(group, self.library_call(span, "select-group", Vec::new()))];
+        let mut all = Vec::new();
+        for clause in clauses.chunks(2) {
+            let Kind::Vector(items) = &clause[0].kind else {
+                let label = format!("this is {}", clause[0].describe());
+                let message = "expected a vector with a name and an operation";
+                return self.report(Diagnostic::at(clause[0].span, message, label));
+            };
+            let [binding, value] = &items[..] else {
+                let message = "expected a vector with one name and one operation";
+                return self.report(Diagnostic::at(clause[0].span, message, ""));
+            };
+            let Some(name) = self.binding_name(binding) else { return ExprKind::Error };
+            let cell = self.new_local("", value.span, None);
+            bindings.push((cell, self.library_call(value.span, "select-cell", Vec::new())));
+            all.push((name, binding, value, &clause[1], cell));
+        }
+        let around = *self.active.last().unwrap();
+        let mut fails = Vec::new();
+        let (index, _) = self.inner("select", span, |this| {
+            let mut steps = Vec::new();
+            for (number, (_, binding, value, _, cell)) in all.iter().enumerate() {
+                let (index, can_fail) = this.inner("select", value.span, |this| {
+                    let annotation = this.annotation(binding);
+                    let expr = this.expr(value, None);
+                    match annotation {
+                        Some(ty) => {
+                            this.new_expr(value.span, ExprKind::Ascribe(ty, Box::new(expr)))
+                        }
+                        None => expr,
+                    }
+                });
+                if can_fail {
+                    // Its result is only looked at after the scope.
+                    this.functions[index].as_mut().unwrap().leaves = Some(around);
+                }
+                fails.push(can_fail);
+                let function = this.new_expr(value.span, ExprKind::LocalFunction(index));
+                let number = this.new_expr(span, ExprKind::Int(number as i128));
+                let args = vec![read(this, group), number, read(this, *cell), function];
+                steps.push(this.library_call(value.span, "select-start", args));
+            }
+            let end = match default {
+                Some(_) => this.new_expr(span, ExprKind::Unit),
+                None => {
+                    let args = vec![read(this, group)];
+                    this.library_call(span, "select-wait", args)
+                }
+            };
+            this.new_expr(span, ExprKind::Do(steps, Box::new(end)))
+        });
+        let run = self.new_expr(span, ExprKind::LocalFunction(index));
+        let run = self.library_call(span, "select*", vec![run]);
+        let mut result = default.map(|form| self.expr(form, target));
+        for (number, ((name, _, value, body, cell), can_fail)) in
+            all.into_iter().zip(fails).enumerate().rev()
+        {
+            let args = vec![read(self, cell)];
+            let mut taken = self.library_call(value.span, "select-take", args);
+            if can_fail {
+                taken = self.new_expr(value.span, ExprKind::Left(Box::new(taken)));
+            }
+            let scope = self.scope.len();
+            let local = self.new_local(name, value.span, None);
+            self.scope.push((name.to_owned(), Binding::Local(local)));
+            let body = self.expr(body, target);
+            self.scope.truncate(scope);
+            let clause = ExprKind::Let(vec![(local, taken)], Box::new(body));
+            let clause = self.new_expr(span, clause);
+            result = Some(match result {
+                None => clause,
+                Some(other) => {
+                    let args = vec![read(self, group)];
+                    let first = self.library_call(span, "select-first", args);
+                    let number = self.new_expr(span, ExprKind::Int(number as i128));
+                    let is_first = ExprKind::Op(Op::Eq, "=".into(), span, vec![first, number]);
+                    let is_first = self.new_expr(span, is_first);
+                    let kind =
+                        ExprKind::If(Box::new(is_first), Box::new(clause), Box::new(other), span);
+                    self.new_expr(span, kind)
+                }
+            });
+        }
+        let body = ExprKind::Do(vec![run], Box::new(result.expect("there is a clause")));
+        let body = self.new_expr(span, body);
+        ExprKind::Let(bindings, Box::new(body))
+    }
+
     fn swap(&mut self, form: &Form, head: &Form, args: &[Form]) -> ExprKind {
         let [atom, function, rest @ ..] = args else {
             self.args(args);
@@ -1838,18 +2176,27 @@ impl<'a> Resolver<'a> {
             bindings.push((local, before));
             old.push((held, local, span));
         }
-        let params = Form::new(Kind::Vector(Vec::new()), form.span);
-        let body = self.lambda("with-redefs", None, &FnSyntax { params: &params, body });
-        let call = self.new_expr(form.span, ExprKind::CallLocal(body, Vec::new()));
-        let result = self.new_local("", form.span, None);
-        bindings.push((result, call));
-        let mut restored = Vec::new();
-        for (held, local, span) in old.into_iter().rev() {
-            let before = self.new_expr(span, ExprKind::Local(local));
-            restored.push(self.new_expr(span, ExprKind::Replace(held, Box::new(before))));
-        }
-        let result = self.new_expr(form.span, ExprKind::Local(result));
-        let last = self.new_expr(form.span, ExprKind::Do(restored, Box::new(result)));
+        let (body, is_left) =
+            self.inner("with-redefs", form.span, |this| this.body(body, form.span, None));
+        // This also runs if the body is cancelled.
+        let (restore, _) = self.inner(crate::emit::RESTORE, form.span, |this| {
+            let mut restored = Vec::new();
+            for (held, local, span) in old.into_iter().rev() {
+                this.capture(local);
+                let before = this.new_expr(span, ExprKind::Local(local));
+                restored.push(this.new_expr(span, ExprKind::Replace(held, Box::new(before))));
+            }
+            let unit = this.new_expr(form.span, ExprKind::Unit);
+            this.new_expr(form.span, ExprKind::Do(restored, Box::new(unit)))
+        });
+        let functions =
+            [body, restore].map(|index| self.new_expr(form.span, ExprKind::LocalFunction(index)));
+        let call = ExprKind::Op(Op::Finally, "with-redefs".into(), form.span, functions.into());
+        let call = self.new_expr(form.span, call);
+        let last = match is_left {
+            true => self.new_expr(form.span, ExprKind::Left(Box::new(call))),
+            false => call,
+        };
         ExprKind::Let(bindings, Box::new(last))
     }
 
@@ -1880,6 +2227,16 @@ pub(crate) fn qualified_name(form: &Form, diagnostic: Diagnostic) -> Diagnostic 
     diagnostic.note(format!(
         "`{form}` can't be a new name; in a syntax quote, write `{name}#` or `~'{name}`"
     ))
+}
+
+/// Whether the value of a form is always `unit`, or it has none, as far as its head tells.
+fn has_no_value(form: &Form) -> bool {
+    let Some([head, rest @ ..]) = form.list() else { return false };
+    match head.name() {
+        Some("recur" | "when" | "when-let") => true,
+        Some("do" | "let") => rest.last().is_some_and(has_no_value),
+        _ => false,
+    }
 }
 
 /// How messages name what a symbol stands for.

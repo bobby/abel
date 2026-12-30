@@ -3,10 +3,11 @@
 use crate::bridge::{Signature, structure};
 use crate::caller::{self, Caller};
 use crate::calls::{self, Call, Stops};
+use crate::flow::{End, Flow, Source};
 use crate::join::join;
 use abel_compiler::wit::Import;
 use abel_wit::Packages;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use tokio::runtime::{Builder, Runtime};
 use wasmtime::component::{Component, Func, Instance, Linker, Val};
@@ -16,7 +17,7 @@ use wit_parser::Resolve;
 
 /// Components, and functions of the host, that others can import.
 pub struct Host {
-    engine: Engine,
+    pub(crate) engine: Engine,
     /// Functions that the host provides itself.
     pub linker: Linker<()>,
     /// Runs what the host provides while components wait for it.
@@ -31,6 +32,10 @@ pub struct Host {
     /// Callers of the host's async functions.
     callers: HashMap<Import, (Component, Caller)>,
     pub(crate) stops: Stops,
+    /// Components for streams and futures, with their interfaces.
+    pub(crate) flows: HashMap<Source, (Component, String)>,
+    /// The highest number that anything of an earlier instance had.
+    last_id: u32,
 }
 
 /// The WIT of a component, with the names of what it exports.
@@ -47,7 +52,13 @@ pub struct Running {
     found: HashMap<Import, (Func, Arc<Signature>)>,
     /// Async calls that haven't ended, by number.
     pub calls: BTreeMap<u32, Call>,
-    pub last_call: u32,
+    last_call: u32,
+    pub(crate) flows: HashMap<Source, Arc<Flow>>,
+    /// The ends of streams and futures that the session has, by numbers that no call has.
+    pub ends: BTreeMap<u32, End>,
+    /// The session can still have ends of an earlier instance. Those have lower numbers.
+    first_id: u32,
+    last_id: u32,
 }
 
 /// A failure of an imported function.
@@ -108,6 +119,8 @@ impl Host {
             forwarders: HashMap::new(),
             callers: HashMap::new(),
             stops,
+            flows: HashMap::new(),
+            last_id: 0,
         }
     }
 
@@ -189,8 +202,22 @@ impl Host {
             Some((component, _)) => Some(self.instantiate(&mut store, component)?),
             None => None,
         };
-        let (found, calls) = (HashMap::new(), BTreeMap::new());
-        Ok(Running { store, instance, found, calls, last_call: 0 })
+        Ok(Running {
+            store,
+            instance,
+            found: HashMap::new(),
+            calls: BTreeMap::new(),
+            last_call: 0,
+            flows: HashMap::new(),
+            ends: BTreeMap::new(),
+            first_id: self.last_id + 1,
+            last_id: self.last_id,
+        })
+    }
+
+    /// Forgets an instance, but not which numbers the session can still have.
+    pub fn retire(&mut self, running: &Running) {
+        self.last_id = running.last_id;
     }
 
     pub fn instantiate(&self, store: &mut Store<()>, component: &Component) -> Result<Instance> {
@@ -219,7 +246,9 @@ impl Host {
             return Ok(found.clone());
         }
         if import.suspends {
-            let found = self.find_async(running, import, packages)?;
+            let (func, mut signature) = self.find_async(running, import, packages)?;
+            signature.flows = self.flows(running, import, packages)?;
+            let found = (func, Arc::new(signature));
             running.found.insert(import.clone(), found.clone());
             return Ok(found);
         }
@@ -229,7 +258,7 @@ impl Host {
         if func.is_none() && module != ROOT {
             // The host may have it.
             if let Some(forwarder) = self.forwarder(module, packages)
-                && let Ok(instance) = self.instantiate(&mut running.store, &forwarder)
+                && let Some(instance) = self.of_host(&mut running.store, &forwarder)?
             {
                 func = running.function(&instance, import);
             }
@@ -243,9 +272,20 @@ impl Host {
         {
             return Err(mismatch(import, &expected, &actual));
         }
-        let found = (func, Arc::new(Signature::new(&ty)?));
+        let mut signature = Signature::new(&ty)?;
+        signature.flows = self.flows(running, import, packages)?;
+        let found = (func, Arc::new(signature));
         running.found.insert(import.clone(), found.clone());
         Ok(found)
+    }
+
+    /// Starts a component that uses functions of the host, or returns `None` if there are none.
+    fn of_host(&self, store: &mut Store<()>, component: &Component) -> Result<Option<Instance>> {
+        match self.instantiate(store, component) {
+            Ok(instance) => Ok(Some(instance)),
+            Err(error) if error.downcast_ref() == Some(&wasmtime::Trap::Interrupt) => Err(error),
+            Err(_) => Ok(None),
+        }
     }
 
     /// Finds the function that calls an async import.
@@ -254,7 +294,7 @@ impl Host {
         running: &mut Running,
         import: &Import,
         packages: &Packages,
-    ) -> Result<(Func, Arc<Signature>)> {
+    ) -> Result<(Func, Signature)> {
         let mut of_components = self.joined.iter().flat_map(|(_, callers)| callers);
         let found = of_components.find_map(|(module, caller)| {
             let shape = *caller.functions.get(&import.name).filter(|_| *module == import.module)?;
@@ -276,14 +316,14 @@ impl Host {
                 self.callers.insert(import.clone(), (component, caller));
             }
             let (component, caller) = &self.callers[import];
-            let instance =
-                self.instantiate(&mut running.store, component).map_err(|_| missing(import))?;
+            let instance = self.of_host(&mut running.store, component)?;
+            let instance = instance.ok_or_else(|| missing(import))?;
             (instance, caller.interface.clone(), caller.functions[&import.name])
         };
         let own = Import { module: interface, name: import.name.clone(), suspends: false };
         let func = running.function(&instance, &own).expect("callers export it");
         let signature = Signature::of_caller(&func.ty(&running.store), shape)?;
-        Ok((func, Arc::new(signature)))
+        Ok((func, signature))
     }
 
     fn forwarder(&mut self, interface: &str, packages: &Packages) -> Option<Component> {
@@ -305,7 +345,37 @@ impl Running {
         self.function(&self.instance?, &import)
     }
 
-    fn function(&mut self, instance: &Instance, import: &Import) -> Option<Func> {
+    pub fn flow_of(&self, id: u32) -> Option<Arc<Flow>> {
+        self.ends.get(&id).map(|end| end.flow.clone())
+    }
+
+    /// The ends that aren't among the given ones. The writer of a future isn't mentioned: it
+    /// can't be dropped without a value, so one that a cancelled task had stays open.
+    pub fn unused_ends(&self, links: &HashSet<u32>) -> impl Iterator<Item = u32> {
+        let ends = self.ends.iter().filter(|(id, _)| !links.contains(id));
+        ends.filter(|(_, end)| !(end.is_writer && end.flow.is_future)).map(|(id, _)| *id)
+    }
+
+    /// A number that nothing has.
+    pub(crate) fn new_id(&self) -> u32 {
+        let is_free = |id: &u32| !self.calls.contains_key(id) && !self.ends.contains_key(id);
+        (self.first_id..).find(is_free).unwrap()
+    }
+
+    /// A number that no other call has.
+    pub(crate) fn next_ticket(&mut self) -> u32 {
+        self.last_call += 1;
+        self.last_call
+    }
+
+    pub(crate) fn add_end(&mut self, flow: &Arc<Flow>, handle: u32, is_writer: bool) -> u32 {
+        let id = self.new_id();
+        self.last_id = self.last_id.max(id);
+        self.ends.insert(id, End { flow: flow.clone(), handle, is_writer });
+        id
+    }
+
+    pub(crate) fn function(&mut self, instance: &Instance, import: &Import) -> Option<Func> {
         if import.module == ROOT {
             return instance.get_func(&mut self.store, &import.name);
         }

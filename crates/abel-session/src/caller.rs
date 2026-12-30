@@ -44,11 +44,18 @@ pub struct Shape {
 
 /// The names of types that belong to interfaces, by those and their names there.
 #[derive(Default)]
-struct Names(BTreeMap<(String, String), String>);
+pub struct Names(BTreeMap<(String, String), String>);
 
 impl Names {
+    /// What makes the names known to an interface or world.
+    pub fn uses(&self) -> String {
+        let all = self.0.iter();
+        all.map(|((interface, name), own)| format!("  use {interface}.{{%{name} as {own}}};\n"))
+            .collect()
+    }
+
     /// Writes a type in WIT, or returns `None` for one that Abel can't pass.
-    fn show(&mut self, resolve: &Resolve, ty: &Type) -> Option<String> {
+    pub fn show(&mut self, resolve: &Resolve, ty: &Type) -> Option<String> {
         let Type::Id(id) = ty else {
             return match ty {
                 Type::ErrorContext => None,
@@ -71,6 +78,10 @@ impl Names {
                 (None, Some(err)) => format!("result<_, {}>", all(&[err])?),
                 (Some(ok), Some(err)) => format!("result<{}>", all(&[ok, err])?),
             },
+            TypeDefKind::Stream(None) => "stream".into(),
+            TypeDefKind::Future(None) => "future".into(),
+            TypeDefKind::Stream(Some(item)) => format!("stream<{}>", all(&[*item])?),
+            TypeDefKind::Future(Some(item)) => format!("future<{}>", all(&[*item])?),
             TypeDefKind::Record(_) | TypeDefKind::Variant(_) | TypeDefKind::Enum(_) => {
                 let TypeOwner::Interface(interface) = def.owner else { return None };
                 let key = (resolve.id_of(interface)?, def.name.clone()?);
@@ -91,8 +102,8 @@ fn core_type(ty: &WasmType) -> &'static str {
     }
 }
 
-/// The async functions that can be imported from an interface or, without one, a world.
-fn functions<'r>(resolve: &'r Resolve, module: &str) -> Vec<&'r Function> {
+/// The functions that can be imported from an interface or, without one, a world.
+pub fn functions_of<'r>(resolve: &'r Resolve, module: &str) -> Vec<&'r Function> {
     let mut found: Vec<&Function> = Vec::new();
     if module == ROOT {
         let items = resolve.worlds.iter().flat_map(|(_, world)| world.imports.values());
@@ -108,7 +119,6 @@ fn functions<'r>(resolve: &'r Resolve, module: &str) -> Vec<&'r Function> {
         let interface = resolve.interfaces.iter().find(|(id, _)| is_same(*id));
         found.extend(interface.iter().flat_map(|(_, interface)| interface.functions.values()));
     }
-    found.retain(|function| matches!(function.kind, FunctionKind::AsyncFreestanding));
     found
 }
 
@@ -128,7 +138,9 @@ pub fn caller(
     let (mut names, mut shapes) = (Names::default(), BTreeMap::new());
     let (mut signatures, mut imported, mut code) = (String::new(), String::new(), String::new());
     let mut imports = String::new();
-    for function in functions(resolve, module).into_iter().filter(|f| is_wanted(&f.name)) {
+    let all = functions_of(resolve, module).into_iter();
+    let all = all.filter(|f| matches!(f.kind, FunctionKind::AsyncFreestanding));
+    for function in all.filter(|f| is_wanted(&f.name)) {
         let name = &function.name;
         let params = function.params.iter().map(|param| names.show(resolve, &param.ty));
         let params: Option<Vec<_>> = params.collect();
@@ -213,10 +225,7 @@ pub fn caller(
     if module != ROOT {
         writeln!(imports, "  import {module};")?;
     }
-    let mut uses = String::new();
-    for ((interface, name), own) in &names.0 {
-        writeln!(uses, "  use {interface}.{{%{name} as {own}}};")?;
-    }
+    let uses = names.uses();
     let world_uses = if module == ROOT { &uses[..] } else { "" };
     let wit = format!(
         "package abel:caller;
@@ -246,7 +255,7 @@ world caller {{\n  import signal;\n{world_uses}{imports}  export {own};\n}}"
 ///
 /// For each call there are the set of what it waits for, the call and `stop`, and from
 /// byte 16 the result.
-const SHARED: &str = r#"
+pub const SHARED: &str = r#"
   (import "abel:caller/signal" "[async-lower]stop" (func $stop (param i32) (result i32)))
   (import "$root" "[waitable-set-new]" (func $set-new (result i32)))
   (import "$root" "[waitable-set-drop]" (func $set-drop (param i32)))
@@ -258,6 +267,7 @@ const SHARED: &str = r#"
   (memory (export "memory") 1)
   (global $top (mut i32) (i32.const 1024))
   (global $active (mut i32) (i32.const 0))
+  (global $base (mut i32) (i32.const 1024))
   (func $allocate (export "cabi_realloc")
     (param $old i32) (param $old-size i32) (param $align i32) (param $size i32) (result i32)
     (local $at i32) (local $end i64)
@@ -283,7 +293,7 @@ const SHARED: &str = r#"
       (i32.add (local.get $size) (i32.const 16))))
   (func $end (result i32)
     (global.set $active (i32.sub (global.get $active) (i32.const 1)))
-    (if (i32.eqz (global.get $active)) (then (global.set $top (i32.const 1024))))
+    (if (i32.eqz (global.get $active)) (then (global.set $top (global.get $base))))
     (i32.const 0))
   (func $keep-waiting (param $call i32) (result i32)
     (i32.or (i32.const 2) (i32.shl (i32.load (local.get $call)) (i32.const 4))))

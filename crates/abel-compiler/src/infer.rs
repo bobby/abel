@@ -92,6 +92,7 @@ struct FieldTy {
 struct Vars {
     any: Option<Ty>,
     collection: Option<Ty>,
+    suspension: Option<Ty>,
     parts: Option<Parts>,
 }
 
@@ -210,7 +211,7 @@ struct Engine<'a> {
 impl Output {
     /// What stands for a function that can't be compiled.
     pub fn broken(signature: Signature) -> Self {
-        let code = ir::Code { functions: Vec::new(), locals: Vec::new() };
+        let code = ir::Code { functions: Vec::new(), locals: Vec::new(), names: Vec::new() };
         Self { signature, code, suspension: Vec::new() }
     }
 }
@@ -299,9 +300,17 @@ fn solve<'a>(
         let locals = (input.body.locals.iter())
             .map(|local| engine.annotated(&local.annotation, &vars))
             .collect::<Vec<_>>();
-        let returns = (input.body.functions.iter())
-            .map(|function| engine.annotated(&function.ret, &vars))
-            .collect::<Vec<_>>();
+        let mut returns: Vec<Ty> = Vec::new();
+        for function in &input.body.functions {
+            let ret = engine.annotated(&function.ret, &vars);
+            returns.push(match function.leaves {
+                Some(around) => {
+                    let parts = vec![ret, returns[around]];
+                    engine.new_type(Shape::Con(Con::Result, parts), None)
+                }
+                None => ret,
+            });
+        }
         if let Some((signature, source)) = &input.expected {
             let main = &input.body.functions[0];
             let mut fix = |ty: Ty, expected: &Type, span: Span| {
@@ -341,7 +350,10 @@ fn solve<'a>(
         engine.current = index;
         for (i, function) in input.body.functions.iter().enumerate() {
             engine.function = i;
-            let ret = engine.types[index].returns[i];
+            let mut ret = engine.types[index].returns[i];
+            if let (Some(_), Shape::Con(_, parts)) = (function.leaves, engine.shape(ret)) {
+                ret = parts[0];
+            }
             let known = function.ret.is_some() || (i == 0 && input.expected.is_some());
             engine.produce(&function.body, ret, known);
             engine.solve();
@@ -744,7 +756,13 @@ impl<'a> Engine<'a> {
                 }
                 let def = self.state.def(*id);
                 let ty = self.state.value_type(*id).clone();
-                self.fixed(&ty, def.span, format!("`{}` is `{ty}`", def.name))
+                let text = match def.value_type() {
+                    Some(value) if def.is_lazy() => {
+                        format!("`{}` is `{value}`, computed when it is first used", def.name)
+                    }
+                    _ => format!("`{}` is `{ty}`", def.name),
+                };
+                self.fixed(&ty, def.span, text)
             }
             ExprKind::CallDef(id, args) => {
                 if let Some(index) = inputs.iter().position(|i| i.id == Some(*id)) {
@@ -771,9 +789,19 @@ impl<'a> Engine<'a> {
                         self.applied(ty, &vars, *span, text)
                     })
                     .collect();
-                let text = format!("`{}` may suspend", def.name);
+                // The source only mentions the name of a lazy value.
+                let (target, name) = match args.first().map(|arg| &arg.kind) {
+                    Some(ExprKind::Field(lazy, ..))
+                        if let ExprKind::Value(lazy) = lazy.kind
+                            && self.state.def(lazy).is_lazy() =>
+                    {
+                        (Target::Value, &self.state.def(lazy).name)
+                    }
+                    _ => (Target::Def(*id), &def.name),
+                };
+                let text = format!("`{name}` may suspend");
                 let used = self.applied(&signature.suspension, &vars, expr.span, text);
-                self.called(Target::Def(*id), &def.name, used, expr.span);
+                self.called(target, name, used, expr.span);
                 self.types[current].calls.insert(expr.id, used);
                 self.arguments(args, &signature.params, &vars, &params);
                 let ret = &signature.ret;
@@ -895,7 +923,7 @@ impl<'a> Engine<'a> {
                     let error = self.types[current].locals[local.0 as usize];
                     (error, self.expr(converted))
                 });
-                let ret = self.types[current].returns[self.function];
+                let ret = self.types[current].returns[self.around(self.function)];
                 let (result, value_span) = (self.any(), result_span(value));
                 self.require(Pending::Try {
                     value: ty,
@@ -950,6 +978,13 @@ impl<'a> Engine<'a> {
                 expected
             }
             ExprKind::Op(op, name, head, args) => self.op(expr, *op, name, *head, args),
+            ExprKind::Left(inner) => {
+                let ty = self.expr(inner);
+                let (result, ret) = (self.any(), self.types[current].returns[self.function]);
+                let expected = self.new_type(Shape::Con(Con::Result, vec![result, ret]), None);
+                self.unify(ty, expected, expr.span);
+                result
+            }
             ExprKind::Replace(held, value) => {
                 let state = self.state;
                 let text = "this replaces an import";
@@ -965,6 +1000,14 @@ impl<'a> Engine<'a> {
             }
             ExprKind::Error => unreachable!("resolution failed"),
         }
+    }
+
+    /// The function that `?` returns from in one, which may be the body of a form.
+    fn around(&self, mut function: usize) -> usize {
+        while let Some(around) = self.inputs[self.current].body.functions[function].leaves {
+            function = around;
+        }
+        function
     }
 
     fn bindings(&mut self, bindings: &'a [(LocalId, Expr)]) {
@@ -1250,8 +1293,8 @@ impl<'a> Engine<'a> {
                     let found = self.describe(self.shape(ty));
                     let message = match op {
                         Op::Readable => format!(
-                            "{found} can't be made from text, because it contains a function or \
-                             an atom"
+                            "{found} can't be made from text, because it contains a function, an \
+                             atom or a task"
                         ),
                         _ if op.is_equality() => {
                             format!("{found} can't be compared, because it contains a function")
@@ -1436,7 +1479,7 @@ impl<'a> Engine<'a> {
                 let any = self.any();
                 self.expect(arg, any);
             }
-        } else if let Scheme::Integer = params[0] {
+        } else if let Some(Scheme::Integer) = params.first() {
             var.any = Some(self.operands(args, Mask::INT, name, head));
         } else {
             for (i, arg) in args.iter().enumerate() {
@@ -1453,6 +1496,11 @@ impl<'a> Engine<'a> {
         if let Some(ty) = compared {
             let span = result_span(args.get(1).unwrap_or(&args[0]));
             self.require(Pending::Compare { ty, op: Op::Eq, name, head, span });
+        }
+        if op.waits() {
+            let known = |this: &mut Self| this.known_suspension(true, head, "this waits".into());
+            let used = var.suspension.unwrap_or_else(|| known(self));
+            self.called(suspend::Target::Value, name, used, head);
         }
         self.instantiate(&result, &mut var, name, head)
     }
@@ -1491,6 +1539,20 @@ impl<'a> Engine<'a> {
             Scheme::Pair(first, second) => {
                 let parts = [first, second].map(|part| self.instantiate(part, var, name, head));
                 return self.new_type(Shape::Con(Con::Tuple, parts.into()), None);
+            }
+            Scheme::Thunk(ret, suspends) => {
+                let ret = self.instantiate(ret, var, name, head);
+                let suspension = match suspends {
+                    Some(suspends) => {
+                        let text = format!("`{name}` needs a function that can't suspend");
+                        self.known_suspension(*suspends, head, text)
+                    }
+                    None => {
+                        let new = self.unknown_suspension();
+                        *var.suspension.get_or_insert(new)
+                    }
+                };
+                return self.new_type(Shape::Con(Con::Fn, vec![ret, suspension]), None);
             }
             Scheme::Integer => {
                 return *var.any.get_or_insert_with(|| {
@@ -1999,18 +2061,43 @@ impl<'a> Engine<'a> {
                 },
                 captures: function.captures.len(),
                 params: function.captures.iter().chain(&function.params).copied().collect(),
-                ret,
                 suspends: suspensions[index] == Type::suspension(true),
-                body: self.lower(&function.body),
+                body: match function.leaves {
+                    Some(_) => {
+                        let (value, ty) = (self.lower(&function.body), ret.clone());
+                        ir::Expr::new(ty, value.span, ir::ExprKind::Make(0, vec![value]))
+                    }
+                    None => self.lower(&function.body),
+                },
+                ret,
             });
         }
-        let mut code = ir::Code { functions, locals: std::mem::take(&mut self.locals) };
+        let mut code = ir::Code {
+            functions,
+            locals: std::mem::take(&mut self.locals),
+            names: body.locals.iter().map(|local| local.name.clone()).collect(),
+        };
         if self.diagnostics.is_empty() {
             own::own(Layouts::new(self.state), &mut code);
             crate::suspend::plan(&mut code);
         }
         let suspension = self.why(self.current, 0, &mut Vec::new());
         Output { signature, code, suspension }
+    }
+
+    /// Reports a task whose failure nobody could see.
+    fn check_ignored(&mut self, expr: &ir::Expr) {
+        if let Type::Con(_, parts) = &expr.ty
+            && self.state.is_task(&expr.ty)
+            && let Type::Con(Con::Result, _) = &parts[0]
+            && !self.is_final
+        {
+            let message = "this ignores a task that can fail";
+            let label = format!("its result is `{}`", parts[0]);
+            self.diagnostics.push(Diagnostic::at(expr.span, message, label).note(
+                "`join` it, handle the error in it, or bind it to `_` if that doesn't matter",
+            ));
+        }
     }
 
     fn lower_all(&mut self, exprs: &'a [Expr]) -> Vec<ir::Expr> {
@@ -2088,6 +2175,42 @@ impl<'a> Engine<'a> {
                 let args = self.lower_all(args);
                 let args = args.into_iter().map(|arg| self.text_of(arg)).collect();
                 ir::ExprKind::Op(Op::Str, args)
+            }
+            ExprKind::Op(op, _, _, args) if op.waits() => {
+                let mut args = self.lower_all(args);
+                let suspends = args.first().is_none_or(|function| function.ty.suspends());
+                match (op, suspends) {
+                    (Op::MayWait, _) => {
+                        let value = ir::Expr::new(ty.clone(), span, ir::ExprKind::Bool(suspends));
+                        ir::ExprKind::Do(args, Box::new(value))
+                    }
+                    (Op::TaskWaitFor, true) => {
+                        let wait = ir::ExprKind::Op(*op, Vec::new());
+                        let wait = suspend::await_if(true, wait, &ty, span);
+                        let wait = ir::Expr::new(ty.clone(), span, wait);
+                        ir::ExprKind::Do(args, Box::new(wait))
+                    }
+                    (Op::TaskWaitFor, false) => {
+                        ir::ExprKind::Op(Op::Fail(crate::op::Unable::NeedsItself), Vec::new())
+                    }
+                    (Op::Finally, false) => {
+                        // Nothing can cancel it.
+                        let [last, first] = [args.pop(), args.pop()].map(Option::unwrap);
+                        let call = |function: ir::Expr, ty: Type| {
+                            ir::Expr::new(ty, span, ir::ExprKind::CallValue(vec![function]))
+                        };
+                        let locals = [&first, &last].map(|value| self.new_local(&value.ty));
+                        let result = self.new_local(&ty);
+                        let then = vec![call(self.read(locals[1], span), Type::UNIT)];
+                        let value = Box::new(self.read(result, span));
+                        let end = ir::Expr::new(ty.clone(), span, ir::ExprKind::Do(then, value));
+                        let called = call(self.read(locals[0], span), ty);
+                        let bindings =
+                            vec![(locals[0], first), (locals[1], last), (result, called)];
+                        return let_all(bindings, end);
+                    }
+                    _ => suspend::await_if(true, ir::ExprKind::Op(*op, args), &ty, span),
+                }
             }
             ExprKind::Op(op, _, _, args) => ir::ExprKind::Op(*op, self.lower_all(args)),
             ExprKind::Vector(items) => {
@@ -2217,9 +2340,8 @@ impl<'a> Engine<'a> {
                         vec![let_all(vec![(*error, project(1, &parts[1]))], converted)]
                     }
                 };
-                let returns = this.types[this.current].returns[this.function];
                 let failure = ir::ExprKind::Make(!is_option as usize, failure);
-                let failure = ir::Expr::new(this.complete(returns), span, failure);
+                let failure = this.leave(this.function, span, failure);
                 let success = is_option as usize;
                 let place = ir::Place { local, path: Vec::new(), last: false, borrowed: false };
                 let test = ir::ExprKind::Matches(place, ir::Pattern::Case(success, Vec::new()));
@@ -2234,12 +2356,33 @@ impl<'a> Engine<'a> {
                 );
                 ir::Expr::new(ty.clone(), span, kind)
             }),
+            ExprKind::Left(value) => self.with_local(value, |this, local| {
+                let Type::Con(_, parts) = this.locals[local.0 as usize].clone() else {
+                    unreachable!()
+                };
+                let place = |path| ir::Place { local, path, last: false, borrowed: false };
+                let project = |case: usize| {
+                    let kind = ir::ExprKind::Project(place(vec![(case, 0)]));
+                    ir::Expr::new(parts[case].clone(), span, kind)
+                };
+                let stayed = ir::Pattern::Case(0, Vec::new());
+                let test = ir::ExprKind::Matches(place(Vec::new()), stayed);
+                let leave = ir::ExprKind::Return(Box::new(project(1)));
+                let kind = ir::ExprKind::If(
+                    Box::new(ir::Expr::new(Prim::Bool.into(), span, test)),
+                    Box::new(project(0)),
+                    Box::new(ir::Expr::new(ty.clone(), span, leave)),
+                );
+                ir::Expr::new(ty.clone(), span, kind)
+            }),
             ExprKind::Let(bindings, body) => {
                 let bindings = self.lower_bindings(bindings);
                 return let_all(bindings, self.lower(body));
             }
             ExprKind::Do(first, last) => {
-                ir::ExprKind::Do(self.lower_all(first), Box::new(self.lower(last)))
+                let first = self.lower_all(first);
+                first.iter().for_each(|expr| self.check_ignored(expr));
+                ir::ExprKind::Do(first, Box::new(self.lower(last)))
             }
             ExprKind::If(condition, then, other, _) => ir::ExprKind::If(
                 Box::new(self.lower(condition)),
@@ -2262,6 +2405,16 @@ impl<'a> Engine<'a> {
             ExprKind::Error => unreachable!(),
         };
         ir::Expr { ty, span, kind }
+    }
+
+    /// What a function returns so that the one around the forms that it is in returns `value`.
+    fn leave(&self, function: usize, span: Span, value: ir::ExprKind) -> ir::Expr {
+        let ret = self.complete(self.types[self.current].returns[function]);
+        let value = match self.inputs[self.current].body.functions[function].leaves {
+            Some(around) => ir::ExprKind::Make(1, vec![self.leave(around, span, value)]),
+            None => value,
+        };
+        ir::Expr::new(ret, span, value)
     }
 
     fn lower_bindings(&mut self, bindings: &'a [(LocalId, Expr)]) -> Vec<(LocalId, ir::Expr)> {

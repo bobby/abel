@@ -1,0 +1,13 @@
+(ns streams)
+
+(defn nothing [] (select))
+(defn no-vector [x] (select x 1))
+(defn no-operation [x] (select [x] 1))
+(defn no-result ^(~> s64) [^(Reader s64) reader] (select [a (read! reader)]))
+(defn different ^(~> s64) [^(Reader s64) reader ^(Future string) name]
+  (select
+    [a (read! reader)] (count a)
+    [b (await name)] b))
+
+(defn not-in-atomic [^(Reader s64) reader]
+  (atomic (read! reader)))

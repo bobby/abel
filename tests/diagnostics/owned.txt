@@ -1,0 +1,176 @@
+error: `x` is used after it was given away
+ --> owned.abel:8:25
+8 | (defn wrap [x] (tuple x x))
+  |                       - put into another value here
+  |                         ^ used here
+  = it has one owner at a time, and that is no longer this code
+  = this is so when `wrap` is used with `Token`
+
+error: `t` is used after it was given away
+  --> owned.abel:11:27
+11 |   (tuple (close t) (close t)))
+   |                 - `close` takes it over here
+   |                           ^ used here
+   = it has one owner at a time, and that is no longer this code
+
+error: `t` is used after it was given away
+  --> owned.abel:14:40
+14 |   (let [u (close t)] (+ (show u) (show t))))
+   |                  - `close` takes it over here
+   |                                        ^ used here
+   = it has one owner at a time, and that is no longer this code
+
+error: `t` is used after it was given away
+  --> owned.abel:18:9
+17 |   (shut t)
+   |         - `shut` takes it over here
+18 |   (show t))
+   |         ^ used here
+   = it has one owner at a time, and that is no longer this code
+
+error: `t` is used after it was given away
+  --> owned.abel:22:9
+21 |   (when early (shut t) ())
+   |                     - `shut` takes it over here
+22 |   (show t))
+   |         ^ used here
+   = it has one owner at a time, and that is no longer this code
+
+error: `t` is used after it was given away
+  --> owned.abel:25:6
+25 |   (= t (close t)))
+   |      ^ used here
+   |               - `close` takes it over here
+   = it has one owner at a time, and that is no longer this code
+
+error: `t` is given away in a loop
+  --> owned.abel:30:13
+30 |       (shut t)
+   |             ^ `shut` takes it over here
+31 |       (recur (inc i)))))
+   |       --------------- the loop repeats here
+   = it would no longer be there the next time
+
+error: `t` is used after it was given away
+  --> owned.abel:34:31
+34 |   (if (= (shut t) n) 0 (recur t n)))
+   |                - `shut` takes it over here
+   |                               ^ used here
+   = it has one owner at a time, and that is no longer this code
+
+error: `t` is used after it was given away
+  --> owned.abel:37:29
+37 |   (let [u t] (shut u) (show t)))
+   |                    - `shut` takes it over here
+   |                             ^ used here
+   = it has one owner at a time, and that is no longer this code
+
+error: a part of `two` is used after it was given away
+  --> owned.abel:42:3
+40 |   (shut (:a two))
+   |         -------- `shut` takes it over here
+   ...
+42 |   two)
+   |   ^^^ used here
+   = it has one owner at a time, and that is no longer this code
+
+error: a `Token` can't be in something that is shared
+  --> owned.abel:45:3
+45 |   [t])
+   |   ^^^ this has a `(Vec Token)`
+   = a `Token` has one owner, which a local, record, variant or tuple can be
+
+error: a `(Option Token)` can't be in something that is shared
+  --> owned.abel:48:3
+48 |   (atom (some t)))
+   |   ^^^^^^^^^^^^^^^ this has a `(Atom (Option Token))`
+   = a `(Option Token)` has one owner, which a local, record, variant or tuple can be
+
+error: a `Token` can't be in something that is shared
+  --> owned.abel:51:10
+51 |   (count (map ->Token ids)))
+   |          ^^^^^^^^^^^^^^^^^ this has a `(Vec Token)`
+   = a `Token` has one owner, which a local, record, variant or tuple can be
+
+error: a function value can't hold `t`
+  --> owned.abel:54:8
+54 |   (map (fn [n] (+ n (show t))) [1 2]))
+   |        ^^^^^^^^^^^^^^^^^^^^^^^ made here
+   = a `Token` has one owner, but the function could be called again
+   = pass it as an argument, or use a loop
+
+error: `t` is used after it was given away
+  --> owned.abel:58:14
+57 |   (let [task (spawn (show t))]
+   |              ---------------- a task takes it over here
+58 |     (+ (show t) (join task))))
+   |              ^ used here
+   = it has one owner at a time, and that is no longer this code
+
+error: `task` is used after it was given away
+  --> owned.abel:62:39
+62 |     (+ (show (join task)) (show (join task)))))
+   |                    ---- `join` takes it over here
+   |                                       ^^^^ used here
+   = it has one owner at a time, and that is no longer this code
+
+error: `t` is used after it was given away
+  --> owned.abel:68:15
+68 |   (+ (f t) (f t)))
+   |         - a function that isn't known takes it over here
+   |               ^ used here
+   = it has one owner at a time, and that is no longer this code
+
+error: `global` can't be given away
+  --> owned.abel:72:23
+72 | (defn given [] (close global))
+   |                       ^^^^^^ `close` takes it over here
+   = the value of a `def` stays there, so that others can use it later
+
+error: `global` can't be given away
+  --> owned.abel:73:12
+73 | (def other global)
+   |            ^^^^^^ defined as this
+   = the value of a `def` stays there, so that others can use it later
+
+error: a `Token` can't be in something that is shared
+  --> owned.abel:74:16
+74 | (deflazy later (->Token 1))
+   |                ^^^^^^^^^^^ each use of a lazy value shares it
+   = a `Token` has one owner, which a local, record, variant or tuple can be
+
+error: `t` is used after it was given away
+  --> owned.abel:76:61
+76 | (defn takes-any [^Token t x f] (f x) (close t) (str x (show t)))
+   |                                             - `close` takes it over here
+   |                                                             ^ used here
+   = it has one owner at a time, and that is no longer this code
+
+error: `reader` is used after it was given away
+  --> owned.abel:80:28
+80 |   (par [a (read! reader) b (read! reader)] ()))
+   |           -------------- a task takes it over here
+   |                            ^^^^^^^^^^^^^^ used here
+   = it has one owner at a time, and that is no longer this code
+
+error: `promise` is used after it was given away
+  --> owned.abel:83:12
+82 |   (deliver promise 1)
+   |            ------- `deliver` takes it over here
+83 |   (deliver promise 2))
+   |            ^^^^^^^ used here
+   = it has one owner at a time, and that is no longer this code
+
+error: `writer` is used after it was given away
+  --> owned.abel:86:11
+85 |   (close! writer)
+   |           ------ `close!` takes it over here
+86 |   (write! writer (array 1)))
+   |           ^^^^^^ used here
+   = it has one owner at a time, and that is no longer this code
+
+error: a `(Future s64)` can't be in something that is shared
+  --> owned.abel:88:3
+88 |   (read! reader)
+   |   ^^^^^^^^^^^^^^ this has a `(Array (Future s64))`
+   = a `(Future s64)` has one owner, which a local, record, variant or tuple can be

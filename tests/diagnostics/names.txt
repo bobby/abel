@@ -10,9 +10,9 @@ error: Abel has no `nil`
   |                   ^^^
   = a function with nothing to return ends with `()`
 
-error: `spawn` isn't supported yet
+error: `defer` isn't supported yet
  --> names.abel:7:20
-7 | (defn planned [x] (spawn x))
+7 | (defn planned [x] (defer x))
   |                    ^^^^^
 
 error: `total` needs 1 argument, found 2

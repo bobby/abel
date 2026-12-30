@@ -1,0 +1,52 @@
+; Values that are computed on first use, and once
+(def ^(Atom (Vec string)) log (atom []))
+(defn note [text] (swap! log conj text) text)
+(deflazy config (do (note "config") {"a" 1}))
+@log
+;=> [] : (Vec string)
+(get config "a")
+;=> (some 1) : (Option s64)
+(tuple config config (count (filter (fn [x] (= x "config")) @log)))
+;=> (tuple {"a" 1} {"a" 1} 1) : (Tuple (Map string s64) (Map string s64) s64)
+
+; An annotation and a comment
+(deflazy ^u8 small "A small number" 5)
+small
+;=> 5 : u8
+(deflazy ^string wrong 5)
+;=> error: expected `string`, found a number
+
+; One can use another, and be called if it is a function.
+(deflazy double (let [n small] (fn [x] (* x n))))
+(double 3)
+;=> 15 : u8
+(defn plain ^u8 [] small)
+(atomic (plain))
+;=> 5 : u8
+
+; One that may suspend
+(deflazy later (join (spawn (str "l" (note "later")))))
+(str later later (count (filter (fn [x] (= x "later")) @log)))
+;=> "llaterllater1" : string
+(defn too-early ^string [] later)
+;=> error: `too-early` can't suspend, but it calls `later`, which may
+
+; One that needs itself
+(def ^(Atom (Fn [] s64)) hook (atom (fn [] 1)))
+(deflazy circle (+ 1 (@hook)))
+(do (reset! hook (fn [] circle)) circle)
+;=> trap: the initializer of a lazy value needs that value
+(deflazy selfish (+ 1 selfish))
+;=> error: the value of `selfish` depends on itself
+(def ^(Atom (Fn [] (~> s64))) later-hook (atom (fn [] 1)))
+(deflazy later-circle (+ 1 (@later-hook)))
+(do (reset! later-hook (fn [] later-circle)) later-circle)
+;=> trap: the initializer of a lazy value needs that value
+
+; A trap in a session leaves it to be computed again.
+(def ^(Atom s64) divisor (atom 0))
+(deflazy quotient (quot 10 @divisor))
+quotient
+;=> trap: division by zero
+(do (reset! divisor 5) quotient)
+;=> 2 : s64

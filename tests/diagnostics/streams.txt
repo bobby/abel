@@ -1,0 +1,43 @@
+error: `select` needs pairs of an operation and what follows it
+ --> streams.abel:3:18
+3 | (defn nothing [] (select))
+  |                  ^^^^^^^^
+  = such as `(select [items (read! reader)] (use items) ...)`
+
+error: expected a vector with a name and an operation
+ --> streams.abel:4:29
+4 | (defn no-vector [x] (select x 1))
+  |                             ^ this is a symbol
+
+error: expected a vector with one name and one operation
+ --> streams.abel:5:32
+5 | (defn no-operation [x] (select [x] 1))
+  |                                ^^^
+
+error: `select` needs pairs of an operation and what follows it
+ --> streams.abel:6:50
+6 | (defn no-result ^(~> s64) [^(Reader s64) reader] (select [a (read! reader)]))
+  |                                                  ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  = such as `(select [items (read! reader)] (use items) ...)`
+
+error: expected a collection, found `(Option (Array s64))`
+ --> streams.abel:9:8
+9 |     [a (read! reader)] (count a)
+  |        ^^^^^^^^^^^^^^ this is `(Option (Array s64))`; `read!` returns `(Option (Array a))`
+  |                         ----- `count` needs a collection
+
+error: expected `s64`, found `string`
+  --> streams.abel:10:8
+ 7 | (defn different ^(~> s64) [^(Reader s64) reader ^(Future string) name]
+   |                                                  --------------- declared `(Future string)` here
+   ...
+ 9 |     [a (read! reader)] (count a)
+   |                         ----- `count` uses `s64` here
+10 |     [b (await name)] b))
+   |        ^^^^^^^^^^^^ this is `string`
+
+error: `atomic` can't suspend, but it calls `read!`, which may
+  --> streams.abel:13:11
+13 |   (atomic (read! reader)))
+   |    ------ `atomic` needs a body that can't suspend
+   |           ^^^^^^^^^^^^^^ `read!` may suspend

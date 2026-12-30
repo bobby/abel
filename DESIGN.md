@@ -406,8 +406,8 @@ A trap in the library is reported at the call that led to it.
 Text has no types: a `(Vec u8)` is written `[1]`. That is no loss to `read-string`, which
 knows the type. At the REPL, `*1` is the last value with its exact type.
 
-Functions are written `#<function>`, and atoms with their value. Neither can be read: a
-function would be code, and an atom would be a new one. A type with either is an error at
+Functions are written `#<function>`, tasks `#<task>`, and atoms with their value. None can be
+read: a function would be code, and an atom would be a new one. A type with one is an error at
 `read-string`, and types of functions say so: `a works with read-string`.
 
 A `Syntax` is written with a quote before it, and can be read from any form. The reader is
@@ -443,8 +443,32 @@ An atom is the only mutable reference in the core language.
 - To change two atoms together, use an `atomic` block (section 5.2). This is why
   Abel has no refs or STM.
 
-Mutable byte and array buffers exist for low-level code. Like resources, they have
-one owner and can be frozen into an `Array` without copying.
+Buffers are mutable arrays for low-level code. Like resources, they have one owner
+(section 4.3), and they can be frozen into an `Array` without copying.
+
+```clojure
+(defn read-all ^(~> (Array u8)) [^(Reader u8) reader]
+  (let [all (buffer)]
+    (loop [] (when (read-into! reader all) (recur)))
+    (freeze all)))
+```
+
+| Form | Does |
+|---|---|
+| `(buffer)`, `(buffer array)`, `(buffer n x)` | Makes a `(Buffer a)`: empty, with an array's items, or with `n` times `x` |
+| `(alength b)`, `(aget b i)` | The number of items, and one of them |
+| `(aset b i x)` | Replaces an item |
+| `(conj! b x)`, `(append! b array)` | Adds one item, or those of an array, at the end |
+| `(truncate! b n)` | Removes all but the first `n` items, and keeps their room |
+| `(aclone b)`, `(aclone b start end)` | The items, or some of them, as an `Array` |
+| `(freeze b)` | Turns the buffer into an `Array`. It can't be used afterwards |
+| `(read-into! reader b)`, `(read-into! reader b max)` | Waits for items of a stream and adds them. `false` is the end of the stream |
+
+- The names are those of Clojure's arrays and transients. Unlike there, the functions that
+  change a buffer return nothing, because the buffer stays the same one.
+- A change is made in place. Only if the array is shared, because the buffer was made from it
+  or `aclone` returned all of it, does the first change copy it.
+- Positions are checked before anything changes.
 
 ### 3.7 Top-level values
 
@@ -452,7 +476,13 @@ one owner and can be frozen into an `Array` without copying.
 instantiated. They can't suspend or call WIT imports.
 
 `(deflazy config (load-config))` runs its initializer once, on first use, and may do
-both. Tasks that need the value while it is being computed wait for it.
+both. Tasks that need the value while it is being computed wait for it. Reading it counts as
+a call that may suspend only if the initializer may. If the task that computes it is
+cancelled, the next one that needs it starts again, as does a session after a trap.
+
+Its name stands for the value, without `@` or `force`, so a lazy value that isn't computed
+yet can't be passed on or stored. A definition that needs its own value is an error if the
+compiler can see that, and a trap otherwise.
 
 A `def` entered at the REPL prompt has no such limits, so `(def user (fetch-user 1))`
 works there. In a file, the rule applies even when the REPL loads it.
@@ -535,8 +565,7 @@ kind of value isn't finished until it follows all of them.
 
 1. **It prints.** `pr-str`, `str` and the REPL accept every value, and no type is an
    exception. Printing only looks at a value: it doesn't change or use it up, wait, suspend,
-   or call imports. So a stream is printed without its items, and a lazy value that isn't
-   computed yet without computing it.
+   or call imports. So a stream is printed without its items.
 2. **It prints as source, if that can make an equal value.** The text is what a program would
    write. Anything else prints as `#<what it is>`, which no reader accepts. The text shows
    nothing of how a type is implemented.
@@ -562,10 +591,13 @@ kind of value isn't finished until it follows all of them.
 | Records, variants, `Option`, `Result`, tuples | Source | If their parts do | If their parts do |
 | `Vec`, `Map`, `Set`, `Array` | Source | If their parts do | If their parts do |
 | Atoms | `(atom 1)` | No, it would be another one | By identity |
+| Tasks | `#<task>` | No | By identity |
+| Ends of streams and futures | `#<reader>`, `#<writer>`, `#<future>`, `#<promise>` | No | By identity |
+| Buffers | `#<buffer>` | No | By identity |
 | Functions | `#<function>` | No | No |
 
 Atoms are the one exception to rule 2: their text is source, but makes another atom.
-Kinds of values that are planned, such as resources, streams, futures, tasks, buffers, weak
+Kinds of values that are planned, such as resources, weak
 references and `Dyn`, get a row here when they are designed.
 
 To keep these rules, the compiler's decisions about them name every type constructor and have
@@ -595,6 +627,11 @@ intermediate representation:
 3. Removes matching pairs and turns final uses into moves.
 4. Adds in-place update paths, guarded by a check that the count is one.
 
+Owned values are counted at run time too: a function that borrows one holds a reference
+of its own while it runs. Calls therefore work the same way for all values, and the rules
+in section 4.3 are only a check. The count of an owned value is one whenever its owner is
+the only one that uses it, which is what lets `freeze` keep a buffer's memory.
+
 Drop code is generated per layout. Dropping long structures must not recurse
 without a bound, so recursive layouts use a work list: blocks that are waiting to be
 freed are linked to each other.
@@ -604,12 +641,29 @@ compiler flag, so tests can compare it with the optimized form.
 
 ### 4.3 Owned values
 
-Ownership is visible in one place: using an owned value after it has been consumed is
-a compile error.
+Ownership is visible in one place: using an owned value after it has been given away
+is a compile error, which shows where that happened.
 
+- `^:owned` before the name of a record or variant gives each of its values one owner:
+  `(defrecord ^:owned Ticket [^s64 number])`.
 - A record, variant or tuple containing an owned value is itself owned.
-- Persistent collections and ordinary closures can't hold owned values. `par` and
-  `spawn` bodies can capture them, because those bodies run once.
+- A function takes over an argument if it gives it away in turn: by returning it, putting
+  it into another value or passing it to something that takes it over. Otherwise the
+  function only borrows it, and its caller can go on using it. This is inferred. It isn't
+  part of the function's type, so when a session redefines a function that borrowed an
+  argument as one that takes it over, callers that rely on that are reported as broken.
+  A call through a function value takes over all of its arguments.
+- `let` gives a value another name. A `match` or a field access can take a part out,
+  after which the other parts can still be used.
+- A value that is given away in a loop must be new each time, or be what `recur` passes on.
+- Persistent collections, arrays, atoms, lazy values and ordinary closures can't hold owned
+  values. `par` and `spawn` bodies can capture them, because those bodies run once, and
+  take them over. The body of `with-scope` can borrow them. A task whose result is owned is
+  itself owned, and `join` takes it over.
+- The value of a `def` can be borrowed but not given away.
+- A generic function can be used with owned values if its code treats them correctly. This
+  is checked for each type it is used with.
+- An owned value is dropped straight after its last use, like any other.
 - `(share handle)` converts an owned resource into a counted one. It can be borrowed
   for calls but never given away, and is dropped with its last reference.
 
@@ -705,18 +759,25 @@ Calls run in order unless the program asks otherwise.
 - **`(join task)`** waits for the result. A handle is an ordinary shared value: it can be in
   a collection and be joined more than once. Only a task whose result is an owned value has
   an owned handle.
-- **`(cancel task)`** cancels it. `join` then traps, and `try-join` returns `none`.
+- **`(cancel task)`** cancels it. `join` then traps, and `try-join` returns `none`. Since an
+  import may take time to stop, `cancel` counts as a call that may suspend. A task that
+  cancels itself goes on until it next has to wait.
+- **A task that joins itself traps.** Tasks that wait for each other in a circle wait forever,
+  which the REPL reports.
 - **`?` in a body ends only that task**, whose result is then the failure. Ignoring the
   handle of a task that returns a `Result` is an error, so that no failure goes unnoticed.
 - **`(with-scope body...)`** creates a scope. Leaving it cancels any tasks not yet joined.
 - **Each async export has a root scope.** It is the exception: it stays open after
   the export returns its value, until its spawned tasks finish or the caller cancels.
 - **`(par [a x b y] body...)`** runs its bindings concurrently and waits for all of them.
-  They can't use each other's names. If `?` fails in one, the enclosing function returns
+  They can't use each other's names. All of them start. If `?` fails in one, the enclosing function returns
   that failure and the others are cancelled. If several have failed by then, the first in
   the source counts.
 - **`(pmap f coll)`** does this for a collection and keeps its order. All calls run at the
   same time, without a limit.
+
+`par` ends the scope of its tasks before the body begins, so the body is like that of `let`:
+what it starts belongs to the scope around it, and `recur` works there.
 
 The root scope is what lets an HTTP handler return a response while a spawned task
 is still writing the body.
@@ -733,7 +794,59 @@ A task can't run code of its own when it is cancelled (section 14).
 
 WIT `stream<T>` and `future<T>` are owned values with separate read and write ends.
 Reads and writes move `Array` chunks, suspend for backpressure, and report the end of
-the stream as `none`. `select` waits for the first of several operations.
+the stream as `none`.
+
+```clojure
+(match (stream)
+  (tuple writer reader)
+    (do
+      (spawn (write! writer (array 1 2)) (close! writer))
+      (read! reader)))                     ; (some (array 1 2)), and later (none)
+```
+
+| Form | Does |
+|---|---|
+| `(stream)` | Makes a `(Writer a)` and a `(Reader a)` |
+| `(read! reader)`, `(read! reader max)` | Waits for items. `none` is the end of the stream |
+| `(write! writer items)` | Waits until all are read. `false` if nobody can read any more |
+| `(close! writer)` | Waits until all are read, and ends the stream |
+| `(promise)` | Makes a `(Promise a)` and a `(Future a)` |
+| `(deliver promise value)` | Gives the future its value, without waiting. `false` if nobody can use it |
+| `(await future)` | Waits for the value, and traps if the promise is gone |
+| `(try-await future)` | The same, but `none` if the promise is gone |
+
+- A chunk has at least one item. How items are divided into chunks means nothing: the
+  component model may join what was written separately.
+- Dropping an end closes it. The end of a stream is therefore also the end of the scope that
+  its writer is in.
+- A write that is cancelled before anything was read is withdrawn. Otherwise the rest is
+  still sent, by the next operation of the writer. Dropping the writer drops that rest.
+- A read that is cancelled loses nothing: what came anyway is what the next read returns.
+- Reading a future doesn't use it up, unless its value has an owner.
+- In the component model a future can't be closed without a value. If a program drops a
+  promise whose future another component has, that is a trap. If it was cancelled, the
+  future stays without a value.
+
+Only the ends that are read, `Reader` and `Future`, can be passed between components. They can
+be in records, variants, options, results and tuples, but not in lists, or in other streams
+and futures. An end that a component gives away can still have items that were read or written:
+these are sent first, by a task of the call's root. That task goes on if the call is cancelled,
+because the other component relies on it. An export that isn't `async` has no such task, so
+there this is a trap.
+
+`select` waits for the first of several operations:
+
+```clojure
+(select
+  [items (read! reader)] (use items)
+  [_ (pause 100)] (give-up)
+  :default (do-something-else))
+```
+
+Each vector has a name and an operation, which can be any expression. They start in source
+order, each as a task. The first that is done wins, the others are cancelled before they can
+do anything more, and only then does the winner's body run. With `:default` nothing waits. The
+bodies are in tail position, and `?` works in the operations.
 
 CSP channels, `go` blocks and agents are not in the first version. They can be built
 as libraries on `spawn`, atoms and futures.
@@ -761,9 +874,8 @@ saving what it still needs in a frame of its own:
   memory, whether they wait or not.
 - An import has a frame while it is pending, or if it takes its arguments in memory. The
   frame holds them until the import has started, which is when it reads them.
-- A task has one frame, for its result, and one waitable set, made when it first waits.
-- Several tasks can be active in one instance, each with its own frames. They share only
-  top-level values, such as atoms.
+- Several tasks can be active in one instance, each with its own frames. They share
+  top-level values, such as atoms, and what they capture.
 - When everything is done at once, nothing is saved, and no waitable set is made.
 
 To continue, the innermost function is called again with its frame. It skips what comes
@@ -781,6 +893,22 @@ gets a local first, so that nothing is on the stack.
 A function value is called in one of the two ways, according to its type. A function that
 can't suspend, used where one may, gets a small wrapper.
 
+**Tasks.** Each call of an async export, and each `spawn`, is a *fiber*: a block that ends the
+chain of frames and gets the result. The scheduler is in `runtime.wat`, which describes all of
+its blocks:
+
+- A fiber belongs to a scope, which lists its fibers. The outermost scope is part of a *root*,
+  of which there is one for each call of an async export, and one for a session. A root has one
+  waitable set for all its fibers, made when one first waits, and a queue of those that can go on.
+- A table says which fiber waits for the call with a given handle. Handles are small numbers.
+- What must happen even if a task is cancelled, such as closing a scope, is a *guard*: a frame
+  with a function to call at the end. The library is written with one internal function for
+  that, `finally`.
+- The `Task` that a program sees is an ordinary record of the library with an atom, which has
+  the result or the fibers that wait for it. Joining a task of another export wakes a fiber in
+  another root. The component model has no direct way to do that, so the root gets a future
+  without a value, which is then written.
+
 In a world derived from a program, the exports that may suspend are `async func`s.
 
 A result is undefined until the call is done, so whatever follows references through
@@ -794,7 +922,8 @@ The prototypes add these rules for generated code:
 - A cancelled call may already have returned, so its result must be dropped.
 - Component streams can't be read and written by the same instance unless their
   elements are numbers. A stream whose two ends stay in one component is therefore
-  implemented in Abel. It becomes a component stream only when an end leaves.
+  implemented in Abel. It becomes a component stream only when an end leaves. If another
+  component returns that very end to the one that writes, Wasmtime traps when it is read.
 
 ## 6. WIT and components
 
@@ -956,8 +1085,12 @@ The bridge calls imports through small **generated components**:
   it has started, but a component can. A caller therefore waits for either the result or a
   signal from the host, and cancels the call in the second case.
 - **A stream component for each element type.** Wasmtime's host API needs a stream's
-  element type when the host is compiled. The generated component reads and writes
-  chunks as `list<T>` instead, which works for any type.
+  element type when the host is compiled. The generated component makes, reads and writes
+  streams or futures of one type, and exchanges chunks with the bridge as `list<T>`, which
+  works for any type. The session knows each end by a number. An operation that waits is
+  a call like any other, so it is cancelled in the same way as the calls of a caller. Bytes
+  take this path as well: a session passed about 30 MB/s through another component and
+  back (M4.11).
 
 They depend only on layouts, so they are simple to generate. A forwarder is compiled like
 any Abel program: it exports the functions that it imports. Compiling them is slow
@@ -985,15 +1118,26 @@ can disagree with the real one, so every test runs through both (section 11).
   function that was defined with it.
 - Suspending calls work at the prompt. The session runs the event loop until the form
   completes; spawned tasks continue in a session-wide root scope.
+- A trap ends only the task that it happens in, and the form only if that is its own code or a
+  task that the form is just starting. Nothing else is lost unless an imported component
+  fails, which ends all tasks that wait for imports.
+- If the input isn't a terminal, the session ends once its tasks do.
 - Spawned tasks also go on while the prompt is idle. If one fails, that is shown before the
   next prompt. Ctrl-C at an idle prompt leaves them alone, and `:repl/cancel` cancels them
   all. `abel test` cancels those that a test leaves behind.
 - Ctrl-C interrupts the running form. If the form is waiting for a call, the bridge
   cancels the call through its caller, and the form cleans up as a cancelled task does. A
-  second Ctrl-C stops waiting for that and rebuilds the component store.
+  second Ctrl-C stops waiting for that and rebuilds the component store. If the interrupt
+  hits a task or a component instead, that ends as well, but never without the form.
+- A `def` can hold a stream or future, and later forms can read it. They can't give it away
+  or close it, because the name still owns it (section 4.3). A new definition of the name
+  drops it. The component at the other end goes on only while the session waits for
+  something.
 - A trap or interrupt returns to the prompt and keeps the session. The host then frees
-  what the form had allocated, by following references from the top-level values. A trap inside a component also closes open streams, calls
-  and resources, because the component store is rebuilt. An atom interrupted during `swap!` is marked invalid until
+  what the form had allocated, by following references from the top-level values, and
+  closes the ends of streams that nothing refers to any more. A trap inside a component also
+  closes open streams, calls and resources, because the component store is rebuilt. Using
+  such a stream afterwards is an error. An atom interrupted during `swap!` is marked invalid until
   `reset!`.
 - WASI capabilities are granted with flags such as `--dir`, as in Wasmtime.
 - `abel repl --listen` for editor connections is planned. It will use a small protocol
@@ -1084,8 +1228,8 @@ What was there before comes back after the body, or after a trap. Unlike in Cloj
 imports can be replaced: other functions are called directly or specialized for their types.
 It works in components too, where only the imports that the program replaces somewhere pay
 for the check. Async imports can be replaced too, by functions that suspend or don't, and the
-body can wait. Other tasks of the same component see the replacement meanwhile. In a component,
-a task that is cancelled inside the body doesn't undo it yet; that needs the cleanup of M4.8.
+body can wait. Other tasks of the same component see the replacement meanwhile. It ends with
+the body even if `?` leaves that for the enclosing function, or if the task is cancelled there.
 
 Failures are kept in an atom of `abel.test`, which the host reads after each test, so
 checks need no import and work in any code.
@@ -1132,7 +1276,7 @@ suspension only in hand-written modules.
 | Risk | Response |
 |---|---|
 | The bridge depends on details of Wasmtime's component support | Pin the version; keep the M0 tests that record those details |
-| Byte streams are slow in the REPL | Measure in M4; add a direct path for `stream<u8>` |
+| Byte streams are slow in the REPL | Measured in M4: about 30 MB/s. If that isn't enough, add a direct path for `stream<u8>` |
 | Bridge and component behavior drift apart | Run the whole corpus through both |
 | Specialization makes components large | Share identical layouts; track size in CI |
 | Compiled values don't survive suspension or cancellation correctly | Compile one small case at the start of M3 |

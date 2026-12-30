@@ -5,6 +5,7 @@
 //! function is a function whose code is only the call of the import.
 
 use crate::compiler::{Compiler, one};
+use crate::infer::Request;
 use crate::ir::{Code, Expr, ExprKind, Function};
 use crate::state::{Case, Class, Def, DefKind, Export, Field, Namespace, State, TypeDef, TypeKind};
 use crate::types::{Con, Prim, Signature, Type, TypeId};
@@ -24,6 +25,9 @@ pub enum WitType {
     /// A missing type is `unit`.
     Result(Box<WitType>, Box<WitType>),
     Tuple(Vec<WitType>),
+    /// The type of the items is `unit` if there are none.
+    Stream(Box<WitType>),
+    Future(Box<WitType>),
     /// A record, variant or enum, by the full name of its interface and its own name.
     Named(String, String),
 }
@@ -227,6 +231,11 @@ impl Compiler {
                 }
                 ItemKind::Function { import, signature, params } => {
                     let signature = self.wit_signature(&signature, span)?;
+                    self.add_channels(&signature)?;
+                    for (index, key) in self.state.channels_of(&signature).into_iter().enumerate() {
+                        let all = self.state.channels.entry(key).or_default();
+                        all.push((import.clone(), index as u32));
+                    }
                     let kind = DefKind::Function {
                         slot: self.slots(),
                         code: Arc::new(import_code(import, &signature, at)),
@@ -243,7 +252,13 @@ impl Compiler {
             let kind_of_def = DefKind::Type(type_id);
             let name = item.name.clone();
             let def = self.add_wit_def(&full, item.name, at, item.docs, kind_of_def, Vec::new());
-            self.state.types.push(Arc::new(TypeDef { name, def, params: 0, kind }));
+            self.state.types.push(Arc::new(TypeDef {
+                name,
+                def,
+                params: 0,
+                is_owned: false,
+                kind,
+            }));
             self.add_cases(&full, def);
         }
         Ok(full)
@@ -290,7 +305,7 @@ impl Compiler {
             suspends: false,
             body: Expr::new(ty.clone(), span, ExprKind::Make(0, Vec::new())),
         };
-        let code = Arc::new(Code { functions: vec![none], locals: Vec::new() });
+        let code = Arc::new(Code { functions: vec![none], locals: Vec::new(), names: Vec::new() });
         let kind = DefKind::Value { ty, global: self.new_global(), code, order: 0 };
         let form = Form::new(Kind::Vector(Vec::new()), span);
         let def = Def { kind: Some(kind), ..Def::new(&namespace, &name, span, form, Class::Value) };
@@ -321,6 +336,25 @@ impl Compiler {
         Ok(Signature::new(params, ret, signature.suspends))
     }
 
+    /// Makes what a program needs to pass the streams and futures of a function between
+    /// components.
+    pub(crate) fn add_channels(&mut self, signature: &Signature) -> Result<(), Vec<Diagnostic>> {
+        let mut requests: Vec<Request> = Vec::new();
+        for (is_future, item) in self.state.channels_of(signature) {
+            let args: Arc<[Type]> = [item].into();
+            for function in crate::library::converters(is_future) {
+                let generic = self.state.core_def(function).expect("the library has it");
+                let is_known = self.state.instances.contains_key(&(generic, args.clone()))
+                    || requests.iter().any(|r| r.generic == generic && r.args == args);
+                if !is_known {
+                    requests.push(Request { generic, args: args.clone() });
+                }
+            }
+        }
+        self.add_instances(requests, None)?;
+        self.finish_instances(false)
+    }
+
     /// The Abel type for a WIT type, whose interface becomes a namespace if needed.
     fn wit_type(&mut self, ty: &WitType, span: Span) -> Result<Type, Vec<Diagnostic>> {
         Ok(match ty {
@@ -334,6 +368,11 @@ impl Compiler {
             WitType::Tuple(parts) => {
                 let parts = parts.iter().map(|part| self.wit_type(part, span));
                 Type::new(Con::Tuple, parts.collect::<Result<Vec<_>, _>>()?)
+            }
+            WitType::Stream(item) | WitType::Future(item) => {
+                let is_future = matches!(ty, WitType::Future(_));
+                let con = self.state.core_con(if is_future { "Future" } else { "Reader" });
+                Type::new(con, [self.wit_type(item, span)?])
             }
             WitType::Named(interface, name) => {
                 let interface = self.require_interface(interface, span)?;
@@ -444,5 +483,5 @@ fn import_code(import: Import, signature: &Signature, span: Span) -> Code {
         suspends: import.suspends,
         body: Expr::new(ret, span, ExprKind::Import(Arc::new(import))),
     };
-    Code { functions: vec![function], locals: signature.params.clone() }
+    Code { functions: vec![function], locals: signature.params.clone(), names: Vec::new() }
 }

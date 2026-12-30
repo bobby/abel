@@ -17,6 +17,9 @@ pub struct Code {
     pub functions: Vec<Function>,
     /// Types of all locals, shared by the functions.
     pub locals: Vec<Type>,
+    /// Their names, or nothing for those that the source doesn't name. Later phases add
+    /// locals without names.
+    pub names: Vec<String>,
 }
 
 #[derive(Clone, Debug)]

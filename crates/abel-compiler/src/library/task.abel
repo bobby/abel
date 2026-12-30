@@ -1,0 +1,199 @@
+
+;;; Tasks
+
+;; What a task does. While it runs, it has a number, which is zero until its code is
+;; reached, and so do the tasks that wait for it.
+(defvariant ^:private TaskState
+  (task-running [^u32 number ^(Array u32) waiting])
+  (task-finished [^a value])
+  (task-cancelled))
+
+(defrecord Task
+  "What `spawn` returns: a task that runs or is done. `(Task a)` has a result of type `a`."
+  [^(Atom (TaskState a)) state])
+
+(defn ^:private wake-all ^unit [^(Array u32) waiting]
+  (loop [i 0]
+    (when (< i (count waiting))
+      (task-wake (nth waiting i))
+      (recur (inc i)))))
+
+(defn ^:private ^:trusted end-task ^unit [^(Atom (TaskState a)) state ^(TaskState a) end]
+  (match (deref state)
+    (task-running _ waiting) (do (reset! state end) (wake-all waiting))
+    _ ()))
+
+(defn ^:private without ^(Array u32) [^(Array u32) all ^u32 number]
+  (loop [i 0]
+    (cond
+      (= i (count all)) all
+      (= (nth all i) number) (array-remove all i)
+      :else (recur (inc i)))))
+
+;; What `spawn` stands for.
+(defn ^:private ^:trusted spawn* ^(~> (Task a)) [^(Fn [] (~> a)) body]
+  (let [state (atom (task-running 0 (array)))]
+    (task-start
+      (fn []
+        (reset! state (task-running (task-current) (array)))
+        (finally
+          (fn [] (end-task state (task-finished (body))))
+          (fn [] (end-task state (task-cancelled))))))
+    (->Task state)))
+
+;; What `with-scope` stands for.
+(defn ^:private with-scope* ^(~> a) [^(Fn [] (~> a)) body]
+  (let [scope (scope-open)]
+    (finally body (fn [] (scope-close scope)))))
+
+(defn ^:trusted ^:takes-owned try-join
+  "Waits until a task is done and returns its result, or `none` if it was cancelled."
+  ^(~> (Option a)) [^(Task a) task]
+  (let [state (:state task)]
+    (loop []
+      (match (deref state)
+        (task-finished value) (some value)
+        (task-cancelled) (none)
+        (task-running number waiting)
+          (let [me (task-current)]
+            (when (= number me) ^unit (fail-joins-itself))
+            (reset! state (task-running number (conj waiting me)))
+            (finally
+              (fn [] (task-wait))
+              (fn []
+                (match (deref state)
+                  (task-running number waiting)
+                    (do (reset! state (task-running number (without waiting me))) ())
+                  _ ())))
+            (recur))))))
+
+;; What `join` does with a task.
+(defn ^:private join*1 ^(~> a) [^(Task a) task]
+  (match (try-join task)
+    (some value) value
+    (none) (fail-cancelled)))
+
+(defn ^:trusted cancel
+  "Cancels a task unless it is done. One that is running, such as the one that calls this,
+  goes on until it has to wait."
+  ^(~> unit) [^(Task a) task]
+  (match (deref (:state task))
+    (task-running number _) (task-stop number)
+    _ ()))
+
+;;; Lazy values
+
+;; What has become of the value of `deflazy`. While it is computed, it has the task that does
+;; so and those that wait for it. If computing it can't wait, it has the number of recoveries
+;; instead: a trap can only end that in a session, which then has another number.
+(defvariant ^:private LazyState
+  (lazy-new)
+  (lazy-running [^u32 number ^(Array u32) waiting])
+  (lazy-done [^a value]))
+
+(defrecord ^:private Lazy [^(Atom (LazyState a)) state ^f init])
+
+;; What `deflazy` stands for.
+(defn ^:private make-lazy [init]
+  (let [state (atom (lazy-new))
+        ;; Only this tells the compiler that the types belong together.
+        _ (fn [] (reset! state (lazy-done (init))))]
+    (->Lazy state init)))
+
+;; What the name of a lazy value stands for.
+(defn ^:private lazy-value [^(Atom (LazyState a)) state init]
+  (let [waits (may-wait? init)
+        end (fn [^(LazyState a) to]
+              (match (deref state)
+                (lazy-running _ waiting) (do (reset! state to) (wake-all waiting))
+                _ ()))]
+    (loop []
+      (match (deref state)
+        (lazy-done value) value
+        (lazy-running number waiting)
+          (cond
+            (if waits (task-within? number) (= number (recoveries))) (fail-needs-itself)
+            waits
+              (let [me (task-current)]
+                (reset! state (lazy-running number (conj waiting me)))
+                (finally
+                  (fn [] (task-wait-for init))
+                  (fn []
+                    (match (deref state)
+                      (lazy-running number waiting)
+                        (do (reset! state (lazy-running number (without waiting me))) ())
+                      _ ())))
+                (recur))
+            :else (do (reset! state (lazy-new)) (recur)))
+        (lazy-new)
+          (do
+            (reset! state (lazy-running (if waits (task-current) (recoveries)) (array)))
+            (finally
+              (fn [] (let [value (init)] (end (lazy-done value)) value))
+              ;; If it was cancelled, the next one that needs it starts again.
+              (fn [] (end (lazy-new)))))))))
+
+;;; Doing several things at the same time
+
+;; What the tasks of a `par` share: how many go on, whether one has failed, and the task
+;; that waits for them, or zero.
+(defrecord ^:private ParGroup [^(Atom s64) left ^(Atom bool) failed ^(Atom u32) waiting])
+
+;; The scope of the tasks.
+(defn ^:private par* ^(~> a) [^(Fn [] (~> a)) body]
+  (let [scope (scope-open)]
+    (finally body (fn [] (scope-close scope)))))
+
+(defn ^:private par-group [^s64 count] (->ParGroup (atom count) (atom false) (atom 0)))
+
+(defn ^:private par-end ^unit [^ParGroup group]
+  (swap! (:left group) dec)
+  (let [waiting @(:waiting group)]
+    (when (not= waiting 0) (task-wake waiting))))
+
+(defn ^:private ^:trusted par-start ^(~> (Task a)) [^ParGroup group ^(Fn [] (~> a)) body]
+  (let [ended (atom false)]
+    (spawn*
+      (fn []
+        (finally
+          (fn [] (let [value (body)] (reset! ended true) value))
+          (fn []
+            ;; In a session, a trap ends only the task.
+            (when (not @ended) (reset! (:failed group) true) ())
+            (par-end group)))))))
+
+;; The same for one that `?` can leave.
+(defn ^:private ^:trusted par-try
+  ^(~> (Task (Result a b))) [^ParGroup group ^(Fn [] (~> (Result a b))) body]
+  (par-start group
+    (fn []
+      (let [result (body)]
+        (match result
+          (err _) (do (reset! (:failed group) true) ())
+          _ ())
+        result))))
+
+;; Waits until all are done, or one has failed.
+(defn ^:private par-wait ^(~> unit) [^ParGroup group]
+  (when (and (> @(:left group) 0) (not @(:failed group)))
+    (reset! (:waiting group) (task-current))
+    (finally (fn [] (task-wait)) (fn [] (reset! (:waiting group) 0) ()))
+    (recur group)))
+
+(defn ^:private ^:trusted par-check ^unit [^(Task a) task]
+  (match (deref (:state task))
+    (task-cancelled) (fail-cancelled)
+    _ ()))
+
+(defn ^:private ^:trusted par-failed? ^bool [^(Task (Result a b)) task]
+  (match (deref (:state task))
+    (task-finished (err _)) true
+    _ false))
+
+(defn pmap
+  "Calls `f` with each item at the same time, and returns a vector of the results in the
+  order of the items. There is no limit to how many calls go on at once."
+  [f items]
+  (with-scope
+    (let [tasks (map (fn [item] (spawn (f item))) items)]
+      (map join*1 tasks))))

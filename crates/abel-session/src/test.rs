@@ -16,7 +16,10 @@ impl Session {
     /// Runs a test, returning what is wrong. The session can run others after that.
     pub fn run_test(&mut self, id: DefId) -> Vec<Diagnostic> {
         let result = self.run(|compiler| Ok(compiler.call(id)));
+        // Those that it leaves would go on during the others.
+        self.cancel_tasks();
         let mut failures = self.take_failures();
+        failures.extend(self.take_task_failures());
         match result {
             Ok(_) => {}
             Err(Error::Trap(diagnostic)) => failures.push(diagnostic),
@@ -31,7 +34,7 @@ impl Session {
                     .note("values that refer to each other in a cycle are never freed"),
             );
             // Don't blame the next test.
-            self.repair_memory();
+            self.clean_up();
         }
         failures
     }

@@ -1,0 +1,89 @@
+(ns source (:require ["demo:streams/source" :as s]))
+
+;; Writes one number and then two at a time.
+(defn write-numbers ^(~> unit) [^(Writer u32) writer ^u32 from ^u32 n]
+  (when (< from n)
+    (let [items (if (and (< (inc from) n) (> from 0)) (array from (inc from)) (array from))]
+      (when (write! writer items)
+        (recur writer (+ from (u32 (count items))) n)))))
+
+(defn ^:export count-up [n]
+  (match (stream)
+    (tuple writer reader) (do (spawn (write-numbers writer 0 n)) reader)))
+
+(defn write-items ^(~> unit) [^(Writer s/item) writer ^u32 from ^u32 n]
+  (when (< from n)
+    (write! writer (array (s/->item from (str "item " from))))
+    (recur writer (inc from) n)))
+
+(defn ^:export items [n]
+  (match (stream)
+    (tuple writer reader) (do (spawn (write-items writer 0 n)) reader)))
+
+(defn ^:export later [text]
+  (match (promise)
+    (tuple promise future) (do (deliver promise (str text "...")) future)))
+
+;; Keeps the promise until the call that this belongs to ends.
+(defn hold ^(~> unit) [^(Promise string) promise]
+  (match (stream)
+    (tuple ^(Writer unit) writer reader)
+      (do (read! reader) (close! writer) (deliver promise "x") ())))
+
+(defn ^:export never []
+  (match (promise)
+    (tuple promise future) (do (spawn (hold promise)) future)))
+
+(defn ^:export both [n]
+  (match (stream)
+    (tuple writer reader)
+      (match (promise)
+        (tuple promise future)
+          (do
+            (spawn (write-numbers writer 0 n) (deliver promise (ok n)))
+            (tuple reader future)))))
+
+(defn add-up ^(~> u64) [^(Reader u32) numbers ^u64 sum]
+  (match (read! numbers)
+    (some items) (recur numbers (+ sum (reduce (fn [^u64 a n] (+ a (u64 n))) 0 items)))
+    (none) sum))
+
+(defn ^:export sum-all [numbers] (add-up numbers 0))
+
+(defn ^:export first-two [items]
+  (match (read! items 1)
+    (some a)
+      (match (read! items 1)
+        (some b) (str (:name (nth a 0)) ", " (:name (nth b 0)))
+        (none) "one")
+    (none) "no items"))
+
+(defn write-upper ^(~> unit) [^(Reader s/item) from ^(Writer s/item) to]
+  (match (read! from)
+    (some items)
+      (when (write! to (into (array) (map (fn [i] (s/->item (:id i) (str (:name i) "!"))) items)))
+        (recur from to))
+    (none) ()))
+
+(defn ^:export upper [items]
+  (match (stream)
+    (tuple writer reader) (do (spawn (write-upper items writer)) reader)))
+
+(defn ^:export pass [numbers] numbers)
+
+(defn ^:export greet [name] (str "Hello " (await name)))
+
+(defn write-ticks ^(~> unit) [^(Writer unit) writer ^u32 n]
+  (when (> n 0) (write! writer (array ())) (recur writer (dec n))))
+
+(defn ^:export ticks [n]
+  (match (stream)
+    (tuple writer reader) (do (spawn (write-ticks writer n)) reader)))
+
+(defn ^:export maybe [numbers]
+  (match numbers
+    (some reader) (ok reader)
+    (none) (err "nothing")))
+
+(defn ^:export forever [numbers]
+  (match (read! numbers) (some _) (forever numbers) (none) 0))

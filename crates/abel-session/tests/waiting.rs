@@ -60,7 +60,11 @@ struct Test {
 
 impl Test {
     fn new() -> Self {
-        let packages = Packages::parse(WIT, Some("app")).unwrap();
+        Self::for_world("app")
+    }
+
+    fn for_world(world: &str) -> Self {
+        let packages = Packages::parse(WIT, Some(world)).unwrap();
         let mut session = Session::with_options(Box::new(NoLoader), packages, CHECKED).unwrap();
         let shared = Arc::new(Shared::default());
         *shared.interrupter.lock().unwrap() = Some(session.interrupter());
@@ -381,7 +385,7 @@ fn random_programs(seeds: std::ops::Range<u64>) {
     };
     let mut waited = 0;
     for seed in seeds {
-        let body = Generator::program(seed, true);
+        let body = Generator::program(seed, true, false);
         let plain = program(&body, "(defn fetch [^string k] (str \"<\" k \">\"))");
         let expected = Test::with_app(&plain).eval("(greet \"ab\")").unwrap();
         let fetch = "(defn fetch [^string k] (do (source/pause 1) (str \"<\" k \">\")))";
@@ -414,6 +418,49 @@ fn random_programs_2() {
 #[test]
 fn random_programs_3() {
     random_programs(2000..2150);
+}
+
+/// The same for programs that start tasks, which can go on after a form.
+#[test]
+fn random_programs_with_tasks() {
+    let mut waited = 0;
+    for seed in 0..100 {
+        let body = Generator::program(seed, true, true);
+        let program = |fetch: &str| {
+            format!(
+                "(ns app (:require [\"demo:wait/source\" :as source]))\n{TYPES}
+                 (defn fetch [^string k] {fetch})
+                 (defn f [^string text ^Item item ^List list] {body})
+                 (defn greet [name]
+                   (match (f name (->Item (str name \"i\") 3 (none)) shared-list)
+                     (some s) (str \"some \" s)
+                     (none) \"none\"))"
+            )
+        };
+        let greet = |test: &mut Test| eval_with_tasks(test, "(greet \"ab\")");
+        let expected = greet(&mut Test::with_app(&program("(str \"<\" k \">\")"))).unwrap();
+        let test = &mut Test::with_app(&program("(str \"<\" (do (source/pause 1) k) \">\")"));
+        assert_eq!(greet(test).unwrap(), expected, "seed {seed}\n{body}");
+        test.session.run_tasks(&ENOUGH);
+        assert!(!test.session.has_tasks(), "seed {seed}\n{body}");
+        let calls = test.calls();
+        waited += calls;
+        for call in (1..=calls).take(6) {
+            test.shared.interrupted.store(call, SeqCst);
+            // It could also be the call of a task that nothing waits for.
+            let result = greet(test);
+            assert!(result.is_err() || result.as_ref() == Ok(&expected), "seed {seed}\n{body}");
+            // A call that starts now could be the one that is interrupted.
+            test.shared.interrupted.store(0, SeqCst);
+            test.session.cancel_tasks();
+            test.session.check_memory().unwrap_or_else(|e| panic!("seed {seed}: {e}\n{body}"));
+            assert_eq!(test.shared.active.load(SeqCst), 0);
+            test.calls();
+        }
+        assert_eq!(failures(test), "", "seed {seed}\n{body}");
+    }
+    println!("waited {waited} times");
+    assert!(waited > 40);
 }
 
 /// An interrupt from another thread, while nothing else happens.
@@ -496,4 +543,334 @@ fn a_second_interrupt_gives_up() {
         assert_eq!(error, "error: interrupted\n", "{name}");
         assert_eq!(test.eval("kept").unwrap(), "\"kept\" : string");
     }
+}
+
+/// Evaluates forms while tasks go on, checking memory after each.
+fn eval_with_tasks(test: &mut Test, text: &str) -> Result<String, String> {
+    let file = test.session.compiler.sources.add("test", text);
+    let form = &read_all(file, text).unwrap()[0];
+    let result = test.session.eval(form).map(|value| value.to_string());
+    test.session.check_memory().unwrap_or_else(|e| panic!("{text}: {e}"));
+    result.map_err(|e| e.render(&test.session.compiler.sources, false))
+}
+
+fn failures(test: &mut Test) -> String {
+    let failures = test.session.take_task_failures();
+    failures.iter().map(|f| f.render(&test.session.compiler.sources, false)).collect()
+}
+
+/// `quick` waits until the test lets it go on.
+fn with_gates() -> (Test, Arc<tokio::sync::Semaphore>) {
+    let mut test = Test::new();
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let known = gate.clone();
+    let shared = test.shared.clone();
+    let mut source = test.session.host().linker.instance("demo:wait/jobs").unwrap();
+    source
+        .func_wrap_concurrent("quick", move |_, (key,): (String,)| {
+            let gate = known.clone();
+            shared.active.fetch_add(1, SeqCst);
+            let active = Active(shared.clone());
+            Box::pin(async move {
+                let _active = active;
+                gate.acquire().await.unwrap().forget();
+                match &key[..] {
+                    "bad" => Err(wasmtime::format_err!("the line is dead")),
+                    _ => Ok((key.to_uppercase(),)),
+                }
+            })
+        })
+        .unwrap();
+    let ns = "(ns user (:require [\"demo:wait/source\" :as source] [\"demo:wait/jobs\" :as jobs]))";
+    test.eval(ns).unwrap();
+    (test, gate)
+}
+
+static ENOUGH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[test]
+fn tasks_go_on_between_forms() {
+    let (mut test, gate) = with_gates();
+    let test = &mut test;
+    let run = |test: &mut Test, text: &str| eval_with_tasks(test, text).unwrap();
+    run(test, "(def ^(Atom (Vec string)) done (atom []))");
+    run(
+        test,
+        "(defn work [name] (let [k (str name 1) x (jobs/quick k)] (swap! done conj x) (str k x)))",
+    );
+    assert_eq!(run(test, "(def t (spawn (work \"a\")))"), "t : (Task string)");
+    assert_eq!(run(test, "t"), "#<task> : (Task string)");
+    // A form that doesn't wait, and one that waits for something else.
+    assert_eq!(run(test, "@done"), "[] : (Vec string)");
+    assert_eq!(run(test, "(source/fetch \"x\")"), "\"X\" : string");
+    // The task goes on in the old code.
+    run(test, "(defn work [^s64 name] (jobs/quick \"new\") (jobs/quick \"newer\") name)");
+    run(test, "(def u (spawn (work 5)))");
+    gate.add_permits(3);
+    assert_eq!(run(test, "(join t)"), "\"a1A1\" : string");
+    assert_eq!(run(test, "(tuple (join u) (join t))"), "(tuple 5 \"a1A1\") : (Tuple s64 string)");
+    assert_eq!(run(test, "@done"), "[\"A1\"] : (Vec string)");
+    assert!(!test.session.has_tasks());
+    // While nothing is evaluated
+    run(test, "(def v (spawn (do (jobs/quick \"b\") (swap! done conj \"idle\") ())))");
+    gate.add_permits(1);
+    test.session.run_tasks(&ENOUGH);
+    assert!(!test.session.has_tasks());
+    assert_eq!(run(test, "@done"), "[\"A1\" \"idle\"] : (Vec string)");
+    // Cancelling all
+    run(test, "(def w (spawn (do (jobs/quick (str 1)) (swap! done conj \"never\") ())))");
+    run(test, "(def x (spawn (join w)))");
+    test.session.cancel_tasks();
+    assert!(!test.session.has_tasks());
+    assert_eq!(test.shared.active.load(SeqCst), 0);
+    assert_eq!(
+        run(test, "(tuple (try-join w) (try-join x))"),
+        "(tuple (none) (none)) : (Tuple (Option unit) (Option unit))"
+    );
+    let error = eval_with_tasks(test, "(join w)").unwrap_err();
+    assert!(error.contains("cancelled"), "{error}");
+    assert_eq!(failures(test), "");
+}
+
+/// A trap ends only the task that it happens in.
+#[test]
+fn a_failure_ends_one_task() {
+    let (mut test, gate) = with_gates();
+    let test = &mut test;
+    let run = |test: &mut Test, text: &str| eval_with_tasks(test, text).unwrap();
+    run(test, "(def kept (str \"ke\" \"pt\"))");
+    run(test, "(def ok-1 (spawn (let [k (str kept 1)] (str k (jobs/quick k)))))");
+    run(test, "(def bad (spawn (let [k (str kept 2)] (nth [(jobs/quick k)] 1))))");
+    run(test, "(def follows (spawn (str (match (try-join bad) (some a) a (none) \"gone\") kept)))");
+    // This form isn't the one that fails.
+    gate.add_permits(2);
+    assert_eq!(run(test, "(join ok-1)"), "\"kept1KEPT1\" : string");
+    assert_eq!(run(test, "(join follows)"), "\"gonekept\" : string");
+    let failed = failures(test);
+    assert!(failed.contains("the index is out of range"), "{failed}");
+    assert!(failed.contains("this ended a task"), "{failed}");
+    assert!(!test.session.has_tasks());
+    // A task that fails before it waits ends the form as well, but not the others.
+    run(test, "(def ok-2 (spawn (let [k (str kept 1)] (str k (jobs/quick k)))))");
+    let error = eval_with_tasks(test, "(do (spawn (nth [(str 1)] 1)) 5)").unwrap_err();
+    assert!(error.contains("the index is out of range"), "{error}");
+    // Nor does a form that fails.
+    let error = eval_with_tasks(test, "(str (source/fetch \"a\") (nth [(str 1)] 1))").unwrap_err();
+    assert!(error.contains("the index is out of range"), "{error}");
+    assert!(eval_with_tasks(test, "(quot 1 0)").is_err());
+    assert_eq!(failures(test), "");
+    gate.add_permits(1);
+    assert_eq!(run(test, "(join ok-2)"), "\"kept1KEPT1\" : string");
+    // An import that fails stops all components, and so all that wait for them.
+    run(test, "(def lost-1 (spawn (let [k (str kept 1)] (str k (jobs/quick k)))))");
+    run(test, "(def lost-2 (spawn (let [k (str kept 1)] (str k (jobs/quick \"bad\")))))");
+    run(
+        test,
+        "(def waits (spawn (str (match (try-join lost-1) (some a) a (none) \"gone\") kept)))",
+    );
+    gate.add_permits(2);
+    test.session.run_tasks(&ENOUGH);
+    let failed = failures(test);
+    assert!(failed.contains("the import `quick` failed"), "{failed}");
+    assert_eq!(run(test, "(source/fetch kept)"), "\"KEPT\" : string");
+    assert!(!test.session.has_tasks());
+}
+
+#[test]
+fn mistakes_with_tasks() {
+    let (mut test, gate) = with_gates();
+    let test = &mut test;
+    let run = |test: &mut Test, text: &str| eval_with_tasks(test, text);
+    let error = run(test, "(with-scope (? (some 1)))").unwrap_err();
+    assert!(error.contains("`?` can only be used in a function"), "{error}");
+    let itself = "(let [me (atom (none)) t (spawn (do (source/pause 1)
+                    (match @me (some t) (join t) (none) 0)))]
+                  (reset! me (some t)) (join t))";
+    let error = run(test, itself).unwrap_err();
+    assert_eq!(error, "error: the task that this joins was cancelled\n");
+    let failed = failures(test);
+    assert!(failed.contains("itself"), "{failed}");
+    // Two that wait for each other
+    let circle = "(let [other (atom (none))
+           a (spawn (do (source/pause 1) (match @other (some t) (join t) (none) 0)))
+           b (spawn (join a))]
+       (reset! other (some b))
+       (join b))";
+    let error = run(test, circle).unwrap_err();
+    assert!(error.contains("waits forever"), "{error}");
+    assert!(test.session.has_tasks());
+    assert_eq!(run(test, "(+ 1 1)").unwrap(), "2 : s64");
+    test.session.run_tasks(&ENOUGH);
+    test.session.cancel_tasks();
+    assert!(!test.session.has_tasks());
+    // An interrupt stops the form, not what it has started.
+    test.shared.interrupted.store(1, SeqCst);
+    test.calls();
+    run(test, "(def ^(Atom (Option (Task string))) t (atom (none)))").unwrap();
+    let form = "(do (reset! t (some (spawn (jobs/quick \"x\")))) (source/pause 1) 5)";
+    let error = run(test, form).unwrap_err();
+    assert_eq!(error, "error: interrupted\n");
+    assert!(test.session.has_tasks());
+    gate.add_permits(1);
+    assert_eq!(run(test, "(match @t (some t) (join t) (none) \"\")").unwrap(), "\"X\" : string");
+    assert_eq!(failures(test), "");
+}
+
+/// If one of several traps, the others don't go on.
+#[test]
+fn a_trap_ends_all_at_once() {
+    let (mut test, _) = with_gates();
+    let test = &mut test;
+    let text = "(let [k (str \"k\" 1)]
+        (par [a (str k (jobs/quick k)) b (do (source/pause 1) (nth [k] 1))] (str a b)))";
+    for _ in 0..2 {
+        let error = eval_with_tasks(test, text).unwrap_err();
+        assert!(error.contains("this joins was cancelled\n --> test:2:42"), "{error}");
+        let failed = failures(test);
+        assert!(failed.contains("the index is out of range"), "{failed}");
+        assert!(!test.session.has_tasks());
+        assert_eq!(test.shared.active.load(SeqCst), 0);
+    }
+    let text = "(pmap (fn [k] (source/fetch k)) [\"a\" \"b\" \"c\"])";
+    for interrupted in 0..=3 {
+        test.calls();
+        test.shared.interrupted.store(interrupted, SeqCst);
+        match test.eval(text) {
+            Ok(result) => assert_eq!(result, "[\"A\" \"B\" \"C\"] : (Vec string)"),
+            Err(error) => assert!(interrupted > 0 && error == "error: interrupted\n", "{error}"),
+        }
+        assert_eq!(test.calls(), 3);
+    }
+}
+
+/// A replacement lasts as long as the task that made it, whatever happens to others.
+#[test]
+fn tasks_replace_imports() {
+    let (mut test, gate) = with_gates();
+    let test = &mut test;
+    let run = |test: &mut Test, text: &str| eval_with_tasks(test, text);
+    let task = "(spawn (let [m (str \"<\" 1)]
+        (with-redefs [source/fetch (fn [k] (str m k))] (jobs/quick \"a\") (source/fetch \"b\"))))";
+    run(test, &format!("(def t {task})")).unwrap();
+    assert_eq!(run(test, "(source/fetch \"k\")").unwrap(), "\"<1k\" : string");
+    assert!(run(test, "(quot 1 0)").is_err());
+    assert!(run(test, "(do (source/pause 1) (quot 1 0))").is_err());
+    assert_eq!(run(test, "(source/fetch \"k\")").unwrap(), "\"<1k\" : string");
+    gate.add_permits(1);
+    assert_eq!(run(test, "(join t)").unwrap(), "\"<1b\" : string");
+    assert_eq!(run(test, "(source/fetch \"k\")").unwrap(), "\"K\" : string");
+    run(test, &format!("(def t {task})")).unwrap();
+    test.session.cancel_tasks();
+    assert_eq!(run(test, "(source/fetch \"k\")").unwrap(), "\"K\" : string");
+    // Also if it traps
+    run(
+        test,
+        "(def t (spawn (with-redefs [source/fetch (fn [k] k)] (jobs/quick \"a\") (quot 1 0))))",
+    )
+    .unwrap();
+    assert_eq!(run(test, "(source/fetch \"k\")").unwrap(), "\"k\" : string");
+    gate.add_permits(1);
+    assert_eq!(run(test, "(try-join t)").unwrap(), "(none) : (Option s64)");
+    assert_eq!(run(test, "(source/fetch \"k\")").unwrap(), "\"K\" : string");
+    assert!(failures(test).contains("division by zero"));
+}
+
+/// What a test leaves behind doesn't go on during the next one.
+#[test]
+fn tests_leave_no_tasks() {
+    let mut test = Test::with_app(
+        "(ns app (:require [abel.test :refer [deftest is]] [\"demo:wait/source\" :as source]))
+         (deftest leaves-one (spawn (do (source/pause 1) (is (= 1 2)) ())) (is (= 1 1)))
+         (deftest fails-later (let [t (spawn (do (source/pause 1) (is (= 1 3)) ()))] (join t)))",
+    );
+    let tests = test.session.tests();
+    let failed: Vec<_> = tests.iter().map(|(id, _)| test.session.run_test(*id).len()).collect();
+    assert_eq!(failed, [0, 1]);
+    assert!(!test.session.has_tasks());
+    assert_eq!(test.shared.active.load(SeqCst), 0);
+}
+
+/// The other side of the streams, which waits for the host now and then.
+const FLOWS: &str =
+    "(ns flows (:require [\"demo:wait/source\" :as source] [\"demo:wait/flows\" :as w]))
+
+(defn write-all ^(~> unit) [^(Writer string) writer ^string text]
+  (when (not= text \"\")
+    (source/pause 1)
+    (when (write! writer (array (subs text 0 1))) (recur writer (subs text 1 (count (bytes text)))))))
+
+(defn ^:export feed [text]
+  (match (stream)
+    (tuple writer reader) (do (spawn (write-all writer text)) reader)))
+
+(defn ^:export drain [texts]
+  (loop [n 0 all \"\"]
+    (if (>= n 3)
+      all
+      (match (read! texts 1)
+        (some items) (do (source/pause 1) (recur (inc n) (reduce str all items)))
+        (none) all))))
+
+(defn ^:export later [text]
+  (match (promise)
+    (tuple promise future)
+      (do (spawn (source/pause 1) (deliver promise text) ()) future)))
+
+(defn ^:export reply [text] (let [text (await text)] (source/pause 1) text))";
+
+/// The programs that `tasks.rs` tries as components, at the prompt.
+#[test]
+fn streams_in_any_order() {
+    const EXPECTED: [&str; 15] = [
+        "x3x2x1",
+        "x3x2x1",
+        "abcd",
+        "a1b true",
+        "a1bc true",
+        "",
+        "",
+        "abc",
+        "whole",
+        "l1l1",
+        "l1",
+        "r1",
+        "r1",
+        "s1",
+        "ignored",
+    ];
+    let mut test = Test::for_world("flowing");
+    let provider = component("flows-provider", FLOWS);
+    test.session.host().add("flows", &provider).unwrap();
+    let program = include_str!("suspend/streams.abel");
+    if let Err(error) = test.session.load_file("app.abel", program) {
+        panic!("{}", error.render(&test.session.compiler.sources, false));
+    }
+    for (number, expected) in EXPECTED.iter().enumerate() {
+        let text = format!("(run {number})");
+        test.calls();
+        if expected.is_empty() {
+            // It returns a stream to the component that writes it.
+            let error = eval_with_tasks(&mut test, &text).unwrap_err();
+            assert!(error.contains("non-numeric payload"), "{error}");
+            continue;
+        }
+        // What the host does depends on how many calls it had, so each turn is different.
+        for interrupted in 0..12 {
+            test.shared.interrupted.store(interrupted, SeqCst);
+            match eval_with_tasks(&mut test, &text) {
+                Ok(found) => {
+                    let found = found.trim_end_matches(" : string").trim_matches('"');
+                    assert_eq!(found, *expected, "{number}, {interrupted}");
+                }
+                Err(error) => {
+                    assert!(interrupted > 0, "{number}: {error}");
+                    assert_eq!(error, "error: interrupted\n", "{number}, {interrupted}");
+                }
+            }
+            test.shared.calls.store(0, SeqCst);
+        }
+        test.shared.interrupted.store(0, SeqCst);
+    }
+    test.session.cancel_tasks();
+    test.session.check_memory().unwrap();
 }

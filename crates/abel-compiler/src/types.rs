@@ -531,6 +531,18 @@ impl Limits {
             (&mut self.readable, Op::Readable),
         ]
     }
+
+    /// A type that the variable can stand for, unless that depends on other variables.
+    pub(crate) fn sample(&self) -> Option<Type> {
+        if self.items.is_some() {
+            return None;
+        }
+        if self.suspension.is_some() {
+            return Some(Type::suspension(false));
+        }
+        let allowed = |prim: &Prim| self.mask.is_none_or(|mask| mask.contains(*prim));
+        [Prim::S64, Prim::F64, Prim::U64, Prim::F32].into_iter().find(allowed).map(Type::from)
+    }
 }
 
 impl Generic {

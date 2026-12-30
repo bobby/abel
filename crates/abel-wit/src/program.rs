@@ -71,6 +71,26 @@ impl Types<'_> {
                     _ => format!("result<{ok}, {err}>"),
                 }
             }
+            Con::Named(_) if self.state.is_task(ty) => {
+                return Err("tasks can't be passed between components; pass the result".into());
+            }
+            Con::Named(_) if let Some((is_future, item)) = self.state.channel(ty) => {
+                let kind = if is_future { "future" } else { "stream" };
+                match *item == Type::UNIT {
+                    true => kind.into(),
+                    false => format!("{kind}<{}>", self.show(item)?),
+                }
+            }
+            Con::Named(_) if self.state.is_library_type(ty, "Buffer") => {
+                return Err("buffers can't be passed between components; use `freeze` and \
+                            pass the `Array`"
+                    .into());
+            }
+            Con::Named(_) if self.state.unreadable(ty).is_some() => {
+                return Err("the end that writes can't be passed between components; \
+                            pass the one that reads"
+                    .into());
+            }
             Con::Named(named) if self.state.is_opaque(named) => {
                 return Err(format!("`{ty}` can't be passed between components; use an `Array`"));
             }

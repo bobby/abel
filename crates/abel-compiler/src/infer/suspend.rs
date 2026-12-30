@@ -213,6 +213,8 @@ impl<'a> Engine<'a> {
                 chain[0].1 = format!("`{name}` is an async import");
                 return chain;
             }
+            // How the library waits says nothing about the program.
+            Target::Def(id) if self.state.is_library(self.state.origin(id)) => return chain,
             Target::Def(id) if !self.state.def(id).suspension.is_empty() => {
                 chain.extend(self.state.def(id).suspension.iter().cloned());
                 chain.truncate(MAX_STEPS);

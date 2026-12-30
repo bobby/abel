@@ -1,0 +1,174 @@
+(ns app (:require ["demo:wait/source" :as source] ["demo:wait/log" :as log]))
+
+(defn fetch-and-note [key]
+  (let [text (str key "-" (source/fetch key))]
+    (log/note text)
+    text))
+
+(defn checked ^(~> (Result string string)) [key]
+  (match (source/pick key (array key) 1)
+    (ok all) (if (= key "bad") (err (str key "!")) (ok (str (nth all 0) "?")))
+    (err e) (err e)))
+
+(defn both [a b]
+  (let [prefix (str a b)
+        x (spawn (str prefix (source/fetch a)))
+        y (spawn (str prefix (source/fetch b)))]
+    (str (join y) (join x) (join y))))
+
+;; The tasks go on after the export has returned.
+(defn leaves-tasks []
+  (let [name (str "left" 1)]
+    (spawn (fetch-and-note name))
+    (spawn (do (source/pause 1) (spawn (fetch-and-note (str name "x"))) ()))
+    (str name "!")))
+
+;; Leaving the scope cancels what wasn't joined.
+(defn leaves-scope []
+  (let [kept (str "k" 1)
+        found (with-scope
+                (let [a (spawn (fetch-and-note "a"))
+                      b (spawn (do (fetch-and-note "b") (fetch-and-note "c")))]
+                  (str kept (join a))))]
+    (log/note "left")
+    (str kept found)))
+
+(defn fails-early ^(~> (Result string string)) [a b]
+  (let [kept (str a b)]
+    (with-scope
+      (let [x (spawn (checked a))
+            y (spawn (checked b))
+            text (str (? (join x)) (? (join y)))]
+        (ok (str kept text))))))
+
+(defn text ^string [^(Result string string) result]
+  (match result (ok a) a (err e) (str "err " e)))
+
+(defn cancels []
+  (let [log (atom [])
+        a (spawn (let [k (str "k" 1)] (source/fetch k)))
+        b (spawn (str "b" (match (try-join a) (some x) x (none) "none")))
+        c (spawn (join b))]
+    (source/pause 1)
+    (cancel a)
+    (cancel a)
+    (match (try-join a) (some x) (do (swap! log conj x) ()) (none) ())
+    (let [end (join c)]
+      ; `a` can be done before it is cancelled.
+      (if (= end (if (empty? @log) "bnone" "bK1")) "as expected" end))))
+
+;; A task that this export starts, and that others can wait for.
+(def ^(Atom (Option (Task string))) shared (atom (none)))
+
+(defn shares []
+  (let [t (spawn (fetch-and-note (str "sh" 1)))]
+    (reset! shared (some t))
+    "shared"))
+
+(defn uses-shared []
+  (source/pause 1)
+  (match @shared
+    (none) "nothing yet"
+    (some t) (match (try-join t) (some x) (str "got " x) (none) "cancelled")))
+
+;; Tasks in scopes in tasks.
+(defn tree ^(~> string) [^s64 depth ^string name]
+  (if (= depth 0)
+    (source/fetch name)
+    (with-scope
+      (let [a (spawn (tree (- depth 1) (str name "l")))
+            b (spawn (tree (- depth 1) (str name "r")))]
+        (str (join a) (join b))))))
+
+;; A function that waits runs as a task of another one that has a frame of its own.
+(defn many []
+  (let [tasks (map (fn [n] (let [k (str "m" n)] (spawn (str k (source/fetch k))))) [1 2 3])]
+    (reduce (fn [out t] (str out (join t))) "" tasks)))
+
+;; Computed once, by whichever task needs it first.
+(deflazy config
+  (let [text (str "co" "nf")]
+    (log/note "computing")
+    (let [found (source/fetch text)]
+      (log/note "computed")
+      (str text found))))
+
+(defn uses-lazy []
+  (let [a (spawn (str "a" config))
+        b (spawn (str "b" config))]
+    (str (join b) (join a) config)))
+
+;; The one that computes it is cancelled, so another one does it again.
+(defn cancels-lazy []
+  (let [a (spawn (str "a" config))
+        b (spawn (str "b" config))]
+    (cancel a)
+    (str (match (try-join a) (some _) "" (none) "") (join b) config)))
+
+;; A replacement ends with its body, also if that is cancelled or `?` leaves it.
+(defn replaces [cancels]
+  (let [mark (str "m" 1)
+        t (spawn
+            (with-redefs [log/note (fn [text] (log/note (str mark text)))]
+              (with-redefs [log/note (fn [_] ())]
+                (source/fetch mark)
+                (log/note "never"))
+              (source/pause 1)
+              5))]
+    (when cancels (cancel t))
+    (let [end (match (try-join t) (some n) (str n) (none) "cancelled")]
+      (log/note "seen")
+      (if cancels "ended" end))))
+
+(defn leaves-body ^(~> (Option string)) [^(Option string) value]
+  (with-redefs [log/note (fn [_] ())]
+    (source/pause 1)
+    (some (str (? value) "!"))))
+
+(defn leaves-redefs []
+  (let [found (match (leaves-body (none)) (some x) x (none) "nothing")
+        more (match (leaves-body (some "a")) (some x) x (none) "nothing")]
+    (log/note "seen")
+    (str found more)))
+
+(defn together []
+  (let [k (str "k" 1)]
+    (par [a (fetch-and-note k)
+          b (do (source/pause 1) (str k "b"))
+          c "c"]
+      (log/note "all")
+      (str a b c))))
+
+;; One fails, so the other doesn't go on.
+(defn one-fails ^(~> (Result string string)) [a b]
+  (let [kept (str a b)]
+    (par [x (let [x (? (checked a))] (source/pause 1) (log/note "x") x)
+          y (let [y (? (checked b))] (source/pause 1) (log/note "y") y)]
+      (ok (str kept x y)))))
+
+(defn many-at-once []
+  (str (pmap (fn [x] (let [k (str "p" x)] (str k (source/fetch k)))) [1 2 3])))
+
+(defn ^:export run [n]
+  (cond
+    (= n 0) (both "a" "b")
+    (= n 1) (leaves-tasks)
+    (= n 2) (leaves-scope)
+    (= n 3) (text (fails-early "a" "bad"))
+    (= n 4) (text (fails-early "bad" "b"))
+    (= n 5) (text (fails-early "a" "b"))
+    (= n 6) (cancels)
+    (= n 7) (shares)
+    (= n 8) (uses-shared)
+    (= n 9) (tree 2 "t")
+    (= n 10) (many)
+    (= n 11) (uses-lazy)
+    (= n 12) (cancels-lazy)
+    (= n 13) (replaces false)
+    (= n 14) (replaces true)
+    (= n 15) (leaves-redefs)
+    (= n 16) (together)
+    (= n 17) (text (one-fails "a" "bad"))
+    (= n 18) (text (one-fails "bad" "bad"))
+    (= n 19) (many-at-once)
+    :else "?"))

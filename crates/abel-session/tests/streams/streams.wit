@@ -1,0 +1,32 @@
+package demo:streams;
+
+interface source {
+  record item { id: u32, name: string }
+
+  /// Numbers from 0, some at a time, which it writes after it has returned.
+  count-up: async func(n: u32) -> stream<u32>;
+  items: async func(n: u32) -> stream<item>;
+  /// The end of the text comes later.
+  later: async func(text: string) -> future<string>;
+  /// Never gives the future a value.
+  never: async func() -> future<string>;
+  /// The numbers, and then how many there were.
+  both: async func(n: u32) -> tuple<stream<u32>, future<result<u32, string>>>;
+  sum-all: async func(numbers: stream<u32>) -> u64;
+  /// Reads only two.
+  first-two: async func(items: stream<item>) -> string;
+  upper: async func(items: stream<item>) -> stream<item>;
+  /// Returns what it is given.
+  pass: async func(numbers: stream<u32>) -> stream<u32>;
+  greet: async func(name: future<string>) -> string;
+  /// Without items that have data.
+  ticks: async func(n: u32) -> stream;
+  maybe: async func(numbers: option<stream<u32>>) -> result<stream<u32>, string>;
+  forever: async func(numbers: stream<u32>) -> u32;
+}
+
+world provider { export source; }
+world app {
+  import source;
+  export run: async func(what: u32) -> string;
+}

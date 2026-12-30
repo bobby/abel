@@ -7,7 +7,8 @@
 use crate::DefId;
 use crate::compiler::Compiler;
 use crate::state::{Class, Def, Scope, State};
-use crate::types::{Collection, Con, Named, Type};
+use crate::types::{Collection, Con, Named, Signature, Type};
+use crate::wit::Import;
 use abel_syntax::{Diagnostic, Sources, Span, Symbol};
 use std::sync::{Arc, LazyLock};
 
@@ -21,13 +22,33 @@ const FILES: &[(&str, &str)] = &[
     ("abel/syntax.abel", include_str!("library/syntax.abel")),
     (
         "abel/core.abel",
-        concat!(include_str!("library/core.abel"), include_str!("library/text.abel")),
+        concat!(
+            include_str!("library/core.abel"),
+            include_str!("library/text.abel"),
+            include_str!("library/task.abel"),
+            include_str!("library/stream.abel"),
+            include_str!("library/buffer.abel")
+        ),
     ),
 ];
 
 /// Namespaces that are compiled only when they are required: their names, files and text.
 pub(crate) const BUNDLED: &[(&str, &str, &str)] =
     &[(TEST, "abel/test.abel", include_str!("library/test.abel"))];
+
+/// The functions that give the reading end of a stream or future to another component, and
+/// that take one over.
+pub(crate) fn converters(is_future: bool) -> [&'static str; 2] {
+    match is_future {
+        true => ["give-future", "take-future"],
+        false => ["give-reader", "take-reader"],
+    }
+}
+
+/// The name of a session's function that makes streams or futures with items of a type.
+pub(crate) fn channel_name(is_future: bool, item: &Type) -> String {
+    format!("{} {item:?}", if is_future { "future" } else { "stream" })
+}
 
 /// The namespace for writing tests.
 pub const TEST: &str = "abel.test";
@@ -121,10 +142,90 @@ impl State {
         }
     }
 
+    /// Whether a type is that of tasks.
+    pub fn is_task(&self, ty: &Type) -> bool {
+        self.is_library_type(ty, "Task")
+    }
+
+    pub fn is_library_type(&self, ty: &Type, name: &str) -> bool {
+        let named = |named: &Named| self.core_def(name) == Some(self.type_def(named.id).def);
+        ty.named().is_some_and(named)
+    }
+
+    /// For the end of a stream or a future that components can give each other: whether it is a
+    /// future, and the type of the items.
+    pub fn channel<'t>(&self, ty: &'t Type) -> Option<(bool, &'t Type)> {
+        let Type::Con(_, parts) = ty else { return None };
+        let kinds = [("Reader", false), ("Future", true)];
+        let found = kinds.iter().find(|(name, _)| self.is_library_type(ty, name));
+        found.map(|(_, is_future)| (*is_future, &parts[0]))
+    }
+
+    /// The imports that have streams and futures of each type, by the name that a session's
+    /// code asks for these with.
+    pub fn channel_sources(&self) -> impl Iterator<Item = (String, &(Import, u32))> {
+        let all = self.channels.iter();
+        all.filter_map(|((is_future, item), all)| {
+            Some((channel_name(*is_future, item), all.first()?))
+        })
+    }
+
+    /// Whether this is what the end of a stream refers to its other end with, if that is in
+    /// another component.
+    pub fn is_link(&self, ty: &Type) -> bool {
+        self.is_library_type(ty, "Link")
+    }
+
+    /// Whether a type has a stream or future that components can give each other.
+    pub(crate) fn has_channel(&self, ty: &Type) -> bool {
+        let mut found = Vec::new();
+        self.channels_in(ty, &mut found);
+        !found.is_empty()
+    }
+
+    /// The streams and futures in a signature, in the order of their numbers in the names of
+    /// the canonical ABI's functions.
+    pub(crate) fn channels_of(&self, signature: &Signature) -> Vec<(bool, Type)> {
+        let mut all = Vec::new();
+        for ty in signature.params.iter().chain([&signature.ret]) {
+            self.channels_in(ty, &mut all);
+        }
+        all
+    }
+
+    /// Finds the streams and futures in a type, with whether each is a future and the type of
+    /// its items. They can't be in arrays, in each other or, since those from WIT aren't
+    /// recursive, in fields that are boxed.
+    fn channels_in(&self, ty: &Type, found: &mut Vec<(bool, Type)>) {
+        if let Some((is_future, item)) = self.channel(ty) {
+            return found.push((is_future, item.clone()));
+        }
+        let cases = crate::layout::Layouts::new(self).cases(ty);
+        for slot in cases.iter().flat_map(|cases| &cases.cases).flatten().filter(|s| !s.boxed) {
+            self.channels_in(&slot.ty, found);
+        }
+    }
+
+    /// How values are written that only their type tells something about.
+    pub fn unreadable(&self, ty: &Type) -> Option<&'static str> {
+        const ALL: &[(&str, &str)] = &[
+            ("Task", "#<task>"),
+            ("Reader", "#<reader>"),
+            ("Writer", "#<writer>"),
+            ("Future", "#<future>"),
+            ("Promise", "#<promise>"),
+            ("Buffer", "#<buffer>"),
+        ];
+        ALL.iter().find(|(name, _)| self.is_library_type(ty, name)).map(|(_, text)| *text)
+    }
+
     /// Whether what a type consists of is hidden outside of the library.
     pub fn is_opaque(&self, named: &Named) -> bool {
         let def = self.type_def(named.id).def;
-        let hidden = ["Vec", "Map", "Set", "MapNode", "Keyword"];
+        let hidden = [
+            "Vec", "Map", "Set", "MapNode", "Keyword", "Task", "Reader", "Writer", "Future",
+            "Promise", "Buffer",
+        ];
         hidden.into_iter().any(|name| self.core_def(name) == Some(def))
     }
 

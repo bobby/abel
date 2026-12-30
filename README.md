@@ -105,6 +105,59 @@ its body doesn't wait:
 (atomic (reset! from 0) (swap! to + amount))  ; an error if anything here may suspend
 ```
 
+`spawn` starts a task that goes on while the program does something else, and `join` waits for
+its result. A task belongs to a scope, and leaving `with-scope` cancels what is still running:
+
+```clojure
+(defn first-page [a b]
+  (with-scope
+    (let [x (spawn (fetch a))
+          y (spawn (fetch b))]     ; both are fetched at the same time
+      (str (join x) (join y)))))
+```
+
+`par` is a `let` whose values are computed at the same time, and `pmap` does that for a
+collection. If one fails, the others are cancelled:
+
+```clojure
+(par [stock (? (find-stock item))
+      price (? (find-price item))]
+  (ok (->Offer stock price)))
+```
+
+A stream has an end that is written to and one that is read from, which another component can
+have. `select` goes on with the first of several operations and cancels the others:
+
+```clojure
+(match (stream)
+  (tuple writer reader)
+    (do
+      (spawn (write! writer (array 1 2 3)))
+      (select
+        [items (read! reader)] (str items)       ; (some (array 1 2 3))
+        [_ (pause 1000)] "nothing came")))
+```
+
+A buffer is a mutable array with one owner. `freeze` turns it into an immutable one without
+copying, after which the compiler rejects any other use of it:
+
+```clojure
+(defn read-all ^(~> (Array u8)) [^(Reader u8) reader]
+  (let [all (buffer)]
+    (loop [] (when (read-into! reader all) (recur)))
+    (freeze all)))
+```
+
+At the REPL, tasks go on while you type, and `:repl/cancel` stops them. A `def` can hold a stream
+that later forms read.
+
+`def` in a file can't wait or call imports. `deflazy` can, since it computes its value when
+that is first needed:
+
+```clojure
+(deflazy config (load-config "app.edn"))
+```
+
 Protocols are implemented for types, and calls are resolved when compiling:
 
 ```clojure

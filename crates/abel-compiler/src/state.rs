@@ -4,6 +4,7 @@ use crate::ir::Code;
 use crate::library::always_visible;
 use crate::protocol::{Head, Implementation, Part};
 use crate::types::{Con, Generic, Named, Signature, Type, TypeId};
+use crate::wit::Import;
 use abel_syntax::{Diagnostic, Form, Span, Symbol};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -27,6 +28,9 @@ pub struct State {
     pub(crate) instances: HashMap<(DefId, Arc<[Type]>), DefId>,
     /// How types implement protocols.
     pub(crate) implementations: HashMap<(DefId, Head), Implementation>,
+    /// The imports that have a stream with items of a type or, if the first part is true, such
+    /// a future, and which of their streams and futures it is.
+    pub(crate) channels: HashMap<(bool, Type), Vec<(Import, u32)>>,
     /// The value of the last expression, which `*1` names, if a session keeps it.
     pub(crate) last: Option<DefId>,
 }
@@ -38,6 +42,8 @@ pub struct TypeDef {
     pub def: DefId,
     /// How many type parameters it has. They are variables in the types of its fields.
     pub params: usize,
+    /// Whether `^:owned` marks it: each value has one owner.
+    pub is_owned: bool,
     pub kind: TypeKind,
 }
 
@@ -113,6 +119,8 @@ pub struct Def {
     /// Why it may suspend: the first such call, why its callee may, and so on.
     pub(crate) suspension: Arc<[(Span, String)]>,
     pub(crate) instance: Option<Instance>,
+    /// What it does with values that have one owner.
+    pub(crate) ownership: crate::owned::Ownership,
     /// What it is a part of, if it isn't a definition of its own.
     pub(crate) part: Option<Part>,
     /// Present for macros.
@@ -176,12 +184,32 @@ impl Def {
             broken: None,
             suspension: Arc::new([]),
             instance: None,
+            ownership: Default::default(),
             part: None,
             macro_params: None,
             expanded: false,
             is_private: false,
             is_test: false,
             is_released: false,
+        }
+    }
+
+    /// Whether it is computed when it is first needed. Its value is then a `Lazy`, which is a
+    /// type of the library that programs don't see.
+    pub fn is_lazy(&self) -> bool {
+        crate::compiler::head(&self.form) == Some("deflazy")
+    }
+
+    /// The type that a program sees, for a value.
+    pub fn value_type(&self) -> Option<&Type> {
+        let Some(DefKind::Value { ty, .. }) = &self.kind else { return None };
+        match ty {
+            // The function that computes it says whether that can wait.
+            Type::Con(_, parts) if self.is_lazy() => match &parts[1] {
+                Type::Con(Con::Fn, parts) => parts.first(),
+                _ => unreachable!("a lazy value has a function"),
+            },
+            ty => Some(ty),
         }
     }
 

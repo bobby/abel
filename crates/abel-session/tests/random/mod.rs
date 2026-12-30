@@ -50,12 +50,15 @@ pub struct Generator {
     can_return: bool,
     /// Whether to call `fetch`, which may suspend.
     waits: bool,
+    /// Whether to start tasks.
+    tasks: bool,
 }
 
 impl Generator {
     /// Generates the body of a function with parameters `text`, `item` and `list` that
     /// returns `(Option string)`.
-    pub fn program(seed: u64, waits: bool) -> String {
+    /// If it starts tasks, any order gives the same result.
+    pub fn program(seed: u64, waits: bool, tasks: bool) -> String {
         let mut generator = Generator {
             seed: 0x9e37_79b9_7f4a_7c15 ^ (seed + 1),
             scope: vec![
@@ -66,6 +69,7 @@ impl Generator {
             names: 0,
             can_return: true,
             waits,
+            tasks,
         };
         // The first numbers of similar seeds are similar.
         (0..10).for_each(|_| _ = generator.below(2));
@@ -92,6 +96,50 @@ impl Generator {
         let text = self.expr(ty, depth);
         self.scope.truncate(length);
         text
+    }
+
+    /// An expression that starts tasks.
+    fn tasks(&mut self, ty: Ty, d: usize) -> String {
+        match self.below(6) {
+            0 => format!("(with-scope {})", self.expr(ty, d)),
+            1 => {
+                let kind = ALL[self.below(ALL.len() - 2)];
+                let task = self.task(kind, d);
+                // It can go on after this.
+                format!("(do {task} {})", self.expr(ty, d))
+            }
+            2 | 3 => {
+                let kinds = [0; 2].map(|_| ALL[self.below(ALL.len() - 2)]);
+                let [a, b] = [0; 2].map(|_| self.name());
+                // If `?` leaves one of them, it always has the same result.
+                let [x, y] = kinds.map(|kind| self.alone(kind, d));
+                let rest = self.with(&[(&a, kinds[0]), (&b, kinds[1])], ty, d);
+                format!("(par [{a} {x} {b} {y}] {rest})")
+            }
+            _ => {
+                let kind = ALL[self.below(ALL.len() - 2)];
+                let [task, joined, value] = [0; 3].map(|_| self.name());
+                let (body, other) = (self.task(kind, d), self.expr(Ty::Text, d));
+                let rest = self.with(&[(&joined, kind), (&value, Ty::Text)], ty, d);
+                format!("(let [{task} {body} {value} {other} {joined} (join {task})] {rest})")
+            }
+        }
+    }
+
+    fn task(&mut self, ty: Ty, d: usize) -> String {
+        let can_return = std::mem::replace(&mut self.can_return, false);
+        let body = self.alone(ty, d);
+        self.can_return = can_return;
+        format!("(spawn {body})")
+    }
+
+    /// An expression whose result doesn't depend on when others change an atom.
+    fn alone(&mut self, ty: Ty, d: usize) -> String {
+        let scope = self.scope.clone();
+        self.scope.retain(|(_, ty)| !matches!(ty, Ty::Cell | Ty::Function));
+        let body = self.expr(ty, d);
+        self.scope = scope;
+        body
     }
 
     fn expr(&mut self, ty: Ty, depth: usize) -> String {
@@ -121,6 +169,9 @@ impl Generator {
         }
         if self.waits && ty == Ty::Function && self.below(3) == 0 {
             return "fetch".into();
+        }
+        if self.tasks && self.waits && self.below(4) == 0 {
+            return self.tasks(ty, d);
         }
         // Forms that can have any type.
         match self.below(14) {

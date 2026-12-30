@@ -11,7 +11,9 @@ use abel_session::{Error, MacroHost, Program, Session, Value, explain, heap};
 use abel_syntax::{Form, read_one};
 use abel_wit::Packages;
 use std::path::Path;
-use wasmtime::{Engine, Instance, Module, Store, Val, component};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI32, Ordering::SeqCst};
+use wasmtime::{Engine, Instance, Linker, Module, Store, Val, component};
 
 const CHECKED: Options = Options { checked: true, fault: None };
 
@@ -43,7 +45,10 @@ fn parse(text: &str) -> Vec<Case> {
 
 fn is_definition(case: &Case) -> bool {
     let head = case.source.trim_start_matches('(').split_whitespace().next();
-    matches!(head, Some("def" | "defn" | "defrecord" | "defvariant" | "defprotocol" | "extend"))
+    matches!(
+        head,
+        Some("def" | "deflazy" | "defn" | "defrecord" | "defvariant" | "defprotocol" | "extend")
+    )
 }
 
 fn describe(error: &Error) -> String {
@@ -131,8 +136,19 @@ fn module_results(cases: &[Case], compiler: &Compiler, results: &mut [String]) {
     let engine = Engine::default();
     let module = Module::new(&engine, &output.wasm).unwrap();
     let mut store = Store::new(&engine, ());
+    // Tasks need these even if nothing waits for the host.
+    let mut linker = Linker::new(&engine);
+    let context = Arc::new(AtomicI32::new(0));
+    let known = context.clone();
+    linker.func_wrap("$root", "[context-get-0]", move || known.load(SeqCst)).unwrap();
+    let known = context.clone();
+    linker.func_wrap("$root", "[context-set-0]", move |to| known.store(to, SeqCst)).unwrap();
+    linker.func_wrap("$root", "[waitable-set-new]", || 1).unwrap();
+    linker.func_wrap("$root", "[waitable-set-drop]", |_: i32| ()).unwrap();
+    linker.define_unknown_imports_as_traps(&module).unwrap();
     let start = |store: &mut Store<()>| {
-        let instance = Instance::new(&mut *store, &module, &[]).unwrap();
+        context.store(0, SeqCst);
+        let instance = linker.instantiate(&mut *store, &module).unwrap();
         if let Some(initialize) = instance.get_func(&mut *store, "_initialize") {
             initialize.call(&mut *store, &[], &mut []).unwrap();
         }
@@ -149,6 +165,8 @@ fn module_results(cases: &[Case], compiler: &Compiler, results: &mut [String]) {
         }
         None => Vec::new(),
     };
+    // What a lazy value keeps isn't a leak. The session's check knows that.
+    let keeps_more = cases.iter().any(|case| case.source.starts_with("(deflazy"));
     for (i, _) in cases.iter().enumerate().filter(|(_, case)| runs(case)) {
         let name = format!("case-{i}");
         let id = exports.iter().find(|(n, _)| *n == name).unwrap().1;
@@ -169,7 +187,9 @@ fn module_results(cases: &[Case], compiler: &Compiler, results: &mut [String]) {
             release.call(&mut store, &flat, &mut []).unwrap();
         }
         let after = blocks(&mut store, &instance);
-        if let Err(problems) = heap::difference(&before, &after, &output.tags) {
+        if let Err(problems) = heap::difference(&before, &after, &output.tags)
+            && !keeps_more
+        {
             results[i] += &format!(", but in memory: {problems}");
         }
     }
@@ -189,6 +209,8 @@ fn component_results(cases: &[Case], program: &str, results: &mut [String]) {
             let reasons = [
                 "functions can't be",
                 "atoms can't be",
+                "tasks can't be",
+                "buffers can't be",
                 "contains itself",
                 "no `unit` values",
                 "is empty",

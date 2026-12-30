@@ -779,3 +779,37 @@ fn an_atom_outlives_the_functions_that_use_it() {
     assert_eq!(eval(s, "a"), "(atom 11) : (Atom s64)");
     assert_eq!(eval(s, "a"), "(atom 11) : (Atom s64)");
 }
+
+/// What a function does with a value that has one owner isn't part of its type, but its
+/// callers depend on it.
+#[test]
+fn callers_are_checked_when_a_function_keeps_what_it_borrowed() {
+    let s = &mut session(&[]);
+    eval(s, "(defrecord ^:owned Token [^s64 id])");
+    eval(s, "(defn look [^Token t] (:id t))");
+    eval(s, "(defn pass [t] (look t))");
+    eval(s, "(defn f ^s64 [] (let [t (->Token 4)] (+ (pass t) (:id t))))");
+    eval(s, "(defn g ^s64 [] (pass (->Token 5)))");
+    assert_eq!(eval(s, "[(f) (g)]"), "[8 5] : (Vec s64)");
+    let keeps =
+        "(defn look [^Token t] (let [kept (tuple t 1)] (match kept (tuple t n) (* n (:id t)))))";
+    assert_eq!(broken(s, keeps), ["f"]);
+    let error = fail(s, "(f)");
+    assert!(error.contains("`t` is used after it was given away"), "{error}");
+    assert_eq!(eval(s, "(g)"), "5 : s64");
+    assert!(broken(s, "(defn look [^Token t] (* 2 (:id t)))").is_empty());
+    assert_eq!(eval(s, "(f)"), "12 : s64");
+
+    // If the type no longer has owners, nothing is wrong.
+    assert_eq!(broken(s, keeps), ["f"]);
+    assert!(broken(s, "(defrecord Token [^s64 id])").is_empty());
+    assert_eq!(eval(s, "(f)"), "8 : s64");
+    assert_eq!(broken(s, "(defrecord ^:owned Token [^s64 id])"), ["f"]);
+
+    // What a session holds can be looked at, but not given away.
+    eval(s, "(def t (->Token 9))");
+    assert_eq!(eval(s, "t"), "(->Token 9) : Token");
+    assert_eq!(eval(s, "(:id t)"), "9 : s64");
+    let error = fail(s, "(pass t)");
+    assert!(error.contains("`t` can't be given away"), "{error}");
+}
