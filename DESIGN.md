@@ -676,7 +676,8 @@ chosen:
 - An error shows the calls that lead from the promise to what suspends.
 
 M3 infers and checks this, so that the core library's types don't have to change in M4.
-Until M4.2, code that calls an async import compiles only in the cases of section 5.6.
+Such functions wait anywhere in a component. In a session, calling an async import traps
+until M4.4, and computing the value of a `def` can't suspend yet.
 
 ### 5.2 Controlling interleaving
 
@@ -731,22 +732,46 @@ threading and core stack switching are off, and the first two are documented as 
 incomplete. Direct style hides this choice, so Abel could move to one of them later
 without source changes.
 
-A frame needs no analysis of its own. Once ownership is decided, the locals that the
-rest of a function mentions are exactly those that still have a value, so they are what
-a frame holds. The rest of the function becomes a function that takes the frame, and
-cancelling drops what is in it. M3.0 showed this for calls in a straight line. It also
-showed that:
+A function that may suspend, according to its type, takes its caller's frame as another
+parameter. It returns zero once it is done, with its result in that frame. Otherwise it
+returns the frame of the import that it waits for, and so does each of its callers, after
+saving what it still needs in a frame of its own:
 
-- A call's arguments and the space for its result belong in the frame, because both must
-  stay in place while the call is pending.
-- What comes before a suspending call in the same expression gets a local first, as it
-  does before an early return.
-- A frame's result is undefined until the call is done, so whatever follows references
-  through memory, such as the session's repair after a trap, must know that.
+- A frame belongs to one activation of a function. It is allocated at the first call that
+  may suspend, and reused for the later ones. It has the caller's frame, the place to
+  continue at, room for the result of a call, and what the function saves.
+- A tail call passes the caller's frame on, so loops written as recursion run in constant
+  memory, whether they wait or not.
+- An import has a frame while it is pending, or if it takes its arguments in memory. The
+  frame holds them until the import has started, which is when it reads them.
+- A task has one frame, for its result, and one waitable set, made when it first waits.
+- When everything is done at once, nothing is saved, and no waitable set is made.
+
+To continue, the innermost function is called again with its frame. It skips what comes
+before the place where it left, loads what it saved, and goes on as if the call had just
+returned. There is one copy of the code, so what follows a branch or is in a loop needs no
+special treatment. When the function is done, its caller continues in the same way. This is
+a loop in the callback, so it needs no stack. Cancelling goes through the same frames and
+drops what each has saved.
+
+What to save needs no analysis of its own. Once ownership is decided, the locals that the
+rest of a function mentions are exactly those that still have a value. A call that may
+suspend counts as an early return for this: what comes before it in the same expression
+gets a local first, so that nothing is on the stack.
+
+A function value is called in one of the two ways, according to its type. A function that
+can't suspend, used where one may, gets a small wrapper.
+
+In a world derived from a program, the exports that may suspend are `async func`s.
+
+A result is undefined until the call is done, so whatever follows references through
+memory, such as the session's repair after a trap, must know that.
 
 The prototypes add these rules for generated code:
 
 - To cancel, first take the handle out of its waitable set, then cancel it.
+- Arguments must stay in place until the call has started, and the space for its result
+  until it is done.
 - A cancelled call may already have returned, so its result must be dropped.
 - Component streams can't be read and written by the same instance unless their
   elements are numbers. A stream whose two ends stay in one component is therefore

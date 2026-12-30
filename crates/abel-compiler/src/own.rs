@@ -38,9 +38,21 @@ pub fn own(layouts: Layouts, code: &mut Code) {
 fn drop_first(locals: Vec<LocalId>, expr: &mut Expr) {
     if !locals.is_empty() {
         let (ty, span) = (expr.ty.clone(), expr.span);
-        let unit = Expr::new(crate::types::Type::UNIT, span, ExprKind::Unit);
-        let inner = Box::new(std::mem::replace(expr, unit));
-        *expr = Expr::new(ty, span, ExprKind::Drop(locals, inner));
+        *expr = Expr::new(ty, span, ExprKind::Drop(locals, Box::new(take(expr))));
+    }
+}
+
+fn take(expr: &mut Expr) -> Expr {
+    let unit = Expr::new(crate::types::Type::UNIT, expr.span, ExprKind::Unit);
+    std::mem::replace(expr, unit)
+}
+
+/// Makes an expression evaluate some values first.
+fn bind_all(bindings: Vec<(LocalId, Expr)>, expr: &mut Expr) {
+    for (local, value) in bindings.into_iter().rev() {
+        let (ty, span) = (expr.ty.clone(), expr.span);
+        let kind = ExprKind::Let(local, Box::new(value), Box::new(take(expr)));
+        *expr = Expr::new(ty, span, kind);
     }
 }
 
@@ -53,9 +65,9 @@ impl Pass<'_> {
         locals.iter().copied().filter(|l| self.is_counted(*l))
     }
 
-    /// Returning early abandons what is on the stack. Where an operand can return, this
-    /// gives it and those before it a local each, so that nothing is on the stack then.
-    /// Returns whether the expression can return.
+    /// Returning early abandons what is on the stack, and so does waiting. Where an operand
+    /// can do that, this gives it and those before it a local each, so that nothing is on
+    /// the stack then. Returns whether the expression can.
     fn spill(&mut self, expr: &mut Expr) -> bool {
         let operands = match &mut expr.kind {
             ExprKind::Op(_, all)
@@ -85,6 +97,17 @@ impl Pass<'_> {
                 self.spill(value);
                 return true;
             }
+            ExprKind::Await(wait) => {
+                // Only the call itself may be left to do.
+                self.spill(&mut wait.call);
+                let mut bindings = Vec::new();
+                while let ExprKind::Let(local, value, inner) = &mut wait.call.kind {
+                    bindings.push((*local, take(value)));
+                    wait.call = take(inner);
+                }
+                bind_all(bindings, expr);
+                return true;
+            }
             _ => return false,
         };
         let returns: Vec<bool> = operands.iter_mut().map(|e| self.spill(e)).collect();
@@ -100,12 +123,7 @@ impl Pass<'_> {
                 bindings.push((local, std::mem::replace(operand, read)));
             }
         }
-        for (local, value) in bindings.into_iter().rev() {
-            let (ty, span) = (expr.ty.clone(), expr.span);
-            let unit = Expr::new(crate::types::Type::UNIT, span, ExprKind::Unit);
-            let inner = Box::new(std::mem::replace(expr, unit));
-            *expr = Expr::new(ty, span, ExprKind::Let(local, Box::new(value), inner));
-        }
+        bind_all(bindings, expr);
         true
     }
 
@@ -201,6 +219,7 @@ impl Pass<'_> {
                 *live = self.loops[id].clone();
                 self.all(args, live);
             }
+            ExprKind::Await(wait) => self.expr(&mut wait.call, live),
             ExprKind::Return(value) => {
                 live.clear();
                 self.expr(value, live);

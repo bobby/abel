@@ -17,7 +17,7 @@ use crate::op::{Maker, Op, Scheme};
 use crate::resolve::{
     Annotation, Body, Expr, ExprKind, Pattern, PatternKind, arity_error, count, unknown_field,
 };
-use crate::state::{DefKind, Field, State, TypeKind};
+use crate::state::{Class, DefKind, Field, State, TypeKind};
 use crate::types::{
     Collection, Collections, Con, Generic, Limits, Mask, Named, Need, Prim, ProtocolName,
     Signature, Type,
@@ -158,6 +158,8 @@ struct Types {
     targets: HashMap<usize, Ty>,
     /// The types that generic functions are used with, by expression.
     uses: HashMap<usize, Vec<Ty>>,
+    /// Whether calls of functions by name may suspend, by expression.
+    calls: HashMap<usize, Ty>,
     literals: Vec<(usize, Literal)>,
     /// The type variables in annotations.
     vars: Vec<Ty>,
@@ -329,6 +331,7 @@ fn solve<'a>(
             loops: HashMap::new(),
             targets: HashMap::new(),
             uses: HashMap::new(),
+            calls: HashMap::new(),
             literals: Vec::new(),
             vars,
             params: Vec::new(),
@@ -751,6 +754,7 @@ impl<'a> Engine<'a> {
                     let (ret, used) = (types.returns[0], types.suspensions[0]);
                     let target = Target::Function(index, 0);
                     self.called(target, &inputs[index].name, used, expr.span);
+                    self.types[current].calls.insert(expr.id, used);
                     self.call(args, &params);
                     return ret;
                 }
@@ -769,6 +773,7 @@ impl<'a> Engine<'a> {
                 let text = format!("`{}` may suspend", def.name);
                 let used = self.applied(&signature.suspension, &vars, expr.span, text);
                 self.called(Target::Def(*id), &def.name, used, expr.span);
+                self.types[current].calls.insert(expr.id, used);
                 self.arguments(args, &signature.params, &vars, &params);
                 let ret = &signature.ret;
                 let text = format!("`{}` returns `{ret}`", def.name);
@@ -782,6 +787,7 @@ impl<'a> Engine<'a> {
                 let (ret, used) = (types.returns[*index], types.suspensions[*index]);
                 let target = Target::Function(current, *index);
                 self.called(target, &function.name, used, expr.span);
+                self.types[current].calls.insert(expr.id, used);
                 if params.len() != args.len() {
                     let message = format!(
                         "`{}` needs {} arguments, found {}",
@@ -1981,6 +1987,7 @@ impl<'a> Engine<'a> {
             ret: returns[0].clone(),
             suspension: self.complete(types.suspensions[0]),
         };
+        let suspensions: Vec<Type> = types.suspensions.iter().map(|t| self.complete(*t)).collect();
         let mut functions = Vec::new();
         for (index, (function, ret)) in body.functions.iter().zip(returns).enumerate() {
             self.function = index;
@@ -1992,17 +1999,30 @@ impl<'a> Engine<'a> {
                 captures: function.captures.len(),
                 params: function.captures.iter().chain(&function.params).copied().collect(),
                 ret,
+                suspends: suspensions[index] == Type::suspension(true),
                 body: self.lower(&function.body),
             });
         }
         let mut code = ir::Code { functions, locals: std::mem::take(&mut self.locals) };
+        let is_value = |id: DefId| {
+            // A function that is being specialized now isn't among the definitions yet.
+            self.state.defs.get(id.0 as usize).is_some_and(|def| def.class == Class::Value)
+        };
         if self.diagnostics.is_empty()
-            && let Err(diagnostic) = crate::suspend::linearize(self.state, input.id, &mut code)
+            && code.functions[0].suspends
+            && input.id.is_some_and(is_value)
         {
-            self.diagnostics.push(diagnostic);
+            let message =
+                format!("computing `{}` may suspend, which isn't supported yet", input.name);
+            let mut diagnostic = Diagnostic::at(code.functions[0].body.span, message, "");
+            for (span, text) in self.why(self.current, 0, &mut Vec::new()) {
+                diagnostic = diagnostic.label(span, text);
+            }
+            self.diagnostics.push(diagnostic.note("a function can wait when it is called"));
         }
         if self.diagnostics.is_empty() {
             own::own(Layouts::new(self.state), &mut code);
+            crate::suspend::plan(&mut code);
         }
         let suspension = self.why(self.current, 0, &mut Vec::new());
         Output { signature, code, suspension }
@@ -2041,6 +2061,13 @@ impl<'a> Engine<'a> {
     fn captures(&self, index: usize, span: Span) -> Vec<ir::Expr> {
         let captures = &self.inputs[self.current].body.functions[index].captures;
         captures.iter().map(|local| self.read(*local, span)).collect()
+    }
+
+    /// Marks a call of a function by name if it may suspend.
+    fn awaited(&self, expr: &Expr, call: ir::ExprKind, ty: &Type) -> ir::ExprKind {
+        let used = self.types[self.current].calls[&expr.id];
+        let suspends = self.complete(used) == Type::suspension(true);
+        suspend::await_if(suspends, call, ty, expr.span)
     }
 
     /// Lowers an expression without converting its value.
@@ -2087,18 +2114,20 @@ impl<'a> Engine<'a> {
             }
             ExprKind::CallDef(id, args) => {
                 let callee = self.callee(expr, *id);
-                ir::ExprKind::Call(callee, self.lower_all(args))
+                let args = self.lower_all(args);
+                self.awaited(expr, ir::ExprKind::Call(callee, args), &ty)
             }
             ExprKind::CallLocal(index, args) => {
                 // Captured locals are passed first.
                 let mut all = self.captures(*index, span);
                 all.extend(self.lower_all(args));
-                ir::ExprKind::Call(ir::Callee::Local(*index), all)
+                self.awaited(expr, ir::ExprKind::Call(ir::Callee::Local(*index), all), &ty)
             }
             ExprKind::CallValue(callee, args) => {
                 let mut all = vec![self.lower(callee)];
                 all.extend(self.lower_all(args));
-                ir::ExprKind::CallValue(all)
+                let suspends = all[0].ty.suspends();
+                suspend::await_if(suspends, ir::ExprKind::CallValue(all), &ty, span)
             }
             ExprKind::Make(maker, _, args) => {
                 let case = match maker {

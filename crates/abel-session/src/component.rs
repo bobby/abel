@@ -94,7 +94,11 @@ impl Program {
         let ty = func.ty(&*store);
         let args = args(path, &ty)?;
         let mut results = vec![Val::Bool(false); ty.results().len()];
-        func.call(&mut *store, &args, &mut results).map_err(explained)?;
+        let called = match ty.async_() {
+            true => futures::executor::block_on(func.call_async(&mut *store, &args, &mut results)),
+            false => func.call(&mut *store, &args, &mut results),
+        };
+        called.map_err(explained)?;
         Ok(results.pop())
     }
 

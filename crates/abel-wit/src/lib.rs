@@ -158,8 +158,10 @@ impl Packages {
         for (id, def) in state.defs() {
             let Some(export) = &def.export else { continue };
             // An inferred world has the functions' own names.
-            let name = (def.export_name.clone())
-                .unwrap_or_else(|| export.path.clone().unwrap_or(def.name.clone()));
+            let name = def.export_name.clone().unwrap_or_else(|| {
+                let prefix = if state.signature(id).suspends() { LIFT } else { "" };
+                format!("{prefix}{}", export.path.as_ref().unwrap_or(&def.name))
+            });
             if let Some((_, first)) = exports.iter().find(|(n, _)| *n == name) {
                 let first = state.def(*first);
                 diagnostics.push(

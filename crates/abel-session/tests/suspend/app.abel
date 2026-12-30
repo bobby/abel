@@ -24,3 +24,97 @@
 (defn ^:export quick [name] name)
 
 (defn ^:export wide [all] (do (source/pause 1) all))
+
+; The code after a branch is shared by paths that waited and one that didn't.
+(defn ^:export branches [names n]
+  (let [a (nth names 0)
+        kept (str a "+")
+        b (if (= n 0)
+            (source/fetch a)
+            (if (= n 1)
+              (str a "-")
+              (let [c (str a "c") x (source/fetch (nth names 1))] (str x c))))]
+    (if (= (source/fetch b) "A-") (str kept b) (str b kept n))))
+
+(defn ^:export matches [names n]
+  (match (source/pick (nth names 0) names n)
+    (ok all) (match (get all 1)
+               (some second) (str (source/fetch second) (count all) second)
+               (none) (str "few" (count all)))
+    (err message) (let [x (source/fetch "e")] (str message x))))
+
+; `before` is needed only after the loop, and `again` in each round.
+(defn ^:export loops [names n]
+  (let [before (str "b" n) again (str "a" n)]
+    (loop [i 0 out ""]
+      (if (< i (count names))
+        (if (= i n)
+          (recur (inc i) (str out again))
+          (let [found (source/fetch (nth names i))]
+            (recur (inc i) (str out found again))))
+        (do (source/pause 1) (str before out))))))
+
+; What a loop starts with can wait, and use what came before.
+(defn ^:export starts [names n]
+  (loop [a (source/fetch (nth names 0)) b (str a "1") c (source/fetch b) i n]
+    (if (<= i 0) (str a b c) (recur b c a (dec i)))))
+
+(defn inner [s] (let [a (str s "<") x (source/fetch s)] (str a x ">")))
+(defn middle [s n]
+  (let [p (inner s) q (if (= n 0) "" (inner (str s "2")))] (str p q s)))
+(defn ^:export calls [names n]
+  (let [last (nth names 2)] (str (middle (nth names 0) n) (middle "k" 0) last)))
+
+; Each call waits while those around it hold values.
+(defn walk [names i]
+  (if (< i (count names))
+    (let [own (str (nth names i) i) rest (walk names (inc i))]
+      (str (source/fetch own) rest own))
+    "."))
+(defn ^:export recursive [names n] (walk names n))
+
+(defn ping [^s64 n out] (if (<= n 0) out (pong (dec n) (source/fetch out))))
+(defn pong [^s64 n out] (if (<= n 0) out (ping (dec n) out)))
+(defn ^:export tails [names n] (ping n (nth names 0)))
+
+(defn ^:export closures [names n]
+  (let [before (str n "!")
+        f (fn [s] (let [own (str s "'")] (str before (source/fetch s) own)))
+        g (if (= n 0) f (fn [s] (str s before)))]
+    (str (f (nth names 0)) (g (nth names 1)) before)))
+
+; Async imports, functions that may wait and others that can't, all as values.
+(defn twice [f x] (f (f x)))
+(defn ^:export higher [names n]
+  (let [fs (array source/fetch (fn [s] (str s "?")) inner)
+        f (nth fs n)
+        found (map f names)]
+    (str (reduce str "" found) (twice f "z"))))
+
+(defprotocol Source (pull ^(~> string) [self]))
+(defrecord Remote [^string key])
+(defrecord Known [^string text])
+(extend Source Remote (pull [self] (str (source/fetch (:key self)) (:key self))))
+(extend Source Known (pull [self] (:text self)))
+(defn both [a b] (str (pull a) (pull b)))
+(defn ^:export methods [names n]
+  (let [a (->Remote (nth names 0)) b (->Known (nth names 1))]
+    (if (= n 0) (both a b) (both b a))))
+
+(defn found ^(~> (Result string string)) [names ^s64 n]
+  (loop [i 1 out ""]
+    (if (> i 3)
+      (ok out)
+      (let [kept (str out i) all (? (source/pick kept names (+ n i)))]
+        (recur (inc i) (str kept (count all)))))))
+(defn ^:export returns [names n]
+  (match (found names n) (ok s) (str "ok " s) (err s) (str "err " s)))
+
+(defrecord Mixed [^u8 a ^f64 b ^string c ^(Option f32) d])
+(defn ^:export numbers [names n]
+  (let [small (u8 200) half 0.5 m (->Mixed small half (nth names 0) (some (f32 1.5)))
+        big (* n 4000000000)
+        found (source/fetch "x")
+        after (assoc m :a (u8 1))]
+    (source/pause 1)
+    (str found small half big (:c m) (:a after) (:b m) (= (:d m) (some (f32 1.5))))))

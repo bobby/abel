@@ -349,6 +349,12 @@ impl Type {
         Type::new(Con::Suspension(suspends), [])
     }
 
+    /// Whether it is a function that may suspend.
+    pub(crate) fn suspends(&self) -> bool {
+        let Type::Con(Con::Fn, parts) = self else { return false };
+        parts.last() == Some(&Type::suspension(true))
+    }
+
     pub fn string() -> Self {
         Type::new(Con::String, [])
     }
@@ -433,6 +439,11 @@ pub struct Signature {
 }
 
 impl Signature {
+    /// Whether calling the function may suspend.
+    pub fn suspends(&self) -> bool {
+        self.suspension == Type::suspension(true)
+    }
+
     pub(crate) fn new(params: Vec<Type>, ret: Type, suspends: bool) -> Self {
         Self { params, ret, suspension: Type::suspension(suspends) }
     }

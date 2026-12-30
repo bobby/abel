@@ -3,11 +3,16 @@
 //! The first tests stand in for the component model, so that they can choose every
 //! order of events and read the memory at any time. The others run real components.
 
+mod random;
+
+use self::random::{Generator, TYPES};
 use abel_compiler::emit::{self, Fault, Options};
 use abel_compiler::runtime::{self, Block};
 use abel_compiler::{Compiler, NoLoader};
-use abel_session::Error;
+use abel_session::{Error, Session};
+use abel_syntax::read_all;
 use abel_wit::Packages;
+use std::sync::LazyLock;
 use std::time::Duration;
 use tokio::time::sleep;
 use wasmtime::component::{Component, Linker as ComponentLinker, Val as Value};
@@ -30,28 +35,45 @@ fn compile(text: &str) -> std::result::Result<Compiler, String> {
     }
 }
 
-fn module(options: Options) -> emit::Output {
-    let compiler = compile(APP).unwrap_or_else(|e| panic!("{e}"));
+fn module(text: &str, options: Options) -> emit::Output {
+    let compiler = compile(text).unwrap_or_else(|e| panic!("{e}"));
     let state = compiler.state();
     let exports = state.defs().filter_map(|(id, def)| Some((def.export_name.clone()?, id)));
     emit::component(state, &exports.collect::<Vec<_>>(), options)
 }
 
-/// When a call that the export makes is done.
+/// What happens to a call that the export makes.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Plan {
     AtOnce,
-    /// After an event that says it has started.
+    /// It is done after an event that says that it has started.
     Later,
-    /// The export is cancelled while the call waits to start or to finish.
+    /// It starts at once and is done later.
+    Started,
+    /// The export is cancelled while the call waits to start, after an event that says that
+    /// it has started, or if it started at once.
     CancelWaiting,
+    CancelLater,
     CancelStarted,
     /// It is cancelled, but the call is done by then.
     CancelDone,
 }
 
-const PLANS: [Plan; 5] =
-    [Plan::AtOnce, Plan::Later, Plan::CancelWaiting, Plan::CancelStarted, Plan::CancelDone];
+const PLANS: [Plan; 7] = [
+    Plan::AtOnce,
+    Plan::Later,
+    Plan::Started,
+    Plan::CancelWaiting,
+    Plan::CancelLater,
+    Plan::CancelStarted,
+    Plan::CancelDone,
+];
+
+impl Plan {
+    fn cancels(self) -> bool {
+        !matches!(self, Plan::AtOnce | Plan::Later | Plan::Started)
+    }
+}
 
 const STARTING: i32 = 0;
 const STARTED: i32 = 1;
@@ -63,9 +85,13 @@ const SET: i32 = 0x5e;
 /// What the component model would know.
 #[derive(Default)]
 struct Model {
+    /// One for each call. Those after them are done at once.
     plans: Vec<Plan>,
-    /// The call in progress, with its parameters.
+    calls: usize,
+    /// The call that hasn't started, with its parameters.
     pending: Option<(&'static str, Vec<i32>)>,
+    /// What a call that has started will return, and where.
+    results: Option<(i32, Results)>,
     done: bool,
     context: i32,
     set: bool,
@@ -76,6 +102,19 @@ struct Model {
     cancelled: bool,
     /// What the module exports.
     exports: Option<(Memory, Allocate)>,
+}
+
+impl Model {
+    /// What happens to the last call.
+    fn plan(&self) -> Plan {
+        self.plans.get(self.calls - 1).copied().unwrap_or(Plan::AtOnce)
+    }
+}
+
+enum Results {
+    Unit,
+    Text(String),
+    Texts(std::result::Result<Vec<String>, String>),
 }
 
 type Context<'a> = Caller<'a, Model>;
@@ -119,51 +158,69 @@ fn write_text(caller: &mut StoreContextMut<Model>, at: i32, text: &str) -> Resul
     Ok(())
 }
 
-/// Does what an imported function does, reading its parameters only now.
-fn complete(caller: &mut StoreContextMut<Model>) -> Result<()> {
+/// Starts the pending call, which reads its parameters.
+fn start(caller: &mut StoreContextMut<Model>) -> Result<()> {
     let (name, args) = caller.data_mut().pending.take().expect("a call is pending");
-    caller.data_mut().done = true;
-    let data = memory(caller).data(&*caller).to_vec();
-    match name {
+    let data = memory(caller).data(&*caller);
+    let results = match name {
         "fetch" => {
             let key = String::from_utf8(data[args[0] as usize..][..args[1] as usize].to_vec())?;
-            write_text(caller, args[2], &key.to_uppercase())?;
+            Results::Text(key.to_uppercase())
         }
         "pick" => {
-            let (a, all) = (text(&data, args[0]), list(&data, args[0] + 8));
-            let n = words(&data, args[0] + 16, 1)[0] as usize;
-            if n > all.len() {
-                write(caller, args[1], &[1]);
-                write_text(caller, args[1] + 4, &format!("{a} has no {n}"))?;
-            } else {
-                write(caller, args[1], &[0]);
-                let items = allocate(caller, &vec![0; 8 * n])?;
-                for (i, item) in all[..n].iter().enumerate() {
-                    write_text(caller, items + 8 * i as i32, item)?;
-                }
-                write(caller, args[1] + 4, &[items, n as i32]);
-            }
+            let (a, all) = (text(data, args[0]), list(data, args[0] + 8));
+            let n = words(data, args[0] + 16, 1)[0] as usize;
+            Results::Texts(match n > all.len() {
+                true => Err(format!("{a} has no {n}")),
+                false => Ok(all[..n].to_vec()),
+            })
         }
-        _ => {}
+        _ => Results::Unit,
+    };
+    caller.data_mut().results = Some((*args.last().unwrap(), results));
+    Ok(())
+}
+
+/// Ends the call that has started, writing its result.
+fn complete(caller: &mut StoreContextMut<Model>) -> Result<()> {
+    let (at, results) = caller.data_mut().results.take().expect("a call has started");
+    caller.data_mut().done = true;
+    match results {
+        Results::Unit => {}
+        Results::Text(text) => write_text(caller, at, &text)?,
+        Results::Texts(Err(message)) => {
+            write(caller, at, &[1]);
+            write_text(caller, at + 4, &message)?;
+        }
+        Results::Texts(Ok(all)) => {
+            write(caller, at, &[0]);
+            let items = allocate(caller, &vec![0; 8 * all.len()])?;
+            for (i, item) in all.iter().enumerate() {
+                write_text(caller, items + 8 * i as i32, item)?;
+            }
+            write(caller, at + 4, &[items, all.len() as i32]);
+        }
     }
     Ok(())
 }
 
 fn call(mut caller: Context, name: &'static str, args: Vec<i32>) -> Result<i32> {
-    assert!(!caller.data().subtask, "one call at a time");
-    caller.data_mut().pending = Some((name, args));
-    let state = match caller.data().plans[0] {
-        Plan::AtOnce => {
-            complete(&mut caller.as_context_mut())?;
-            caller.data_mut().plans.remove(0);
-            return Ok(RETURNED);
-        }
-        Plan::Later | Plan::CancelWaiting => STARTING,
-        Plan::CancelStarted | Plan::CancelDone => STARTED,
-    };
+    let model = caller.data_mut();
+    assert!(!model.subtask, "one call at a time");
+    model.pending = Some((name, args));
+    model.calls += 1;
+    let plan = model.plan();
+    let caller = &mut caller.as_context_mut();
+    if !matches!(plan, Plan::Later | Plan::CancelWaiting | Plan::CancelLater) {
+        start(caller)?;
+    }
+    if plan == Plan::AtOnce {
+        complete(caller)?;
+        return Ok(RETURNED);
+    }
     let model = caller.data_mut();
     (model.subtask, model.done) = (true, false);
-    Ok(SUBTASK << 4 | state)
+    Ok(SUBTASK << 4 | if model.pending.is_some() { STARTING } else { STARTED })
 }
 
 fn linker(engine: &Engine) -> Result<Linker<Model>> {
@@ -200,15 +257,15 @@ fn linker(engine: &Engine) -> Result<Linker<Model>> {
     })?;
     linker.func_wrap(root, "[subtask-cancel]", |mut c: Context, _: i32| -> Result<i32> {
         assert!(!c.data().joined && !c.data().done);
-        let state = match c.data().plans[0] {
+        let state = match c.data().plan() {
             Plan::CancelWaiting => 3,
-            Plan::CancelStarted => 4,
+            Plan::CancelLater | Plan::CancelStarted => 4,
             _ => {
                 complete(&mut c.as_context_mut())?;
                 RETURNED
             }
         };
-        c.data_mut().pending = None;
+        (c.data_mut().pending, c.data_mut().results) = (None, None);
         c.data_mut().done = true;
         Ok(state)
     })?;
@@ -217,7 +274,7 @@ fn linker(engine: &Engine) -> Result<Linker<Model>> {
     })?;
     // The result is read when it is returned, since the export frees it afterwards.
     let jobs = "[export]demo:wait/jobs";
-    for name in ["greet", "nested", "quick"] {
+    for name in ["greet", "nested", "quick"].into_iter().chain(LISTS) {
         let name = format!("[task-return]{name}");
         linker.func_wrap(jobs, &name, |mut c: Context, at: i32, length: i32| {
             let data =
@@ -244,9 +301,45 @@ fn in_use(memory: &[u8], start: u32) -> Vec<Block> {
     blocks.into_iter().filter(|b| !b.is_free() && !b.is_permanent()).collect()
 }
 
+/// The exports that take a list and a number, and return a string.
+const LISTS: [&str; 12] = [
+    "branches",
+    "matches",
+    "loops",
+    "starts",
+    "calls",
+    "recursive",
+    "tails",
+    "closures",
+    "higher",
+    "methods",
+    "returns",
+    "numbers",
+];
+
+/// A compiled program.
+struct Compiled {
+    engine: Engine,
+    module: Module,
+    heap_start: u32,
+}
+
+impl Compiled {
+    fn new(text: &str, options: Options) -> Self {
+        let engine = Engine::default();
+        let output = module(text, options);
+        let module = Module::new(&engine, output.wasm).unwrap();
+        Self { engine, module, heap_start: output.heap_start }
+    }
+}
+
+static CHECKED_APP: LazyLock<Compiled> = LazyLock::new(|| Compiled::new(APP, CHECKED));
+
 struct Run {
     texts: Vec<String>,
-    /// How many blocks were in use at each wait, and at the end.
+    /// How many imports were called.
+    calls: usize,
+    /// How many blocks were in use each time that the export waited, and at the end.
     waits: Vec<usize>,
     left: usize,
     cancelled: bool,
@@ -254,21 +347,23 @@ struct Run {
 
 /// Runs an export, following one plan for each call it makes.
 fn run(
-    options: Options,
+    app: &Compiled,
     name: &str,
     args: &[&[&str]],
     n: Option<i64>,
     plans: &[Plan],
 ) -> Result<Run> {
-    let engine = Engine::default();
-    let output = module(options);
-    let start = output.heap_start;
-    let module = Module::new(&engine, output.wasm)?;
-    let mut store = Store::new(&engine, Model { plans: plans.to_vec(), ..Model::default() });
-    let instance: Instance = linker(&engine)?.instantiate(&mut store, &module)?;
+    let Compiled { engine, module, heap_start } = app;
+    let mut store = Store::new(engine, Model { plans: plans.to_vec(), ..Model::default() });
+    let instance: Instance = linker(engine)?.instantiate(&mut store, module)?;
     let memory = instance.get_memory(&mut store, "memory").unwrap();
     let realloc: Allocate = instance.get_typed_func(&mut store, "cabi_realloc")?;
     store.data_mut().exports = Some((memory, realloc.clone()));
+    if let Some(initialize) = instance.get_func(&mut store, "_initialize") {
+        initialize.call(&mut store, &[], &mut [])?;
+    }
+    // Values stay in use.
+    let before = in_use(memory.data(&store), *heap_start).len();
     let new = |store: &mut Store<Model>, bytes: &[u8]| -> Result<i32> {
         let at = realloc.call(&mut *store, (0, 0, 4, bytes.len() as i32))?;
         memory.write(store, at as usize, bytes)?;
@@ -301,112 +396,275 @@ fn run(
     while code != 0 {
         assert_eq!(code, SET << 4 | 2);
         assert!(store.data().joined);
-        waits.push(in_use(memory.data(&store), start).len());
-        let event = match store.data().plans[0] {
-            Plan::Later => {
-                assert_eq!(callback.call(&mut store, (1, SUBTASK, STARTED))?, code);
-                assert_eq!(in_use(memory.data(&store), start).len(), waits[waits.len() - 1]);
+        waits.push(in_use(memory.data(&store), *heap_start).len() - before);
+        let plan = store.data().plan();
+        if matches!(plan, Plan::Later | Plan::CancelLater) {
+            start(&mut store.as_context_mut())?;
+            assert_eq!(callback.call(&mut store, (1, SUBTASK, STARTED))?, code);
+            waits.push(in_use(memory.data(&store), *heap_start).len() - before);
+        }
+        let event = match plan.cancels() {
+            true => (CANCELLED, 0, 0),
+            false => {
                 complete(&mut store.as_context_mut())?;
-                store.data_mut().plans.remove(0);
                 (1, SUBTASK, RETURNED)
             }
-            _ => (CANCELLED, 0, 0),
         };
         code = callback.call(&mut store, event)?;
     }
-    let left = in_use(memory.data(&store), start).len();
+    let left = in_use(memory.data(&store), *heap_start).len() - before;
     let model = store.into_data();
     assert!(!model.set && !model.subtask && !model.joined, "a handle is left");
     assert_ne!(model.cancelled, model.result.is_some());
-    Ok(Run { texts: model.texts, waits, left, cancelled: model.cancelled })
+    let (texts, calls, cancelled) = (model.texts, model.calls, model.cancelled);
+    Ok(Run { texts, calls, waits, left, cancelled })
 }
 
 const CHECKED: Options = Options { checked: true, fault: None };
 
+/// Runs an export with every order of events and each way that it can end, returning how
+/// many there are. It must give the expected result, and leave nothing behind.
+fn explore(name: &str, args: &[&[&str]], n: Option<i64>, expected: &[&str]) -> Result<usize> {
+    let mut waiting: Vec<Vec<Plan>> = vec![Vec::new()];
+    let mut count = 0;
+    while let Some(plans) = waiting.pop() {
+        let context = format!("{name} {n:?} {plans:?}");
+        let run =
+            run(&CHECKED_APP, name, args, n, &plans).map_err(|e| e.context(context.clone()))?;
+        assert_eq!(run.left, 0, "{context}");
+        assert_eq!(run.cancelled, plans.last().is_some_and(|plan| plan.cancels()), "{context}");
+        assert_eq!(run.texts, if run.cancelled { &[] } else { expected }, "{context}");
+        count += 1;
+        // The calls after those in the plan were done at once.
+        for before in plans.len()..run.calls {
+            let mut plans = plans.clone();
+            plans.resize(before, Plan::AtOnce);
+            waiting.extend(PLANS[1..].iter().map(|plan| [&plans[..], &[*plan]].concat()));
+        }
+    }
+    Ok(count)
+}
+
 #[test]
 fn a_string_survives_waiting() -> Result<()> {
-    for plan in PLANS {
-        let run = run(CHECKED, "greet", &[&["bob"]], None, &[plan])?;
-        assert_eq!(run.left, 0, "{plan:?}");
-        // The frame, the name, the greeting and the key that was passed on.
-        assert_eq!(run.waits, if plan == Plan::AtOnce { vec![] } else { vec![4] }, "{plan:?}");
-        let is_done = [Plan::AtOnce, Plan::Later].contains(&plan);
-        assert_eq!(run.cancelled, !is_done);
-        let expected = ["hello bob, KEY-BOB and bob"];
-        assert_eq!(run.texts, if is_done { &expected[..] } else { &[] }, "{plan:?}");
+    assert_eq!(explore("greet", &[&["bob"]], None, &["hello bob, KEY-BOB and bob"])?, 7);
+    // The task, the frames of the function and of the call, the name, the greeting and,
+    // until the call has started, the key.
+    for (plan, waits) in [
+        (Plan::AtOnce, &[][..]),
+        (Plan::Later, &[6, 5]),
+        (Plan::Started, &[5]),
+        (Plan::CancelWaiting, &[6]),
+    ] {
+        let run = run(&CHECKED_APP, "greet", &[&["bob"]], None, &[plan])?;
+        assert_eq!(run.waits, waits, "{plan:?}");
     }
     Ok(())
 }
 
-/// Every order of events for a function with three calls, and each way it can end.
+/// A function with three calls.
 #[test]
 fn several_waits() -> Result<()> {
-    let mut plans: Vec<Vec<Plan>> = vec![Vec::new()];
-    let mut all = Vec::new();
-    for _ in 0..3 {
-        let longer = plans.iter().flat_map(|p| PLANS.map(|next| [&p[..], &[next]].concat()));
-        let (going, ended): (Vec<_>, Vec<_>) =
-            longer.partition(|p| [Plan::AtOnce, Plan::Later].contains(p.last().unwrap()));
-        all.extend(ended);
-        plans = going;
-    }
-    all.extend(plans);
-    assert_eq!(all.len(), (1 + 2 + 4) * 3 + 8);
     let names: &[&str] = &["a", "b", "c"];
     for (n, expected) in [(1, &["a", "b", "A"][..]), (0, &["only <A>"]), (3, &["A has no 4"])] {
-        for plans in &all {
-            let run = run(CHECKED, "many", &[names], Some(n), plans)?;
-            assert_eq!(run.left, 0, "{n} {plans:?}");
-            assert_eq!(run.texts, if run.cancelled { &[] } else { expected }, "{n} {plans:?}");
+        assert_eq!(explore("many", &[names], Some(n), expected)?, (1 + 3 + 9) * 4 + 27);
+    }
+    Ok(())
+}
+
+/// Exports called with `["a", "b", "c"]` and a number, and what they return.
+const CASES: [(&str, i64, &str); 21] = [
+    ("branches", 0, "Aa+0"),
+    ("branches", 1, "a+a-"),
+    ("branches", 2, "Baca+2"),
+    ("matches", 1, "few1"),
+    ("matches", 2, "B2b"),
+    ("matches", 4, "a has no 4E"),
+    ("loops", 1, "b1Aa1a1Ca1"),
+    ("starts", 0, "AA1A1"),
+    ("starts", 2, "A1AA1"),
+    ("calls", 0, "a<A>ak<K>kc"),
+    ("calls", 1, "a<A>a2<A2>ak<K>kc"),
+    ("recursive", 0, "A0B1C2.c2b1a0"),
+    ("tails", 5, "A"),
+    ("closures", 0, "0!Aa'0!Bb'0!"),
+    ("closures", 1, "1!Aa'b1!1!"),
+    ("higher", 1, "a?b?c?z??"),
+    ("methods", 0, "Aab"),
+    ("methods", 1, "bAa"),
+    ("returns", 0, "ok 112233"),
+    ("returns", 1, "err 12233 has no 4"),
+    ("numbers", 3, "X2000.512000000000a10.5true"),
+];
+
+/// Waiting in all parts of the language.
+#[test]
+fn waiting_anywhere() -> Result<()> {
+    let mut count = 0;
+    std::thread::scope(|scope| -> Result<()> {
+        let threads: Vec<_> = (CASES.iter())
+            .map(|(name, n, expected)| {
+                scope.spawn(move || explore(name, &[&["a", "b", "c"]], Some(*n), &[expected]))
+            })
+            .collect();
+        for thread in threads {
+            count += thread.join().unwrap()?;
+        }
+        Ok(())
+    })?;
+    println!("{count} orders");
+    Ok(())
+}
+
+/// Calls of each function that `higher` can choose, which are too many to try all orders.
+#[test]
+fn functions_that_wait_are_values() -> Result<()> {
+    for (n, expected) in [(0, "ABCZ"), (2, "a<A>b<B>c<C>z<Z><Z<Z>>")] {
+        for plan in PLANS {
+            for before in 0..5 {
+                let mut plans =
+                    vec![if before % 2 == 0 { Plan::Later } else { Plan::Started }; before];
+                plans.push(plan);
+                let run = run(&CHECKED_APP, "higher", &[&["a", "b", "c"]], Some(n), &plans)?;
+                assert_eq!((run.left, run.calls), (0, if plan.cancels() { before + 1 } else { 5 }));
+                assert_eq!(run.texts, if run.cancelled { vec![] } else { vec![expected] });
+            }
         }
     }
     Ok(())
 }
 
+/// Tail calls and loops need no more memory or stack the longer they go on.
+#[test]
+fn tail_calls_keep_no_frames() -> Result<()> {
+    let run_all = |name, n, plans: &[Plan]| run(&CHECKED_APP, name, &[&["a"]], Some(n), plans);
+    let run = run_all("tails", 200_000, &[])?;
+    assert_eq!((run.left, run.calls, run.waits.len()), (0, 100_000, 0));
+    let run = run_all("tails", 2_000, &[Plan::Later; 1_000])?;
+    assert_eq!((run.left, run.calls), (0, 1_000));
+    // The task, one frame, the call and, until it has started, what it is given.
+    assert!(run.waits.chunks(2).all(|waits| waits == [4, 3]), "{:?}", &run.waits[..4]);
+    Ok(())
+}
+
+/// Random programs give the same results as when nothing waits.
+fn random_programs(seeds: std::ops::Range<u64>) -> Result<()> {
+    let program = |body: &str, fetch: &str| {
+        format!(
+            "(ns app (:require [\"demo:wait/source\" :as source]))\n{TYPES}\n{fetch}\n
+             (defn f [^string text ^Item item ^List list] {body})
+             (defn ^:export greet [name]
+               (match (f name (->Item (str name \"i\") 3 (none)) shared-list)
+                 (some s) (str \"some \" s)
+                 (none) \"none\"))"
+        )
+    };
+    let ways = [
+        "(defn fetch [^string k] (do (source/pause 1) (str \"<\" k \">\")))",
+        "(defn fetch [^string k]
+           (match (source/pick k (array k) 1)
+             (ok all) (str \"<\" (nth all 0) \">\")
+             (err e) e))",
+    ];
+    let (mut waited, mut cancelled) = (0, 0);
+    for seed in seeds {
+        let body = Generator::program(seed, true);
+        let plain = program(&body, "(defn fetch [^string k] (str \"<\" k \">\"))");
+        let expected = run(&Compiled::new(&plain, CHECKED), "greet", &[&["ab"]], None, &[])?.texts;
+        let text = program(&body, ways[seed as usize % 2]);
+        let app = Compiled::new(&text, CHECKED);
+        let mut random = seed + 1;
+        let mut plan = |among: &[Plan]| {
+            random = random.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            among[(random >> 33) as usize % among.len()]
+        };
+        let calls = run(&app, "greet", &[&["ab"]], None, &[])?.calls;
+        let mut all = vec![vec![], vec![Plan::Later; calls], vec![Plan::Started; calls]];
+        all.push((0..calls).map(|_| plan(&PLANS[..3])).collect());
+        for before in (0..calls).take(8) {
+            let mut plans: Vec<_> = (0..before).map(|_| plan(&PLANS[..3])).collect();
+            plans.push(plan(&PLANS[3..]));
+            all.push(plans);
+        }
+        for plans in all {
+            let run = run(&app, "greet", &[&["ab"]], None, &plans)
+                .map_err(|e| e.context(format!("seed {seed} {plans:?}\n{text}")))?;
+            assert_eq!(run.left, 0, "seed {seed} {plans:?}\n{text}");
+            waited += run.waits.len();
+            match run.cancelled {
+                true => cancelled += 1,
+                false => assert_eq!(run.texts, expected, "seed {seed} {plans:?}\n{text}"),
+            }
+        }
+    }
+    println!("waited {waited} times, cancelled {cancelled} times");
+    assert!(waited > 100 && cancelled > 30);
+    Ok(())
+}
+
+// In parts, so that they run in parallel.
+#[test]
+fn random_programs_1() -> Result<()> {
+    random_programs(0..150)
+}
+
+#[test]
+fn random_programs_2() -> Result<()> {
+    random_programs(1000..1150)
+}
+
+#[test]
+fn random_programs_3() -> Result<()> {
+    random_programs(2000..2150)
+}
+
 #[test]
 fn a_call_can_be_an_operand() -> Result<()> {
-    for plan in PLANS {
-        let run = run(CHECKED, "nested", &[&["x"]], None, &[plan])?;
-        assert_eq!(run.left, 0);
-        assert_eq!(run.texts, if run.cancelled { vec![] } else { vec!["x1X2x3"] });
-    }
-    let quick = run(CHECKED, "quick", &[&["x"]], None, &[])?;
-    assert_eq!((quick.left, quick.texts), (0, vec!["x".to_owned()]));
+    explore("nested", &[&["x"]], None, &["x1X2x3"])?;
+    assert_eq!(explore("quick", &[&["x"]], None, &["x"])?, 1);
     Ok(())
 }
 
 /// A compiler that forgets what the frame holds is caught.
 #[test]
 fn leaks_are_found() -> Result<()> {
-    let options = Options { checked: true, fault: Some(Fault::Leak) };
-    let run = run(options, "greet", &[&["bob"]], None, &[Plan::CancelStarted])?;
+    let app = Compiled::new(APP, Options { checked: true, fault: Some(Fault::Leak) });
+    let run = run(&app, "greet", &[&["bob"]], None, &[Plan::CancelStarted])?;
     // The name and the greeting.
     assert_eq!(run.left, 2);
     Ok(())
 }
 
 #[test]
-fn what_is_not_supported_yet() {
-    let cases = [
-        ("(defn helper [k] (source/fetch k))", "only the body of a function that implements"),
-        (
-            "(defn ^:export greet [k] (if (= k \"\") k (source/fetch k)))",
-            "it can't be called in a branch or a loop",
-        ),
-        ("(defn ^:export greet [k] ((fn [k] (source/fetch k)) k))", "isn't supported here yet"),
-        ("(defn ^:export greet [k] (let [f source/fetch] (f k)))", "so it can't be a value yet"),
-        ("(def x (source/fetch \"\"))", "isn't supported here yet"),
-        (
-            "(defn ^:export quick [k] k) (defn ^:export greet [k] (quick k))",
-            "the async export `quick` can't be called yet",
-        ),
-    ];
-    for (text, message) in cases {
-        let error =
-            compile(&format!("(ns app (:require [\"demo:wait/source\" :as source]))\n{text}"));
-        let error = error.err().expect(text);
-        assert!(error.contains(message) && error.contains("--> app.abel:2:"), "{text}: {error}");
-    }
+fn a_value_cant_wait_yet() {
+    let text = "(ns app (:require [\"demo:wait/source\" :as source]))\n(def x (source/fetch \"\"))";
+    let error = compile(text).err().unwrap();
+    assert!(error.contains("computing `x` may suspend, which isn't supported yet"), "{error}");
+    assert!(error.contains("--> app.abel:2:"), "{error}");
+}
+
+/// Functions that wait can be defined in a session, and those that don't get to a call that
+/// waits work.
+#[test]
+fn a_session_cant_wait_yet() {
+    let packages = Packages::parse(WIT, Some("app")).unwrap();
+    let mut session = Session::with_options(Box::new(NoLoader), packages, CHECKED).unwrap();
+    let mut eval = |text: &str| {
+        let file = session.compiler.sources.add("test", text);
+        let form = &read_all(file, text).unwrap()[0];
+        let result = session.eval(form).map(|value| value.to_string());
+        session.check_memory().unwrap();
+        result.map_err(|e| e.render(&session.compiler.sources, false))
+    };
+    eval("(ns user (:require [\"demo:wait/source\" :as source]))").unwrap();
+    eval("(defn cached [k] (if (= k \"\") \"none\" (str k (source/fetch (str k \"1\")))))")
+        .unwrap();
+    assert_eq!(eval("(cached \"\")").unwrap(), "\"none\" : string");
+    let error = eval("(cached \"a\")").unwrap_err();
+    assert!(
+        error.contains("`fetch` may suspend, which isn't supported in a session yet"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -479,7 +737,7 @@ fn composed(app: &[u8]) -> String {
 /// the outcome and how many blocks are left.
 fn race(fault: Option<Fault>, ms: u32) -> Result<(u32, usize)> {
     let engine = Engine::default();
-    let app = module(Options { checked: true, fault });
+    let app = module(APP, Options { checked: true, fault });
     let component = Component::new(&engine, composed(&app.wasm))?;
     let mut linker = ComponentLinker::<()>::new(&engine);
     let mut source = linker.instance("demo:wait/source")?;
@@ -490,8 +748,14 @@ fn race(fault: Option<Fault>, ms: u32) -> Result<(u32, usize)> {
             Ok((key.to_uppercase(),))
         })
     })?;
-    source.func_wrap_concurrent("pick", |_, (_, _, _): (String, Vec<String>, i64)| {
-        Box::pin(async move { Ok((Ok::<Vec<String>, String>(Vec::new()),)) })
+    source.func_wrap_concurrent("pick", move |_, (a, all, n): (String, Vec<String>, i64)| {
+        Box::pin(async move {
+            wait(1).await;
+            Ok((match all.get(..n as usize) {
+                Some(found) => Ok(found.to_vec()),
+                None => Err(format!("{a} has no {n}")),
+            },))
+        })
     })?;
     source.func_wrap_concurrent("pause", move |_, (ms,): (u32,)| {
         Box::pin(async move {
@@ -521,6 +785,15 @@ fn race(fault: Option<Fault>, ms: u32) -> Result<(u32, usize)> {
         let names = Value::Tuple((0..9).map(|i| Value::String(format!("name {i}"))).collect());
         wide.call_async(&mut store, std::slice::from_ref(&names), &mut text).await?;
         assert_eq!(text[0], names);
+        // With a mistake, only the calls that are cancelled are of interest.
+        for (name, n, expected) in CASES.into_iter().filter(|_| fault.is_none()) {
+            let function = instance.get_export_index(&mut store, Some(&jobs), name).unwrap();
+            let function = instance.get_func(&mut store, function).unwrap();
+            let names = ["a", "b", "c"].map(|name| Value::String(name.into()));
+            let args = [Value::List(names.into()), Value::S64(n)];
+            function.call_async(&mut store, &args, &mut text).await?;
+            assert_eq!(text[0], Value::String(expected.into()), "{name} {n}");
+        }
         let heap = instance.get_typed_func::<(), (Vec<u8>,)>(&mut store, "heap")?;
         let (memory,) = heap.call_async(&mut store, ()).await?;
         store.assert_concurrent_state_empty();

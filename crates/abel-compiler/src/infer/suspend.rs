@@ -9,7 +9,8 @@
 
 use super::{Engine, Node, Reason, Shape, Ty};
 use crate::DefId;
-use crate::types::{Con, Generic};
+use crate::ir::{Await, Expr, ExprKind};
+use crate::types::{Con, Generic, Type};
 use abel_syntax::{Diagnostic, Span};
 
 /// What is called or used as a value.
@@ -40,6 +41,15 @@ pub(super) const THIS: &str = "this function";
 
 /// More steps than this don't help to understand a message.
 pub(super) const MAX_STEPS: usize = 8;
+
+/// Marks a call if it may suspend.
+pub(super) fn await_if(suspends: bool, call: ExprKind, ty: &Type, span: Span) -> ExprKind {
+    if !suspends {
+        return call;
+    }
+    let call = Expr::new(ty.clone(), span, call);
+    ExprKind::Await(Box::new(Await { call, point: None, kept: Vec::new() }))
+}
 
 impl<'a> Engine<'a> {
     pub(super) fn unknown_suspension(&mut self) -> Ty {

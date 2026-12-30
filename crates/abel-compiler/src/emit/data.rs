@@ -76,7 +76,7 @@ fn store_prim(prim: Prim, offset: u32) -> I<'static> {
     }
 }
 
-fn zero(ty: ValType) -> I<'static> {
+pub(super) fn zero(ty: ValType) -> I<'static> {
     match ty {
         ValType::I64 => I::I64Const(0),
         ValType::F32 => I::F32Const(0.0.into()),
@@ -174,7 +174,10 @@ impl Emitter<'_> {
 
     /// A number that names a type in the header of its blocks.
     pub(super) fn tag(&mut self, ty: &Type) -> i32 {
-        let name = ty.to_string();
+        self.tag_named(ty.to_string())
+    }
+
+    pub(super) fn tag_named(&mut self, name: String) -> i32 {
         // FNV-1a. The first numbers are reserved.
         let hash = name.bytes().fold(0x811c_9dc5u32, |h, b| (h ^ b as u32).wrapping_mul(16777619));
         let tag = ((hash >> 8) ^ (hash & 0xff)).max(8);
@@ -598,11 +601,16 @@ impl Emitter<'_> {
         body.free_word(address);
     }
 
-    /// Makes a function value from what it captures.
-    pub(super) fn closure(&mut self, body: &mut Body, callee: Callee, captures: &[Expr]) {
+    /// Makes a function value from what it captures. `suspends` says how it is called.
+    pub(super) fn closure(
+        &mut self,
+        body: &mut Body,
+        (callee, suspends): (Callee, bool),
+        captures: &[Expr],
+    ) {
         let slot = self.table_slot(match callee {
-            Callee::Def(id) => Key::Wrapper(Some(id), None),
-            Callee::Local(index) => Key::Wrapper(body.owner, Some(index)),
+            Callee::Def(id) => Key::Wrapper(Some(id), None, suspends),
+            Callee::Local(index) => Key::Wrapper(body.owner, Some(index), suspends),
         });
         body.push(slot);
         if captures.is_empty() {
@@ -652,6 +660,13 @@ impl Emitter<'_> {
     }
 
     pub(super) fn call_value(&mut self, body: &mut Body, parts: &[Expr], ret: &Type, tail: bool) {
+        let results = self.flat(ret);
+        let params = self.value_args(body, parts);
+        self.call_indirect(body, params, results, tail);
+    }
+
+    /// Pushes what a call of a function value needs, returning the types of its parameters.
+    pub(super) fn value_args(&mut self, body: &mut Body, parts: &[Expr]) -> Vec<ValType> {
         let (callee, args) = parts.split_first().unwrap();
         self.expr(body, callee, false);
         let function = body.pop(&[ValType::I32; 2]);
@@ -663,7 +678,17 @@ impl Emitter<'_> {
         params.push(ValType::I32);
         body.push_slots(&[function[1].clone(), function[0].clone()], &[ValType::I32; 2]);
         body.free_slots(function);
-        let results = self.flat(ret);
+        params
+    }
+
+    /// Calls the function in the table whose index is on the stack.
+    pub(super) fn call_indirect(
+        &mut self,
+        body: &mut Body,
+        params: Vec<ValType>,
+        results: Vec<ValType>,
+        tail: bool,
+    ) {
         let type_index = self.type_index(params, results);
         self.uses_table = true;
         body.push(match tail {
@@ -1633,7 +1658,7 @@ impl Emitter<'_> {
                 body.push(I::I32Const(1));
                 (index, body)
             }
-            Key::Wrapper(owner, local) => self.wrapper(*owner, *local),
+            Key::Wrapper(owner, local, suspends) => self.wrapper(*owner, *local, *suspends),
             Key::Literal(literal, keep) => {
                 let (index, mut body) = self.new_function(Vec::new(), vec![word]);
                 let size = self.literals[*literal].len() as i32;
@@ -1788,7 +1813,12 @@ impl Emitter<'_> {
 
     /// A function that can be called through a function value: it takes an environment
     /// after its arguments, and owns it.
-    fn wrapper(&mut self, owner: Option<DefId>, local: Option<usize>) -> (u32, Body) {
+    fn wrapper(
+        &mut self,
+        owner: Option<DefId>,
+        local: Option<usize>,
+        suspends: bool,
+    ) -> (u32, Body) {
         let word = ValType::I32;
         let (params, captured, ret, callee) = match local {
             None => {
@@ -1807,8 +1837,10 @@ impl Emitter<'_> {
         };
         let flat: Vec<_> = params.iter().flat_map(|ty| self.flat(ty)).collect();
         let env = flat.len() as u32;
-        let results = self.flat(&ret);
-        let all = flat.iter().copied().chain([word]).collect();
+        let results = if suspends { vec![word] } else { self.flat(&ret) };
+        // One that may suspend also takes its caller's frame.
+        let extra = 1 + suspends as usize;
+        let all = flat.iter().copied().chain(std::iter::repeat_n(word, extra)).collect();
         let (index, mut body) = self.new_function(all, results);
         body.owner = owner;
         if !captured.is_empty() {
@@ -1829,7 +1861,10 @@ impl Emitter<'_> {
             self.call(&mut body, Key::DropEnv);
         }
         body.push_slots(&parameters(&flat, 0), &flat);
-        self.call_function(&mut body, callee, true);
+        match suspends {
+            true => self.call_waiting(&mut body, callee, env + 1, &ret),
+            false => self.call_function(&mut body, callee, true),
+        }
         (index, body)
     }
 

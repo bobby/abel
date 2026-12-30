@@ -475,6 +475,7 @@ impl Compiler {
         let ret = self.state.signature(id).ret.clone();
         let call = ir::ExprKind::Call(ir::Callee::Def(id), Vec::new());
         let function = ir::Function {
+            suspends: false,
             name: def.name.clone(),
             captures: 0,
             params: Vec::new(),

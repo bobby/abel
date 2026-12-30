@@ -290,6 +290,7 @@ impl Compiler {
             captures: 0,
             params: Vec::new(),
             ret: ty.clone(),
+            suspends: false,
             body: Expr::new(ty.clone(), span, ExprKind::Make(0, Vec::new())),
         };
         let code = Arc::new(Code { functions: vec![none], locals: Vec::new() });
@@ -423,6 +424,7 @@ fn import_code(import: Import, signature: &Signature, span: Span) -> Code {
         captures: 0,
         params: (0..signature.params.len() as u32).map(LocalId).collect(),
         ret: ret.clone(),
+        suspends: import.suspends,
         body: Expr::new(ret, span, ExprKind::Import(Arc::new(import))),
     };
     Code { functions: vec![function], locals: signature.params.clone() }
