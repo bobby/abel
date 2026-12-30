@@ -1,4 +1,4 @@
-use crate::{Host, Session};
+use crate::{Host, MacroHost, Session};
 use abel_compiler::{Compiler, Loader};
 use abel_syntax::{Diagnostic, Form, Kind, Sources, read_all};
 use abel_wit::Packages;
@@ -102,8 +102,10 @@ impl Project {
         Ok(Self { root: root.to_owned(), paths, packages, components })
     }
 
-    pub fn compiler(&self) -> Compiler {
-        Compiler::new(Box::new(self.clone()), Box::new(self.packages.clone()))
+    pub fn compiler(&self) -> wasmtime::Result<Compiler> {
+        let mut compiler = Compiler::new(Box::new(self.clone()), Box::new(self.packages.clone()));
+        compiler.macros = Box::new(MacroHost::new()?);
+        Ok(compiler)
     }
 
     pub fn session(&self) -> wasmtime::Result<Session> {

@@ -1,0 +1,112 @@
+; Source as values: quote, syntax quote and `abel.syntax`.
+
+'x
+;=> 'x : Syntax
+
+'(a "b\n" \c 1 -2 1.50 18446744073709551615 :k :a/b [x y] {:a 1} #{2} () true ##Inf)
+;=> '(a "b\n" \c 1 -2 1.50 18446744073709551615 :k :a/b [x y] {:a 1} #{2} () true ##Inf) : Syntax
+
+'(f 'x `(~y ~@z))
+;=> '(f (quote x) (syntax-quote ((unquote y) (unquote-splicing z)))) : Syntax
+
+; Metadata is kept.
+'(defn ^:export f ^(~> User) [^{:a 1} ^string id])
+;=> '(defn ^:export f ^(~> User) [^{:a 1} ^string id]) : Syntax
+
+(:meta '^:export ^s64 x)
+;=> (array ':export 's64) : (Array Syntax)
+
+; Equality ignores where forms were read.
+(= '(a [1 {:b c}]) '(a   [1 {:b, c}]))
+;=> true : bool
+
+(= '(a [1 {:b c}]) '(a [1 {:b d}]))
+;=> false : bool
+
+(= '^s64 x 'x)
+;=> false : bool
+
+(= '(a) '[a])
+;=> false : bool
+
+(def n 'name)
+
+(def forms (array '1 '^s64 b '(c)))
+
+(defn helper [x] x)
+
+(defrecord Point [^s64 x ^s64 y])
+
+(defvariant Shape (dot) (circle [^s64 radius]))
+
+; Names of this namespace, built-in names, and forms.
+`(helper Point ->Point map->Point Shape dot (circle 1) later)
+;=> '(user/helper user/Point user/->Point user/map->Point user/Shape user/dot (user/circle 1) user/later) : Syntax
+
+`(if (and a? (< 1 2)) (some "x") (abel.core/none))
+;=> '(if (and user/a? (abel.core/< 1 2)) (abel.core/some "x") (abel.core/none)) : Syntax
+
+`[Syntax string & _ :key ~'free]
+;=> '[abel.syntax/Syntax abel.core/string & _ :key free] : Syntax
+
+; Types are qualified too, but not type variables.
+`(defn ~n ^(Result Point a) [^a ~'v ^(Fn [s64] (~> string)) ~'w])
+;=> '(defn name ^(abel.core/Result user/Point a) [^a v ^(abel.core/Fn [abel.core/s64] (~> abel.core/string)) w]) : Syntax
+
+; Unquoting and splicing keep metadata.
+`(do ~n ~@forms [~@forms ~n] #{~@forms} {:a ~(nth forms 1)} ~@(array))
+;=> '(do name 1 ^s64 b (c) [1 ^s64 b (c) name] #{1 ^s64 b (c)} {:a ^s64 b}) : Syntax
+
+`(def ^:export ^~n ~(nth forms 1) 1)
+;=> '(def ^:export ^name ^s64 b 1) : Syntax
+
+`[^s64 ~n ^{:doc ~n} ~n]
+;=> '[^abel.core/s64 name ^{:doc name} name] : Syntax
+
+`~n
+;=> 'name : Syntax
+
+`(~@forms)
+;=> '(1 ^s64 b (c)) : Syntax
+
+`()
+;=> '() : Syntax
+
+; Inside a nested syntax quote, only the innermost unquote is evaluated.
+`(helper `(helper ~later ~~n ~@~n x#))
+;=> '(user/helper (syntax-quote (user/helper (unquote user/later) (unquote name) (unquote-splicing name) x#))) : Syntax
+
+(match (:kind '(helper 1 2))
+  (abel.syntax/list items) (count items)
+  _ 0)
+;=> 3 : s64
+
+(match (:kind (nth forms 1))
+  (abel.syntax/symbol namespace name) (tuple namespace name)
+  _ (tuple (none) "other"))
+;=> (tuple (none) "b") : (Tuple (Option string) string)
+
+(abel.syntax/items '{:a 1})
+;=> (some (array ':a '1)) : (Option (Array Syntax))
+
+(abel.syntax/items 'a)
+;=> (none) : (Option (Array Syntax))
+
+(abel.syntax/make (abel.syntax/int 3))
+;=> '3 : Syntax
+
+`(def ~(abel.syntax/named (str "a" "b")) 1)
+;=> '(def ab 1) : Syntax
+
+(assoc '^s64 x :meta (array))
+;=> 'x : Syntax
+
+(:message (abel.syntax/error 'x "bad"))
+;=> "bad" : string
+
+; Built-in names can be written in full.
+(abel.core/+ 1 (abel.core/s64 2))
+;=> 3 : s64
+
+(let [^abel.core/s64 x 1 ^(abel.core/Option abel.core/string) y (none)] y)
+;=> (none) : (Option string)

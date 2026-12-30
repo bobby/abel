@@ -3,7 +3,7 @@
 mod repl;
 
 use abel_compiler::{Compiler, Loader, NoWit};
-use abel_session::{Error, Program, Project};
+use abel_session::{Error, MacroHost, Program, Project};
 use abel_syntax::{Kind, Sources, read_one};
 use abel_wit::Component;
 use clap::{Parser, Subcommand};
@@ -183,6 +183,7 @@ impl Built {
             .map_err(|_| plain(format!("{} isn't UTF-8", file.display())))?;
         let directory = source_root(file, &text);
         let mut compiler = Compiler::new(Box::new(Directory(directory)), Box::new(NoWit));
+        compiler.macros = Box::new(MacroHost::new().map_err(plain)?);
         compiler
             .load_file(&file.display().to_string(), &text)
             .map_err(|errors| render(&compiler, errors))?;
@@ -194,7 +195,7 @@ impl Built {
         let root = Project::find(&current)
             .ok_or_else(|| plain("name a file, or run this in a directory with `abel.edn`"))?;
         let project = Project::open(&root, use_color(std::io::stderr()))?;
-        let mut compiler = project.compiler();
+        let mut compiler = project.compiler().map_err(plain)?;
         for namespace in project.namespaces().map_err(plain)? {
             compiler.require(&namespace).map_err(|errors| render(&compiler, errors))?;
         }

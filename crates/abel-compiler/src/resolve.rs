@@ -1,14 +1,20 @@
-//! Turns forms into expressions whose names are resolved. Short forms such as `and`
-//! and `cond` are expanded here until macros exist.
+//! Turns forms into expressions whose names are resolved, expanding macros on the way.
+//! Short forms such as `and` and `cond` are built in, and expanded here too.
 
+use crate::expand::{Expander, Expansion, endless, explain_expansion};
 use crate::ir::LoopId;
 use crate::op::{Builtin, Maker, Op, builtin};
-use crate::state::{Class, Field, State, TypeKind};
+use crate::quote::{CORE, core_name};
+use crate::state::{Class, Field, Scope, State, TypeKind};
 use crate::types::{Con, Prim, Type};
 use crate::{DefId, LocalId};
 use abel_syntax::{Diagnostic, Form, Kind, Span, Symbol};
 use std::collections::BTreeSet;
 use std::sync::Arc;
+
+/// How deeply expressions can be nested. The reader allows less, so only macros can
+/// reach this.
+const MAX_DEPTH: usize = 250;
 
 /// Names that can't be redefined or shadowed.
 pub const SPECIAL: &[&str] = &[
@@ -18,6 +24,7 @@ pub const SPECIAL: &[&str] = &[
     "defrecord",
     "defvariant",
     "defprotocol",
+    "defmacro",
     "extend",
     "fn",
     "let",
@@ -34,11 +41,13 @@ pub const SPECIAL: &[&str] = &[
     "when-let",
     "?",
     "quote",
+    "syntax-quote",
+    "unquote",
+    "unquote-splicing",
 ];
 
 /// Forms in the design that aren't implemented yet.
 const PLANNED: &[&str] = &[
-    "defmacro",
     "deflazy",
     "atom",
     "swap!",
@@ -51,9 +60,6 @@ const PLANNED: &[&str] = &[
     "with-scope",
     "defer",
     "select",
-    "syntax-quote",
-    "unquote",
-    "unquote-splicing",
     "->",
     "->>",
     "map",
@@ -100,6 +106,7 @@ pub struct Body {
     pub deps: BTreeSet<DefId>,
     /// The type variables that annotations use, with where each was first.
     pub vars: Vec<(String, Span)>,
+    pub(crate) expansions: Vec<Expansion>,
 }
 
 #[derive(Debug)]
@@ -197,8 +204,8 @@ pub struct FnSyntax<'f> {
 type Pair<'f> = (&'f Form, &'f Form);
 
 pub struct Resolver<'a> {
-    state: &'a State,
-    ns: &'a str,
+    pub(crate) state: &'a State,
+    pub(crate) ns: &'a str,
     pub diagnostics: Vec<Diagnostic>,
     scope: Vec<(String, Binding)>,
     locals: Vec<Local>,
@@ -209,10 +216,20 @@ pub struct Resolver<'a> {
     exprs: usize,
     loops: u32,
     used_loops: BTreeSet<LoopId>,
-    deps: BTreeSet<DefId>,
+    pub(crate) deps: BTreeSet<DefId>,
     vars: Vec<(String, Span)>,
     /// Whether the outermost code is a value, which has no function to return from.
     is_value: bool,
+    /// Parts of the quoted form being read that are made before it.
+    pub(crate) parts: Vec<(LocalId, Expr)>,
+    pub(crate) expander: Expander<'a>,
+    pub(crate) expansions: Vec<Expansion>,
+    /// How many expansions contain the current form.
+    expanded: usize,
+    /// How many expressions and expansions do.
+    depth: usize,
+    /// Nothing more is expanded, because of an error.
+    pub(crate) stopped: bool,
 }
 
 /// Finds a type annotation in a form's metadata.
@@ -264,19 +281,19 @@ pub(crate) fn suspending_result(form: &Form) -> Option<&Form> {
 /// Reads a type, adding the definitions it uses to `deps`.
 pub fn parse_type(
     state: &State,
-    ns: &str,
+    scope: Scope,
     form: &Form,
     deps: &mut BTreeSet<DefId>,
     vars: &mut Vars,
 ) -> Result<Type, Diagnostic> {
-    parse_part(state, ns, form, deps, vars, None)
+    parse_part(state, scope, form, deps, vars, None)
 }
 
 /// Reads a type in the definition of the type `own`, whose name alone stands for the type
 /// with its own parameters there.
 pub fn parse_part(
     state: &State,
-    ns: &str,
+    scope: Scope,
     form: &Form,
     deps: &mut BTreeSet<DefId>,
     vars: &mut Vars,
@@ -296,7 +313,10 @@ pub fn parse_part(
         return Ok(Type::Var(index as u32));
     }
     if let Some(symbol) = form.symbol() {
-        if let Some(id) = state.lookup(ns, symbol, form.span)? {
+        let is_core = symbol.namespace.as_deref() == Some(CORE);
+        let defined = if is_core { None } else { state.lookup(scope, symbol, form.span)? };
+        let visible = || state.visible_syntax_type(form.name()?);
+        if let Some(id) = defined.or_else(visible) {
             if state.def(id).class == Class::Type {
                 deps.insert(id);
                 let ty = state.type_of_def(id);
@@ -315,17 +335,18 @@ pub fn parse_part(
                 Diagnostic::at(form.span, message, "").label(state.def(id).span, "defined here")
             );
         }
-        if let Some(ty) = state.lookup_type_name(ns, symbol, form.span) {
+        if let Some(ty) = state.lookup_type_name(scope, symbol, form.span) {
             return Ok(ty.clone());
         }
-        if let Some(reason) = state.lookup_unsupported(ns, symbol, form.span) {
+        if let Some(reason) = state.lookup_unsupported(scope, symbol, form.span) {
             let message = format!("`{symbol}` can't be used: {reason}");
             return Err(Diagnostic::at(form.span, message, ""));
         }
-        if let Some(prim) = form.name().and_then(Prim::from_name) {
+        let name = core_name(symbol);
+        if let Some(prim) = name.and_then(Prim::from_name) {
             return Ok(prim.into());
         }
-        match form.name() {
+        match name {
             Some("string") => return Ok(Type::string()),
             Some("Bytes") => return Ok(Type::new(Con::Array, [Prim::U8.into()])),
             _ => {}
@@ -334,14 +355,15 @@ pub fn parse_part(
     if let Some([head, args @ ..]) = form.list() {
         let mut defined = None;
         if let Some(symbol) = head.symbol()
-            && let Some(id) = state.lookup(ns, symbol, head.span)?
+            && symbol.namespace.as_deref() != Some(CORE)
+            && let Some(id) = state.lookup(scope, symbol, head.span)?
             && state.def(id).class == Class::Type
         {
             deps.insert(id);
             defined = Some(state.type_of_def(id));
         }
-        let parse = |form: &Form| parse_part(state, ns, form, deps, vars, own);
-        let (con, arity) = match head.name() {
+        let parse = |form: &Form| parse_part(state, scope, form, deps, vars, own);
+        let (con, arity) = match head.symbol().and_then(core_name) {
             _ if let Some(Type::Con(con, params)) = &defined => (con.clone(), params.len()),
             Some("Fn") => {
                 let [Form { kind: Kind::Vector(params), .. }, ret] = args else {
@@ -366,7 +388,8 @@ pub fn parse_part(
             _ => return Err(unknown_type(form, head)),
         };
         if args.len() != arity {
-            let message = format!("`{head}` needs {}, found {}", count(arity, "type"), args.len());
+            let message =
+                format!("`{}` needs {}, found {}", shown(head), count(arity, "type"), args.len());
             return Err(Diagnostic::at(form.span, message, ""));
         }
         return Ok(Type::new(con, args.iter().map(parse).collect::<Result<Vec<_>, _>>()?));
@@ -419,10 +442,10 @@ pub fn fn_syntax<'f>(span: Span, rest: &'f [Form]) -> Result<FnSyntax<'f>, Diagn
 }
 
 impl<'a> Resolver<'a> {
-    pub fn new(state: &'a State, ns: &'a str) -> Self {
+    pub(crate) fn new(state: &'a State, scope: Scope<'a>, expander: Expander<'a>) -> Self {
         Self {
             state,
-            ns,
+            ns: scope.ns,
             diagnostics: Vec::new(),
             scope: Vec::new(),
             locals: Vec::new(),
@@ -435,7 +458,17 @@ impl<'a> Resolver<'a> {
             deps: BTreeSet::new(),
             vars: Vec::new(),
             is_value: false,
+            parts: Vec::new(),
+            expander,
+            expansions: Vec::new(),
+            expanded: scope.expanded as usize,
+            depth: 0,
+            stopped: false,
         }
+    }
+
+    pub(crate) fn names(&self) -> Scope<'a> {
+        Scope { ns: self.ns, expanded: self.expanded > 0 }
     }
 
     pub fn function(mut self, name: &str, syntax: &FnSyntax) -> Result<Body, Vec<Diagnostic>> {
@@ -480,8 +513,11 @@ impl<'a> Resolver<'a> {
         self.finish()
     }
 
-    fn finish(self) -> Result<Body, Vec<Diagnostic>> {
+    fn finish(mut self) -> Result<Body, Vec<Diagnostic>> {
         if !self.diagnostics.is_empty() {
+            for diagnostic in &mut self.diagnostics {
+                explain_expansion(diagnostic, &self.expansions);
+            }
             return Err(self.diagnostics);
         }
         let mut functions: Vec<Lambda> = self.functions.into_iter().map(Option::unwrap).collect();
@@ -513,20 +549,26 @@ impl<'a> Resolver<'a> {
             exprs: self.exprs,
             deps: self.deps,
             vars: self.vars,
+            expansions: self.expansions,
         })
     }
 
-    fn new_expr(&mut self, span: Span, kind: ExprKind) -> Expr {
+    pub(crate) fn new_expr(&mut self, span: Span, kind: ExprKind) -> Expr {
         self.exprs += 1;
         Expr { id: self.exprs - 1, span, kind }
     }
 
-    fn report(&mut self, diagnostic: Diagnostic) -> ExprKind {
+    pub(crate) fn report(&mut self, diagnostic: Diagnostic) -> ExprKind {
         self.diagnostics.push(diagnostic);
         ExprKind::Error
     }
 
-    fn new_local(&mut self, name: &str, span: Span, annotation: Option<Annotation>) -> LocalId {
+    pub(crate) fn new_local(
+        &mut self,
+        name: &str,
+        span: Span,
+        annotation: Option<Annotation>,
+    ) -> LocalId {
         let owner = *self.active.last().unwrap();
         self.locals.push(Local { name: name.to_owned(), span, annotation, owner });
         LocalId(self.locals.len() as u32 - 1)
@@ -544,7 +586,8 @@ impl<'a> Resolver<'a> {
                 Diagnostic::at(form.span, "destructuring isn't supported yet", "expected a name")
             }
             None => {
-                Diagnostic::at(form.span, "expected a name", format!("this is {}", form.describe()))
+                let label = format!("this is {}", form.describe());
+                qualified_name(form, Diagnostic::at(form.span, "expected a name", label))
             }
         };
         self.diagnostics.push(diagnostic);
@@ -562,7 +605,7 @@ impl<'a> Resolver<'a> {
     }
 
     fn parse_type(&mut self, form: &Form) -> Option<Annotation> {
-        match parse_type(self.state, self.ns, form, &mut self.deps, &mut self.vars) {
+        match parse_type(self.state, self.names(), form, &mut self.deps, &mut self.vars) {
             Ok(ty) => Some(Annotation { ty, span: form.span, suspends: false }),
             Err(diagnostic) => {
                 self.diagnostics.push(diagnostic);
@@ -647,12 +690,22 @@ impl<'a> Resolver<'a> {
         self.new_expr(forms[0].span.to(last.span), ExprKind::Do(first, Box::new(last)))
     }
 
+    /// Resolves an expression that isn't in tail position.
+    pub(crate) fn operand(&mut self, form: &Form) -> Expr {
+        self.expr(form, None)
+    }
+
     fn expr(&mut self, form: &Form, target: Option<&Target>) -> Expr {
         let annotation = self.annotation(form);
         // An annotated expression isn't a tail position for `recur`, but nothing is
         // lost: `recur` has no value to annotate.
         let target = target.filter(|_| annotation.is_none());
-        let kind = self.kind(form, target);
+        self.depth += 1;
+        let kind = match self.depth > MAX_DEPTH {
+            true => self.too_deep(form.span),
+            false => self.kind(form, target),
+        };
+        self.depth -= 1;
         let expr = self.new_expr(form.span, kind);
         match annotation {
             Some(annotation) => {
@@ -660,6 +713,32 @@ impl<'a> Resolver<'a> {
             }
             None => expr,
         }
+    }
+
+    /// Reports code that is nested too deeply, which only macros can make.
+    fn too_deep(&mut self, span: Span) -> ExprKind {
+        if self.stopped {
+            return ExprKind::Error;
+        }
+        self.stopped = true;
+        let mut names: Vec<_> = self.expansions.iter().rev().map(|(_, name)| name).collect();
+        names.truncate(MAX_DEPTH / 2);
+        let diagnostic = match names.first() {
+            Some(name) if names.iter().all(|other| other == name) && names.len() > 1 => {
+                endless(span, name)
+            }
+            _ => Diagnostic::at(span, "macros make code that is nested too deeply", ""),
+        };
+        self.report(diagnostic)
+    }
+
+    /// Resolves what a use of a macro stands for.
+    fn expansion(&mut self, id: DefId, form: &Form, target: Option<&Target>) -> ExprKind {
+        let Some(form) = self.expand(id, form) else { return ExprKind::Error };
+        self.expanded += 1;
+        let expr = self.expr(&form, target);
+        self.expanded -= 1;
+        expr.kind
     }
 
     fn kind(&mut self, form: &Form, target: Option<&Target>) -> ExprKind {
@@ -691,6 +770,10 @@ impl<'a> Resolver<'a> {
                 Ok(Found::Def(id)) => {
                     self.deps.insert(id);
                     match self.state.def(id).class {
+                        _ if self.state.is_macro(id) => {
+                            let message = format!("`{form}` is a macro, not a value");
+                            self.report(Diagnostic::at(form.span, message, ""))
+                        }
                         Class::Function => ExprKind::Function(id),
                         Class::Value => ExprKind::Value(id),
                         Class::Type => {
@@ -788,16 +871,23 @@ impl<'a> Resolver<'a> {
                 ));
             }
         }
-        if let Some(id) = self.state.lookup(self.ns, symbol, form.span)? {
+        if symbol.namespace.as_deref() == Some(CORE) {
+            return match builtin(&symbol.name) {
+                Some(Builtin::Make(maker)) => Ok(Found::Make(maker)),
+                Some(builtin) => Ok(Found::Builtin(builtin)),
+                None => Err(Diagnostic::at(form.span, format!("unknown name `{symbol}`"), "")),
+            };
+        }
+        if let Some(id) = self.state.lookup(self.names(), symbol, form.span)? {
             return Ok(Found::Def(id));
         }
-        if let Some((id, case)) = self.state.lookup_case(self.ns, symbol, form.span)? {
+        if let Some((id, case)) = self.state.lookup_case(self.names(), symbol, form.span)? {
             return Ok(Found::Make(Maker::Case(id, case)));
         }
         let name = &*symbol.name;
         if let Some(record) = name.strip_prefix("->").filter(|n| !n.is_empty()) {
             let symbol = Symbol { namespace: symbol.namespace.clone(), name: record.into() };
-            if let Some(id) = self.state.lookup(self.ns, &symbol, form.span)?
+            if let Some(id) = self.state.lookup(self.names(), &symbol, form.span)?
                 && self.is_record(id)
             {
                 return Ok(Found::Make(Maker::Case(id, 0)));
@@ -809,7 +899,7 @@ impl<'a> Resolver<'a> {
                 builtin => Found::Builtin(builtin),
             });
         }
-        if let Some(reason) = self.state.lookup_unsupported(self.ns, symbol, form.span) {
+        if let Some(reason) = self.state.lookup_unsupported(self.names(), symbol, form.span) {
             let message = format!("`{symbol}` can't be used: {reason}");
             return Err(Diagnostic::at(form.span, message, ""));
         }
@@ -890,7 +980,7 @@ impl<'a> Resolver<'a> {
             && let Some(record) = symbol.name.strip_prefix("map->")
         {
             let symbol = Symbol { namespace: symbol.namespace.clone(), name: record.into() };
-            if let Ok(Some(id)) = self.state.lookup(self.ns, &symbol, head.span)
+            if let Ok(Some(id)) = self.state.lookup(self.names(), &symbol, head.span)
                 && self.is_record(id)
             {
                 return self.make_from_map(form, head, id, args);
@@ -917,7 +1007,7 @@ impl<'a> Resolver<'a> {
                     None if args.is_empty() => {
                         self.report(Diagnostic::at(form.span, "a tuple needs values", ""))
                     }
-                    _ => ExprKind::Make(maker, head.to_string(), args),
+                    _ => ExprKind::Make(maker, shown(head), args),
                 }
             }
             Ok(Found::Local(local)) => {
@@ -925,6 +1015,7 @@ impl<'a> Resolver<'a> {
                 let callee = self.new_expr(head.span, ExprKind::Local(local));
                 ExprKind::CallValue(Box::new(callee), self.args(args))
             }
+            Ok(Found::Def(id)) if self.state.is_macro(id) => self.expansion(id, form, target),
             Ok(Found::Def(id)) if self.state.def(id).class == Class::Value => {
                 self.deps.insert(id);
                 let callee = self.new_expr(head.span, ExprKind::Value(id));
@@ -1395,8 +1486,11 @@ impl<'a> Resolver<'a> {
                 self.captures[user].1.insert(index);
                 ExprKind::LocalFunction(index)
             }
-            "quote" => {
-                self.report(Diagnostic::at(form.span, "quoted forms aren't supported yet", ""))
+            "quote" | "syntax-quote" => self.quoted(form, name, args),
+            "unquote" | "unquote-splicing" => {
+                let prefix = if name == "unquote" { "~" } else { "~@" };
+                let message = format!("`{prefix}` is only allowed in a syntax quote");
+                self.report(Diagnostic::at(form.span, message, ""))
             }
             _ => self.report(Diagnostic::at(
                 form.span,
@@ -1422,7 +1516,7 @@ impl<'a> Resolver<'a> {
     }
 
     fn builtin(&mut self, form: &Form, head: &Form, builtin: Builtin, args: &[Form]) -> ExprKind {
-        let name = head.to_string();
+        let name = shown(head);
         if let (Builtin::Assoc, [record, pairs @ ..]) = (builtin, args)
             && pairs.first().is_some_and(|key| matches!(key.kind, Kind::Keyword(_)))
         {
@@ -1530,6 +1624,19 @@ enum Found {
     Def(DefId),
     Builtin(Builtin),
     Make(Maker),
+}
+
+/// Explains a name that syntax quote qualified where a new name is needed.
+pub(crate) fn qualified_name(form: &Form, diagnostic: Diagnostic) -> Diagnostic {
+    let Some(Symbol { namespace: Some(_), name }) = form.symbol() else { return diagnostic };
+    diagnostic.note(format!(
+        "`{form}` can't be a new name; in a syntax quote, write `{name}#` or `~'{name}`"
+    ))
+}
+
+/// How messages name what a symbol stands for.
+fn shown(form: &Form) -> String {
+    form.symbol().and_then(core_name).map_or_else(|| form.to_string(), str::to_owned)
 }
 
 /// The field that a keyword names.

@@ -2,6 +2,7 @@ use crate::DefId;
 use crate::infer::Input;
 use crate::ir::Code;
 use crate::protocol::{Head, Implementation, Part};
+use crate::quote::always_visible;
 use crate::types::{Con, Generic, Named, Signature, Type, TypeId};
 use abel_syntax::{Diagnostic, Form, Span, Symbol};
 use std::borrow::Cow;
@@ -107,6 +108,32 @@ pub struct Def {
     pub(crate) instance: Option<Instance>,
     /// What it is a part of, if it isn't a definition of its own.
     pub(crate) part: Option<Part>,
+    /// Present for macros.
+    pub(crate) macro_params: Option<MacroParams>,
+    /// Whether a macro made the definition.
+    pub(crate) expanded: bool,
+}
+
+/// How many arguments a macro takes.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MacroParams {
+    pub required: usize,
+    pub has_rest: bool,
+}
+
+/// Where names are looked up.
+#[derive(Clone, Copy)]
+pub struct Scope<'a> {
+    pub ns: &'a str,
+    /// Whether a macro made the code. Such code can also name the namespaces that required
+    /// ones require, because its names are qualified where the macro is.
+    pub expanded: bool,
+}
+
+impl<'a> From<&'a str> for Scope<'a> {
+    fn from(ns: &'a str) -> Self {
+        Self { ns, expanded: false }
+    }
 }
 
 /// What a specialized function was made from.
@@ -137,7 +164,18 @@ impl Def {
             suspension: Arc::new([]),
             instance: None,
             part: None,
+            macro_params: None,
+            expanded: false,
         }
+    }
+
+    pub fn is_macro(&self) -> bool {
+        self.macro_params.is_some()
+    }
+
+    /// Where the names in it are looked up.
+    pub(crate) fn scope(&self) -> Scope<'_> {
+        Scope { ns: &self.namespace, expanded: self.expanded }
     }
 
     /// The compiled definition.
@@ -379,45 +417,57 @@ impl State {
     }
 
     /// Finds the definition a symbol refers to from `ns`.
-    pub(crate) fn lookup(
+    pub(crate) fn lookup<'b>(
         &self,
-        ns: &str,
+        scope: impl Into<Scope<'b>>,
         symbol: &Symbol,
         span: Span,
     ) -> Result<Option<DefId>, Diagnostic> {
+        let scope @ Scope { ns, .. } = scope.into();
         let current = &self.namespaces[ns];
         let name = &*symbol.name;
         if symbol.namespace.is_none() {
             return Ok(current.defs.get(name).or(current.refers.get(name)).copied());
         }
-        Ok(self.required(ns, symbol, span)?.defs.get(name).copied())
+        Ok(self.required(scope, symbol, span)?.defs.get(name).copied())
     }
 
     /// Finds the type that a WIT interface has another name for.
-    pub(crate) fn lookup_type_name(&self, ns: &str, symbol: &Symbol, span: Span) -> Option<&Type> {
+    pub(crate) fn lookup_type_name<'b>(
+        &self,
+        scope: impl Into<Scope<'b>>,
+        symbol: &Symbol,
+        span: Span,
+    ) -> Option<&Type> {
         symbol.namespace.as_ref()?;
-        self.required(ns, symbol, span).ok()?.type_names.get(&*symbol.name)
+        self.required(scope, symbol, span).ok()?.type_names.get(&*symbol.name)
     }
 
     /// Why a part of a WIT interface can't be used, if that is so.
-    pub(crate) fn lookup_unsupported(&self, ns: &str, symbol: &Symbol, span: Span) -> Option<&str> {
+    pub(crate) fn lookup_unsupported<'b>(
+        &self,
+        scope: impl Into<Scope<'b>>,
+        symbol: &Symbol,
+        span: Span,
+    ) -> Option<&str> {
         symbol.namespace.as_ref()?;
-        let namespace = self.required(ns, symbol, span).ok()?;
+        let namespace = self.required(scope, symbol, span).ok()?;
         namespace.unsupported.get(&*symbol.name).map(String::as_str)
     }
 
     /// Finds the variant case that a symbol refers to from `ns`. Referring to a variant
     /// makes its cases available too.
-    pub(crate) fn lookup_case(
+    pub(crate) fn lookup_case<'b>(
         &self,
-        ns: &str,
+        scope: impl Into<Scope<'b>>,
         symbol: &Symbol,
         span: Span,
     ) -> Result<Option<(DefId, usize)>, Diagnostic> {
+        let scope @ Scope { ns, .. } = scope.into();
         let current = &self.namespaces[ns];
         let name = &*symbol.name;
         if symbol.namespace.is_some() {
-            return Ok(self.required(ns, symbol, span)?.cases.get(name).copied());
+            return Ok(self.required(scope, symbol, span)?.cases.get(name).copied());
         }
         let referred = || {
             current.refers.values().find_map(|id| {
@@ -429,13 +479,62 @@ impl State {
     }
 
     /// The namespace that a qualified symbol names.
-    fn required(&self, ns: &str, symbol: &Symbol, span: Span) -> Result<&Namespace, Diagnostic> {
+    fn required<'b>(
+        &self,
+        scope: impl Into<Scope<'b>>,
+        symbol: &Symbol,
+        span: Span,
+    ) -> Result<&Namespace, Diagnostic> {
+        let name = self.full_namespace(scope, symbol, span)?;
+        // What is built in has no definitions.
+        let unknown = || Diagnostic::at(span, format!("unknown name `{symbol}`"), "");
+        self.namespaces.get(name).ok_or_else(unknown)
+    }
+
+    /// Finds a namespace by its whole name among those that `ns` requires, directly or not.
+    fn reached_namespace(&self, ns: &str, name: &str) -> Option<&str> {
+        let (found, _) = self.namespaces.get_key_value(name)?;
+        let (mut seen, mut open) = (BTreeSet::from([ns]), vec![ns]);
+        while let Some(ns) = open.pop() {
+            if ns == name {
+                return Some(found);
+            }
+            let required = self.namespaces.get(ns).into_iter().flat_map(|n| n.aliases.values());
+            open.extend(required.map(String::as_str).filter(|name| seen.insert(*name)));
+        }
+        None
+    }
+
+    /// The whole name of the namespace that a qualified symbol names.
+    pub(crate) fn full_namespace<'a, 'b>(
+        &'a self,
+        scope: impl Into<Scope<'b>>,
+        symbol: &Symbol,
+        span: Span,
+    ) -> Result<&'a str, Diagnostic> {
+        if let Some(bundled) = symbol.namespace.as_deref().and_then(always_visible) {
+            return Ok(bundled);
+        }
+        let scope @ Scope { ns, .. } = scope.into();
         let current = &self.namespaces[ns];
         let prefix = symbol.namespace.as_deref().unwrap();
+        if scope.expanded
+            && let Some(full) = self.reached_namespace(ns, prefix)
+        {
+            return match current.aliases.get(prefix) {
+                Some(other) if other != full => {
+                    let message = format!("`{prefix}` stands for two namespaces here");
+                    Err(Diagnostic::at(span, message, "")
+                        .note(format!("it is an alias of `{other}` in `{ns}`"))
+                        .note(format!("a macro uses the namespace `{full}`; rename the alias")))
+                }
+                _ => Ok(full),
+            };
+        }
         let full = current.aliases.get(prefix).map_or(prefix, |s| s.as_str());
         let required = full == ns || current.aliases.values().any(|v| v == full);
-        match self.namespaces.get(full).filter(|_| required) {
-            Some(namespace) => Ok(namespace),
+        match self.namespaces.get_key_value(full).filter(|_| required) {
+            Some((name, _)) => Ok(name),
             None => {
                 let message = format!("unknown namespace `{prefix}`");
                 let mut diagnostic = Diagnostic::at(span, message, "");

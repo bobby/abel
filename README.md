@@ -1,9 +1,9 @@
 # Abel
 
 A small, statically typed Lisp that compiles to WebAssembly components. So far it has
-records, variants, strings, arrays, generic functions and types, protocols, and calls to
-other components through WIT. [DESIGN.md](DESIGN.md) describes where it is going,
-including macros, persistent collections and WASI 0.3.
+records, variants, strings, arrays, generic functions and types, protocols, macros, and
+calls to other components through WIT. [DESIGN.md](DESIGN.md) describes where it is
+going, including persistent collections and WASI 0.3.
 
 ## Use
 
@@ -68,6 +68,19 @@ Protocols are implemented for types, and calls are resolved when compiling:
 
 (show (some "tea"))  ;=> "tea"
 ```
+
+Macros are written as in Clojure, but return a `Result`, so that they can reject their
+arguments. They run while a program is compiled, without access to anything outside:
+
+```clojure
+; control.abel
+(ns control)
+(defmacro either [a b]
+  (ok `(let [x# ~a] (if x# x# ~b))))
+```
+
+A file can use the macros of the namespaces that it requires. In the REPL, a macro works
+in the next form.
 
 [examples/math](examples/math) is a project that implements a WIT world. In its
 directory, the same commands work without a file name. A project can also use other

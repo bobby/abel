@@ -1,6 +1,7 @@
 use crate::bridge::{self, core_value};
 use crate::heap::Heap;
 use crate::host::{Host, ImportFailed, Running};
+use crate::macros::MacroHost;
 use crate::trap::explain;
 use crate::value::{Value, bits};
 use abel_compiler::emit::{
@@ -84,6 +85,17 @@ pub struct Session {
     options: Options,
     /// Where each module can trap, by module number.
     sites: Vec<Vec<Site>>,
+    interrupter: Interrupter,
+}
+
+/// Stops an evaluation from another thread.
+#[derive(Clone)]
+pub struct Interrupter(Vec<Engine>);
+
+impl Interrupter {
+    pub fn interrupt(&self) {
+        self.0.iter().for_each(Engine::increment_epoch);
+    }
 }
 
 /// What imported functions need.
@@ -197,6 +209,9 @@ impl Session {
         let (address, word) = runtime::INITIAL;
         memory.write(&mut store, address as usize, &word.to_le_bytes())?;
         let mut compiler = Compiler::new(loader, wit);
+        let macros = MacroHost::new()?;
+        let interrupter = Interrupter(vec![engine.clone(), macros.engine().clone()]);
+        compiler.macros = Box::new(macros);
         // An index of zero means that a function has nothing to drop.
         compiler.reserve_slots(1);
         Ok(Self {
@@ -211,12 +226,12 @@ impl Session {
             imports: HashMap::new(),
             options,
             sites: Vec::new(),
+            interrupter,
         })
     }
 
-    /// Incrementing this engine's epoch from another thread interrupts evaluation.
-    pub fn engine(&self) -> &Engine {
-        self.store.engine()
+    pub fn interrupter(&self) -> Interrupter {
+        self.interrupter.clone()
     }
 
     /// The components and host functions that the session can import. Those that are
@@ -251,6 +266,7 @@ impl Session {
             (None, Some(id)) => {
                 let def = state.def(id);
                 let ty = match def.kind() {
+                    _ if def.is_macro() => "macro".to_owned(),
                     DefKind::Function { signature, .. } => signature.to_string(),
                     DefKind::Generic { generic, .. } | DefKind::Method { generic, .. } => {
                         generic.to_string()

@@ -1,0 +1,56 @@
+error: `~` is only allowed in a syntax quote
+ --> quoting.abel:5:19
+5 | (defn outside [x] ~x)
+  |                   ^^
+
+error: unknown name `f`
+ --> quoting.abel:6:24
+6 | (defn outside-too [x] (f ~@x))
+  |                        ^
+
+error: `~@` is only allowed in a syntax quote
+ --> quoting.abel:6:26
+6 | (defn outside-too [x] (f ~@x))
+  |                          ^^^
+
+error: `~@` puts forms into the list, vector, map or set around it
+ --> quoting.abel:7:17
+7 | (defn alone [] `~@forms)
+  |                 ^^^^^^^ there is none here
+
+error: expected `Syntax`, found a number
+ --> quoting.abel:8:22
+8 | (defn number [] `(f ~(+ 1 2)))
+  |                      ^^^^^^^ this is a number
+  |                         - this is a number
+
+error: expected `(Array Syntax)`, found `Syntax`
+ --> quoting.abel:9:26
+9 | (defn not-array [] `(f ~@'a))
+  |                          ^^ this is `Syntax`
+
+error: forms that `~@` puts in can't get metadata together
+  --> quoting.abel:10:26
+10 | (defn spliced-meta [] `[^s64 ~@forms])
+   |                          ^^^
+
+error: unknown namespace `other`
+  --> quoting.abel:11:20
+11 | (defn unknown [] `(other/f 1))
+   |                    ^^^^^^^
+   = write `~'other/f` for a symbol that syntax quote leaves as it is
+
+error: this integer is too large for any type
+  --> quoting.abel:12:21
+12 | (defn too-large [] '99999999999999999999999999)
+   |                     ^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: `quote` needs one form
+  --> quoting.abel:13:18
+13 | (defn nothing [] (quote))
+   |                  ^^^^^^^
+
+error: unknown name `abel.core/nothing`
+  --> quoting.abel:14:16
+14 | (defn core [] (abel.core/nothing 1))
+   |                ^^^^^^^^^^^^^^^^^

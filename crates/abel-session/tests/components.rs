@@ -313,7 +313,7 @@ fn a_session_imports_from_abel() {
 #[test]
 fn a_session_imports_from_the_host() {
     let mut session = session();
-    let engine = session.engine().clone();
+    let engine = Engine::default();
     let mut linker = session.host().linker.instance(ECHO).unwrap();
     for (name, _) in functions(&engine, &RUST, ECHO) {
         linker
@@ -348,18 +348,18 @@ fn a_session_survives_failures_in_components() {
     assert_eq!(eval(s, "(echo/same-text kept)").unwrap(), "\"kept\" : string");
 
     // An interrupt reaches code in components as well.
-    let engine = s.engine().clone();
+    let interrupter = s.interrupter();
     let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stop = done.clone();
-    let interrupter = std::thread::spawn(move || {
+    let thread = std::thread::spawn(move || {
         while !stop.load(std::sync::atomic::Ordering::Relaxed) {
             std::thread::sleep(std::time::Duration::from_millis(20));
-            engine.increment_epoch();
+            interrupter.interrupt();
         }
     });
     let error = eval(s, "(trouble/spin)").unwrap_err();
     done.store(true, std::sync::atomic::Ordering::Relaxed);
-    interrupter.join().unwrap();
+    thread.join().unwrap();
     assert!(error.contains("interrupted"), "{error}");
     assert_eq!(eval(s, "(echo/same-text kept)").unwrap(), "\"kept\" : string");
 }

@@ -8,6 +8,7 @@
 
 mod compiler;
 pub mod emit;
+mod expand;
 mod infer;
 pub mod ir;
 pub mod layout;
@@ -16,6 +17,7 @@ mod op;
 mod order;
 mod own;
 mod protocol;
+mod quote;
 mod resolve;
 pub mod runtime;
 mod state;
@@ -24,6 +26,7 @@ mod types;
 pub mod wit;
 
 pub use compiler::{Compiler, Loader, NoLoader, Saved, Unit};
+pub use expand::{Failure, Macros, NoMacros};
 pub use state::{Broken, Case, Class, Def, DefKind, Export, Field, State, TypeDef, TypeKind};
 pub use types::{Con, Generic, Named, Prim, Signature, Type, TypeId};
 pub use wit::{NoWit, Wit};

@@ -16,9 +16,9 @@ use crate::layout::Layouts;
 use crate::resolve::{
     Resolver, SPECIAL, annotation_form, fn_syntax, parse_type, suspending_result,
 };
-use crate::state::{Class, Def, DefKind, State};
+use crate::state::{Class, Def, DefKind, Scope, State};
 use crate::types::{Con, Generic, Limits, Mask, Need, Prim, ProtocolName, Signature, Type};
-use abel_syntax::{Diagnostic, Form, Kind, Span};
+use abel_syntax::{Diagnostic, Form, Kind, Span, Symbol};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -359,8 +359,7 @@ impl Compiler {
         let def = self.state.def(id);
         let MethodSyntax { name, span, params } = method_syntax(&def.form)?;
         let mut vars = method_vars(span);
-        let mut parse =
-            |form: &Form| parse_type(&self.state, &def.namespace, form, deps, &mut vars);
+        let mut parse = |form: &Form| parse_type(&self.state, def.scope(), form, deps, &mut vars);
         let Kind::Vector(forms) = &params.kind else { unreachable!() };
         let mut types = Vec::new();
         for (index, form) in forms.iter().enumerate() {
@@ -402,10 +401,11 @@ impl Compiler {
     /// Records an implementation, whose methods must then be compiled.
     pub(crate) fn extend(
         &mut self,
-        ns: &str,
+        scope: Scope,
         form: &Form,
         redefine: bool,
     ) -> std::result::Result<Extended, Diagnostic> {
+        let ns = scope.ns;
         let [_, protocol_form, type_form, method_forms @ ..] = form.list().unwrap() else {
             let example = "such as `(extend Show Item (show [self] ...))`";
             let message = "`extend` needs a protocol, a type and methods";
@@ -415,7 +415,7 @@ impl Compiler {
             let label = format!("this is {}", protocol_form.describe());
             return Err(Diagnostic::at(protocol_form.span, "expected a protocol", label));
         };
-        let Some(protocol) = self.state.lookup(ns, symbol, protocol_form.span)? else {
+        let Some(protocol) = self.state.lookup(scope, symbol, protocol_form.span)? else {
             let message = format!("unknown protocol `{symbol}`");
             return Err(Diagnostic::at(protocol_form.span, message, ""));
         };
@@ -430,7 +430,7 @@ impl Compiler {
         };
         let protocol_name = def.name.clone();
         let mut vars = Vec::new();
-        let ty = parse_type(&self.state, ns, type_form, &mut BTreeSet::new(), &mut vars)?;
+        let ty = parse_type(&self.state, scope, type_form, &mut BTreeSet::new(), &mut vars)?;
         let head = self.implementing(&ty, type_form)?;
         let home = &def.namespace;
         let type_home = match &head {
@@ -460,6 +460,8 @@ impl Compiler {
         let shown = ty.to_string();
         let mut methods = BTreeMap::new();
         for form in method_forms {
+            let plain = self.plain_method(scope, form, &declared);
+            let form = plain.as_ref().unwrap_or(form);
             let items = form.list().unwrap_or(&[]);
             let Some((name_form, rest)) = items.split_first() else {
                 let example = "such as `(show [self] ...)`";
@@ -498,6 +500,7 @@ impl Compiler {
                 param_spans: params.iter().map(|param| param.span).collect(),
                 kind: reused.and_then(|id| self.state.def(id).kind.clone()),
                 part: Some(Part::Implementation(protocol, Arc::new(type_form.clone()))),
+                expanded: scope.expanded,
                 ..Def::new(ns, &title, name_form.span, form.clone(), Class::Function)
             };
             match reused {
@@ -525,6 +528,26 @@ impl Compiler {
         self.state.implementations.insert((protocol, head), new);
         self.unit.extended = Some(format!("{protocol_name} for {shown}"));
         Ok(Extended { methods: ids, is_new, protocol })
+    }
+
+    /// Names a method of an implementation without its namespace, if it has one. Syntax
+    /// quote adds it.
+    fn plain_method(
+        &self,
+        scope: Scope,
+        form: &Form,
+        declared: &BTreeMap<String, DefId>,
+    ) -> Option<Form> {
+        let name = form.list()?.first()?;
+        let symbol = name.symbol().filter(|symbol| symbol.namespace.is_some())?;
+        let found = self.state.lookup(scope, symbol, name.span).ok()??;
+        if declared.get(&*symbol.name) != Some(&found) {
+            return None;
+        }
+        let mut form = form.clone();
+        let Kind::List(items) = &mut form.kind else { unreachable!() };
+        items[0].kind = Kind::Symbol(Symbol::plain(&symbol.name));
+        Some(form)
     }
 
     /// Checks that a protocol can be implemented for a type.
@@ -558,7 +581,7 @@ impl Compiler {
         let Some(Part::Implementation(protocol, type_form)) = &def.part else { return None };
         let (mut deps, mut vars) = (BTreeSet::new(), Vec::new());
         let any = &mut vars;
-        let ty = parse_type(&self.state, &def.namespace, type_form, &mut deps, any).ok()?;
+        let ty = parse_type(&self.state, def.scope(), type_form, &mut deps, any).ok()?;
         self.implementing(&ty, type_form).ok()?;
         let name = def.form.list()?.first()?.name()?;
         let method = self.state.generic(*self.state.protocol_methods(*protocol)?.get(name)?)?;
@@ -595,7 +618,7 @@ impl Compiler {
         let mut deps = BTreeSet::from([protocol]);
         let mut vars = Vec::new();
         let any = &mut vars;
-        let ty = parse_type(&self.state, &def.namespace, type_form, &mut deps, any).map_err(one)?;
+        let ty = parse_type(&self.state, def.scope(), type_form, &mut deps, any).map_err(one)?;
         self.implementing(&ty, type_form).map_err(one)?;
         let params = vars.len();
         let [name_form, rest @ ..] = def.form.list().unwrap() else { unreachable!() };
@@ -625,7 +648,7 @@ impl Compiler {
         }
         let total = vars.len();
         let expected = generic.specialize(&args);
-        let resolver = Resolver::new(&self.state, &def.namespace);
+        let resolver = Resolver::new(&self.state, def.scope(), self.expander());
         let mut body = resolver.implementation(&def.name, &syntax, vars)?;
         body.deps.extend(deps);
         Ok(Input {
@@ -648,7 +671,7 @@ impl Compiler {
             if let Ok(Some(ty)) = annotation_form(form) {
                 let ty = suspending_result(ty).unwrap_or(ty);
                 let any = &mut vars;
-                let _ = parse_type(&self.state, &def.namespace, ty, &mut BTreeSet::new(), any);
+                let _ = parse_type(&self.state, def.scope(), ty, &mut BTreeSet::new(), any);
             }
         }
         vars.split_off(1)

@@ -1,0 +1,14 @@
+(ns quoting)
+
+(def forms (array 'a 'b))
+
+(defn outside [x] ~x)
+(defn outside-too [x] (f ~@x))
+(defn alone [] `~@forms)
+(defn number [] `(f ~(+ 1 2)))
+(defn not-array [] `(f ~@'a))
+(defn spliced-meta [] `[^s64 ~@forms])
+(defn unknown [] `(other/f 1))
+(defn too-large [] '99999999999999999999999999)
+(defn nothing [] (quote))
+(defn core [] (abel.core/nothing 1))

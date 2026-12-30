@@ -3,6 +3,13 @@ use std::sync::Arc;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FileId(u32);
 
+impl FileId {
+    /// Its position among the files of its `Sources`.
+    pub fn index(self) -> u32 {
+        self.0
+    }
+}
+
 /// A range of bytes in one source file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Span {
@@ -46,6 +53,13 @@ impl Sources {
 
     pub fn text(&self, file: FileId) -> Arc<str> {
         self.files[file.0 as usize].text.clone()
+    }
+
+    /// The span with these parts, if there is such text.
+    pub fn span(&self, file: u32, start: u32, end: u32) -> Option<Span> {
+        let text = &self.files.get(file as usize)?.text;
+        text.get(start as usize..end as usize)?;
+        Some(Span { file: FileId(file), start, end })
     }
 
     pub fn snippet(&self, span: Span) -> &str {

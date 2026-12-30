@@ -8,6 +8,7 @@ use crate::DefId;
 use crate::ir::{Callee, Expr, ExprKind, Pattern, Place, Use};
 use crate::layout::{Cases, align_to};
 use crate::op::Op;
+use crate::quote::SPAN_FIELD;
 use crate::types::{Con, Prim, Type};
 use std::collections::HashSet;
 use wasm_encoder::{BlockType, Instruction as I, MemArg, ValType};
@@ -728,11 +729,19 @@ impl Emitter<'_> {
         }
     }
 
-    /// Returns from a function whether all fields of a case are equal.
-    fn equal_fields(&mut self, body: &mut Body, a: &At, b: &At, cases: &Cases, case: usize) {
+    /// Returns from a function whether the fields of a case are equal, except for one that
+    /// doesn't count.
+    fn equal_fields(
+        &mut self,
+        body: &mut Body,
+        (a, b): (&At, &At),
+        cases: &Cases,
+        case: usize,
+        ignored: Option<usize>,
+    ) {
         let mut temps = Vec::new();
         let fields = &cases.cases[case];
-        for (index, slot) in fields.iter().enumerate() {
+        for (index, slot) in fields.iter().enumerate().filter(|(i, _)| Some(*i) != ignored) {
             let [a, b] = [a, b].map(|at| self.field(body, at, cases, (case, index), &mut temps));
             let last = index + 1 == fields.len();
             self.equal(body, &a, &b, &slot.ty, last);
@@ -1225,7 +1234,9 @@ impl Emitter<'_> {
                 let a = At::Slots(parameters(&flat, 0));
                 let b = At::Slots(parameters(&flat, count));
                 if cases.tag == 0 {
-                    self.equal_fields(&mut body, &a, &b, &cases, 0);
+                    // Source that is written the same is equal, wherever it is.
+                    let ignored = self.state.is_syntax(ty).then_some(SPAN_FIELD);
+                    self.equal_fields(&mut body, (&a, &b), &cases, 0, ignored);
                     // Nothing comes here, but the function needs a result.
                     body.push(I::Unreachable);
                     return (index, body);
@@ -1234,7 +1245,7 @@ impl Emitter<'_> {
                 body.extend([I::I32Ne, I::If(BlockType::Empty), I::I32Const(0), I::Return, I::End]);
                 let has_fields = |_: &Self, case: usize| !cases.cases[case].is_empty();
                 self.each_case(&mut body, 0, &cases, has_fields, |this, body, case| {
-                    this.equal_fields(body, &a, &b, &cases, case);
+                    this.equal_fields(body, (&a, &b), &cases, case, None);
                 });
                 body.push(I::I32Const(1));
                 (index, body)

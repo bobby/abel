@@ -1,5 +1,6 @@
 //! Reads the results of evaluation from a program's memory, and prints them.
 
+use crate::syntax::{self, Problem, Tree};
 use abel_compiler::layout::Layouts;
 use abel_compiler::{Con, Prim, State, Type};
 use abel_syntax::{Form, Kind, Sources, Span};
@@ -28,6 +29,8 @@ enum Data {
     /// A constructor with its arguments, and how many arguments were left out.
     Call(String, Vec<Data>, usize),
     Function,
+    /// A quoted form.
+    Syntax(Form),
     /// A part that is too deep or too much to show.
     Hidden,
 }
@@ -105,9 +108,22 @@ impl Reader<'_> {
         }
     }
 
+    /// Reads syntax as the form it stands for, if it isn't too large to show.
+    fn syntax(&self, read: impl FnOnce(&mut syntax::Reader) -> Result<Tree, Problem>) -> Data {
+        let mut reader = syntax::Reader::new(self.state, self.memory, 10 * MAX_PARTS);
+        let place = nowhere();
+        match read(&mut reader).and_then(|tree| tree.form(&|_| place)) {
+            Ok(form) => Data::Syntax(form),
+            Err(_) => Data::Hidden,
+        }
+    }
+
     fn flat(&mut self, ty: &Type, bits: &[u64], depth: usize) -> Data {
         if self.is_too_much(depth) {
             return Data::Hidden;
+        }
+        if self.state.is_syntax(ty) {
+            return self.syntax(|reader| reader.flat(ty, bits));
         }
         let Some(cases) = self.layouts().cases(ty) else {
             return match ty {
@@ -134,6 +150,9 @@ impl Reader<'_> {
     fn memory(&mut self, ty: &Type, at: u32, depth: usize) -> Data {
         if self.is_too_much(depth) {
             return Data::Hidden;
+        }
+        if self.state.is_syntax(ty) {
+            return self.syntax(|reader| reader.memory(ty, at, 0));
         }
         let (size, _) = self.layouts().size_align(ty);
         let Some(cases) = self.layouts().cases(ty) else {
@@ -197,8 +216,12 @@ impl Reader<'_> {
 
 /// Writes a literal as Abel reads it.
 fn write_literal(f: &mut fmt::Formatter<'_>, kind: Kind) -> fmt::Result {
-    let span = Span { file: Sources::default().add("", ""), start: 0, end: 0 };
-    write!(f, "{}", Form::new(kind, span))
+    write!(f, "{}", Form::new(kind, nowhere()))
+}
+
+/// The span of a form that is only printed.
+fn nowhere() -> Span {
+    Span { file: Sources::default().add("", ""), start: 0, end: 0 }
 }
 
 impl fmt::Display for Data {
@@ -234,6 +257,7 @@ impl fmt::Display for Data {
                 f.write_str(")")
             }
             Data::Function => f.write_str("#<function>"),
+            Data::Syntax(form) => write!(f, "'{form}"),
             Data::Hidden => f.write_str("..."),
         }
     }

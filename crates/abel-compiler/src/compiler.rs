@@ -1,18 +1,24 @@
 use crate::DefId;
+use crate::expand::{
+    Expansion, Macros, NoMacros, explain_expansion, explain_result, macro_function,
+};
 use crate::infer::{Inferred, Input, Output, Request, Solved, infer, specialize};
 use crate::ir::Code;
 use crate::layout::Layouts;
 use crate::protocol::{Extended, Part, check_methods, method_names};
+use crate::quote::bundled;
 use crate::resolve::{
     FnSyntax, Resolver, SPECIAL, Vars, annotation_form, fn_syntax, is_type_variable, parse_part,
-    type_variables,
+    qualified_name, type_variables,
 };
 use crate::state::{
-    Broken, Case, Class, Def, DefKind, Export, Field, Instance, Namespace, State, TypeDef, TypeKind,
+    Broken, Case, Class, Def, DefKind, Export, Field, Instance, Namespace, Scope, State, TypeDef,
+    TypeKind,
 };
 use crate::types::{Con, Generic, Prim, Type, TypeId};
 use crate::wit::Wit;
 use abel_syntax::{Diagnostic, Form, Kind, Sources, Span, read_all};
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
@@ -78,6 +84,13 @@ pub struct Compiler {
     rechecking: bool,
     /// The types that names stood for before the current change.
     previous: HashMap<DefId, TypeId>,
+    /// Runs macros.
+    pub macros: Box<dyn Macros>,
+    /// Where the current change uses macros.
+    pub(crate) expansions: Vec<Expansion>,
+    pub(crate) expansion_count: Cell<u32>,
+    /// Definitions that use something that changed, until they are compiled again.
+    pub(crate) stale: BTreeSet<DefId>,
 }
 
 /// More values than this can't be passed between functions efficiently. Wasm allows
@@ -159,9 +172,9 @@ impl TypeSyntax<'_> {
 }
 
 /// The forms that define something.
-const DEFINING: &[&str] = &["def", "defn", "defrecord", "defvariant", "defprotocol"];
+const DEFINING: &[&str] = &["def", "defn", "defrecord", "defvariant", "defprotocol", "defmacro"];
 
-fn is_definition(form: &Form) -> bool {
+pub(crate) fn is_definition(form: &Form) -> bool {
     head(form).is_some_and(|name| DEFINING.contains(&name))
 }
 
@@ -217,7 +230,8 @@ pub(crate) fn def_name(form: &Form) -> std::result::Result<&str, Diagnostic> {
             Some(_) => "a definition belongs to the current namespace".to_owned(),
             None => format!("this is {}", form.describe()),
         };
-        return Err(Diagnostic::at(form.span, "expected a plain name", label));
+        let diagnostic = Diagnostic::at(form.span, "expected a plain name", label);
+        return Err(qualified_name(form, diagnostic));
     };
     if SPECIAL.contains(&name) {
         let message = format!("`{name}` is reserved");
@@ -269,7 +283,7 @@ fn def_syntax(form: &Form) -> std::result::Result<DefSyntax<'_>, Diagnostic> {
     } else if keyword == "defprotocol" {
         check_methods(name_form, rest)?;
         Content::Protocol(rest)
-    } else if keyword == "defn" {
+    } else if matches!(keyword, "defn" | "defmacro") {
         Content::Function(fn_syntax(form.span, rest)?)
     } else {
         match rest {
@@ -333,6 +347,10 @@ impl Compiler {
             unfinished: Vec::new(),
             rechecking: false,
             previous: HashMap::new(),
+            macros: Box::new(NoMacros),
+            expansions: Vec::new(),
+            expansion_count: Cell::new(0),
+            stale: BTreeSet::new(),
         }
     }
 
@@ -382,14 +400,19 @@ impl Compiler {
         self.previous = self.state.defs().filter_map(current).collect();
         self.entry_deps.clear();
         self.unfinished.clear();
+        self.expansions.clear();
+        self.stale.clear();
         match change(self) {
             Ok(()) => {
                 let deps = std::mem::take(&mut self.entry_deps);
                 self.install_imports(&deps);
                 Ok(std::mem::take(&mut self.unit))
             }
-            Err(diagnostics) => {
+            Err(mut diagnostics) => {
                 self.restore(saved, &Unit::default());
+                for diagnostic in &mut diagnostics {
+                    explain_expansion(diagnostic, &self.expansions);
+                }
                 Err(diagnostics)
             }
         }
@@ -412,70 +435,109 @@ impl Compiler {
     pub fn eval(&mut self, form: &Form) -> Result<Unit> {
         self.change(|c| {
             let ns = c.namespace.clone();
-            match head(form) {
-                Some("ns") => c.namespace = c.ns_form(form, None)?,
-                Some("extend") => {
-                    let Extended { methods, is_new, protocol } =
-                        c.extend(&ns, form, true).map_err(one)?;
-                    if !c.compile(&methods, false)?.is_empty() || is_new {
-                        // Any use of the protocol may be for this type.
-                        let declared: Vec<_> = c.methods(protocol).into_values().collect();
-                        c.recheck_dependents(&declared)?;
-                    }
-                }
-                Some("defprotocol") => {
-                    let name = form.list().unwrap().get(1).and_then(Form::name);
-                    let old = name.and_then(|name| c.state.namespaces[&ns].defs.get(name));
-                    let old = old.map(|id| c.methods(*id)).unwrap_or_default();
-                    let id = c.declare(&ns, form, true)?;
-                    c.unit.defined = Some(id);
-                    let new = c.methods(id);
-                    if c.define_protocols(&[id])? || old != new {
-                        let mut changed = vec![id];
-                        changed.extend(old.into_values().chain(new.into_values()));
-                        c.recheck_dependents(&changed)?;
-                    }
-                }
-                _ if is_definition(form) => {
-                    let id = c.declare(&ns, form, true)?;
-                    c.unit.defined = Some(id);
-                    let changed = match c.state.def(id).class {
-                        Class::Type => match c.define_types(&[id])?[..] {
-                            [] => Vec::new(),
-                            _ => vec![id],
-                        },
-                        _ => c.compile(&[id], false)?,
-                    };
-                    c.recheck_dependents(&changed)?;
-                }
-                _ => {
-                    let resolver = Resolver::new(&c.state, &ns);
-                    let body = resolver.value("result", None, form)?;
-                    c.entry_deps = body.deps.clone();
-                    let input = Input {
-                        id: None,
-                        name: "result".into(),
-                        body,
-                        expected: None,
-                        concrete: true,
-                        implementation: None,
-                    };
-                    let Solved { mut all, requests, needs } = infer(&c.state, &[input])?;
-                    let errors = c.check_needs(&needs);
-                    if !errors.is_empty() {
-                        return Err(errors);
-                    }
-                    let Some(Inferred::Code(output)) = all.pop() else { unreachable!() };
-                    c.unit.entry = Some((output.signature.ret, Arc::new(output.code)));
-                    c.add_instances(requests, None)?;
-                    c.finish_instances(false)?;
-                }
+            c.require_syntax(&ns, std::slice::from_ref(form))?;
+            if head(form) == Some("ns") {
+                c.namespace = c.ns_form(form, None)?;
+                return Ok(());
+            }
+            let forms = c.expand_top(&ns, form)?;
+            let count = forms.len();
+            for (index, (form, expanded)) in forms.iter().enumerate() {
+                c.eval_expanded(&ns, form, *expanded, index + 1 == count)?;
             }
             Ok(())
         })
     }
 
-    fn require_from(&mut self, namespace: &str, span: Option<Span>) -> Result<()> {
+    /// Evaluates a form that isn't a use of a macro.
+    fn eval_expanded(
+        &mut self,
+        ns: &str,
+        form: &Form,
+        expanded: bool,
+        is_last: bool,
+    ) -> Result<()> {
+        let c = self;
+        let scope = Scope { ns, expanded };
+        // Of several forms, the last is what the evaluation defines.
+        (c.unit.defined, c.unit.extended) = (None, None);
+        match head(form) {
+            Some("ns") => {
+                let message = "a macro can't make an `ns` form";
+                return Err(one(Diagnostic::at(form.span, message, "")));
+            }
+            Some("extend") => {
+                let Extended { methods, is_new, protocol } =
+                    c.extend(scope, form, true).map_err(one)?;
+                let mut changed = Vec::new();
+                if !c.compile(&methods, false)?.is_empty() || is_new {
+                    // Any use of the protocol may be for this type.
+                    changed.extend(c.methods(protocol).into_values());
+                }
+                c.recheck_dependents(&changed, &methods)?;
+            }
+            Some("defprotocol") => {
+                let name = form.list().unwrap().get(1).and_then(Form::name);
+                let old = name.and_then(|name| c.state.namespaces[ns].defs.get(name));
+                let old = old.map(|id| c.methods(*id)).unwrap_or_default();
+                let id = c.declare(scope, form, true)?;
+                c.unit.defined = Some(id);
+                let new = c.methods(id);
+                if c.define_protocols(&[id])? || old != new {
+                    let mut changed = vec![id];
+                    changed.extend(old.into_values().chain(new.into_values()));
+                    c.recheck_dependents(&changed, &[])?;
+                }
+            }
+            _ if is_definition(form) => {
+                let id = c.declare(scope, form, true)?;
+                c.unit.defined = Some(id);
+                let changed = match c.state.def(id).class {
+                    Class::Type => match c.define_types(&[id])?[..] {
+                        [] => Vec::new(),
+                        _ => vec![id],
+                    },
+                    _ => c.compile(&[id], false)?,
+                };
+                let errors = c.check_macros(&[id]);
+                if !errors.is_empty() {
+                    return Err(errors);
+                }
+                c.recheck_dependents(&changed, &[id])?;
+            }
+            _ if !is_last => {
+                let message = "a macro makes an expression before a definition";
+                let label = "its result would be lost";
+                return Err(one(Diagnostic::at(form.span, message, label)));
+            }
+            _ => {
+                let resolver = Resolver::new(&c.state, scope, c.expander());
+                let mut body = resolver.value("result", None, form)?;
+                c.expansions.append(&mut body.expansions);
+                c.entry_deps = body.deps.clone();
+                let input = Input {
+                    id: None,
+                    name: "result".into(),
+                    body,
+                    expected: None,
+                    concrete: true,
+                    implementation: None,
+                };
+                let Solved { mut all, requests, needs } = infer(&c.state, &[input])?;
+                let errors = c.check_needs(&needs);
+                if !errors.is_empty() {
+                    return Err(errors);
+                }
+                let Some(Inferred::Code(output)) = all.pop() else { unreachable!() };
+                c.unit.entry = Some((output.signature.ret, Arc::new(output.code)));
+                c.add_instances(requests, None)?;
+                c.finish_instances(false)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn require_from(&mut self, namespace: &str, span: Option<Span>) -> Result<()> {
         if let Some(start) = self.loading.iter().position(|(n, _)| n == namespace) {
             let mut diagnostic = Diagnostic::new("namespaces require each other in a cycle");
             for (_, span) in self.loading[start + 1..].iter().chain([&(String::new(), span)]) {
@@ -495,7 +557,8 @@ impl Compiler {
                 None => diagnostic,
             })
         };
-        let (name, text) = match self.loader.load(namespace) {
+        let bundled = bundled(namespace).map(Some).map(Ok);
+        let (name, text) = match bundled.unwrap_or_else(|| self.loader.load(namespace)) {
             Ok(Some(found)) => found,
             Ok(None) => return Err(message(format!("can't find the namespace `{namespace}`"))),
             Err(error) => return Err(message(error)),
@@ -523,14 +586,35 @@ impl Compiler {
                 None => ("user".to_owned(), &forms[..]),
             },
         };
+        self.require_syntax(&ns, forms)?;
         let mut diagnostics = Vec::new();
         let mut ids = Vec::new();
         let mut undeclared = Vec::new();
         let mut implementations = Vec::new();
+        let is_macro = |form: &&Form| head(form) == Some("defmacro");
+        let own_macros: Vec<_> =
+            forms.iter().filter(is_macro).filter_map(|form| form.list()?.get(1)?.name()).collect();
+        let mut expanded_forms = Vec::new();
         for form in forms {
+            if let Some(name) = head(form).filter(|name| own_macros.contains(name)) {
+                let message =
+                    format!("the macro `{name}` can't be used in the file that defines it");
+                diagnostics.push(
+                    Diagnostic::at(form.span, message, "")
+                        .note("move it to a namespace that this one requires"),
+                );
+                continue;
+            }
+            match self.expand_top(&ns, form) {
+                Ok(forms) => expanded_forms.extend(forms),
+                Err(errors) => diagnostics.extend(errors),
+            }
+        }
+        for (form, expanded) in &expanded_forms {
+            let scope = Scope { ns: &ns, expanded: *expanded };
             match head(form) {
-                Some("extend") => implementations.push(form),
-                _ if is_definition(form) => match self.declare(&ns, form, false) {
+                Some("extend") => implementations.push((form, scope)),
+                _ if is_definition(form) => match self.declare(scope, form, false) {
                     Ok(id) => ids.push(id),
                     Err(errors) => {
                         diagnostics.extend(errors);
@@ -563,8 +647,8 @@ impl Compiler {
         }
         let mut unimplemented = Vec::new();
         if result.is_ok() {
-            for form in implementations {
-                match self.extend(&ns, form, false) {
+            for (form, scope) in implementations {
+                match self.extend(scope, form, false) {
                     Ok(extended) => others.extend(extended.methods),
                     Err(diagnostic) => {
                         diagnostics.push(diagnostic);
@@ -579,7 +663,9 @@ impl Compiler {
                     return Err(errors);
                 }
                 let values = others.iter().filter(|id| !self.state.is_function(**id));
-                let errors: Vec<_> = values.filter_map(|id| self.check_initializer(*id)).collect();
+                let mut errors: Vec<_> =
+                    values.filter_map(|id| self.check_initializer(*id)).collect();
+                errors.extend(self.check_macros(&others));
                 if errors.is_empty() { Ok(()) } else { Err(errors) }
             });
         }
@@ -717,7 +803,20 @@ impl Compiler {
     }
 
     /// Records a definition so that others can refer to it before it is compiled.
-    fn declare(&mut self, ns: &str, form: &Form, redefine: bool) -> Result<DefId> {
+    fn declare(&mut self, scope: Scope, form: &Form, redefine: bool) -> Result<DefId> {
+        let ns = scope.ns;
+        let (function, macro_params);
+        let form = match head(form) {
+            Some("defmacro") if form.list().is_some_and(|items| items.len() > 1) => {
+                (function, macro_params) =
+                    macro_function(form).map(|(form, params)| (form, Some(params))).map_err(one)?;
+                &function
+            }
+            _ => {
+                macro_params = None;
+                form
+            }
+        };
         let syntax = def_syntax(form).map_err(one)?;
         let namespace = &self.state.namespaces[ns];
         if namespace.refers.contains_key(syntax.name) {
@@ -762,6 +861,8 @@ impl Compiler {
             param_spans,
             export: syntax.export,
             kind: old.and_then(|old| self.state.def(old).kind.clone()),
+            macro_params,
+            expanded: scope.expanded,
             ..Def::new(ns, syntax.name, syntax.span, form.clone(), class)
         };
         match old {
@@ -916,7 +1017,8 @@ impl Compiler {
 
     fn define_type(&mut self, id: DefId) -> Result<()> {
         let def = self.state.def(id);
-        let (ns, form) = (def.namespace.clone(), def.form.clone());
+        let (ns, form, expanded) = (def.namespace.clone(), def.form.clone(), def.expanded);
+        let scope = Scope { ns: &ns, expanded };
         let DefSyntax { content: Content::Type(syntax), params, .. } =
             def_syntax(&form).map_err(one)?
         else {
@@ -941,7 +1043,7 @@ impl Compiler {
                 }
                 let ty = match annotation_form(form) {
                     Ok(Some(ty)) => {
-                        parse_part(&self.state, &ns, ty, &mut deps, &mut vars, Some(id))
+                        parse_part(&self.state, scope, ty, &mut deps, &mut vars, Some(id))
                     }
                     Ok(None) => {
                         let message = format!("the field `{name}` needs a type");
@@ -1053,7 +1155,7 @@ impl Compiler {
             return Ok((self.resolve_implementation(id, *protocol, ty)?, None));
         }
         let syntax = def_syntax(&form).map_err(one)?;
-        let resolver = Resolver::new(&self.state, &def.namespace);
+        let resolver = Resolver::new(&self.state, def.scope(), self.expander());
         let name = def.name.clone();
         let body = match &syntax.content {
             Content::Function(function) => resolver.function(&name, function)?,
@@ -1064,7 +1166,7 @@ impl Compiler {
         };
         let (mut expected, mut core_name) = (None, None);
         // A component's functions have one type each, and a value has one too.
-        let concrete = def.export.is_some() || def.class == Class::Value;
+        let concrete = def.export.is_some() || def.class == Class::Value || def.is_macro();
         if let Some(export) = def.export.clone()
             && let Some(found) =
                 self.wit.export(&name, &export, def.param_spans.len()).map_err(one)?
@@ -1094,7 +1196,8 @@ impl Compiler {
         let mut failed: BTreeSet<DefId> = BTreeSet::new();
         for id in ids {
             match self.resolve(*id) {
-                Ok((input, core_name)) => {
+                Ok((mut input, core_name)) => {
+                    self.expansions.append(&mut input.body.expansions);
                     let def = &mut self.state.defs[id.0 as usize];
                     def.deps = input.body.deps.clone();
                     def.export_name = core_name;
@@ -1124,10 +1227,15 @@ impl Compiler {
                 // Its members may refer to new versions of each other.
                 group.iter().for_each(|id| self.forget_instances(*id));
             }
-            let result = match self.value_cycle(&group) {
+            let mut result = match self.value_cycle(&group) {
                 Some(diagnostic) => Err(one(diagnostic)),
                 None => infer(&self.state, &members),
             };
+            if let Err(errors) = &mut result
+                && group.iter().any(|id| self.state.is_macro(*id))
+            {
+                errors.iter_mut().for_each(explain_result);
+            }
             match result {
                 Ok(solved) => {
                     inferred.extend(&group);
@@ -1293,7 +1401,10 @@ impl Compiler {
         Some(diagnostic)
     }
 
-    fn mark_broken(&mut self, ids: &[DefId], diagnostics: Vec<Diagnostic>) {
+    fn mark_broken(&mut self, ids: &[DefId], mut diagnostics: Vec<Diagnostic>) {
+        for diagnostic in &mut diagnostics {
+            explain_expansion(diagnostic, &self.expansions);
+        }
         let diagnostics = Arc::new(diagnostics);
         for id in ids {
             self.retype_broken(*id);
@@ -1363,9 +1474,11 @@ impl Compiler {
         existed && !same
     }
 
-    /// Checks every function that uses `changed`, directly or not.
-    fn recheck_dependents(&mut self, changed: &[DefId]) -> Result<()> {
+    /// Checks every function that uses `changed`, directly or not. Macros that use
+    /// `redefined` can give something else even if its type is the same.
+    fn recheck_dependents(&mut self, changed: &[DefId], redefined: &[DefId]) -> Result<()> {
         let mut affected: BTreeSet<DefId> = changed.iter().copied().collect();
+        affected.extend(self.affected_macros(redefined));
         loop {
             let more: Vec<_> = self
                 .state
@@ -1394,7 +1507,8 @@ impl Compiler {
             affected.extend(methods);
         }
         // Values keep what they were initialized with, since effects happen once.
-        let dependents = affected.into_iter().filter(|id| !changed.contains(id));
+        let is_done = |id: &DefId| redefined.contains(id) && self.state.is_macro(*id);
+        let dependents = affected.into_iter().filter(|id| !changed.contains(id) && !is_done(id));
         let (types, dependents): (Vec<_>, Vec<_>) =
             dependents.partition(|id| self.state.def(*id).class == Class::Type);
         for id in &types {
@@ -1415,7 +1529,15 @@ impl Compiler {
             dependents.into_iter().partition(|id| self.state.def(*id).class == Class::Protocol);
         self.define_protocols(&protocols)?;
         dependents.retain(|id| !matches!(self.state.def(*id).part, Some(Part::Method(_))));
+        self.stale = dependents.iter().copied().collect();
+        for step in self.before_expansion(&dependents) {
+            self.compile(&step, true)?;
+            step.iter().for_each(|id| {
+                self.stale.remove(id);
+            });
+        }
         self.compile(&dependents, true)?;
+        self.stale.clear();
         Ok(())
     }
 }
