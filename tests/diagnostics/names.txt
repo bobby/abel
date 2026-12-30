@@ -10,10 +10,10 @@ error: Abel has no `nil`
   |                   ^^^
   = a function with nothing to return ends with `()`
 
-error: `atom` isn't supported yet
+error: `spawn` isn't supported yet
  --> names.abel:7:20
-7 | (defn planned [x] (atom x))
-  |                    ^^^^
+7 | (defn planned [x] (spawn x))
+  |                    ^^^^^
 
 error: `total` needs 1 argument, found 2
  --> names.abel:8:22

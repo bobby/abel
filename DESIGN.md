@@ -283,26 +283,110 @@ All are immutable values. An update copies only what is shared, and happens in p
 when the value has a single owner (section 4.2). Updating a shared `Array` copies all
 of it.
 
-Values are stored inline, so copying a node of a tree costs more the wider its elements
-are, and every counted part of them gains a reference. In M2, copying a shared array of
-32 records took about 0.17 µs with one string in each, and 2.3 µs with 16. Trees may
-therefore hold wide elements through a pointer. M3.8 measures where that pays off.
-`Array` always keeps WIT's layout.
+Trees and arrays store their items inline, whatever their size. Copying a node costs more
+the wider its items are, and every counted part of them gains a reference, so M3.8 measured
+the alternative, a pointer to each item, with nodes of 32 records of an `s64` and 1 to 16
+strings:
 
-Reading past the end of an array with `nth` traps, and `get` returns an `Option`.
-`conj`, `assoc`, `concat` and `slice` make new arrays. Strings are joined with `str`,
-which takes only strings, and cut with `subs`, whose positions are in bytes and must be
-between characters. `chars` and `bytes` turn a string into an array;
+| | 16 bytes, inline / pointer | 40 bytes | 136 bytes |
+|---|---|---|---|
+| Update an item of a shared node | 0.21 / 0.27 µs | 0.60 / 0.30 µs | 2.23 / 0.40 µs |
+| Update an item in place | 9 / 28 ns | 21 / 48 ns | 84 / 133 ns |
+| Read an item | 4 / 11 ns | 16 / 24 ns | 64 / 84 ns |
+| Build a node with `conj` | 0.5 / 1.1 µs | 1.0 / 1.7 µs | 3.5 / 5.5 µs |
+
+A pointer only helps updates of shared nodes with wide items, where it saves 2 µs at most.
+It makes everything else slower, and needs at least 12 more bytes for each item. A leaf is
+therefore an ordinary `Array`, which conversions can share, and `Array` keeps WIT's layout.
+
+A vector is a tree of arrays of 32 items. Its last items are in a separate array, the tail,
+which is only empty if the vector is. The shape depends on nothing but the number of
+items, so equality compares arrays, and skips those that both vectors share unless they
+hold floats. It is written in Abel, in `abel.core`: `array-take` moves a node out of its
+parent, so that each node that nothing else refers to is changed in place. Converting a
+vector to an array copies whole leaves, and an array of up to 32 items becomes a vector's
+tail without a copy.
+
+`count`, `nth`, `get`, `contains?`, `conj`, `assoc`, `concat`, `slice`, `pop` and `empty`
+work on every type of collection that has them. Inference records which types a parameter
+can still have, together with the types of its keys, values and items, so a function that
+uses `nth` takes a `Vec` or an `Array`, and is compiled for each. If nothing decides, the
+type is a `Vec`. Outside of `abel.core`, what a vector consists of is hidden, and vectors
+can't be passed to other components, whose lists are arrays.
+
+`nth`, `assoc` and `slice` trap on positions that a collection doesn't have, and `pop` on
+an empty one. `get` returns an `Option`, or a third argument instead of `none`. Strings are
+joined with `str`, which takes only strings, and cut with `subs`, whose positions are in
+bytes and must be between characters. `chars` and `bytes` turn a string into an array;
 `(bytes->string b)` returns an `Option`, because not all bytes are valid text.
+
+A map is a tree that the hashes of its keys lead through, five bits at a time (a CHAMP
+trie). A node holds an array of entries and one of children, with a bit for each, and a
+child has at least two entries below it. Equal maps therefore have trees of the same shape,
+so `=` compares nodes, and only looks for entries in any order where whole hashes collide.
+A set is a map from its items to `()`, which takes no memory. `dissoc`, `disj`, `keys`,
+`vals`, `vec`, `set` and `into-array` complete the operations above. The order of entries
+follows from the hashes: it is the same in every run, but means nothing.
+
+Every type that works with `=` can be a key, and `(hash x)` returns a `u32` that is the
+same for equal values. It is derived for each type like `=` itself. There is no protocol
+to implement for either, so the two can't disagree. As keys, all NaNs are the same, unlike
+with `=`, because they could never be found otherwise. `-0.0` and `0.0` are the same key,
+as they are equal. An atom hashes by its identity. Hashes have no secret, so someone who
+chooses a program's keys can make its maps slow.
+
+A keyword such as `:name` is a value of the type `Keyword`, which has a name and works
+with `=`. `(assoc m :name value)` sets a field of a record or the value of a keyword in a
+map, depending on the type of `m`. `(:name m)` only reads fields of records, which are
+always there; `(get m :name)` finds a key, which may not be.
 
 Maps are homogeneous: every value has the same type. Data with a fixed set of
 differently typed fields is a record, not a keyword map. This is the largest change
 in habit for Clojure programmers.
 
-`map`, `filter` and similar functions are eager. Pipelines that should avoid
-intermediate collections use transducers, which specialization can compile to a single
-loop. Laziness is not the default because it would cost an allocation per element, and
-because delayed work could suspend, or use a resource, far from where it was written.
+#### Functions of the core library
+
+`abel.core` needs no `:require`, and a program can define any of its names again. Its
+functions take every type of collection. They go through it with an internal iterator that
+gives out one leaf after another as an `Array`, so a `reduce` costs about as much for a
+vector as for an array.
+
+`map`, `filter` and similar functions are eager and return a `Vec`, whatever they are given.
+Laziness is not the default because it would cost an allocation per element, and because
+delayed work could suspend, or use a resource, far from where it was written.
+
+With one argument less, they return a **transducer**, which changes the step of a
+reduction. Pipelines of those make no collections in between, and stop early:
+
+```clojure
+(transduce (comp (map inc) (filter even?)) + 0 items)
+(into [] (comp (remove even?) (take 3)) items)
+```
+
+A step returns a `Step`, which is `(continue result)` or `(reduced result)`. There is no
+step at the end as in Clojure, so `partition-all` is only eager. Transducers are functions
+that are called through function values: on a million integers, the first example took
+103 ms, the same with eager functions 116 ms, and one `reduce` with everything in its
+function 12 ms. What they save is memory and, with `take` and the like, work. The compiler
+could later copy a function for the functions it is given, and so make one loop of them.
+A transducer in a `def` has no type yet; a function that returns it works.
+
+Function parameters have no annotations in the library, so all of these functions accept
+functions that may suspend, and may suspend themselves then.
+
+Where Clojure's functions depend on `nil` or on changing types, Abel's differ:
+
+- `first`, `last`, `find-first` and `index-of` return an `Option`. `any?` is Clojure's
+  `some`, whose name constructs an `Option` here. There is no `rest`, because it would copy.
+- `keep` takes a function that returns an `Option`. So do all steps of `some->`.
+- `update` gives its function an `Option`; `update-or` has a default instead.
+- `reduce` without a first value traps if there are no items.
+- `case` and `condp` need a last form for everything else.
+- `sort-with` takes a function like `<`. `sort` needs a type that works with `<`.
+- `doseq` and `for` accept `:when` and `:let`. Their bodies are functions, so `recur` and
+  `?` can't leave them.
+
+A trap in the library is reported at the call that led to it.
 
 ### 3.6 State
 
@@ -316,11 +400,13 @@ An atom is the only mutable reference in the core language.
 
 - `deref`/`@`, `reset!`, `swap!` and `compare-and-set!` work as Clojure
   programmers expect. `compare-and-set!` compares by identity for heap values and by
-  value for scalars.
+  value for scalars. `=` on two atoms tells whether they are the same one.
 - An instance runs one task at a time and switches only at suspension points. A
   function passed to `swap!` can't suspend, so `swap!` never retries.
-- `swap!` may move the value out while its function runs, which lets the update happen
-  in place. Using the same atom inside that function traps.
+- `swap!` moves the value out while its function runs, which lets the update happen
+  in place. Using the same atom inside that function traps, as does any use but `reset!`
+  after a trap interrupted `swap!`, which only the REPL survives. The other arguments of
+  `swap!` are evaluated before that.
 - To change two atoms together, use an `atomic` block (section 5.2). This is why
   Abel has no refs or STM.
 
@@ -363,6 +449,10 @@ They also carry metadata, so macros can read, keep and add types and `^:export`.
 - A macro and its helpers must be in a module compiled before its use. The REPL
   compiles each form in turn, so a macro is usable in the next form.
 - A macro can make definitions, several with `do`.
+- `->`, `->>`, `as->`, `cond->`, `cond->>`, `some->`, `some->>`, `doto`, `if-not`,
+  `when-not`, `case`, `condp`, `while`, `dotimes`, `doseq`, `for` and `comment` are macros
+  written in Abel. `and`, `or`, `cond`, `when`, `if-let` and `when-let` are part of the
+  compiler, because the library itself uses them, and macros only run once it is compiled.
 - Names that syntax quote qualified work wherever the macro is used, even if the user's
   namespace doesn't require the one they are in.
 - Code that isn't in the source of a use gets the position of the whole use. Messages
@@ -371,8 +461,7 @@ They also carry metadata, so macros can read, keep and add types and `^:export`.
 #### Syntax values
 
 `'form` and `` `form `` are values of the type `Syntax`. It is an ordinary record in the
-namespace `abel.syntax`, which comes with the compiler and is loaded when a program first
-mentions it:
+namespace `abel.syntax`, which comes with the compiler:
 
 ```clojure
 (defrecord Syntax [^Kind kind ^Span span ^(Array Syntax) meta])
@@ -465,6 +554,8 @@ allocations by type.
   canonical ABI's layout.
 - `cabi_realloc` reserves space for the header. Abel can therefore adopt strings and
   arrays received from the host without copying them.
+- An atom is a pointer to a counted block with an `Option`, which is `none` while `swap!`
+  works on the value.
 - A closure is a function-table index and a counted environment, which starts with the
   index of its drop function. A local function that is only called needs neither: what
   it captures is passed as arguments, so a recursive one doesn't refer to itself.
@@ -681,7 +772,9 @@ start from those Suss has proven together: Wasmtime 52.0.1 and the 0.258 `wasm-t
 crates, with WASI 0.3.1.
 
 The runtime itself (allocator, counts, task scheduler) is small. The standard library
-is written in Abel.
+is written in Abel, in the namespaces `abel.core` and `abel.syntax`. A process checks it
+once, in about 20 ms, and every session and build starts from the result. Its
+functions are compiled when something first uses them.
 
 ## 8. REPL
 

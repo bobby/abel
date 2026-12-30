@@ -254,12 +254,13 @@ impl Compiler {
         self.state.namespaces.get_mut(namespace).unwrap().defs.insert(name.clone(), id);
         // It can't be redefined and uses no definitions, so its form is never read.
         let form = Form::new(Kind::Vector(Vec::new()), span);
-        self.state.defs.push(Def {
+        let def = Def {
             param_spans,
             docs: docs.map(Into::into),
             kind: Some(kind),
             ..Def::new(namespace, &name, span, form, class)
-        });
+        };
+        self.state.defs.push(def.into());
         id
     }
 
@@ -306,16 +307,26 @@ impl Compiler {
         })
     }
 
-    /// Adds the imports that a change uses for the first time to what must take effect.
-    pub(crate) fn install_imports(&mut self, entry: &BTreeSet<DefId>) {
-        let changed = self.unit.functions.iter().chain(&self.unit.values);
-        let deps = changed.flat_map(|id| &self.state.def(*id).deps).chain(entry);
-        let new: BTreeSet<_> = deps
-            .copied()
-            .filter(|id| !self.state.installed.contains(id) && self.state.import(*id).is_some())
-            .collect();
-        self.unit.functions.extend(&new);
-        self.state.installed.extend(new);
+    /// Adds what a change uses for the first time to what must take effect: imports, and
+    /// functions that were compiled with the library.
+    pub(crate) fn install_used(&mut self) {
+        let mut open: Vec<_> =
+            self.unit.functions.iter().chain(&self.unit.values).copied().collect();
+        let mut used = Vec::new();
+        if let Some((_, code)) = &self.unit.entry {
+            code.uses(&mut used);
+        }
+        loop {
+            for id in std::mem::take(&mut used) {
+                let is_ready = |id| self.state.import(id).is_some() || self.state.is_library(id);
+                if is_ready(id) && self.state.installed.insert(id) {
+                    self.unit.functions.push(id);
+                    open.push(id);
+                }
+            }
+            let Some(id) = open.pop() else { return };
+            used = self.state.uses(id);
+        }
     }
 
     /// A value in a file is initialized before the program can call other components.

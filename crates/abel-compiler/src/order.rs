@@ -5,14 +5,14 @@
 
 use crate::DefId;
 use crate::compiler::Compiler;
-use crate::ir::{Callee, Expr, ExprKind};
+use crate::ir::{Callee, Code, Expr, ExprKind};
 use crate::state::{Class, DefKind, State};
 use abel_syntax::Diagnostic;
 use std::collections::{HashMap, HashSet};
 
-impl State {
-    /// The definitions that the code of a definition uses itself, in order.
-    pub(crate) fn uses(&self, id: DefId) -> Vec<DefId> {
+impl Code {
+    /// Adds the definitions that the code uses, in order.
+    pub(crate) fn uses(&self, all: &mut Vec<DefId>) {
         fn visit(expr: &Expr, all: &mut Vec<DefId>) {
             match expr.kind {
                 ExprKind::Value(id)
@@ -26,11 +26,18 @@ impl State {
             }
             expr.parts(&mut |part| visit(part, all));
         }
+        self.functions.iter().for_each(|function| visit(&function.body, all));
+    }
+}
+
+impl State {
+    /// The definitions that the code of a definition uses itself, in order.
+    pub(crate) fn uses(&self, id: DefId) -> Vec<DefId> {
         let mut all = Vec::new();
         if let Some(DefKind::Function { code, .. } | DefKind::Value { code, .. }) =
             &self.def(id).kind
         {
-            code.functions.iter().for_each(|function| visit(&function.body, &mut all));
+            code.uses(&mut all);
         }
         all
     }
@@ -71,7 +78,7 @@ impl Compiler {
         }
         for id in ordered.into_iter().filter(|id| values.contains(id)) {
             self.order += 1;
-            if let Some(DefKind::Value { order, .. }) = &mut self.state.defs[id.0 as usize].kind {
+            if let Some(DefKind::Value { order, .. }) = &mut self.state.def_mut(id).kind {
                 *order = self.order;
             }
         }

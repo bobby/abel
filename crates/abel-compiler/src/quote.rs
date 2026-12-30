@@ -1,31 +1,22 @@
 //! Quoted source as values of the type `Syntax`.
 //!
-//! The types are ordinary ones, in the namespace `abel.syntax`. It is written in Abel
-//! and loaded when source first mentions it. `'x` and `` `x `` construct them.
+//! The types are ordinary ones, in the library's namespace `abel.syntax`. `'x` and `` `x ``
+//! construct them.
 
 use crate::DefId;
-use crate::compiler::{Compiler, Result};
+use crate::library::{CORE, SYNTAX};
 use crate::op::{Maker, Op, builtin};
 use crate::resolve::{Annotation, Expr, ExprKind, Resolver, SPECIAL, is_type_variable};
 use crate::state::State;
 use crate::types::{Con, Prim, Type};
 use abel_syntax::{Diagnostic, Form, Kind, Span, Symbol};
 
-/// The namespace of syntax values.
-pub const SYNTAX: &str = "abel.syntax";
-/// The namespace that names which are built in can be written with.
-pub const CORE: &str = "abel.core";
 /// Which field of `Syntax` is its span.
 pub(crate) const SPAN_FIELD: usize = 1;
-const SOURCE: &str = include_str!("syntax.abel");
 
 /// How many levels of a quoted form become one expression.
 const MAX_NESTED: usize = 8;
 
-/// The types of `abel.syntax` that are visible everywhere.
-const VISIBLE: &[&str] = &["Syntax", "MacroError"];
-/// Forms that involve those types.
-const QUOTES: &[&str] = &["quote", "syntax-quote", "defmacro"];
 /// Built-in types that aren't scalars.
 const CORE_TYPES: &[&str] = &["string", "Bytes", "Fn", "Option", "Result", "Array", "Tuple"];
 /// Names that mean the same everywhere without being definitions.
@@ -39,55 +30,16 @@ pub(crate) fn core_name(symbol: &Symbol) -> Option<&str> {
     }
 }
 
-/// The namespaces that need not be required.
-pub(crate) fn always_visible(namespace: &str) -> Option<&'static str> {
-    [CORE, SYNTAX].into_iter().find(|name| *name == namespace)
-}
-
-fn mentions_syntax(form: &Form) -> bool {
-    let here = match &form.kind {
-        Kind::Symbol(symbol) => match symbol.namespace.as_deref() {
-            None => [VISIBLE, QUOTES].iter().any(|names| names.contains(&&*symbol.name)),
-            Some(namespace) => namespace == SYNTAX,
-        },
-        Kind::List(items) | Kind::Vector(items) | Kind::Map(items) | Kind::Set(items) => {
-            items.iter().any(mentions_syntax)
-        }
-        _ => false,
-    };
-    here || form.meta.iter().any(mentions_syntax)
-}
-
-/// The source of a namespace that comes with the compiler.
-pub(crate) fn bundled(namespace: &str) -> Option<(String, String)> {
-    (namespace == SYNTAX).then(|| ("abel/syntax.abel".to_owned(), SOURCE.to_owned()))
-}
-
 impl State {
-    /// A definition of `abel.syntax`, if that is loaded.
+    /// A definition of `abel.syntax`.
     pub fn syntax_def(&self, name: &str) -> Option<DefId> {
         self.namespaces.get(SYNTAX)?.defs.get(name).copied()
-    }
-
-    /// The type that a name has everywhere unless it is redefined.
-    pub(crate) fn visible_syntax_type(&self, name: &str) -> Option<DefId> {
-        self.syntax_def(name).filter(|_| VISIBLE.contains(&name))
     }
 
     /// Whether values of a type are syntax.
     pub fn is_syntax(&self, ty: &Type) -> bool {
         ty.named()
             .is_some_and(|named| Some(self.type_def(named.id).def) == self.syntax_def("Syntax"))
-    }
-}
-
-impl Compiler {
-    /// Loads `abel.syntax` if any form needs it.
-    pub(crate) fn require_syntax(&mut self, ns: &str, forms: &[Form]) -> Result<()> {
-        match ns != SYNTAX && forms.iter().any(mentions_syntax) {
-            true => self.require_from(SYNTAX, None),
-            false => Ok(()),
-        }
     }
 }
 
@@ -329,8 +281,11 @@ impl Resolver<'_> {
         if let Some(id) = record.and_then(find) {
             return within(home(id));
         }
-        if self.state.visible_syntax_type(name).is_some() {
-            return within(SYNTAX);
+        if let Some(id) = self.state.library_def(name) {
+            return within(home(id));
+        }
+        if let Some((id, _)) = self.state.library_case(name) {
+            return within(home(id));
         }
         let is_core = builtin(name).is_some()
             || Prim::from_name(name).is_some()

@@ -1,0 +1,19 @@
+; Names of the library.
+
+; What the library defines can be defined again.
+(defn first [x] (str "my " x))
+(first "own")
+;=> "my own" : string
+(abel.core/first [1])
+;=> (some 1) : (Option s64)
+(vec-push 1)
+;=> error: unknown name `vec-push`
+(abel.core/vec-push 1)
+;=> error: unknown name `abel.core/vec-push`
+
+; They mean the same where their names are used for something else.
+(defn conj [x] x)
+(let [reduce 1 inc 2] (for [x [1]] (+ x reduce inc)))
+;=> [4] : (Vec s64)
+(let [-> 1] (+ -> 1))
+;=> 2 : s64

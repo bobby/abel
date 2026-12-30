@@ -162,6 +162,32 @@
       (then (call $checked_free (local.get $pointer)))))
 
   ;; Strings are UTF-8, so comparing bytes also orders characters.
+  ;; Adds a value to a hash. The low half of the result depends on every bit.
+  (func $mix (export "mix") (param $hash i64) (param $value i64) (result i64)
+    (local.set $hash
+      (i64.mul
+        (i64.xor (local.get $hash) (local.get $value))
+        (i64.const 0x9e3779b97f4a7c15)))
+    (i64.xor (local.get $hash) (i64.shr_u (local.get $hash) (i64.const 32))))
+
+  (func (export "mix_bytes")
+    (param $hash i64) (param $a i32) (param $size i32) (result i64)
+    (local.set $hash (call $mix (local.get $hash) (i64.extend_i32_u (local.get $size))))
+    (block $rest
+      (loop $words
+        (br_if $rest (i32.lt_u (local.get $size) (i32.const 8)))
+        (local.set $hash (call $mix (local.get $hash) (i64.load align=1 (local.get $a))))
+        (local.set $a (i32.add (local.get $a) (i32.const 8)))
+        (local.set $size (i32.sub (local.get $size) (i32.const 8)))
+        (br $words)))
+    (loop $bytes
+      (if (i32.eqz (local.get $size)) (then (return (local.get $hash))))
+      (local.set $hash (call $mix (local.get $hash) (i64.load8_u (local.get $a))))
+      (local.set $a (i32.add (local.get $a) (i32.const 1)))
+      (local.set $size (i32.sub (local.get $size) (i32.const 1)))
+      (br $bytes))
+    (unreachable))
+
   (func (export "bytes_equal")
     (param $a i32) (param $a_size i32) (param $b i32) (param $b_size i32) (result i32)
     (if (i32.ne (local.get $a_size) (local.get $b_size)) (then (return (i32.const 0))))

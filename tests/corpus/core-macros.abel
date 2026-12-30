@@ -1,0 +1,53 @@
+; The macros of `abel.core`.
+
+(array (-> 5 inc (- 2)) (->> 5 inc (- 2)) (-> 5) (-> [1 2] (conj 3) count))
+;=> (array 4 -4 5 3) : (Array s64)
+(->> (range 10) (filter odd?) (map (fn [x] (* x x))) (reduce +))
+;=> 165 : s64
+(as-> 5 x (+ x 1) (- 10 x))
+;=> 4 : s64
+(array (cond-> 1 true inc false (* 10) true (- 5)) (cond->> 1 true (- 5) false inc))
+;=> (array -3 4) : (Array s64)
+(cond-> 1 true)
+;=> error: expected a form after this condition
+(array (some-> (some 1) (checked-add 2)) (some-> (get [1] 5) (checked-add 2)) (some->> (some 1) (checked-sub 5) (checked-sub 1)) (some-> (some 1)))
+;=> (array (some 3) (none) (some -3) (some 1)) : (Array (Option s64))
+(some-> (some 1) inc (checked-add 1))
+;=> error: a number has no case `some`
+(let [a (atom [1])] (deref (doto a (swap! conj 2) (swap! conj 3))))
+;=> [1 2 3] : (Vec s64)
+(array (if-not true 1 2) (if-not false 1 2))
+;=> (array 2 1) : (Array s64)
+(let [a (atom 0)] (when-not false (swap! a inc) (swap! a inc)) (when-not true (reset! a 9)) (deref a))
+;=> 2 : s64
+(comment (undefined 1) x)
+;=> () : unit
+(let [i (atom 0)] (while (< (deref i) 5) (swap! i inc)) (deref i))
+;=> 5 : s64
+(let [sum (atom 0)] (dotimes [i 5] (swap! sum + i)) (dotimes [i (u8 2)] (swap! sum + i)) (deref sum))
+;=> 11 : s64
+(dotimes [i] i)
+;=> error: expected a name and a number, as in `[i 10]`
+(let [all (atom [])] (doseq [x [1 2 3] :when (odd? x) y (range x) :let [z (* x y)]] (swap! all conj z)) (deref all))
+;=> [0 0 3 6] : (Vec s64)
+(for [x [1 2] y ["a" "b"]] (tuple x y))
+;=> [(tuple 1 "a") (tuple 1 "b") (tuple 2 "a") (tuple 2 "b")] : (Vec (Tuple s64 string))
+(for [x #{4}] (inc x))
+;=> [5] : (Vec s64)
+(for [x [1 2] :while true] x)
+;=> error: expected `:when`, `:let` or a name
+(for [x] x)
+;=> error: expected a collection after this name
+(for x x)
+;=> error: expected names and collections, as in `[x items]`
+(defn size [n] (case n 0 "none" 1 "one" (2 3) "few" "many"))
+(array (size 0) (size 3) (size 9))
+;=> (array "none" "few" "many") : (Array string)
+(array (case :b :a 1 :b 2 3) (case "x" ("x" "y") 1 2))
+;=> (array 2 1) : (Array s64)
+(case 1 1 2)
+;=> error: the last form must be a value for everything else
+(let [y 1] (case 1 y 2 3))
+;=> error: expected a literal; `cond` can compare names
+(map (fn [x] (condp < x 100 "large" 10 "medium" "small")) [5 50 500])
+;=> ["small" "medium" "large"] : (Vec string)

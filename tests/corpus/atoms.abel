@@ -1,0 +1,78 @@
+; Atoms are the only values that change.
+
+(let [a (atom 1)] (array @a (swap! a inc) (reset! a 10) (swap! a - 3) @a))
+;=> (array 1 2 10 7 7) : (Array s64)
+(atom "a")
+;=> (atom "a") : (Atom string)
+(atom (atom (some 1)))
+;=> (atom (atom (some 1))) : (Atom (Atom (Option s64)))
+(def ^(Atom s64) hits (atom 0))
+(defn hit [] (swap! hits inc))
+(array (hit) (hit) (deref hits))
+;=> (array 1 2 2) : (Array s64)
+(reset! hits 0)
+;=> 0 : s64
+; Heap values, with other references to the old one and without.
+(let [a (atom (array "a")) before @a] (swap! a conj "b") (array before @a))
+;=> (array (array "a") (array "a" "b")) : (Array (Array string))
+(let [a (atom (array 1))] (loop [i 0] (if (< i 1000) (do (swap! a conj i) (recur (inc i))) (count @a))))
+;=> 1001 : s64
+(let [a (atom "x")] (reset! a "y") (reset! a "z") @a)
+;=> "z" : string
+; The function can be anything that is called.
+(let [a (atom 2) n 5] (swap! a (fn [x] (* x n))) (swap! a (fn [x y] (+ x y)) 1) @a)
+;=> 11 : s64
+(let [a (atom 2) f (if (= @a 2) (fn [x] (* x 10)) inc)] (swap! a f))
+;=> 20 : s64
+(let [fs (array inc dec) a (atom 2)] (swap! a (nth fs 1)))
+;=> 1 : s64
+(defrecord Node [^s64 value ^(Option (Atom Node)) next])
+(let [a (atom (->Node 1 (none)))] (swap! a :value))
+;=> error: expected `Node`, found `s64`
+(let [a (atom (->Node 1 (none))) b (->Node 2 (some a))] (reset! a (->Node 3 (none))) b)
+;=> (->Node 2 (some (atom (->Node 3 (none))))) : Node
+; Arguments are evaluated before the value is taken out.
+(let [a (atom 2)] (swap! a + @a))
+;=> 4 : s64
+(let [a (atom 2)] (swap! a (fn [x] (+ x @a))))
+;=> trap: the atom is being changed by `swap!`, or a trap interrupted that
+(let [a (atom 2)] (swap! a (fn [x] (swap! a inc))))
+;=> trap: the atom is being changed by `swap!`, or a trap interrupted that
+(let [a (atom "a")] (swap! a (fn [x] (reset! a "b"))))
+;=> trap: the atom is being changed by `swap!`, or a trap interrupted that
+(let [a (atom "a")] (swap! a (fn [x] (if (compare-and-set! a "a" "b") x x))))
+;=> trap: the atom is being changed by `swap!`, or a trap interrupted that
+; Scalars are compared by value, and what is in memory by identity.
+(let [a (atom 1)] (array (compare-and-set! a 2 3) (compare-and-set! a 1 3) (= @a 3)))
+;=> (array false true true) : (Array bool)
+(let [a (atom (array 1)) old @a new (array 2)] (array (compare-and-set! a (array 1) new) (compare-and-set! a old new) (= @a new)))
+;=> (array false true true) : (Array bool)
+(let [a (atom ##NaN) b (atom (some 0.5))] (array (compare-and-set! a ##NaN 1.0) (compare-and-set! b (some 0.5) (none)) (= @b (none))))
+;=> (array true true true) : (Array bool)
+(let [a (atom 1) b (atom 1)] (array (= a a) (= a b) (= (some a) (some a))))
+;=> (array true false true) : (Array bool)
+; Functions in atoms, and atoms in functions.
+(defn counter [] (let [n (atom 0)] (fn [] (swap! n inc))))
+(let [a (counter) b (counter)] (a) (a) (b) (array (a) (b)))
+;=> (array 3 2) : (Array s64)
+(let [f (atom inc)] (swap! f (fn [g] (fn [x] (g (g x))))) (@f 1))
+;=> 3 : s64
+(= (atom inc) (atom inc))
+;=> false : bool
+(let [^(Atom u8) a (atom 200)] (swap! a + 100))
+;=> trap: integer overflow
+(let [^(Atom f64) a (atom 1)] (reset! a 2) (swap! a + 1))
+;=> 3.0 : f64
+(let [a (atom (none))] 1)
+;=> error: can't infer the type of `a`
+(swap! 1 inc)
+;=> error: expected `(Atom _)`, found a number
+(swap! (atom 1))
+;=> error: `swap!` needs an atom and a function, found 1
+(defn update-both [f a b] (swap! a f) (swap! b f) (tuple @a @b))
+(update-both (fn [s] (str s "!")) (atom "a") (atom "b"))
+;=> (tuple "a!" "b!") : (Tuple string string)
+; A long chain of atoms is dropped without recursion.
+(defrecord Link [^(Option (Atom Link)) next])
+(loop [i 0 last (->Link (none))] (if (< i 20000) (recur (inc i) (->Link (some (atom last)))) (= i 20000)))
+;=> true : bool

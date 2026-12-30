@@ -1,0 +1,101 @@
+; Vectors, and the operations that work on several types of collections.
+
+[1 2 3]
+;=> [1 2 3] : (Vec s64)
+["a" (str "b" "c")]
+;=> ["a" "bc"] : (Vec string)
+(let [^(Vec u8) none []] none)
+;=> [] : (Vec u8)
+[1 2.5]
+;=> [1.0 2.5] : (Vec f64)
+[1 "a"]
+;=> error: expected a number, found `string`
+[[1 2] [] [3]]
+;=> [[1 2] [] [3]] : (Vec (Vec s64))
+(array [1] [2 3])
+;=> (array [1] [2 3]) : (Array (Vec s64))
+(array (count [1 2 3]) (nth [1 2 3] 2))
+;=> (array 3 3) : (Array s64)
+(tuple (get ["a" "b"] 1) (get ["a"] 1) (get ["a"] -1) (get ["a"] 1 "z") (get ["a"] 0 "z"))
+;=> (tuple (some "b") (none) (none) "z" "a") : (Tuple (Option string) (Option string) (Option string) string string)
+(array (contains? [5 6] 1) (contains? [5 6] 2) (contains? (array 5) 0) (contains? (array 5) -1))
+;=> (array true false true false) : (Array bool)
+(let [a ["x"] b (conj a "y" "z") c (conj a "w")] [a b c])
+;=> [["x"] ["x" "y" "z"] ["x" "w"]] : (Vec (Vec string))
+(let [a ["a" "b" "c"] b (assoc a 0 "z" 2 "y")] [a b])
+;=> [["a" "b" "c"] ["z" "b" "y"]] : (Vec (Vec string))
+(concat ["a"] ["b" "c"] [] ["d"])
+;=> ["a" "b" "c" "d"] : (Vec string)
+(concat [1] (array 2))
+;=> error: expected `(Vec number)`, found `(Array number)`
+(slice ["a" "b" "c" "d"] 1 3)
+;=> ["b" "c"] : (Vec string)
+(let [v ["a" "b"]] [v (pop v) (pop (pop v)) (empty v)])
+;=> [["a" "b"] ["a"] [] []] : (Vec (Vec string))
+(let [v (array "a" "b")] [v (pop v) (empty v)])
+;=> [(array "a" "b") (array "a") (array)] : (Vec (Array string))
+(tuple (vec (array 1 2)) (into-array [1 2]) (vec [1]) (into-array (array "a")))
+;=> (tuple [1 2] (array 1 2) [1] (array "a")) : (Tuple (Vec s64) (Array s64) (Vec s64) (Array string))
+
+; Mistakes are reported where they are made.
+(nth [1 2] 2)
+;=> trap: the index is out of range
+(nth [1 2] -1)
+;=> trap: the index is out of range
+(assoc [1] 1 5)
+;=> trap: the index is out of range
+(slice [1 2] 1 3)
+;=> trap: the index is out of range
+(slice [1 2] 2 1)
+;=> trap: the index is out of range
+(slice [1 2] -1 1)
+;=> trap: the index is out of range
+(let [^(Vec s64) none []] (pop none))
+;=> trap: the collection is empty
+(let [^(Array s64) none (array)] (pop none))
+;=> trap: the collection is empty
+(count 5)
+;=> error: expected a collection, found a number
+(conj "ab" "c")
+;=> error: expected a collection, found `string`
+
+; Equality compares the items.
+(array (= [1 2] [1 2]) (= [1 2] [1 3]) (= [1] [1 2]) (= ["a"] [(str "a" "")]) (not= [1] []))
+;=> (array true false false true true) : (Array bool)
+(= [inc] [inc])
+;=> error: `(Vec (Fn [_] _))` can't be compared, because it contains a function
+
+; Trees of several levels.
+(defn numbers [^s64 n] (loop [i 0 all []] (if (= i n) all (recur (inc i) (conj all i)))))
+(defn total [xs] (loop [i 0 sum 0] (if (= i (count xs)) sum (recur (inc i) (+ sum (nth xs i))))))
+(array (total (numbers 32)) (total (numbers 33)) (total (numbers 1056)) (total (numbers 1057)) (total (numbers 40000)))
+;=> (array 496 528 557040 558096 799980000) : (Array s64)
+(total (array 1 2 3))
+;=> 6 : s64
+(let [a (numbers 2000) b (assoc a 5 0 1999 0) c (pop a)] (array (total a) (total b) (total c) (count c)))
+;=> (array 1999000 1996996 1997001 1999) : (Array s64)
+(= (pop (numbers 1057)) (numbers 1056))
+;=> true : bool
+(= (concat (numbers 700) (slice (numbers 1500) 700 1500)) (numbers 1500))
+;=> true : bool
+
+; What a function does with a parameter decides which collections it takes.
+(defn ends [xs] (tuple (nth xs 0) (nth xs (dec (count xs)))))
+(tuple (ends [1 2 3]) (ends (array "a" "b")))
+;=> (tuple (tuple 1 3) (tuple "a" "b")) : (Tuple (Tuple s64 s64) (Tuple string string))
+(ends 5)
+;=> error: expected a `Vec` or `Array`, found a number
+(defn with [xs x] (conj xs x))
+(tuple (with [1] 2) (with (array "a") "b"))
+;=> (tuple [1 2] (array "a" "b")) : (Tuple (Vec s64) (Array string))
+(defn fresh [x] (conj (empty [x]) x x))
+(fresh "a")
+;=> ["a" "a"] : (Vec string)
+
+; What a vector consists of is hidden.
+(:tail [1])
+;=> error: expected a record, found `(Vec number)`
+(vec-push 1 2 3 4)
+;=> error: unknown name `vec-push`
+(array-take (array 1) 0 2)
+;=> error: unknown name `array-take`

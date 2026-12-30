@@ -20,3 +20,6 @@
 
 (defn use-quickly []
   (quickly fetch))
+
+(defn remember [cache key]
+  (swap! cache (fn [old] (str old (fetch key)))))

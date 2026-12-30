@@ -4,6 +4,8 @@ use abel_compiler::Loader;
 use abel_session::{Error, Evaluated, Session};
 use abel_syntax::read_all;
 use abel_wit::Packages;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 struct Files(&'static [(&'static str, &'static str)]);
@@ -126,13 +128,19 @@ fn a_session_survives_traps_and_interrupts() {
     assert!(fail(s, "(quot x 0)").contains("division by zero"));
     assert!(fail(s, "(deep 1)").contains("stack overflow"));
     let interrupter = s.interrupter();
+    let stopped = Arc::new(AtomicBool::new(false));
+    let is_stopped = stopped.clone();
     let thread = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(50));
-        interrupter.interrupt();
+        // The first may come before the evaluation has started.
+        while !is_stopped.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(50));
+            interrupter.interrupt();
+        }
     });
     assert!(
         fail(s, "(loop [i 0] (if (< i 0) i (recur (wrapping-add i 0))))").contains("interrupted")
     );
+    stopped.store(true, Ordering::Relaxed);
     thread.join().unwrap();
     assert_eq!(eval(s, "(+ x 1)"), "8 : s64");
 }
@@ -390,7 +398,10 @@ fn generic_functions_across_forms() {
     let s = &mut session(&[]);
     assert_eq!(eval(s, "(defn add [a b] (+ a b))"), "add : (Fn [a a] a), where a is a number");
     let ty = eval(s, "(defn index-of [xs x] (loop [i 0] (if (= (nth xs i) x) i (recur (inc i)))))");
-    assert_eq!(ty, "index-of : (Fn [(Array a) a] s64), where a works with `=`");
+    assert_eq!(
+        ty,
+        "index-of : (Fn [a b] s64), where a is a `Vec` or `Array` of b and b works with `=`"
+    );
     assert_eq!(eval(s, "(defrecord Pair [^a x ^b y])"), "Pair : type");
     assert_eq!(eval(s, "(defn pair [x y] (->Pair x y))"), "pair : (Fn [a b] (Pair a b))");
     assert_eq!(eval(s, "(def p (pair (add 1 2) \"three\"))"), "p : (Pair s64 string)");
@@ -740,4 +751,31 @@ fn implementations_across_namespaces() {
     assert!(error.contains("through `show for Name`"), "{error}");
     eval(s, "(ns app (:require [order :as o]))");
     assert_eq!(eval(s, "o/a"), "\"--x--x\" : string");
+}
+
+#[test]
+fn an_atom_that_was_interrupted_can_be_reset() {
+    let s = &mut session(&[]);
+    eval(s, "(def a (atom (array \"x\"))) (def other (atom 1))");
+    eval(s, "(defn stop [xs] (do (nth xs 9) xs))");
+    assert!(fail(s, "(swap! a stop)").contains("the index is out of range"));
+    for text in ["@a", "(swap! a conj \"y\")", "(compare-and-set! a (array) (array))"] {
+        assert!(fail(s, text).contains("the atom is being changed by `swap!`"), "{text}");
+    }
+    assert_eq!(eval(s, "a"), "#<interrupted atom> : (Atom (Array string))");
+    // Others are as they were.
+    assert_eq!(eval(s, "(swap! other inc)"), "2 : s64");
+    assert_eq!(eval(s, "(do (reset! a (array \"z\")) (swap! a conj \"y\"))").len(), 32);
+    assert_eq!(eval(s, "@a"), "(array \"z\" \"y\") : (Array string)");
+}
+
+#[test]
+fn an_atom_outlives_the_functions_that_use_it() {
+    let s = &mut session(&[]);
+    eval(s, "(def a (atom 0)) (defn add [] (swap! a + 1)) (add)");
+    eval(s, "(defn add [] (swap! a + 10))");
+    assert_eq!(eval(s, "(add)"), "11 : s64");
+    // Results are dropped once they are printed, but not what they refer to.
+    assert_eq!(eval(s, "a"), "(atom 11) : (Atom s64)");
+    assert_eq!(eval(s, "a"), "(atom 11) : (Atom s64)");
 }

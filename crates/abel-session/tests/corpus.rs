@@ -7,7 +7,7 @@
 
 use abel_compiler::emit::{self, Options};
 use abel_compiler::{Compiler, NoLoader, NoWit, State, Type, TypeKind, runtime};
-use abel_session::{Error, Program, Session, Value, explain, heap};
+use abel_session::{Error, MacroHost, Program, Session, Value, explain, heap};
 use abel_syntax::{Form, read_one};
 use abel_wit::Packages;
 use std::path::Path;
@@ -79,6 +79,7 @@ fn session_results(cases: &[Case]) -> Vec<String> {
 
 fn compile(text: &str) -> Result<Compiler, Error> {
     let mut compiler = Compiler::new(Box::new(NoLoader), Box::new(NoWit));
+    compiler.macros = Box::new(MacroHost::new().unwrap());
     compiler.load_file("corpus", text).map_err(Error::Compile)?;
     Ok(compiler)
 }
@@ -185,7 +186,14 @@ fn component_results(cases: &[Case], program: &str, results: &mut [String]) {
         let mut program = program.to_owned();
         for error in errors {
             let message = &error.message;
-            let reasons = ["functions can't be", "contains itself", "no `unit` values", "is empty"];
+            let reasons = [
+                "functions can't be",
+                "atoms can't be",
+                "contains itself",
+                "no `unit` values",
+                "is empty",
+                "use an `Array`",
+            ];
             assert!(reasons.iter().any(|reason| message.contains(reason)), "{message}");
             let name = message.split('`').nth(1).unwrap();
             let index: usize = name.strip_prefix("case-").unwrap().parse().unwrap();
@@ -267,7 +275,8 @@ fn show(state: &State, ty: &Type, value: Option<&component::Val>) -> String {
                         panic!("`{ty}` isn't a variant")
                     };
                     let case = cases.iter().find(|case| case.name == *name).unwrap();
-                    let types: Vec<_> = case.fields.iter().map(|f| f.ty.clone()).collect();
+                    let types: Vec<_> =
+                        case.fields.iter().map(|f| f.ty.substitute(parts)).collect();
                     call(
                         name,
                         match (&types[..], payload.as_deref()) {
@@ -331,11 +340,15 @@ fn corpus() {
     let mut files: Vec<_> = directory.read_dir().unwrap().map(|e| e.unwrap().path()).collect();
     files.sort();
     assert!(!files.is_empty());
-    let mut report = String::new();
-    for path in files {
+    let check_file = |path: std::path::PathBuf| {
         let name = path.file_name().unwrap().to_str().unwrap();
-        report += &check(name, &std::fs::read_to_string(&path).unwrap());
-    }
+        check(name, &std::fs::read_to_string(&path).unwrap())
+    };
+    let report: String = std::thread::scope(|scope| {
+        let threads: Vec<_> =
+            files.into_iter().map(|path| scope.spawn(|| check_file(path))).collect();
+        threads.into_iter().map(|thread| thread.join().unwrap()).collect()
+    });
     assert!(report.is_empty(), "\n{report}");
 }
 
@@ -352,4 +365,30 @@ fn the_harness_detects_failures() {
     let results = [("session", vec!["1 : s64".into()]), ("module", vec!["2 : s64".into()])];
     let report = failures("paths", &cases, &results);
     assert!(report.contains("session: 1 : s64") && report.contains("module: 2 : s64"));
+}
+
+/// Everything that a program can use without requiring it says what it does, and is used
+/// in a test.
+#[test]
+fn the_library_is_documented_and_tested() {
+    let compiler = Compiler::new(Box::new(NoLoader), Box::new(NoWit));
+    let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus");
+    let files = std::fs::read_dir(directory).unwrap();
+    let texts: Vec<_> =
+        files.map(|file| std::fs::read_to_string(file.unwrap().path()).unwrap()).collect();
+    let is_part = |c: char| !c.is_whitespace() && !"()[]{};\"`^".contains(c);
+    let words: std::collections::HashSet<_> = texts
+        .iter()
+        .flat_map(|text| text.lines().filter(|line| !line.starts_with(';')))
+        .flat_map(|line| line.split(|c| !is_part(c)))
+        .collect();
+    let state = compiler.state();
+    let mut count = 0;
+    for def in state.public_library() {
+        count += 1;
+        assert!(def.docs.is_some(), "`{}` has no documentation", def.name);
+        assert!(words.contains(&*def.name), "`{}` has no test", def.name);
+    }
+    // It found them at all.
+    assert!(count > 80, "{count}");
 }

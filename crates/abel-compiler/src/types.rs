@@ -167,6 +167,86 @@ impl fmt::Display for Mask {
     }
 }
 
+/// A type of collection that functions such as `conj` work with. If nothing decides
+/// between several, it is the first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Collection {
+    Vec,
+    Map,
+    Set,
+    Array,
+}
+
+impl Collection {
+    pub(crate) const ALL: [Collection; 4] =
+        [Collection::Vec, Collection::Map, Collection::Set, Collection::Array];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Collection::Vec => "Vec",
+            Collection::Map => "Map",
+            Collection::Set => "Set",
+            Collection::Array => "Array",
+        }
+    }
+}
+
+/// The types of collections that something might still have.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Collections(u8);
+
+impl Collections {
+    pub const ANY: Collections = Collections(0b1111);
+    /// Those whose items have positions.
+    pub const ORDERED: Collections =
+        Collections(1 << Collection::Vec as u8 | 1 << Collection::Array as u8);
+    /// Those whose items have keys.
+    pub const KEYED: Collections = Collections(Self::ORDERED.0 | 1 << Collection::Map as u8);
+
+    pub const fn of(kind: Collection) -> Self {
+        Collections(1 << kind as u8)
+    }
+
+    pub fn contains(self, kind: Collection) -> bool {
+        self.0 & Self::of(kind).0 != 0
+    }
+
+    pub fn meet(self, other: Self) -> Option<Self> {
+        (self.0 & other.0 != 0).then_some(Self(self.0 & other.0))
+    }
+
+    pub fn first(self) -> Collection {
+        Collection::ALL.into_iter().find(|kind| self.contains(*kind)).expect("it is never empty")
+    }
+
+    pub fn single(self) -> Option<Collection> {
+        self.0.is_power_of_two().then(|| self.first())
+    }
+}
+
+impl fmt::Display for Collections {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if *self == Self::ANY {
+            return f.write_str("a collection");
+        }
+        let names = Collection::ALL.into_iter().filter(|kind| self.contains(*kind));
+        let names: Vec<_> = names.map(|kind| format!("`{}`", kind.name())).collect();
+        write!(f, "a {}", names.join(" or "))
+    }
+}
+
+/// What is known about a variable that stands for a collection.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Items {
+    pub kinds: Collections,
+    /// What finds a part of it: a position, or a key of a map, or an item of a set.
+    pub key: Type,
+    pub value: Type,
+    /// What it consists of. Those of a map are tuples of a key and a value.
+    pub item: Type,
+}
+
 /// A complete type.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Type {
@@ -192,6 +272,8 @@ pub enum Con {
     Tuple,
     Array,
     String,
+    /// A mutable reference.
+    Atom,
 }
 
 /// How a part is written that says that a function may suspend.
@@ -242,6 +324,7 @@ impl Con {
             (Con::Tuple, _) => "Tuple",
             (Con::Array, _) => "Array",
             (Con::String, _) => "string",
+            (Con::Atom, _) => "Atom",
         };
         match parts {
             [] => name.to_owned(),
@@ -417,9 +500,21 @@ pub struct Limits {
     /// For a variable that says whether a function may suspend: other such variables. If
     /// one of those functions may, so may this one.
     pub suspension: Option<Vec<u32>>,
+    /// Only these collections.
+    pub items: Option<Items>,
 }
 
 impl Generic {
+    /// Whether anything but the parts of a collection depends on a variable.
+    fn is_used(&self, var: u32) -> bool {
+        let Signature { params, ret, .. } = &self.signature;
+        let limits = &self.vars[var as usize];
+        params.iter().chain([ret]).any(|ty| ty.mentions(var))
+            || limits.mask.is_some()
+            || limits.equality
+            || limits.order
+    }
+
     /// The signature for some types.
     pub fn specialize(&self, args: &[Type]) -> Signature {
         Signature {
@@ -433,18 +528,43 @@ impl Generic {
 /// Writes the function's type, followed by what limits its variables.
 impl fmt::Display for Generic {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.signature.fmt(f)?;
+        // Name only those that are shown.
+        let mut names = 0..;
+        let mut name = |index| match self.is_used(index) {
+            true => Type::Var(names.next().unwrap()),
+            false => Type::Var(index),
+        };
+        let names: Vec<_> = (0..self.vars.len() as u32).map(&mut name).collect();
+        self.specialize(&names).fmt(f)?;
         let mut limits = Vec::new();
-        for (index, var) in self.vars.iter().enumerate() {
-            let name = variable(index as u32);
+        for (var, name) in self.vars.iter().zip(&names) {
             limits.extend(var.mask.map(|mask| format!("{name} is {mask}")));
+            if let Some(Items { kinds, key, value, item }) = &var.items {
+                // Say only what the rest of the type depends on.
+                let shown = |ty: &Type| match ty {
+                    Type::Var(index) => self.is_used(*index),
+                    _ => true,
+                };
+                let mut text = format!("{name} is {kinds}");
+                if shown(item) {
+                    text += &format!(" of {}", item.substitute(&names));
+                }
+                let parts = [("keys", key), ("values", value)].into_iter();
+                let has_keys = kinds.meet(Collections::ORDERED) != Some(*kinds);
+                let parts = parts.filter(|(_, ty)| has_keys && shown(ty) && *ty != item);
+                let parts: Vec<_> =
+                    parts.map(|(what, ty)| format!("{what} {}", ty.substitute(&names))).collect();
+                if !parts.is_empty() {
+                    text += &format!(" with {}", parts.join(" and "));
+                }
+                limits.push(text);
+            }
             limits.extend(var.equality.then(|| format!("{name} works with `=`")));
             limits.extend(var.order.then(|| format!("{name} works with `<`")));
         }
-        limits.extend(
-            (self.needs.iter())
-                .map(|need| format!("{} implements `{}`", need.ty, need.protocol.name)),
-        );
+        limits.extend((self.needs.iter()).map(|need| {
+            format!("{} implements `{}`", need.ty.substitute(&names), need.protocol.name)
+        }));
         if !limits.is_empty() {
             write!(f, ", where {}", limits.join(" and "))?;
         }

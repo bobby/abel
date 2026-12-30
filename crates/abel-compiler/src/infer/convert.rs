@@ -115,6 +115,11 @@ fn number(shape: &Shape) -> Option<Mask> {
     shape.mask().filter(|mask| mask.is_within(Mask::NUMBER))
 }
 
+/// Whether something can't be a number.
+fn is_other(shape: &Shape) -> bool {
+    matches!(shape, Shape::Items(..)) || shape.is_decided() && number(shape).is_none()
+}
+
 pub(super) fn literal(expr: &Expr) -> Option<Literal> {
     match &expr.kind {
         ExprKind::Int(value) => Some(Literal::Int(*value)),
@@ -253,7 +258,8 @@ impl<'a> Engine<'a> {
             return self.try_expected(join);
         }
         if let Rule::Shared { elsewhere: true, .. } = join.rule {
-            let is_decided = self.shape(join.to).is_decided();
+            let shape = self.shape(join.to);
+            let is_decided = shape.is_decided() || is_other(shape);
             for part in join.parts.iter().filter(|_| is_decided) {
                 let parts = vec![*part];
                 self.require(Pending::Join(Join { parts, to: join.to, rule: Rule::Expected }));
@@ -261,7 +267,7 @@ impl<'a> Engine<'a> {
             return is_decided;
         }
         let shapes: Vec<_> = join.parts.iter().map(|part| self.shape(part.ty).clone()).collect();
-        if shapes.iter().any(|shape| shape.is_decided() && number(shape).is_none()) {
+        if shapes.iter().any(is_other) {
             self.equate(join);
             return true;
         }
@@ -351,7 +357,6 @@ impl<'a> Engine<'a> {
     fn try_expected(&mut self, join: &Join<'a>) -> bool {
         let part = join.parts[0];
         let ((from, from_shape, _), (to, to_shape, _)) = (self.root(part.ty), self.root(join.to));
-        let is_other = |shape: &Shape| shape.is_decided() && number(shape).is_none();
         if part.literal.is_some() || from == to || is_other(from_shape) || is_other(to_shape) {
             self.equate(join);
             return true;

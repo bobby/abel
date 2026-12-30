@@ -106,7 +106,7 @@ fn layouts_match_the_canonical_abi() {
         }
         let state = compiler.state();
         let layouts = Layouts::new(state);
-        for (id, def) in state.defs() {
+        for (id, def) in state.defs().filter(|(id, _)| !state.is_library(*id)) {
             let ty = state.type_of_def(id);
             let (wit_id, wit_def) = (resolve.types.iter())
                 .find(|(_, t)| t.name.as_deref() == Some(&def.name.to_lowercase()))

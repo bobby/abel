@@ -2,7 +2,7 @@
 
 use crate::syntax::{self, Problem, Tree};
 use abel_compiler::layout::Layouts;
-use abel_compiler::{Con, Prim, State, Type};
+use abel_compiler::{Collection, Con, Prim, State, Type};
 use abel_syntax::{Form, Kind, Sources, Span};
 use std::fmt;
 use wasmtime::Val;
@@ -28,7 +28,14 @@ enum Data {
     String(String, usize),
     /// A constructor with its arguments, and how many arguments were left out.
     Call(String, Vec<Data>, usize),
+    /// The items of a collection between brackets, and how many were left out.
+    Items(&'static str, Vec<Data>, &'static str, usize),
+    /// The keys and values of a map in turns, and how many were left out.
+    Entries(Vec<Vec<Data>>, usize),
+    Keyword(String),
     Function,
+    /// An atom whose value is lost.
+    Interrupted,
     /// A quoted form.
     Syntax(Form),
     /// A part that is too deep or too much to show.
@@ -125,6 +132,10 @@ impl Reader<'_> {
         if self.state.is_syntax(ty) {
             return self.syntax(|reader| reader.flat(ty, bits));
         }
+        if let Some(kind) = self.opaque(ty) {
+            // Such a record has only numbers and arrays, which are flat as they are in memory.
+            return self.collection(kind, ty, bits, depth);
+        }
         let Some(cases) = self.layouts().cases(ty) else {
             return match ty {
                 Type::Prim(prim) => Self::prim(*prim, bits.first().copied().unwrap_or(0)),
@@ -154,6 +165,10 @@ impl Reader<'_> {
         if self.state.is_syntax(ty) {
             return self.syntax(|reader| reader.memory(ty, at, 0));
         }
+        if let Some(kind) = self.opaque(ty) {
+            let bits = self.record_bits(ty, at);
+            return self.collection(kind, ty, &bits, depth);
+        }
         let (size, _) = self.layouts().size_align(ty);
         let Some(cases) = self.layouts().cases(ty) else {
             return match ty {
@@ -177,8 +192,123 @@ impl Reader<'_> {
         self.call(ty, case, args)
     }
 
+    /// What kind of collection a type of the library is.
+    fn opaque(&self, ty: &Type) -> Option<Collection> {
+        let Type::Con(con @ Con::Named(_), _) = ty else { return None };
+        self.state.collection(con)
+    }
+
+    /// The flat form of a record of numbers and arrays in memory.
+    fn record_bits(&self, ty: &Type, at: u32) -> Vec<u64> {
+        let layouts = self.layouts();
+        let cases = layouts.cases(ty).expect("it is a record");
+        let mut bits = Vec::new();
+        for (slot, offset) in cases.cases[0].iter().zip(layouts.offsets(&cases, 0)) {
+            let at = at + offset;
+            match &slot.ty {
+                Type::Con(Con::Named(_), _) => bits.extend(self.record_bits(&slot.ty, at)),
+                Type::Prim(_) => bits.push(number(self.memory, at, layouts.size_align(&slot.ty).0)),
+                _ => bits.extend([at, at + 4].map(|at| number(self.memory, at, 4))),
+            }
+        }
+        bits
+    }
+
+    /// Reads a collection of the library from the flat form of its record.
+    fn collection(&mut self, kind: Collection, ty: &Type, bits: &[u64], depth: usize) -> Data {
+        if let Collection::Map | Collection::Set = kind {
+            return self.map(kind, ty, bits, depth);
+        }
+        let &[size, _, root, nodes, tail, rest] = bits else { unreachable!("it is a vector") };
+        let fields = self.state.record(ty).expect("it is a record");
+        let mut items = Vec::new();
+        self.leaves(&fields[2].ty, root as u32, nodes as u32, depth, &mut items);
+        self.items(&fields[3].ty, tail as u32, rest as u32, depth, &mut items);
+        let hidden = size as usize - items.len();
+        Data::Items("[", items, "]", hidden)
+    }
+
+    /// Reads a map, or a set, which is a map from its items to nothing.
+    fn map(&mut self, kind: Collection, ty: &Type, bits: &[u64], depth: usize) -> Data {
+        let mut fields = self.state.record(ty).expect("it is a record");
+        if kind == Collection::Set {
+            fields = self.state.record(&fields[0].ty).expect("it is a map");
+        }
+        let node = self.state.record(&fields[1].ty).expect("it is a node");
+        let (entries, nodes) = (&node[2].ty, &node[3].ty);
+        let &[size, _, _, first, count, children, others] = bits else {
+            unreachable!("it is a map")
+        };
+        let mut open = vec![[first, count, children, others].map(|word| word as u32)];
+        let mut items = Vec::new();
+        let Type::Con(_, parts) = nodes else { unreachable!() };
+        let (node_size, _) = self.layouts().size_align(&parts[0]);
+        while let Some([first, count, children, others]) = open.pop() {
+            self.items(entries, first, count, depth, &mut items);
+            if self.left == 0 || items.len() == MAX_ITEMS {
+                break;
+            }
+            for i in (0..others).rev() {
+                let bits = self.record_bits(&parts[0], children + i * node_size);
+                open.push([2, 3, 4, 5].map(|i| bits[i] as u32));
+            }
+        }
+        let hidden = size as usize - items.len();
+        let parts = |item| match item {
+            Data::Call(_, parts, _) => parts,
+            hidden => vec![hidden],
+        };
+        match kind {
+            Collection::Set => {
+                let items = items.into_iter().map(|item| parts(item).swap_remove(0)).collect();
+                Data::Items("#{", items, "}", hidden)
+            }
+            _ => Data::Entries(items.into_iter().map(parts).collect(), hidden),
+        }
+    }
+
+    /// Reads the items below an array of nodes.
+    fn leaves(&mut self, ty: &Type, at: u32, count: u32, depth: usize, items: &mut Vec<Data>) {
+        let Type::Con(_, parts) = ty else { unreachable!() };
+        let (size, _) = self.layouts().size_align(&parts[0]);
+        let cases = self.layouts().cases(&parts[0]).expect("a node is a leaf or a branch");
+        for i in 0..count {
+            let at = at + i * size;
+            let case = number(self.memory, at, cases.tag) as usize;
+            let offset = self.layouts().offsets(&cases, case)[0];
+            let [a, b] = [0, 4].map(|word| number(self.memory, at + offset + word, 4) as u32);
+            match (case, &cases.cases[case][0].ty) {
+                (0, ty) => self.items(ty, a, b, depth, items),
+                (_, ty) => self.leaves(ty, a, b, depth, items),
+            }
+        }
+    }
+
+    /// Reads the items of an array, as long as they are shown.
+    fn items(&mut self, ty: &Type, at: u32, count: u32, depth: usize, items: &mut Vec<Data>) {
+        let Type::Con(_, parts) = ty else { unreachable!() };
+        let (size, _) = self.layouts().size_align(&parts[0]);
+        for i in 0..count {
+            if self.left == 0 || items.len() == MAX_ITEMS {
+                break;
+            }
+            items.push(self.memory(&parts[0], at + i * size, depth + 1));
+        }
+    }
+
     fn call(&self, ty: &Type, case: usize, args: Vec<Data>) -> Data {
         let Type::Con(con, _) = ty else { unreachable!() };
+        if let (Con::Atom, [Data::Call(_, held, _)]) = (con, &args[..]) {
+            return match held.is_empty() {
+                true => Data::Interrupted,
+                false => Data::Call("atom".into(), held.clone(), 0),
+            };
+        }
+        if let (Con::Named(named), [Data::String(name, 0)]) = (con, &args[..])
+            && self.state.is_opaque(named)
+        {
+            return Data::Keyword(name.clone());
+        }
         // A constructor around nothing that is shown says little.
         if !args.is_empty() && args.iter().all(|arg| matches!(arg, Data::Hidden)) {
             return Data::Hidden;
@@ -188,7 +318,7 @@ impl Reader<'_> {
 
     /// A string, array or function, given its two words.
     fn block(&mut self, ty: &Type, a: u32, b: u32, depth: usize) -> Data {
-        let Type::Con(con, parts) = ty else { unreachable!() };
+        let Type::Con(con, _) = ty else { unreachable!() };
         match con {
             Con::Fn => Data::Function,
             Con::String => {
@@ -198,15 +328,8 @@ impl Reader<'_> {
                 Data::String(kept.to_owned(), text.len() - kept.len())
             }
             _ => {
-                let (size, _) = self.layouts().size_align(&parts[0]);
-                let shown = b.min(MAX_ITEMS as u32);
                 let mut items = Vec::new();
-                for i in 0..shown {
-                    if self.left == 0 {
-                        break;
-                    }
-                    items.push(self.memory(&parts[0], a + i * size, depth + 1));
-                }
+                self.items(ty, a, b, depth, &mut items);
                 let hidden = b as usize - items.len();
                 Data::Call("array".into(), items, hidden)
             }
@@ -256,7 +379,25 @@ impl fmt::Display for Data {
                 }
                 f.write_str(")")
             }
+            Data::Items(open, items, close, hidden) => {
+                let mut all: Vec<_> = items.iter().map(Data::to_string).collect();
+                if *hidden > 0 {
+                    all.push(format!("... {hidden} more"));
+                }
+                write!(f, "{open}{}{close}", all.join(" "))
+            }
+            Data::Entries(entries, hidden) => {
+                let entry =
+                    |parts: &Vec<Data>| parts.iter().map(Data::to_string).collect::<Vec<_>>();
+                let mut all: Vec<_> = entries.iter().map(|e| entry(e).join(" ")).collect();
+                if *hidden > 0 {
+                    all.push(format!("... {hidden} more"));
+                }
+                write!(f, "{{{}}}", all.join(", "))
+            }
+            Data::Keyword(name) => write!(f, ":{name}"),
             Data::Function => f.write_str("#<function>"),
+            Data::Interrupted => f.write_str("#<interrupted atom>"),
             Data::Syntax(form) => write!(f, "'{form}"),
             Data::Hidden => f.write_str("..."),
         }

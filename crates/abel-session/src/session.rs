@@ -212,8 +212,6 @@ impl Session {
         let macros = MacroHost::new()?;
         let interrupter = Interrupter(vec![engine.clone(), macros.engine().clone()]);
         compiler.macros = Box::new(macros);
-        // An index of zero means that a function has nothing to drop.
-        compiler.reserve_slots(1);
         Ok(Self {
             compiler,
             store,

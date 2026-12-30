@@ -59,6 +59,7 @@ impl Types<'_> {
             Con::Fn | Con::Suspension(_) => {
                 return Err("functions can't be passed between components".into());
             }
+            Con::Atom => return Err("atoms can't be passed between components".into()),
             Con::Array => format!("list<{}>", self.show(&parts[0])?),
             Con::Option => format!("option<{}>", self.show(&parts[0])?),
             Con::Tuple => self.tuple(parts)?,
@@ -69,6 +70,9 @@ impl Types<'_> {
                     (_, "_") => format!("result<{ok}>"),
                     _ => format!("result<{ok}, {err}>"),
                 }
+            }
+            Con::Named(named) if self.state.is_opaque(named) => {
+                return Err(format!("`{ty}` can't be passed between components; use an `Array`"));
             }
             Con::Named(named) => {
                 let def = self.state.type_def(named.id).def;

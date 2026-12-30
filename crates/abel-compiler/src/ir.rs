@@ -108,6 +108,8 @@ pub struct Place {
     pub path: Vec<(usize, usize)>,
     /// Whether this is the last use of the local, so that it must be dropped.
     pub last: bool,
+    /// Whether the part is only looked at while the local keeps it.
+    pub borrowed: bool,
 }
 
 #[derive(Clone, Debug)]

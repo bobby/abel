@@ -103,5 +103,3 @@
 ;=> error: expected a function to call
 nope
 ;=> error: unknown name `nope`
-[1 2]
-;=> error: collections aren't supported yet

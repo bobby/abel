@@ -14,6 +14,7 @@ mod wit;
 
 use crate::ir::{Callee, Code, Expr, ExprKind, LoopId, Use};
 use crate::layout::Layouts;
+use crate::op::Op;
 use crate::runtime::{self, Runtime};
 use crate::state::{DefKind, State};
 use crate::suspend::waits;
@@ -40,9 +41,17 @@ pub enum Trap {
     ShiftAmount,
     /// A position that an array or string doesn't have.
     Index,
+    /// The last item of a collection that has none.
+    NoItems,
+    /// An argument that can't be zero, or less.
+    Argument,
     /// A position between the bytes of a character.
     InsideCharacter,
     OutOfMemory,
+    /// An atom whose value is taken out.
+    Atom,
+    /// Something that this call of a library function does.
+    Inside,
     /// A checked build used memory after freeing it.
     UseAfterFree,
     /// The function no longer type-checks.
@@ -235,9 +244,16 @@ enum Key {
     RetainItems(Type),
     /// Adds an item to an array.
     Conj(Type),
+    /// Adds the items of an array to another.
+    Append(Type),
     /// Returns an array with the same items that nothing else refers to.
     Unique(Type),
-    Equal(Type),
+    /// Whether two values are equal, and with `true`, whether they are the same key.
+    Equal(Type, bool),
+    /// Whether two arrays of a map's entries are equal, in any order if so told.
+    EqualEntries(Type, bool),
+    /// Adds a value to a hash.
+    Hash(Type),
     /// A function that can be called through a value: a local function of a definition
     /// or of the entry, or a definition itself.
     Wrapper(Option<DefId>, Option<usize>),
@@ -794,8 +810,11 @@ impl<'a> Emitter<'a> {
             Key::DropEnv | Key::DropCaptures(_) => "drop-function".into(),
             Key::RetainItems(ty) => helper("retain-items", ty),
             Key::Conj(ty) => helper("conj", ty),
+            Key::Append(ty) => helper("append", ty),
             Key::Unique(ty) => helper("unique", ty),
-            Key::Equal(ty) => helper("equal", ty),
+            Key::Equal(ty, _) => helper("equal", ty),
+            Key::EqualEntries(ty, _) => helper("equal-entries", ty),
+            Key::Hash(ty) => helper("hash", ty),
             Key::Wrapper(owner, local) => match (owner, local) {
                 (Some(id), None) => self.state.def(*id).name.clone(),
                 (owner, local) => code(&self.owner_code(*owner), local.unwrap()),
@@ -912,7 +931,7 @@ impl<'a> Emitter<'a> {
             ExprKind::Op(op, args) => {
                 let on_data = args.first().is_none_or(|a| !matches!(a.ty, Type::Prim(_)));
                 let on_unit = args.first().is_some_and(|a| a.ty == Type::UNIT);
-                if on_data || on_unit {
+                if on_data || on_unit || matches!(op, Op::Hash | Op::SameKey) {
                     self.data_op(body, *op, args, expr);
                 } else {
                     self.scalar_op(body, *op, args, expr);
@@ -920,7 +939,15 @@ impl<'a> Emitter<'a> {
             }
             ExprKind::Call(callee, args) => {
                 self.args(body, args);
-                self.call_function(body, *callee, tail);
+                let is_library = |id| self.state.is_library(self.state.origin(id));
+                let enters = matches!(callee, Callee::Def(id) if is_library(*id))
+                    && !body.owner.is_some_and(is_library);
+                if enters {
+                    // The caller stays on the stack, to be blamed for a trap in the library.
+                    let at = body.instructions.len() + usize::from(self.session);
+                    body.sites.push((at, Some(expr.span), Trap::Inside));
+                }
+                self.call_function(body, *callee, tail && !enters);
             }
             ExprKind::CallValue(parts) => self.call_value(body, parts, &expr.ty, tail),
             ExprKind::Closure(callee, captures) => self.closure(body, *callee, captures),

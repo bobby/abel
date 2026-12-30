@@ -87,6 +87,11 @@ impl<'a> Layouts<'a> {
             Con::Tuple => Some(Cases { tag: 0, cases: vec![parts.iter().map(plain).collect()] }),
             Con::Option => with_tag(vec![vec![], vec![plain(&parts[0])]]),
             Con::Result => with_tag(vec![vec![plain(&parts[0])], vec![plain(&parts[1])]]),
+            // A pointer to its value, or to `none` while `swap!` works on that.
+            Con::Atom => {
+                let ty = Type::new(Con::Option, parts.iter().cloned());
+                Some(Cases { tag: 0, cases: vec![vec![Slot { ty, boxed: true }]] })
+            }
             Con::Fn | Con::Array | Con::String | Con::Suspension(_) => None,
         }
     }
@@ -111,7 +116,7 @@ impl<'a> Layouts<'a> {
             Con::Tuple | Con::Option | Con::Result => {
                 parts.iter().any(|part| self.contains(part, other, seen))
             }
-            Con::Fn | Con::Array | Con::String | Con::Suspension(_) => false,
+            Con::Fn | Con::Array | Con::String | Con::Atom | Con::Suspension(_) => false,
         }
     }
 
@@ -130,6 +135,8 @@ impl<'a> Layouts<'a> {
             let Type::Con(con, parts) = &ty else { continue };
             match con {
                 Con::Fn => return true,
+                // Atoms are compared by identity.
+                Con::Atom => {}
                 Con::Named(_) if !seen.insert(ty.clone()) => {}
                 Con::Named(_) => {
                     let cases = self.cases(&ty).unwrap().cases;

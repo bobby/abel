@@ -7,7 +7,7 @@
 use crate::DefId;
 use crate::compiler::{Compiler, Result, head, is_definition, one};
 use crate::ir::Code;
-use crate::quote::{CORE, SYNTAX};
+use crate::library::{CORE, SYNTAX};
 use crate::resolve::{Resolver, arity_error};
 use crate::state::{Class, DefKind, MacroParams, State};
 use abel_syntax::{Diagnostic, Form, Kind, Sources, Span, Symbol};
@@ -312,7 +312,7 @@ impl Compiler {
             // Metadata on an expression is its type, which the resolver handles.
             let found = name.filter(|_| form.meta.is_empty()).and_then(|name| {
                 let scope = crate::state::Scope { ns, expanded };
-                let id = self.state.lookup(scope, name.symbol()?, name.span).ok()??;
+                let id = self.state.lookup_visible(scope, name.symbol()?, name.span).ok()??;
                 self.state.is_macro(id).then_some(id)
             });
             if let Some(id) = found {
@@ -339,7 +339,8 @@ impl Compiler {
     fn has_definition(&self, ns: &str, form: &Form) -> bool {
         form.list().unwrap()[1..].iter().any(|form| {
             let scope = crate::state::Scope { ns, expanded: true };
-            let find = |name: &Form| self.state.lookup(scope, name.symbol()?, name.span).ok()?;
+            let find =
+                |name: &Form| self.state.lookup_visible(scope, name.symbol()?, name.span).ok()?;
             let first = form.list().and_then(|items| items.first());
             is_definition(form)
                 || matches!(head(form), Some("extend"))
