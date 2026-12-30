@@ -136,6 +136,9 @@ enum Want<'a> {
     Take(&'a str),
 }
 
+/// What is wrong in a definition.
+type Mistakes = (DefId, Vec<Diagnostic>);
+
 const GIVEN: &str = "given away here";
 
 pub(crate) struct Checker<'a> {
@@ -151,10 +154,7 @@ impl<'a> Checker<'a> {
 
     /// Finds out what functions do with their arguments. Returns those for which that is new,
     /// and the mistakes in each.
-    pub fn settle(
-        mut self,
-        ids: &BTreeSet<DefId>,
-    ) -> (Vec<(DefId, Ownership)>, Vec<(DefId, Vec<Diagnostic>)>) {
+    pub fn settle(mut self, ids: &BTreeSet<DefId>) -> (Vec<(DefId, Ownership)>, Vec<Mistakes>) {
         let codes: Vec<_> =
             ids.iter().filter_map(|id| Some((*id, code(self.state.def(*id))?))).collect();
         self.known.extend(codes.iter().map(|(id, _)| (*id, Ownership::default())));
