@@ -1,3 +1,5 @@
+use crate::DefId;
+use abel_syntax::Span;
 use std::fmt;
 use std::sync::Arc;
 
@@ -375,6 +377,32 @@ pub struct Generic {
     /// What each variable in the signature can stand for.
     pub vars: Vec<Limits>,
     pub signature: Signature,
+    /// Protocols that types made from the variables must implement. Once the function is
+    /// compiled, these types are the variables themselves.
+    pub(crate) needs: Vec<Need>,
+}
+
+/// Identifies a protocol.
+#[derive(Debug)]
+pub(crate) struct ProtocolName {
+    pub id: DefId,
+    pub name: String,
+}
+
+/// A type that must implement a protocol.
+#[derive(Clone, Debug)]
+pub(crate) struct Need {
+    pub protocol: Arc<ProtocolName>,
+    pub ty: Type,
+    /// The calls that lead to this, outermost first.
+    pub why: Vec<(Span, String)>,
+}
+
+/// Where a requirement comes from makes no difference to a function's type.
+impl PartialEq for Need {
+    fn eq(&self, other: &Self) -> bool {
+        self.protocol.id == other.protocol.id && self.ty == other.ty
+    }
 }
 
 /// What a type variable can stand for.
@@ -413,6 +441,10 @@ impl fmt::Display for Generic {
             limits.extend(var.equality.then(|| format!("{name} works with `=`")));
             limits.extend(var.order.then(|| format!("{name} works with `<`")));
         }
+        limits.extend(
+            (self.needs.iter())
+                .map(|need| format!("{} implements `{}`", need.ty, need.protocol.name)),
+        );
         if !limits.is_empty() {
             write!(f, ", where {}", limits.join(" and "))?;
         }

@@ -248,22 +248,13 @@ impl Compiler {
             _ => Class::Function,
         };
         self.state.namespaces.get_mut(namespace).unwrap().defs.insert(name.clone(), id);
+        // It can't be redefined and uses no definitions, so its form is never read.
+        let form = Form::new(Kind::Vector(Vec::new()), span);
         self.state.defs.push(Def {
-            namespace: namespace.to_owned(),
-            name,
-            span,
-            // It can't be redefined and uses no definitions, so this is never read.
-            form: Arc::new(Form::new(Kind::Vector(Vec::new()), span)),
             param_spans,
             docs: docs.map(Into::into),
-            export: None,
-            export_name: None,
-            deps: BTreeSet::new(),
             kind: Some(kind),
-            class,
-            broken: None,
-            suspension: Arc::new([]),
-            instance: None,
+            ..Def::new(namespace, &name, span, form, class)
         });
         id
     }
@@ -347,9 +338,9 @@ impl Compiler {
                         .note("call it in a function, or define this at the REPL prompt"),
                 );
             }
-            for dep in &self.state.def(id).deps {
-                if !reached.iter().any(|(known, _)| known == dep) {
-                    reached.push((*dep, next));
+            for dep in self.state.uses(id) {
+                if !reached.iter().any(|(known, _)| *known == dep) {
+                    reached.push((dep, next));
                 }
             }
             next += 1;

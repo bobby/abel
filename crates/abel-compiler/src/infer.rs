@@ -16,8 +16,8 @@ use crate::op::{Maker, Op, Scheme};
 use crate::resolve::{
     Annotation, Body, Expr, ExprKind, Pattern, PatternKind, arity_error, count, unknown_field,
 };
-use crate::state::{State, TypeKind};
-use crate::types::{Con, Generic, Limits, Mask, Named, Prim, Signature, Type};
+use crate::state::{DefKind, State, TypeKind};
+use crate::types::{Con, Generic, Limits, Mask, Named, Need, Prim, ProtocolName, Signature, Type};
 use crate::{DefId, LocalId};
 use crate::{matching, own};
 use abel_syntax::{Diagnostic, Span};
@@ -94,6 +94,17 @@ pub struct Input {
     pub expected: Option<(Signature, String)>,
     /// Whether it must have one type, so that it can't be generic.
     pub concrete: bool,
+    /// For a method of an implementation, how many of its type variables belong to the
+    /// type that implements the protocol.
+    pub implementation: Option<usize>,
+}
+
+/// What inference finds out about a group of definitions.
+pub struct Solved {
+    pub all: Vec<Inferred>,
+    pub requests: Vec<Request>,
+    /// Types without variables that must implement protocols.
+    pub needs: Vec<Need>,
 }
 
 /// What inference finds out about a definition.
@@ -168,14 +179,25 @@ struct Engine<'a> {
     locals: Vec<Type>,
     requests: Vec<Request>,
     bounds: Vec<Bound>,
+    /// Types that must implement protocols.
+    needs: Vec<(Ty, Arc<ProtocolName>, Chain)>,
+    /// Whether a missing implementation is reported here. Otherwise that is done once
+    /// more is known about implementations.
+    is_final: bool,
+}
+
+impl Output {
+    /// What stands for a function that can't be compiled.
+    pub fn broken(signature: Signature) -> Self {
+        let code = ir::Code { functions: Vec::new(), locals: Vec::new() };
+        Self { signature, code, suspension: Vec::new() }
+    }
 }
 
 /// Infers a group of definitions that may refer to each other.
-pub fn infer(
-    state: &State,
-    inputs: &[Input],
-) -> Result<(Vec<Inferred>, Vec<Request>), Vec<Diagnostic>> {
+pub fn infer(state: &State, inputs: &[Input]) -> Result<Solved, Vec<Diagnostic>> {
     let (mut engine, generics) = solve(state, inputs)?;
+    let needs = engine.closed_needs();
     // Mistakes that only show when code is generated must be found without waiting for a
     // use, so try one combination of types.
     for index in 0..inputs.len() {
@@ -198,7 +220,7 @@ pub fn infer(
         });
     }
     match engine.diagnostics.is_empty() {
-        true => Ok((all, engine.requests)),
+        true => Ok(Solved { all, requests: engine.requests, needs }),
         false => Err(engine.diagnostics),
     }
 }
@@ -219,6 +241,7 @@ pub fn specialize(
     }
     engine.solve_suspension();
     engine.current = index;
+    engine.is_final = true;
     if engine.diagnostics.is_empty() {
         let output = engine.output();
         if engine.diagnostics.is_empty() {
@@ -246,6 +269,8 @@ fn solve<'a>(
         locals: Vec::new(),
         requests: Vec::new(),
         bounds: Vec::new(),
+        needs: Vec::new(),
+        is_final: false,
     };
     for input in inputs {
         let vars: Vec<_> = input.body.vars.iter().map(|_| engine.any()).collect();
@@ -258,9 +283,13 @@ fn solve<'a>(
         if let Some((signature, source)) = &input.expected {
             let main = &input.body.functions[0];
             let mut fix = |ty: Ty, expected: &Type, span: Span| {
-                let expected =
-                    engine.fixed(expected, span, format!("{source} has `{expected}` here"));
+                let text = format!("{source} has `{expected}` here");
+                let expected = engine.applied(expected, &vars, span, &*text);
+                let before = engine.diagnostics.len();
                 engine.unify(ty, expected, span);
+                if let Some(diagnostic) = engine.diagnostics.get_mut(before) {
+                    diagnostic.notes.push(text);
+                }
             };
             for (param, expected) in main.params.iter().zip(&signature.params) {
                 let index = param.0 as usize;
@@ -309,6 +338,15 @@ fn solve<'a>(
     match engine.diagnostics.is_empty() {
         true => Ok((engine, generics)),
         false => Err(engine.diagnostics),
+    }
+}
+
+/// Why a definition whose type is fixed from outside can't suspend.
+fn never_suspends(input: &Input) -> String {
+    let source = input.expected.as_ref().map_or("", |(_, source)| source);
+    match input.implementation {
+        Some(_) => format!("{source} declares this without `~>`"),
+        None => format!("{source} isn't async"),
     }
 }
 
@@ -361,6 +399,19 @@ impl<'a> Engine<'a> {
         let mut all = Vec::new();
         for (i, function) in input.body.functions.iter().enumerate() {
             all.push(match (&function.ret, &input.expected) {
+                (Some(ret), Some((signature, _)))
+                    if i == 0
+                        && ret.suspends
+                        && signature.suspension == Type::suspension(false) =>
+                {
+                    let message = format!("`{}` can't suspend", function.name);
+                    let label = "declared to suspend here";
+                    self.diagnostics.push(
+                        Diagnostic::at(ret.span, message, label)
+                            .label(function.span, never_suspends(input)),
+                    );
+                    self.unknown_suspension()
+                }
                 (Some(ret), _) => {
                     let text = match ret.suspends {
                         true => "declared to suspend here".into(),
@@ -368,11 +419,10 @@ impl<'a> Engine<'a> {
                     };
                     self.known_suspension(ret.suspends, ret.span, text)
                 }
-                (None, Some((signature, source)))
+                (None, Some((signature, _)))
                     if i == 0 && signature.suspension == Type::suspension(false) =>
                 {
-                    let text = format!("{source} isn't async");
-                    self.known_suspension(false, function.span, text)
+                    self.known_suspension(false, function.span, never_suspends(input))
                 }
                 _ => self.unknown_suspension(),
             });
@@ -1310,6 +1360,7 @@ impl<'a> Engine<'a> {
             let body = &input.body;
             if let Some((_, span)) = body.vars.first().filter(|_| input.concrete) {
                 let what = match input.id {
+                    _ if input.implementation.is_some() => "this implementation",
                     Some(id) if self.state.is_function(id) => "an exported function",
                     _ => "a value",
                 };
@@ -1368,6 +1419,11 @@ impl<'a> Engine<'a> {
         }
         // Those of functions come last, so that the names of the others are in order.
         all.sort_by_key(|ty| *self.shape(*ty) == Shape::Suspension);
+        if input.implementation.is_some() {
+            // Those of the implementing type come first, so that calls know which they are.
+            let is = |ty: &Ty, var: &Ty| self.root(*var).0 == *ty;
+            all.sort_by_key(|ty| types.vars.iter().position(|var| is(ty, var)));
+        }
         all
     }
 
@@ -1432,10 +1488,48 @@ impl<'a> Engine<'a> {
                 ret: self.general(types.returns[0], &free),
                 suspension: self.general(types.suspensions[0], &free),
             };
-            all.push((!free.is_empty()).then_some(Generic { vars, signature }));
+            let needs = self.needs_of(&free);
+            all.push((!free.is_empty()).then_some(Generic { vars, signature, needs }));
             self.types[index].params = free;
         }
         all
+    }
+
+    /// The undecided types in a type that make a difference to protocols. Whether a
+    /// function may suspend makes none.
+    fn undecided(&self, ty: Ty) -> Vec<Ty> {
+        let mut all = Vec::new();
+        self.collect(ty, &mut all);
+        all.retain(|ty| *self.shape(*ty) != Shape::Suspension);
+        all
+    }
+
+    /// The requirements on types that some variables are part of.
+    fn needs_of(&self, vars: &[Ty]) -> Vec<Need> {
+        let mut all: Vec<Need> = Vec::new();
+        for (ty, protocol, why) in &self.needs {
+            let free = self.undecided(*ty);
+            if free.is_empty() || !free.iter().all(|ty| vars.contains(ty)) {
+                continue;
+            }
+            let (protocol, ty) = (protocol.clone(), self.general(*ty, vars));
+            let need = Need { protocol, ty, why: why.clone() };
+            if !all.contains(&need) {
+                all.push(need);
+            }
+        }
+        all
+    }
+
+    /// The requirements on types without variables.
+    fn closed_needs(&self) -> Vec<Need> {
+        let closed = self.needs.iter().filter(|(ty, ..)| self.undecided(*ty).is_empty());
+        let need = |(ty, protocol, why): &(Ty, Arc<ProtocolName>, Chain)| Need {
+            protocol: protocol.clone(),
+            ty: self.complete(*ty),
+            why: why.clone(),
+        };
+        closed.map(need).collect()
     }
 
     /// Checks that the variables in annotations stand for any type, as they say.
@@ -1446,6 +1540,10 @@ impl<'a> Engine<'a> {
             let same = (0..i).find(|j| self.root(self.types[index].vars[*j]).0 == root);
             let message = match same {
                 _ if shape.is_decided() => {
+                    format!("`{name}` can't be any type, because it is {}", self.describe(shape))
+                }
+                // Whether a type implements a protocol can't depend on it being a number.
+                None if self.inputs[index].implementation.is_some() && shape.mask().is_some() => {
                     format!("`{name}` can't be any type, because it is {}", self.describe(shape))
                 }
                 Some(other) => format!("`{name}` is always the same type as `{}`", vars[other].0),
@@ -1507,6 +1605,17 @@ impl<'a> Engine<'a> {
                 }
             }
         }
+        for need in &generic.needs {
+            let protocol = &need.protocol.name;
+            let text = match &self.state.def(id).kind {
+                Some(DefKind::Method { .. }) => format!("`{name}` is a method of `{protocol}`"),
+                _ => format!("`{name}` needs `{protocol}`"),
+            };
+            let ty = self.applied(&need.ty, &vars, span, &*text);
+            let mut why = vec![(span, text)];
+            why.extend(need.why.iter().take(suspend::MAX_STEPS).cloned());
+            self.needs.push((ty, need.protocol.clone(), why));
+        }
         self.bound_vars(id, generic, &vars, span);
         self.types[self.current].uses.insert(expr.id, vars.clone());
         vars
@@ -1525,7 +1634,29 @@ impl<'a> Engine<'a> {
         if vars.is_empty() {
             return ir::Callee::Def(id);
         }
-        let args: Arc<[Type]> = vars.iter().map(|ty| self.complete(*ty)).collect();
+        let mut args: Vec<Type> = vars.iter().map(|ty| self.complete(*ty)).collect();
+        let (mut id, method) = (id, self.state.def(id));
+        if let Some(DefKind::Method { generic, protocol }) = &method.kind {
+            let own = args.remove(0);
+            let Some(found) = self.state.implementation(*protocol, &own) else {
+                if self.is_final {
+                    let text = format!("`{}` is called here", method.name);
+                    let (protocol, why) =
+                        (generic.needs[0].protocol.clone(), vec![(expr.span, text)]);
+                    let need = Need { protocol, ty: own, why };
+                    self.diagnostics.push(self.state.missing(&need, &[]));
+                }
+                return ir::Callee::Def(id);
+            };
+            id = found.methods[&method.name];
+            if let Type::Con(_, parts) = own {
+                args.splice(0..0, parts.iter().cloned());
+            }
+            if args.is_empty() {
+                return ir::Callee::Def(id);
+            }
+        }
+        let args: Arc<[Type]> = args.into();
         if let Some(id) = self.state.instances.get(&(id, args.clone())) {
             return ir::Callee::Def(*id);
         }
@@ -1991,6 +2122,8 @@ mod tests {
             locals: Vec::new(),
             requests: Vec::new(),
             bounds: Vec::new(),
+            needs: Vec::new(),
+            is_final: false,
         };
         let file = Sources::default().add("test", "x");
         test(&mut engine, Span { file, start: 0, end: 1 });

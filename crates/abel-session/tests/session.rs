@@ -540,3 +540,199 @@ fn starting_to_suspend_breaks_promises() {
     assert!(broken(s, "(defn get [^s64 x] (* 2 x))").is_empty());
     assert_eq!(eval(s, "(promise 4)"), "8 : s64");
 }
+
+const SHOW: &str = "(defprotocol Show (show ^string [self])) (defrecord Item [^string name])
+    (extend Show Item (show [self] (:name self))) (extend Show s64 (show [self] \"n\"))";
+
+#[test]
+fn protocols_are_part_of_types() {
+    let s = &mut session(&[]);
+    assert_eq!(eval(s, "(defprotocol Show (show ^string [self]))"), "Show : protocol");
+    let ty = eval(s, "(defn twice [x] (str (show x) (show x)))");
+    assert_eq!(ty, "twice : (Fn [a] string), where a implements `Show`");
+    let ty = eval(s, "(defn sum [x y] (do (show x) (+ x y)))");
+    assert_eq!(ty, "sum : (Fn [a a] a), where a is a number and a implements `Show`");
+    let ty = eval(
+        s,
+        "(extend Show (Option a) (show [self] (match self (some x) (show x) (none) \"\")))",
+    );
+    assert_eq!(ty, "Show for (Option a) : implementation");
+    let ty = eval(s, "(defn wrap [x y] (str (show (some (some x))) (show y)))");
+    assert_eq!(ty, "wrap : (Fn [a b] string), where a implements `Show` and b implements `Show`");
+}
+
+#[test]
+fn implementations_can_change() {
+    let s = &mut session(&[]);
+    eval(s, SHOW);
+    eval(s, "(defn twice [x] (str (show x) (show x))) (defn use [n] (twice (->Item n)))");
+    assert_eq!(eval(s, "(use \"a\")"), "\"aa\" : string");
+    eval(s, "(extend Show Item (show [self] (str \"<\" (:name self) \">\")))");
+    assert_eq!(eval(s, "(use \"a\")"), "\"<a><a>\" : string");
+    fail(s, "(extend Show Item (show [self] 1))");
+    assert_eq!(eval(s, "(use \"a\")"), "\"<a><a>\" : string");
+    // Redefining a type keeps its implementation, if that still fits.
+    assert!(broken(s, "(defrecord Item [^string name ^s64 count])").contains(&"use".to_owned()));
+    eval(s, "(defn use [n] (twice (->Item n 1)))");
+    assert_eq!(eval(s, "(use \"b\")"), "\"<b><b>\" : string");
+    let names = broken(s, "(defrecord Item [^string title ^s64 count])");
+    assert_eq!(names, ["show for Item"]);
+    let error = fail(s, "(use \"c\")");
+    assert!(error.contains("`show for Item` can't run because it no longer"), "{error}");
+    eval(s, "(extend Show Item (show [self] (:title self)))");
+    assert_eq!(eval(s, "(use \"c\")"), "\"cc\" : string");
+}
+
+#[test]
+fn values_of_a_replaced_type_implement_nothing_new() {
+    let s = &mut session(&[]);
+    eval(s, SHOW);
+    eval(s, "(def item (->Item \"old\")) (defn use [] (show item))");
+    eval(s, "(defrecord Item [^s64 number ^string name])");
+    assert_eq!(eval(s, "(use)"), "\"old\" : string");
+    let error = fail(s, "(show item)");
+    assert!(error.contains("`old Item` doesn't implement `Show`"), "{error}");
+}
+
+#[test]
+fn what_implementations_need_can_change() {
+    let s = &mut session(&[]);
+    eval(s, SHOW);
+    eval(s, "(extend Show (Option a) (show [self] \"option\"))");
+    eval(s, "(defn wrap [x] (show (some x))) (defn go [] (wrap true)) (defn fine [] (wrap 1))");
+    assert_eq!(eval(s, "(go)"), "\"option\" : string");
+    let text = "(extend Show (Option a) (show [self] (match self (some x) (show x) (none) \"\")))";
+    assert_eq!(broken(s, text), ["go"]);
+    let error = fail(s, "(go)");
+    assert!(error.contains("`bool` doesn't implement `Show`"), "{error}");
+    assert_eq!(eval(s, "(fine)"), "\"n\" : string");
+    // Implementing it for the other type repairs what needs that.
+    assert!(broken(s, "(extend Show bool (show [self] \"b\"))").is_empty());
+    assert_eq!(eval(s, "(go)"), "\"b\" : string");
+}
+
+#[test]
+fn protocols_can_be_redefined() {
+    let s = &mut session(&[]);
+    eval(s, SHOW);
+    eval(s, "(defn use [] (show 1))");
+    assert!(broken(s, "(defprotocol Show (show ^string [self]))").is_empty());
+    let names = broken(s, "(defprotocol Show (show ^string [self]) (size ^s64 [self]))");
+    assert_eq!(names, ["use"]);
+    let error = fail(s, "(show 1)");
+    assert!(error.contains("this implementation lacks `size`"), "{error}");
+    assert!(broken(s, "(extend Show s64 (show [self] \"m\") (size [self] self))").is_empty());
+    assert_eq!(eval(s, "(use)"), "\"m\" : string");
+    assert_eq!(eval(s, "(size 3)"), "3 : s64");
+    // Without a method, everything that uses it is broken.
+    eval(s, "(defn measure [] (size 3))");
+    let names = broken(s, "(defprotocol Show (show ^string [self]))");
+    assert!(names.contains(&"measure".to_owned()), "{names:?}");
+    assert!(names.contains(&"size for s64".to_owned()), "{names:?}");
+    assert_eq!(eval(s, "(use)"), "\"m\" : string");
+    // Another type for a method breaks the implementations.
+    let names = broken(s, "(defprotocol Show (show ^s64 [self]))");
+    assert!(names.contains(&"show for s64".to_owned()), "{names:?}");
+    for text in ["(defn show [x] x)", "(def Show 1)"] {
+        assert!(fail(s, text).contains("is already defined"), "{text}");
+    }
+    eval(s, "(defn other [] 1)");
+    assert!(fail(s, "(defprotocol other (o ^s64 [self]))").contains("`other` is already defined"));
+}
+
+#[test]
+fn callers_follow_generic_implementations() {
+    let s = &mut session(&[]);
+    eval(s, SHOW);
+    eval(s, "(defn mark [x] \"1\")");
+    eval(s, "(extend Show (Option a) (show [self] (match self (some x) (mark x) (none) \"\")))");
+    eval(s, "(defn go [] (show (some true)))");
+    assert_eq!(eval(s, "(go)"), "\"1\" : string");
+    // The same type, so callers aren't compiled again.
+    eval(s, "(extend Show (Option a) (show [self] (match self (some x) \"2\" (none) \"\")))");
+    assert_eq!(eval(s, "(go)"), "\"2\" : string");
+    eval(s, "(extend Show (Option a) (show [self] (match self (some x) (mark x) (none) \"\")))");
+    // A function that an implementation uses changes what it needs, or how it works.
+    assert_eq!(broken(s, "(defn mark [x] (show x))"), ["go"]);
+    eval(s, "(extend Show bool (show [self] \"3\"))");
+    assert_eq!(eval(s, "(go)"), "\"3\" : string");
+    eval(s, "(defn mark [x] \"4\")");
+    assert_eq!(eval(s, "(go)"), "\"4\" : string");
+    assert_eq!(broken(s, "(defn mark [x] (+ x 1))").len(), 1);
+    assert!(fail(s, "(go)").contains("`show for (Option a)` can't run"));
+    eval(s, "(defn mark [x] \"5\")");
+    assert_eq!(eval(s, "(go)"), "\"5\" : string");
+    // Another type for the method, with callers that fit it.
+    eval(s, "(defn size [x] (do (show x) 1)) (defn sized [] (size (some true)))");
+    broken(s, "(defprotocol Show (show ^s64 [self]))");
+    assert!(fail(s, "(sized)").contains("can't run because it no longer type-checks"));
+    eval(s, "(extend Show (Option a) (show [self] 7))");
+    assert_eq!(eval(s, "(sized)"), "1 : s64");
+    assert_eq!(eval(s, "(go)"), "7 : s64");
+}
+
+#[test]
+fn a_trap_restores_implementations() {
+    let s = &mut session(&[]);
+    eval(s, SHOW);
+    eval(s, "(defn use [] (show 1))");
+    fail(s, "(def x (do (show 2) (quot 1 0)))");
+    assert_eq!(eval(s, "(use)"), "\"n\" : string");
+}
+
+#[test]
+fn implementations_across_namespaces() {
+    let s = &mut session(&[
+        (
+            "show",
+            "(ns show) (defprotocol Show (show ^string [self]))
+            (extend Show s64 (show [self] \"n\")) (defn twice [x] (str (show x) (show x)))",
+        ),
+        (
+            "item",
+            "(ns item (:require [show :as s :refer [Show]])) (defrecord Item [^s64 n])
+            (extend Show Item (show [self] (str \"item \" (s/show (:n self)))))",
+        ),
+        (
+            "orphan",
+            "(ns orphan (:require [show :as s] [item :as i]))
+            (extend s/Show i/Item (show [self] \"\"))",
+        ),
+        ("orphan2", "(ns orphan2 (:require [show :as s])) (extend s/Show bool (show [self] \"\"))"),
+        // Values come after everything that their initializers use, through any types.
+        (
+            "order",
+            "(ns order (:require [show :as s])) (def a (s/twice (->Name \"x\")))
+            (defrecord Name [^string text])
+            (extend s/Show Name (show [self] (str suffix (:text self))))
+            (def suffix (str \"-\" \"-\"))",
+        ),
+        (
+            "cycle",
+            "(ns cycle (:require [show :as s])) (def a (s/twice (->Name \"x\")))
+            (defrecord Name [^string text]) (extend s/Show Name (show [self] a))",
+        ),
+        (
+            "twice",
+            "(ns twice (:require [show :as s])) (defrecord T [])
+            (extend s/Show T (show [self] \"\")) (extend s/Show T (show [self] \"\"))",
+        ),
+    ]);
+    eval(s, "(ns app (:require [show :as s] [item :as i]))");
+    assert_eq!(eval(s, "(s/twice (i/->Item 1))"), "\"item nitem n\" : string");
+    let error = fail(s, "(ns bad (:require [orphan]))");
+    assert!(error.contains("`Show` can't be implemented for `Item` here"), "{error}");
+    assert!(
+        error.contains("in `show`, where `Show` is, or in `item`, where the type is"),
+        "{error}"
+    );
+    let error = fail(s, "(ns bad (:require [orphan2]))");
+    assert!(error.contains("write this in `show`, where `Show` is\n"), "{error}");
+    let error = fail(s, "(ns bad (:require [twice]))");
+    assert!(error.contains("`T` already implements `Show`"), "{error}");
+    let error = fail(s, "(ns bad (:require [cycle]))");
+    assert!(error.contains("the value of `a` depends on itself"), "{error}");
+    assert!(error.contains("through `show for Name`"), "{error}");
+    eval(s, "(ns app (:require [order :as o]))");
+    assert_eq!(eval(s, "o/a"), "\"--x--x\" : string");
+}

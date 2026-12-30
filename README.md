@@ -1,9 +1,9 @@
 # Abel
 
 A small, statically typed Lisp that compiles to WebAssembly components. So far it has
-records, variants, strings, arrays, generic functions and types, and synchronous calls to
+records, variants, strings, arrays, generic functions and types, protocols, and calls to
 other components through WIT. [DESIGN.md](DESIGN.md) describes where it is going,
-including protocols, persistent collections and WASI 0.3.
+including macros, persistent collections and WASI 0.3.
 
 ## Use
 
@@ -55,6 +55,19 @@ types it has:
 Whether a function may suspend is inferred too, starting from async functions in WIT. The
 result type `^(~> s64)` says that it may, and `^s64` promises that it doesn't. So far, only
 the body of an exported async function can call one.
+
+Protocols are implemented for types, and calls are resolved when compiling:
+
+```clojure
+(defprotocol Show
+  (show ^string [self]))
+
+(extend Show string (show [self] self))
+(extend Show (Option a)
+  (show [self] (match self (some x) (show x) (none) "nothing")))
+
+(show (some "tea"))  ;=> "tea"
+```
 
 [examples/math](examples/math) is a project that implements a WIT world. In its
 directory, the same commands work without a file name. A project can also use other

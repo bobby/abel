@@ -39,7 +39,7 @@ pub(crate) type Chain = Vec<(Span, String)>;
 pub(super) const THIS: &str = "this function";
 
 /// More steps than this don't help to understand a message.
-const MAX_STEPS: usize = 8;
+pub(super) const MAX_STEPS: usize = 8;
 
 impl<'a> Engine<'a> {
     pub(super) fn unknown_suspension(&mut self) -> Ty {

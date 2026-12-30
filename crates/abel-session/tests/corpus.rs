@@ -43,7 +43,7 @@ fn parse(text: &str) -> Vec<Case> {
 
 fn is_definition(case: &Case) -> bool {
     let head = case.source.trim_start_matches('(').split_whitespace().next();
-    matches!(head, Some("def" | "defn" | "defrecord" | "defvariant"))
+    matches!(head, Some("def" | "defn" | "defrecord" | "defvariant" | "defprotocol" | "extend"))
 }
 
 fn describe(error: &Error) -> String {

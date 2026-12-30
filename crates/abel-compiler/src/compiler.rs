@@ -1,7 +1,8 @@
 use crate::DefId;
-use crate::infer::{Inferred, Input, Output, Request, infer, specialize};
+use crate::infer::{Inferred, Input, Output, Request, Solved, infer, specialize};
 use crate::ir::Code;
 use crate::layout::Layouts;
+use crate::protocol::{Extended, Part, check_methods, method_names};
 use crate::resolve::{
     FnSyntax, Resolver, SPECIAL, Vars, annotation_form, fn_syntax, is_type_variable, parse_type,
 };
@@ -14,7 +15,7 @@ use abel_syntax::{Diagnostic, Form, Kind, Sources, Span, read_all};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
-type Result<T> = std::result::Result<T, Vec<Diagnostic>>;
+pub(crate) type Result<T> = std::result::Result<T, Vec<Diagnostic>>;
 
 /// Finds the source of required namespaces.
 pub trait Loader {
@@ -35,6 +36,8 @@ impl Loader for NoLoader {
 pub struct Unit {
     /// What a definition that was evaluated defines.
     pub defined: Option<DefId>,
+    /// The protocol and the type of an implementation that was evaluated.
+    pub extended: Option<String>,
     /// Functions with new code.
     pub functions: Vec<DefId>,
     /// Values to initialize.
@@ -65,11 +68,13 @@ pub struct Compiler {
     loading: Vec<(String, Option<Span>)>,
     slots: u32,
     globals: u32,
-    order: u32,
+    pub(crate) order: u32,
     /// What the expression being evaluated uses.
     entry_deps: BTreeSet<DefId>,
     /// Specialized functions that must be compiled.
     unfinished: Vec<DefId>,
+    /// Whether everything that uses what changed is being compiled again.
+    rechecking: bool,
     /// The types that names stood for before the current change.
     previous: HashMap<DefId, TypeId>,
 }
@@ -97,6 +102,8 @@ enum Content<'f> {
     Function(FnSyntax<'f>),
     Value(Option<&'f Form>, &'f Form),
     Type(TypeSyntax<'f>),
+    /// The methods.
+    Protocol(&'f [Form]),
 }
 
 enum TypeSyntax<'f> {
@@ -107,7 +114,7 @@ enum TypeSyntax<'f> {
 }
 
 /// The forms that define something.
-const DEFINING: &[&str] = &["def", "defn", "defrecord", "defvariant"];
+const DEFINING: &[&str] = &["def", "defn", "defrecord", "defvariant", "defprotocol"];
 
 fn is_definition(form: &Form) -> bool {
     head(form).is_some_and(|name| DEFINING.contains(&name))
@@ -121,11 +128,11 @@ fn sort(diagnostics: &mut [Diagnostic]) {
     diagnostics.sort_by_key(|d| d.labels.first().map(|l| l.span));
 }
 
-fn head(form: &Form) -> Option<&str> {
+pub(crate) fn head(form: &Form) -> Option<&str> {
     form.list()?.first()?.name()
 }
 
-fn export_mark(name: &Form) -> std::result::Result<Option<Export>, Diagnostic> {
+pub(crate) fn export_mark(name: &Form) -> std::result::Result<Option<Export>, Diagnostic> {
     for meta in &name.meta {
         match &meta.kind {
             Kind::Keyword(k) if k.namespace.is_none() && *k.name == *"export" => {
@@ -158,6 +165,22 @@ fn export_mark(name: &Form) -> std::result::Result<Option<Export>, Diagnostic> {
     Ok(None)
 }
 
+/// Checks a form that names a new definition.
+pub(crate) fn def_name(form: &Form) -> std::result::Result<&str, Diagnostic> {
+    let Some(name) = form.name() else {
+        let label = match form.symbol() {
+            Some(_) => "a definition belongs to the current namespace".to_owned(),
+            None => format!("this is {}", form.describe()),
+        };
+        return Err(Diagnostic::at(form.span, "expected a plain name", label));
+    };
+    if SPECIAL.contains(&name) {
+        let message = format!("`{name}` is reserved");
+        return Err(Diagnostic::at(form.span, message, "choose another name"));
+    }
+    Ok(name)
+}
+
 fn def_syntax(form: &Form) -> std::result::Result<DefSyntax<'_>, Diagnostic> {
     let items = form.list().unwrap();
     let keyword = items[0].name().unwrap();
@@ -182,17 +205,7 @@ fn def_syntax(form: &Form) -> std::result::Result<DefSyntax<'_>, Diagnostic> {
         }
         name_form = name;
     }
-    let Some(name) = name_form.name() else {
-        let label = match name_form.symbol() {
-            Some(_) => "a definition belongs to the current namespace".to_owned(),
-            None => format!("this is {}", name_form.describe()),
-        };
-        return Err(Diagnostic::at(name_form.span, "expected a plain name", label));
-    };
-    if SPECIAL.contains(&name) {
-        let message = format!("`{name}` is reserved");
-        return Err(Diagnostic::at(name_form.span, message, "choose another name"));
-    }
+    let name = def_name(name_form)?;
     if is_type && is_type_variable(name) {
         let message = format!("`{name}` can't name a type");
         return Err(Diagnostic::at(name_form.span, message, "")
@@ -223,6 +236,9 @@ fn def_syntax(form: &Form) -> std::result::Result<DefSyntax<'_>, Diagnostic> {
             return Err(Diagnostic::at(form.span, format!("`{name}` has no cases"), ""));
         }
         Content::Type(TypeSyntax::Variant(rest))
+    } else if keyword == "defprotocol" {
+        check_methods(name_form, rest)?;
+        Content::Protocol(rest)
     } else if keyword == "defn" {
         Content::Function(fn_syntax(form.span, rest)?)
     } else {
@@ -252,7 +268,10 @@ fn def_syntax(form: &Form) -> std::result::Result<DefSyntax<'_>, Diagnostic> {
         (Content::Type(_), _, Some(ty)) => {
             Err(Diagnostic::at(ty.span, "a type definition has no type itself", ""))
         }
-        (Content::Value(..) | Content::Type(_), Some(export), _) => {
+        (Content::Protocol(_), _, Some(ty)) => {
+            Err(Diagnostic::at(ty.span, "a protocol has no type", ""))
+        }
+        (Content::Value(..) | Content::Type(_) | Content::Protocol(_), Some(export), _) => {
             Err(Diagnostic::at(export.span, "only functions can be exported", ""))
         }
         _ => Ok(DefSyntax { name, span: name_form.span, params: type_params, export, content }),
@@ -276,6 +295,7 @@ impl Compiler {
             order: 0,
             entry_deps: BTreeSet::new(),
             unfinished: Vec::new(),
+            rechecking: false,
             previous: HashMap::new(),
         }
     }
@@ -358,6 +378,28 @@ impl Compiler {
             let ns = c.namespace.clone();
             match head(form) {
                 Some("ns") => c.namespace = c.ns_form(form, None)?,
+                Some("extend") => {
+                    let Extended { methods, is_new, protocol } =
+                        c.extend(&ns, form, true).map_err(one)?;
+                    if !c.compile(&methods, false)?.is_empty() || is_new {
+                        // Any use of the protocol may be for this type.
+                        let declared: Vec<_> = c.methods(protocol).into_values().collect();
+                        c.recheck_dependents(&declared)?;
+                    }
+                }
+                Some("defprotocol") => {
+                    let name = form.list().unwrap().get(1).and_then(Form::name);
+                    let old = name.and_then(|name| c.state.namespaces[&ns].defs.get(name));
+                    let old = old.map(|id| c.methods(*id)).unwrap_or_default();
+                    let id = c.declare(&ns, form, true)?;
+                    c.unit.defined = Some(id);
+                    let new = c.methods(id);
+                    if c.define_protocols(&[id])? || old != new {
+                        let mut changed = vec![id];
+                        changed.extend(old.into_values().chain(new.into_values()));
+                        c.recheck_dependents(&changed)?;
+                    }
+                }
                 _ if is_definition(form) => {
                     let id = c.declare(&ns, form, true)?;
                     c.unit.defined = Some(id);
@@ -380,9 +422,14 @@ impl Compiler {
                         body,
                         expected: None,
                         concrete: true,
+                        implementation: None,
                     };
-                    let (mut inferred, requests) = infer(&c.state, &[input])?;
-                    let Some(Inferred::Code(output)) = inferred.pop() else { unreachable!() };
+                    let Solved { mut all, requests, needs } = infer(&c.state, &[input])?;
+                    let errors = c.check_needs(&needs);
+                    if !errors.is_empty() {
+                        return Err(errors);
+                    }
+                    let Some(Inferred::Code(output)) = all.pop() else { unreachable!() };
                     c.unit.entry = Some((output.signature.ret, Arc::new(output.code)));
                     c.add_instances(requests, None)?;
                     c.finish_instances(false)?;
@@ -443,13 +490,16 @@ impl Compiler {
         let mut diagnostics = Vec::new();
         let mut ids = Vec::new();
         let mut undeclared = Vec::new();
+        let mut implementations = Vec::new();
         for form in forms {
             match head(form) {
+                Some("extend") => implementations.push(form),
                 _ if is_definition(form) => match self.declare(&ns, form, false) {
                     Ok(id) => ids.push(id),
                     Err(errors) => {
                         diagnostics.extend(errors);
                         undeclared.extend(form.list().unwrap().get(1).and_then(Form::name));
+                        undeclared.extend(method_names(form));
                     }
                 },
                 Some("ns") => diagnostics.push(Diagnostic::at(
@@ -468,20 +518,47 @@ impl Compiler {
         // definition has an error already.
         let (types, others): (Vec<_>, Vec<_>) =
             ids.iter().partition(|id| self.state.def(**id).class == Class::Type);
-        let result = match self.define_types(&types) {
-            // Nothing that uses a broken type can be checked.
-            Err(errors) => Err(errors),
-            Ok(_) => self.compile(&others, false).and_then(|_| {
+        let (protocols, mut others): (Vec<_>, Vec<_>) =
+            others.into_iter().partition(|id| self.state.def(*id).class == Class::Protocol);
+        // Nothing that uses a broken type or protocol can be checked.
+        let mut result = self.define_types(&types).map(|_| ());
+        if result.is_ok() {
+            result = self.define_protocols(&protocols).map(|_| ());
+        }
+        let mut unimplemented = Vec::new();
+        if result.is_ok() {
+            for form in implementations {
+                match self.extend(&ns, form, false) {
+                    Ok(extended) => others.extend(extended.methods),
+                    Err(diagnostic) => {
+                        diagnostics.push(diagnostic);
+                        let name = form.list().unwrap().get(1).and_then(Form::symbol);
+                        unimplemented.extend(name.map(|name| format!("implement `{}`", name.name)));
+                    }
+                }
+            }
+            result = self.compile(&others, false).and_then(|_| {
+                let errors = self.order_values(&others);
+                if !errors.is_empty() {
+                    return Err(errors);
+                }
                 let values = others.iter().filter(|id| !self.state.is_function(**id));
                 let errors: Vec<_> = values.filter_map(|id| self.check_initializer(*id)).collect();
                 if errors.is_empty() { Ok(()) } else { Err(errors) }
-            }),
-        };
+            });
+        }
         if let Err(errors) = result {
             let unknown: Vec<_> = (undeclared.iter())
-                .flat_map(|n| [format!("unknown name `{n}`"), format!("unknown type `{n}`")])
+                .flat_map(|n| {
+                    ["name", "type", "protocol"].map(|what| format!("unknown {what} `{n}`"))
+                })
                 .collect();
-            diagnostics.extend(errors.into_iter().filter(|e| !unknown.contains(&e.message)));
+            // An implementation with an error isn't missing.
+            let is_known = |e: &Diagnostic| {
+                unknown.contains(&e.message)
+                    || unimplemented.iter().any(|end| e.message.ends_with(end))
+            };
+            diagnostics.extend(errors.into_iter().filter(|e| !is_known(e)));
         }
         if diagnostics.is_empty() {
             return Ok(ns);
@@ -606,16 +683,22 @@ impl Compiler {
     /// Records a definition so that others can refer to it before it is compiled.
     fn declare(&mut self, ns: &str, form: &Form, redefine: bool) -> Result<DefId> {
         let syntax = def_syntax(form).map_err(one)?;
-        let namespace = self.state.namespaces.get_mut(ns).unwrap();
+        let namespace = &self.state.namespaces[ns];
         if namespace.refers.contains_key(syntax.name) {
             let message = format!("`{}` is already referred from another namespace", syntax.name);
             return Err(one(Diagnostic::at(syntax.span, message, "")));
         }
         let old = namespace.defs.get(syntax.name).copied();
         if let Some(old) = old.filter(|_| !redefine) {
-            let message = format!("`{}` is already defined", syntax.name);
-            let first = self.state.def(old).span;
-            return Err(one(Diagnostic::at(syntax.span, message, "").label(first, "defined here")));
+            return Err(one(self.already_defined(syntax.name, syntax.span, old)));
+        }
+        // Protocols and their methods can only be replaced together.
+        let is_protocol = matches!(syntax.content, Content::Protocol(_));
+        if let Some(old) = old
+            && (self.state.def(old).part.is_some()
+                || is_protocol != (self.state.def(old).class == Class::Protocol))
+        {
+            return Err(one(self.already_defined(syntax.name, syntax.span, old)));
         }
         if let Some((owner, case)) = namespace.cases.get(syntax.name).copied()
             && Some(owner) != old
@@ -623,6 +706,7 @@ impl Compiler {
             return Err(one(self.case_conflict(syntax.name, syntax.span, owner, case)));
         }
         let id = old.unwrap_or(DefId(self.state.defs.len() as u32));
+        let namespace = self.state.namespaces.get_mut(ns).unwrap();
         namespace.defs.insert(syntax.name.to_owned(), id);
         namespace.cases.retain(|_, (owner, _)| *owner != id);
         let param_spans = match &syntax.content {
@@ -630,27 +714,19 @@ impl Compiler {
                 Kind::Vector(params) => params.iter().map(|p| p.span).collect(),
                 _ => unreachable!(),
             },
-            Content::Value(..) | Content::Type(_) => Vec::new(),
+            Content::Value(..) | Content::Type(_) | Content::Protocol(_) => Vec::new(),
+        };
+        let class = match &syntax.content {
+            Content::Function(_) => Class::Function,
+            Content::Value(..) => Class::Value,
+            Content::Type(_) => Class::Type,
+            Content::Protocol(_) => Class::Protocol,
         };
         let def = Def {
-            namespace: ns.to_owned(),
-            name: syntax.name.to_owned(),
-            span: syntax.span,
-            form: Arc::new(form.clone()),
             param_spans,
-            docs: None,
             export: syntax.export,
-            export_name: None,
-            deps: BTreeSet::new(),
             kind: old.and_then(|old| self.state.def(old).kind.clone()),
-            class: match &syntax.content {
-                Content::Function(_) => Class::Function,
-                Content::Value(..) => Class::Value,
-                Content::Type(_) => Class::Type,
-            },
-            broken: None,
-            suspension: Arc::new([]),
-            instance: None,
+            ..Def::new(ns, syntax.name, syntax.span, form.clone(), class)
         };
         match old {
             Some(old) => self.state.defs[old.0 as usize] = def,
@@ -659,10 +735,40 @@ impl Compiler {
         if let Content::Type(content) = &syntax.content {
             self.declare_type(id, content, syntax.params.len()).map_err(one)?;
         }
+        if let Content::Protocol(methods) = &syntax.content {
+            self.declare_methods(id, methods).map_err(one)?;
+        }
         Ok(id)
     }
 
-    fn case_conflict(&self, name: &str, span: Span, owner: DefId, case: usize) -> Diagnostic {
+    /// The methods of a protocol, or nothing if it is something else.
+    fn methods(&self, id: DefId) -> BTreeMap<String, DefId> {
+        match &self.state.def(id).kind {
+            Some(DefKind::Protocol { methods }) => methods.clone(),
+            _ => BTreeMap::new(),
+        }
+    }
+
+    pub(crate) fn already_defined(&self, name: &str, span: Span, old: DefId) -> Diagnostic {
+        let message = format!("`{name}` is already defined");
+        let old = self.state.def(old);
+        let what = match (&old.part, old.class) {
+            (Some(Part::Method(protocol)), _) => {
+                format!("a method of `{}`", self.state.def(*protocol).name)
+            }
+            (_, Class::Protocol) => "a protocol".to_owned(),
+            _ => "defined here".to_owned(),
+        };
+        Diagnostic::at(span, message, "").label(old.span, what)
+    }
+
+    pub(crate) fn case_conflict(
+        &self,
+        name: &str,
+        span: Span,
+        owner: DefId,
+        case: usize,
+    ) -> Diagnostic {
         let owner = self.state.def(owner);
         let message = format!("`{name}` is already a case of `{}`", owner.name);
         let diagnostic = Diagnostic::at(span, message, "");
@@ -916,13 +1022,18 @@ impl Compiler {
     fn resolve(&mut self, id: DefId) -> Result<(Input, Option<String>)> {
         let def = self.state.def(id);
         let form = def.form.clone();
+        if let Some(Part::Implementation(protocol, ty)) = &def.part {
+            return Ok((self.resolve_implementation(id, *protocol, ty)?, None));
+        }
         let syntax = def_syntax(&form).map_err(one)?;
         let resolver = Resolver::new(&self.state, &def.namespace);
         let name = def.name.clone();
         let body = match &syntax.content {
             Content::Function(function) => resolver.function(&name, function)?,
             Content::Value(ty, init) => resolver.value(&name, *ty, init)?,
-            Content::Type(_) => unreachable!("types are defined before functions"),
+            Content::Type(_) | Content::Protocol(_) => {
+                unreachable!("these are defined before functions")
+            }
         };
         let (mut expected, mut core_name) = (None, None);
         // A component's functions have one type each, and a value has one too.
@@ -935,7 +1046,8 @@ impl Compiler {
             expected = Some((signature, found.description));
             core_name = Some(found.core_name);
         }
-        Ok((Input { id: Some(id), name, body, expected, concrete }, core_name))
+        let implementation = None;
+        Ok((Input { id: Some(id), name, body, expected, concrete, implementation }, core_name))
     }
 
     /// Compiles definitions in dependency order, returning those whose type changed.
@@ -943,6 +1055,13 @@ impl Compiler {
     /// When rechecking, a function that fails is marked as broken and keeps its old
     /// type. Otherwise any failure is an error.
     fn compile(&mut self, ids: &[DefId], recheck: bool) -> Result<Vec<DefId>> {
+        self.rechecking = recheck;
+        for id in ids.iter().filter(|_| recheck) {
+            // No order is known between implementations and what calls them.
+            if let Some(Part::Implementation(..)) = self.state.def(*id).part {
+                self.forget_instances(*id);
+            }
+        }
         let mut diagnostics = Vec::new();
         let mut inputs = HashMap::new();
         let mut failed: BTreeSet<DefId> = BTreeSet::new();
@@ -964,6 +1083,7 @@ impl Compiler {
             }
         }
         let mut changed = Vec::new();
+        let (mut inferred, mut needs) = (Vec::new(), Vec::new());
         for group in groups(&self.state, ids) {
             let members: Vec<_> = group.iter().filter_map(|id| inputs.remove(id)).collect();
             let members = Arc::new(members);
@@ -982,8 +1102,10 @@ impl Compiler {
                 None => infer(&self.state, &members),
             };
             match result {
-                Ok((outputs, requests)) => {
-                    for (index, (id, output)) in group.iter().zip(outputs).enumerate() {
+                Ok(solved) => {
+                    inferred.extend(&group);
+                    needs.push((group.clone(), solved.needs));
+                    for (index, (id, output)) in group.iter().zip(solved.all).enumerate() {
                         let is_new = match output {
                             Inferred::Code(output) => self.install(*id, output),
                             Inferred::Generic(generic, suspension) => {
@@ -996,7 +1118,7 @@ impl Compiler {
                             changed.push(*id);
                         }
                     }
-                    self.add_instances(requests, None)?;
+                    self.add_instances(solved.requests, None)?;
                 }
                 Err(errors) => {
                     failed.extend(&group);
@@ -1005,6 +1127,12 @@ impl Compiler {
                         false => diagnostics.extend(errors),
                     }
                 }
+            }
+        }
+        for (group, error) in self.solve_needs(&inferred, &needs) {
+            match recheck {
+                true => self.mark_broken(&group, one(error)),
+                false => diagnostics.push(error),
             }
         }
         if diagnostics.is_empty() {
@@ -1056,11 +1184,7 @@ impl Compiler {
             let (deps, form, span) = (def.deps.clone(), def.form.clone(), def.span);
             let broken = def.broken.clone();
             let result = match &broken {
-                Some(_) => {
-                    let code = Code { functions: Vec::new(), locals: Vec::new() };
-                    let signature = generic.specialize(&args);
-                    Ok((Output { signature, code, suspension: Vec::new() }, Vec::new()))
-                }
+                Some(_) => Ok((Output::broken(generic.specialize(&args)), Vec::new())),
                 None => specialize(&self.state, group, *index, &args),
             };
             let def = &mut self.state.defs[id.0 as usize];
@@ -1071,8 +1195,12 @@ impl Compiler {
                     self.install(id, output);
                     self.state.defs[id.0 as usize].broken = broken;
                 }
-                Err(errors) if recheck && self.state.def(id).kind.is_some() => {
-                    self.mark_broken(&[id], errors);
+                Err(errors) if recheck => {
+                    if self.state.def(id).kind.is_none() {
+                        let signature = self.state.generic(origin).unwrap().specialize(&args);
+                        self.install(id, Output::broken(signature));
+                    }
+                    self.mark_instance_broken(id, Arc::new(errors));
                 }
                 Err(errors) => return Err(errors),
             }
@@ -1089,7 +1217,7 @@ impl Compiler {
     }
 
     /// Stores a generic function. Returns whether its type changed.
-    fn install_generic(
+    pub(crate) fn install_generic(
         &mut self,
         id: DefId,
         generic: Generic,
@@ -1100,6 +1228,7 @@ impl Compiler {
         let def = &mut self.state.defs[id.0 as usize];
         let old = def.kind.take();
         def.broken = None;
+        let is_implementation = matches!(def.part, Some(Part::Implementation(..)));
         let same = matches!(&old, Some(DefKind::Generic { generic: old, .. }) if *old == generic);
         def.kind = Some(DefKind::Generic { generic, group, index });
         if let Some(DefKind::Value { ty, global, .. }) = &old {
@@ -1108,6 +1237,9 @@ impl Compiler {
         match same {
             // Code that calls the specialized functions can stay.
             true => self.unfinished.extend(self.instances(id)),
+            // Callers that were compiled before this may refer to new ones already, which
+            // `compile` made sure of.
+            false if self.rechecking && is_implementation => {}
             false => self.forget_instances(id),
         }
         old.is_some() && !same
@@ -1137,20 +1269,24 @@ impl Compiler {
     fn mark_broken(&mut self, ids: &[DefId], diagnostics: Vec<Diagnostic>) {
         let diagnostics = Arc::new(diagnostics);
         for id in ids {
+            self.retype_broken(*id);
             let broken = Broken { diagnostics: diagnostics.clone() };
             self.state.defs[id.0 as usize].broken = Some(broken);
             self.unit.broken.push(*id);
             self.unit.functions.push(*id);
             for instance in self.instances(*id) {
-                let broken = Broken { diagnostics: diagnostics.clone() };
-                self.state.defs[instance.0 as usize].broken = Some(broken);
-                self.unit.functions.push(instance);
+                self.mark_instance_broken(instance, diagnostics.clone());
             }
         }
     }
 
+    fn mark_instance_broken(&mut self, id: DefId, diagnostics: Arc<Vec<Diagnostic>>) {
+        self.state.defs[id.0 as usize].broken = Some(Broken { diagnostics });
+        self.unit.functions.push(id);
+    }
+
     /// Stores compiled code. Returns whether the definition's type changed.
-    fn install(&mut self, id: DefId, output: Output) -> bool {
+    pub(crate) fn install(&mut self, id: DefId, output: Output) -> bool {
         let code = Arc::new(output.code);
         self.unit.broken.retain(|broken| *broken != id);
         let def = &mut self.state.defs[id.0 as usize];
@@ -1215,10 +1351,20 @@ impl Compiler {
                 })
                 .map(|(id, _)| id)
                 .collect();
+            // What a type with arguments needs to implement a protocol may change too.
+            let implements =
+                |id: &DefId| match (&self.state.def(*id).part, &self.state.def(*id).kind) {
+                    (Some(Part::Implementation(protocol, _)), Some(DefKind::Generic { .. })) => {
+                        self.methods(*protocol).into_values().collect()
+                    }
+                    _ => Vec::new(),
+                };
+            let methods: Vec<_> = more.iter().flat_map(implements).collect();
             if more.is_empty() {
                 break;
             }
             affected.extend(more);
+            affected.extend(methods);
         }
         // Values keep what they were initialized with, since effects happen once.
         let dependents = affected.into_iter().filter(|id| !changed.contains(id));
@@ -1238,6 +1384,10 @@ impl Compiler {
         if !types.is_empty() {
             self.define_types(&types)?;
         }
+        let (protocols, mut dependents): (Vec<_>, Vec<_>) =
+            dependents.into_iter().partition(|id| self.state.def(*id).class == Class::Protocol);
+        self.define_protocols(&protocols)?;
+        dependents.retain(|id| !matches!(self.state.def(*id).part, Some(Part::Method(_))));
         self.compile(&dependents, true)?;
         Ok(())
     }

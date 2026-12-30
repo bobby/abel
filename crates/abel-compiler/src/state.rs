@@ -1,6 +1,7 @@
 use crate::DefId;
 use crate::infer::Input;
 use crate::ir::Code;
+use crate::protocol::{Head, Implementation, Part};
 use crate::types::{Con, Generic, Named, Signature, Type, TypeId};
 use abel_syntax::{Diagnostic, Form, Span, Symbol};
 use std::borrow::Cow;
@@ -18,6 +19,8 @@ pub struct State {
     /// Generic functions compiled for concrete types. Each is a definition of its own,
     /// which no namespace contains.
     pub(crate) instances: HashMap<(DefId, Arc<[Type]>), DefId>,
+    /// How types implement protocols.
+    pub(crate) implementations: HashMap<(DefId, Head), Implementation>,
 }
 
 /// A record or variant type. It never changes: redefining a name makes a new type.
@@ -56,6 +59,7 @@ pub enum Class {
     Function,
     Value,
     Type,
+    Protocol,
 }
 
 #[derive(Clone, Default)]
@@ -101,6 +105,8 @@ pub struct Def {
     /// Why it may suspend: the first such call, why its callee may, and so on.
     pub(crate) suspension: Arc<[(Span, String)]>,
     pub(crate) instance: Option<Instance>,
+    /// What it is a part of, if it isn't a definition of its own.
+    pub(crate) part: Option<Part>,
 }
 
 /// What a specialized function was made from.
@@ -113,6 +119,27 @@ pub(crate) struct Instance {
 }
 
 impl Def {
+    /// A definition that hasn't been compiled.
+    pub(crate) fn new(ns: &str, name: &str, span: Span, form: Form, class: Class) -> Self {
+        Self {
+            namespace: ns.to_owned(),
+            name: name.to_owned(),
+            span,
+            form: Arc::new(form),
+            param_spans: Vec::new(),
+            docs: None,
+            export: None,
+            export_name: None,
+            deps: BTreeSet::new(),
+            kind: None,
+            class,
+            broken: None,
+            suspension: Arc::new([]),
+            instance: None,
+            part: None,
+        }
+    }
+
     /// The compiled definition.
     pub fn kind(&self) -> &DefKind {
         self.kind.as_ref().expect("not compiled yet")
@@ -151,6 +178,15 @@ pub enum DefKind {
         order: u32,
     },
     Type(TypeId),
+    /// The names of its methods, with their definitions.
+    Protocol {
+        methods: BTreeMap<String, DefId>,
+    },
+    /// A protocol's method. The first variable is the type that implements the protocol.
+    Method {
+        generic: Generic,
+        protocol: DefId,
+    },
 }
 
 impl State {
@@ -304,7 +340,9 @@ impl State {
     pub fn signature(&self, id: DefId) -> &Signature {
         match &self.def(id).kind {
             Some(DefKind::Function { signature, .. }) => signature,
-            Some(DefKind::Generic { generic, .. }) => &generic.signature,
+            Some(DefKind::Generic { generic, .. } | DefKind::Method { generic, .. }) => {
+                &generic.signature
+            }
             _ => panic!("`{}` isn't a compiled function", self.def(id).name),
         }
     }
@@ -312,7 +350,9 @@ impl State {
     /// The type of a function that is specialized where it is used.
     pub(crate) fn generic(&self, id: DefId) -> Option<&Generic> {
         match &self.def(id).kind {
-            Some(DefKind::Generic { generic, .. }) => Some(generic),
+            Some(DefKind::Generic { generic, .. } | DefKind::Method { generic, .. }) => {
+                Some(generic)
+            }
             _ => None,
         }
     }

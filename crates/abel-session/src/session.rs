@@ -252,11 +252,17 @@ impl Session {
                 let def = state.def(id);
                 let ty = match def.kind() {
                     DefKind::Function { signature, .. } => signature.to_string(),
-                    DefKind::Generic { generic, .. } => generic.to_string(),
+                    DefKind::Generic { generic, .. } | DefKind::Method { generic, .. } => {
+                        generic.to_string()
+                    }
                     DefKind::Value { ty, .. } => state.show_type(ty),
                     DefKind::Type(_) => "type".to_owned(),
+                    DefKind::Protocol { .. } => "protocol".to_owned(),
                 };
                 Outcome::Defined(def.name.clone(), ty)
+            }
+            (None, None) if let Some(name) = unit.extended => {
+                Outcome::Defined(name, "implementation".to_owned())
             }
             (None, None) => Outcome::Namespace(self.compiler.namespace().to_owned()),
         };

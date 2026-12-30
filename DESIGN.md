@@ -245,7 +245,24 @@ specialized for each concrete layout it is used with.
 
 An implementation must live with its protocol or its type, so there is at most one
 per pair. `(Dyn Show)` is an explicit dynamically dispatched value. A protocol method
-that may suspend must say so in its declaration.
+that may suspend must say so in its declaration, with `(~> r)`.
+
+- The first parameter of a method has the type that implements the protocol. Other
+  parameters and the result need types, in which `Self` is that type and single letters
+  are types that the caller chooses.
+- A type with arguments is implemented for all of them at once: `(extend Show (Option a)
+  ...)`, but not `(extend Show (Option s64) ...)`. What `a` must implement is inferred
+  from the methods. It can't be limited to numbers.
+- Function types can't implement protocols.
+- What a function needs is inferred and is part of its type, next to the requirements
+  for numbers, `=` and `<`: `(Fn [a] string), where a implements `Show``.
+- An error about a missing implementation shows the calls that need it, down to the
+  method.
+
+Which implementation a call uses depends on types, so the compiler finds out what
+implementations need only after it has inferred all types. This works because a protocol
+never decides a type. For the same reason, the order in which values are initialized
+follows compiled code, and not names.
 
 ### 3.5 Collections
 

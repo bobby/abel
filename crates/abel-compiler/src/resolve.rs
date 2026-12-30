@@ -17,6 +17,8 @@ pub const SPECIAL: &[&str] = &[
     "defn",
     "defrecord",
     "defvariant",
+    "defprotocol",
+    "extend",
     "fn",
     "let",
     "if",
@@ -36,8 +38,6 @@ pub const SPECIAL: &[&str] = &[
 
 /// Forms in the design that aren't implemented yet.
 const PLANNED: &[&str] = &[
-    "defprotocol",
-    "extend",
     "defmacro",
     "deflazy",
     "atom",
@@ -244,8 +244,11 @@ pub fn is_type_variable(name: &str) -> bool {
     matches!(name.as_bytes(), [b'a'..=b'z'])
 }
 
+/// The type that implements a protocol, in the types of the protocol's methods.
+pub(crate) const SELF: &str = "Self";
+
 /// The type in `(~> r)`, which marks the result of a function that may suspend.
-fn suspending_result(form: &Form) -> Option<&Form> {
+pub(crate) fn suspending_result(form: &Form) -> Option<&Form> {
     match form.list()? {
         [arrow, result] if arrow.name() == Some("~>") => Some(result),
         _ => None,
@@ -272,6 +275,12 @@ pub fn parse_type(
                 all.len() - 1
             }),
         };
+        return Ok(Type::Var(index as u32));
+    }
+    if form.name() == Some(SELF)
+        && let Vars::Any(all) = &vars
+        && let Some(index) = all.iter().position(|(known, _)| known == SELF)
+    {
         return Ok(Type::Var(index as u32));
     }
     if let Some(symbol) = form.symbol() {
@@ -367,6 +376,7 @@ fn unknown_type(form: &Form, head: &Form) -> Diagnostic {
         Some("Vec" | "Map" | "Set" | "Atom" | "Dyn") => {
             Diagnostic::at(form.span, format!("the type `{form}` isn't supported yet"), "")
         }
+        Some(SELF) => diagnostic.note("`Self` is only for the methods of a protocol"),
         Some("int" | "long" | "i64") => {
             diagnostic.note("Abel's integers are named as in WIT, such as `s64`")
         }
@@ -425,6 +435,18 @@ impl<'a> Resolver<'a> {
     pub fn function(mut self, name: &str, syntax: &FnSyntax) -> Result<Body, Vec<Diagnostic>> {
         self.lambda(name, None, syntax);
         self.finish()
+    }
+
+    /// Resolves a function that implements a protocol's method, given the type variables
+    /// in the types of both.
+    pub fn implementation(
+        mut self,
+        name: &str,
+        syntax: &FnSyntax,
+        vars: Vec<(String, Span)>,
+    ) -> Result<Body, Vec<Diagnostic>> {
+        self.vars = vars;
+        self.function(name, syntax)
     }
 
     /// Resolves an expression as the body of a function with no parameters.
@@ -670,6 +692,10 @@ impl<'a> Resolver<'a> {
                             let message = format!("`{form}` is a type, not a value");
                             self.report(Diagnostic::at(form.span, message, ""))
                         }
+                        Class::Protocol => {
+                            let message = format!("`{form}` is a protocol, not a value");
+                            self.report(Diagnostic::at(form.span, message, ""))
+                        }
                     }
                 }
                 Ok(Found::Make(maker)) => match self.arity(maker) {
@@ -913,6 +939,11 @@ impl<'a> Resolver<'a> {
                     return self.report(diagnostic);
                 }
                 ExprKind::CallDef(id, self.args(args))
+            }
+            Ok(Found::Def(id)) if self.state.def(id).class == Class::Protocol => {
+                self.args(args);
+                let message = format!("`{head}` is a protocol, not a function");
+                self.report(Diagnostic::at(head.span, message, ""))
             }
             Ok(Found::Def(_)) => {
                 self.args(args);

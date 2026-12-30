@@ -1,0 +1,214 @@
+; A protocol's methods have full types. `self` has the type that implements it.
+(defprotocol Show
+  "Values with a text form."
+  (show ^string [self]))
+(defrecord Item [^string name ^s64 quantity])
+(extend Show s64 (show [self] (if (= self 1) "one" "many")))
+(extend Show string (show [self] self))
+(extend Show Item
+  (show [self] (str (:name self) " x " (show (:quantity self)))))
+(show 1)
+;=> "one" : string
+(show (->Item "tea" 3))
+;=> "tea x many" : string
+(show true)
+;=> error: `bool` doesn't implement `Show`
+
+; What a function needs of its types is inferred.
+(defn twice [x] (str (show x) (show x)))
+(twice 1)
+;=> "oneone" : string
+(twice "ab")
+;=> "abab" : string
+(twice (fn [^s64 x] x))
+;=> error: `(Fn [s64] s64)` doesn't implement `Show`
+(defn thrice [x] (str (twice x) (show x)))
+(thrice (->Item "a" 1))
+;=> "a x onea x onea x one" : string
+(thrice \c)
+;=> error: `char` doesn't implement `Show`
+(defn total ^string [^bool x] (show x))
+;=> error: `bool` doesn't implement `Show`
+(let [f show] (f 1))
+;=> "one" : string
+((fn [f x] (f x)) show "s")
+;=> "s" : string
+
+; Implementations for types with arguments need something of those in turn.
+(extend Show (Option a)
+  (show [self] (match self (some x) (str "some " (show x)) (none) "none")))
+(extend Show (Tuple a b)
+  (show [self] (match self (tuple x y) (str (show x) ", " (show y)))))
+(extend Show (Array a)
+  (show [self]
+    (loop [text "" i 0]
+      (if (< i (count self)) (recur (str text "[" (show (nth self i)) "]") (inc i)) text))))
+(show (some (tuple 1 "b")))
+;=> "some one, b" : string
+(show (array (some 1) (none)))
+;=> "[some one][none]" : string
+(show (some (tuple 1 true)))
+;=> error: `bool` doesn't implement `Show`
+(show (tuple 1 2 3))
+;=> error: `(Tuple s64 s64 s64)` doesn't implement `Show`
+(defn wrapped [x] (show (some (array x))))
+(wrapped 1)
+;=> "some [one]" : string
+(wrapped true)
+;=> error: `bool` doesn't implement `Show`
+
+; Recursive types, and implementations that need each other.
+(defvariant (Tree a) (leaf) (branch (Tree a) a (Tree a)))
+(extend Show (Tree a)
+  (show [self]
+    (match self
+      (leaf) "."
+      (branch l x r) (str "(" (show l) (show x) (show r) ")"))))
+(show (branch (branch (leaf) 1 (leaf)) 2 (leaf)))
+;=> "((.one.)many.)" : string
+(show (branch (leaf) true (leaf)))
+;=> error: `bool` doesn't implement `Show`
+(defvariant (Rose a) (rose a (Array (Rose a))))
+(extend Show (Rose a) (show [self] (match self (rose x all) (str (show x) (show all)))))
+(show (rose 1 (array (rose 2 (array)) (rose 1 (array)))))
+;=> "one[many][one]" : string
+
+; Several methods and other parameters. `Self` is the implementing type.
+(defprotocol Shape
+  (area ^f64 [self])
+  (bigger ^bool [self ^Self other])
+  (scale ^Self [self ^f64 by]))
+(defrecord Square [^f64 side])
+(defrecord Circle [^f64 radius])
+(extend Shape Square
+  (area [self] (* (:side self) (:side self)))
+  (bigger [self other] (> (:side self) (:side other)))
+  (scale [self by] (->Square (* by (:side self)))))
+(extend Shape Circle
+  (scale [c by] (->Circle (* by (:radius c))))
+  (bigger [c d] (> (:radius c) (:radius d)))
+  (area [c] (* 3.0 (* (:radius c) (:radius c)))))
+(area (scale (->Square 2.0) 1.5))
+;=> 9.0 : f64
+(area (scale (->Circle 1.0) 2.0))
+;=> 12.0 : f64
+(bigger (->Square 2.0) (->Square 1.0))
+;=> true : bool
+(bigger (->Square 2.0) (->Circle 1.0))
+;=> error: expected `Square`, found `Circle`
+(defn largest [a b] (if (bigger a b) a b))
+(:side (largest (->Square 2.0) (->Square 3.0)))
+;=> 3.0 : f64
+
+; A method can have type variables of its own, which callers choose.
+(defprotocol Fold
+  (fold ^r [self ^r start ^(Fn [r s64] r) f]))
+(defrecord Pair [^s64 first ^s64 second])
+(extend Fold Pair
+  (fold [self start f] (f (f start (:first self)) (:second self))))
+(extend Fold (Option a)
+  (fold [self start f] (match self (some _) (f start 1) (none) start)))
+(fold (->Pair 3 4) 0 +)
+;=> 7 : s64
+(fold (->Pair 3 4) 0 (fn [a b] (+ a b)))
+;=> 7 : s64
+(fold (->Pair 3 1) "" (fn [text n] (str text (show n))))
+;=> "manyone" : string
+(fold (some "x") 1.5 (fn [a b] (* a 2.0)))
+;=> 3.0 : f64
+
+; Comparing values is a requirement like others.
+(defprotocol Same (same ^bool [self ^Self other]))
+(extend Same (Array a) (same [self other] (= self other)))
+(same (array 1) (array 1))
+;=> true : bool
+(same (array inc) (array inc))
+;=> error: values of `(Fn [s64] s64)` can't be compared
+
+; At most one implementation for each type.
+(extend Show (Array s64) (show [self] ""))
+;=> error: an implementation is for all arguments of a type
+(extend Show (Tuple a a) (show [self] ""))
+;=> error: an implementation is for all arguments of a type
+(extend Show a (show [self] ""))
+;=> error: a protocol can't be implemented for every type at once
+(extend Show (Fn [a] b) (show [self] ""))
+;=> error: a protocol can't be implemented for functions
+
+; Mistakes in implementations.
+(extend Show bool (show [self] 1))
+;=> error: expected `string`, found a number
+(extend Show bool (show [self other] ""))
+;=> error: `show` has 1 parameter in `Show`, found 2
+(extend Show bool (display [self] ""))
+;=> error: `Show` has no method `display`
+(extend Shape bool (area [self] 0.0))
+;=> error: this implementation lacks `bigger`, `scale`
+(extend Show bool)
+;=> error: this implementation lacks `show`
+(extend Show bool (show [self] "a") (show [self] "b"))
+;=> error: duplicate method `show`
+(extend Showy bool (show [self] ""))
+;=> error: unknown protocol `Showy`
+(extend Item bool (show [self] ""))
+;=> error: `Item` isn't a protocol
+(extend Show Thing (show [self] ""))
+;=> error: unknown type `Thing`
+(extend Show (Result a b) (show [self] (match self (ok x) (show (+ x 1)) (err e) "")))
+;=> error: `a` can't be any type, because it is a number
+(extend Fold bool (fold [self start f] (+ start 1)))
+;=> error: `r` can't be any type, because it is a number
+(extend Fold bool (fold [self start f] (do (show start) start)))
+;=> error: this needs a type `r` that implements `Show`
+
+; Mistakes in protocols.
+(defprotocol Bad)
+;=> error: `Bad` has no methods
+(defprotocol Bad (bad [self]))
+;=> error: `bad` needs a result type
+(defprotocol Bad (bad ^s64 []))
+;=> error: `bad` needs a parameter for the implementing type
+(defprotocol Bad (bad ^s64 [self x]))
+;=> error: the parameter `x` needs a type
+(defprotocol Bad (bad ^s64 [^s64 self]))
+;=> error: the first parameter has the type that implements the protocol
+(defprotocol Bad (bad ^s64 [self] 1))
+;=> error: a protocol's method has no body
+(defprotocol Bad (show ^string [self]))
+;=> error: `show` is already defined
+(defprotocol Bad (bad ^s64 [self]) (bad ^s64 [self]))
+;=> error: duplicate method `bad`
+(defprotocol Bad (leaf ^s64 [self]))
+;=> error: `leaf` is already a case of `Tree`
+(defn wrong [^Self x] x)
+;=> error: unknown type `Self`
+(Show 1)
+;=> error: `Show` is a protocol, not a function
+(let [x Show] x)
+;=> error: `Show` is a protocol, not a value
+(let [^Show x 1] x)
+;=> error: `Show` isn't a type
+
+; A method that may suspend says so.
+(defprotocol Source (pull ^(~> s64) [self]) (peek ^s64 [self]))
+(defn fetch ^(~> s64) [^s64 x] x)
+(extend Source s64 (pull [self] (fetch self)) (peek [self] self))
+(extend Source bool (pull [self] 0) (peek [self] 1))
+(pull 5)
+;=> 5 : s64
+(defn plain ^s64 [^bool x] (pull x))
+;=> error: `plain` can't suspend, but it calls `pull`, which may
+(defn plain ^s64 [^bool x] (peek x))
+(plain true)
+;=> 1 : s64
+(extend Source string (pull [self] 0) (peek [self] (fetch 1)))
+;=> error: `peek for string` can't suspend, but it calls `fetch`, which may
+(extend Source string (pull [self] 0) (peek ^(~> s64) [self] 1))
+;=> error: `peek for string` can't suspend
+
+; A value can use implementations, which can use other values.
+(def prefix (str "char" " "))
+(extend Show char (show [self] prefix))
+(def label (show \c))
+label
+;=> "char " : string
