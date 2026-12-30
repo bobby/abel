@@ -58,7 +58,7 @@
 ;=> error: `bool` doesn't implement `Show`
 
 ; Recursive types, and implementations that need each other.
-(defvariant (Tree a) (leaf) (branch (Tree a) a (Tree a)))
+(defvariant Tree (leaf) (branch (Tree a) a (Tree a)))
 (extend Show (Tree a)
   (show [self]
     (match self
@@ -68,7 +68,7 @@
 ;=> "((.one.)many.)" : string
 (show (branch (leaf) true (leaf)))
 ;=> error: `bool` doesn't implement `Show`
-(defvariant (Rose a) (rose a (Array (Rose a))))
+(defvariant Rose (rose a (Array (Rose a))))
 (extend Show (Rose a) (show [self] (match self (rose x all) (str (show x) (show all)))))
 (show (rose 1 (array (rose 2 (array)) (rose 1 (array)))))
 ;=> "one[many][one]" : string

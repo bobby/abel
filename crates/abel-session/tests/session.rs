@@ -386,7 +386,7 @@ fn generic_functions_across_forms() {
     assert_eq!(eval(s, "(defn add [a b] (+ a b))"), "add : (Fn [a a] a), where a is a number");
     let ty = eval(s, "(defn index-of [xs x] (loop [i 0] (if (= (nth xs i) x) i (recur (inc i)))))");
     assert_eq!(ty, "index-of : (Fn [(Array a) a] s64), where a works with `=`");
-    assert_eq!(eval(s, "(defrecord (Pair a b) [^a x ^b y])"), "Pair : type");
+    assert_eq!(eval(s, "(defrecord Pair [^a x ^b y])"), "Pair : type");
     assert_eq!(eval(s, "(defn pair [x y] (->Pair x y))"), "pair : (Fn [a b] (Pair a b))");
     assert_eq!(eval(s, "(def p (pair (add 1 2) \"three\"))"), "p : (Pair s64 string)");
     assert!(eval(s, "(pair p p)").ends_with(" : (Pair (Pair s64 string) (Pair s64 string))"));
@@ -463,7 +463,7 @@ fn generic_functions_that_call_each_other() {
     let s = &mut session(&[(
         "lists",
         "(ns lists)
-         (defvariant (Chain a) (end) (link a (Chain a)))
+         (defvariant Chain (end) (link a (Chain a)))
          (defn evens [xs] (match xs (end) (end) (link x more) (link x (odds more))))
          (defn odds [xs] (match xs (end) (end) (link _ more) (evens more)))",
     )]);

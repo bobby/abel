@@ -231,17 +231,23 @@ pub fn annotation_form(form: &Form) -> Result<Option<&Form>, Diagnostic> {
     Ok(found)
 }
 
-/// The type variables that a type may use.
-pub enum Vars<'v> {
-    /// Those that a type definition declares.
-    Declared(&'v [(String, Span)]),
-    /// Any, which are collected.
-    Any(&'v mut Vec<(String, Span)>),
-}
+/// The type variables that types use, with where each was first.
+pub type Vars = Vec<(String, Span)>;
 
 /// Whether a name in a type is a variable. A single letter can't be a misspelled type.
 pub fn is_type_variable(name: &str) -> bool {
     matches!(name.as_bytes(), [b'a'..=b'z'])
+}
+
+/// Collects the type variables in a type that can't be read yet.
+pub fn type_variables(form: &Form, vars: &mut Vars) {
+    if let Some(name) = form.name().filter(|name| is_type_variable(name)) {
+        if vars.iter().all(|(known, _)| known != name) {
+            vars.push((name.to_owned(), form.span));
+        }
+    } else if let Kind::List(parts) | Kind::Vector(parts) = &form.kind {
+        parts.iter().for_each(|part| type_variables(part, vars));
+    }
 }
 
 /// The type that implements a protocol, in the types of the protocol's methods.
@@ -261,25 +267,18 @@ pub fn parse_type(
     ns: &str,
     form: &Form,
     deps: &mut BTreeSet<DefId>,
-    mut vars: Vars,
+    vars: &mut Vars,
 ) -> Result<Type, Diagnostic> {
     if let Some(name) = form.name().filter(|name| is_type_variable(name)) {
-        let find = |all: &[(String, Span)]| all.iter().position(|(known, _)| known == name);
-        let index = match vars {
-            Vars::Declared(all) => find(all).ok_or_else(|| {
-                Diagnostic::at(form.span, format!("unknown type variable `{name}`"), "")
-                    .note("declare it after the type's name, as in `(defrecord (Pair a b) ...)`")
-            })?,
-            Vars::Any(all) => find(all).unwrap_or_else(|| {
-                all.push((name.to_owned(), form.span));
-                all.len() - 1
-            }),
-        };
+        let known = vars.iter().position(|(known, _)| known == name);
+        let index = known.unwrap_or_else(|| {
+            vars.push((name.to_owned(), form.span));
+            vars.len() - 1
+        });
         return Ok(Type::Var(index as u32));
     }
     if form.name() == Some(SELF)
-        && let Vars::Any(all) = &vars
-        && let Some(index) = all.iter().position(|(known, _)| known == SELF)
+        && let Some(index) = vars.iter().position(|(known, _)| known == SELF)
     {
         return Ok(Type::Var(index as u32));
     }
@@ -328,13 +327,7 @@ pub fn parse_type(
             deps.insert(id);
             defined = Some(state.type_of_def(id));
         }
-        let parse = |form: &Form| {
-            let vars = match &mut vars {
-                Vars::Declared(all) => Vars::Declared(all),
-                Vars::Any(all) => Vars::Any(all),
-            };
-            parse_type(state, ns, form, deps, vars)
-        };
+        let parse = |form: &Form| parse_type(state, ns, form, deps, vars);
         let (con, arity) = match head.name() {
             _ if let Some(Type::Con(con, params)) = &defined => (con.clone(), params.len()),
             Some("Fn") => {
@@ -556,8 +549,7 @@ impl<'a> Resolver<'a> {
     }
 
     fn parse_type(&mut self, form: &Form) -> Option<Annotation> {
-        let vars = Vars::Any(&mut self.vars);
-        match parse_type(self.state, self.ns, form, &mut self.deps, vars) {
+        match parse_type(self.state, self.ns, form, &mut self.deps, &mut self.vars) {
             Ok(ty) => Some(Annotation { ty, span: form.span, suspends: false }),
             Err(diagnostic) => {
                 self.diagnostics.push(diagnostic);

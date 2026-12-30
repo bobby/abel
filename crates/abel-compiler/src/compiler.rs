@@ -5,6 +5,7 @@ use crate::layout::Layouts;
 use crate::protocol::{Extended, Part, check_methods, method_names};
 use crate::resolve::{
     FnSyntax, Resolver, SPECIAL, Vars, annotation_form, fn_syntax, is_type_variable, parse_type,
+    type_variables,
 };
 use crate::state::{
     Broken, Case, Class, Def, DefKind, Export, Field, Instance, Namespace, State, TypeDef, TypeKind,
@@ -92,8 +93,8 @@ const MAX_TYPE: usize = 10_000;
 struct DefSyntax<'f> {
     name: &'f str,
     span: Span,
-    /// The type parameters of a record or variant.
-    params: Vec<(String, Span)>,
+    /// The type parameters of a record or variant: the variables in its types.
+    params: Vars,
     export: Option<Export>,
     content: Content<'f>,
 }
@@ -111,6 +112,27 @@ enum TypeSyntax<'f> {
     Record(&'f [Form]),
     /// Lists that start with a name.
     Variant(&'f [Form]),
+}
+
+impl TypeSyntax<'_> {
+    fn variables(&self) -> Vars {
+        let mut vars = Vec::new();
+        match self {
+            TypeSyntax::Record(fields) => {
+                for field in *fields {
+                    // Any mistake in it is reported when the type is read.
+                    if let Ok(Some(ty)) = annotation_form(field) {
+                        type_variables(ty, &mut vars);
+                    }
+                }
+            }
+            TypeSyntax::Variant(cases) => {
+                let types = cases.iter().flat_map(|case| &case.list().unwrap()[1..]);
+                types.for_each(|ty| type_variables(ty, &mut vars));
+            }
+        }
+        vars
+    }
 }
 
 /// The forms that define something.
@@ -184,26 +206,14 @@ pub(crate) fn def_name(form: &Form) -> std::result::Result<&str, Diagnostic> {
 fn def_syntax(form: &Form) -> std::result::Result<DefSyntax<'_>, Diagnostic> {
     let items = form.list().unwrap();
     let keyword = items[0].name().unwrap();
-    let Some(mut name_form) = items.get(1) else {
+    let Some(name_form) = items.get(1) else {
         return Err(Diagnostic::at(form.span, format!("`{keyword}` needs a name"), ""));
     };
     let is_type = matches!(keyword, "defrecord" | "defvariant");
-    let mut type_params: Vec<(String, Span)> = Vec::new();
-    if is_type && let Some([name, params @ ..]) = name_form.list() {
-        for param in params {
-            let Some(name) = param.name().filter(|name| is_type_variable(name)) else {
-                let label = "a type parameter is one lowercase letter";
-                return Err(Diagnostic::at(param.span, "expected a type parameter", label));
-            };
-            if let Some((_, first)) = type_params.iter().find(|(known, _)| known == name) {
-                let message = format!("duplicate type parameter `{name}`");
-                return Err(
-                    Diagnostic::at(param.span, message, "").label(*first, "first declared here")
-                );
-            }
-            type_params.push((name.to_owned(), param.span));
-        }
-        name_form = name;
+    if is_type && let Some([name, ..]) = name_form.list() {
+        let message = "expected a plain name";
+        return Err(Diagnostic::at(name_form.span, message, "this is a list")
+            .note(format!("write `{name}`; its type variables are those that its parts use")));
     }
     let name = def_name(name_form)?;
     if is_type && is_type_variable(name) {
@@ -274,7 +284,13 @@ fn def_syntax(form: &Form) -> std::result::Result<DefSyntax<'_>, Diagnostic> {
         (Content::Value(..) | Content::Type(_) | Content::Protocol(_), Some(export), _) => {
             Err(Diagnostic::at(export.span, "only functions can be exported", ""))
         }
-        _ => Ok(DefSyntax { name, span: name_form.span, params: type_params, export, content }),
+        _ => {
+            let params = match &content {
+                Content::Type(syntax) => syntax.variables(),
+                _ => Vec::new(),
+            };
+            Ok(DefSyntax { name, span: name_form.span, params, export, content })
+        }
     }
 }
 
@@ -887,9 +903,9 @@ impl Compiler {
             unreachable!()
         };
         let (mut deps, mut diagnostics) = (BTreeSet::new(), Vec::new());
+        let mut vars = params.clone();
         let mut parse = |form: &Form| {
-            let vars = Vars::Declared(&params);
-            parse_type(&self.state, &ns, form, &mut deps, vars).unwrap_or_else(|diagnostic| {
+            parse_type(&self.state, &ns, form, &mut deps, &mut vars).unwrap_or_else(|diagnostic| {
                 diagnostics.push(diagnostic);
                 Type::UNIT
             })

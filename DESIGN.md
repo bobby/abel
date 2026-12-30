@@ -111,12 +111,13 @@ complain about these annotations.
 - **Functions** have type `(Fn [a b] r)`, or `(Fn [a b] (~> r))` if they may suspend
   (section 5).
 - **Generics** are inferred for top-level functions, in the Hindley–Milner style.
-  Local bindings are not generalized. Records and variants declare parameters in the
-  way that the type is then written:
+  Local bindings are not generalized. The type variables in the parts of a record or
+  variant are its parameters, in the order in which they first appear, so `Pair` below is
+  used as `(Pair a b)`. There is no separate list of them:
 
 ```clojure
-(defrecord (Pair a b) [^a first ^b second])
-(defvariant (Tree a) (leaf) (node (Tree a) a (Tree a)))
+(defrecord Pair [^a first ^b second])
+(defvariant Tree (leaf) (node (Tree a) a (Tree a)))
 (defn flip [^(Pair a b) p] (->Pair (:second p) (:first p)))
 ```
 
