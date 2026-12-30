@@ -17,13 +17,13 @@
 //! the same for all programs and is in `runtime.wat`, as are the tasks of `spawn`.
 
 use super::data::{At, Slots, parameters};
-use super::wit::tuple;
+use super::wit::{Convert, export_module, tuple};
 use super::{Body, Emitter, Fault, Key, Trap};
 use crate::ir::{Await, Callee, Expr, ExprKind, Function};
 use crate::op::Op;
 use crate::runtime::{FINISHED, Runtime};
 use crate::state::DefKind;
-use crate::suspend::{LIFT, first_point, points};
+use crate::suspend::{first_point, points};
 use crate::types::Type;
 use crate::wit::Import;
 use crate::{DefId, LocalId};
@@ -52,7 +52,11 @@ const DROP_ARGS: u32 = 0;
 /// The function that drops the result, or zero if nothing has to be dropped.
 const DROP_RESULT: u32 = 4;
 const SUBTASK: u32 = 12;
-const ARGS: u32 = 16;
+/// The function that takes over the streams and futures in the result, or zero.
+const TAKE_RESULT: u32 = 16;
+/// Whether the call was cancelled before it took over those in the arguments.
+const NOT_STARTED: u32 = 20;
+pub const ARGS: u32 = 24;
 
 /// Where the frame that a fiber's code returns to is in the fiber's block. `runtime.wat`
 /// describes fibers.
@@ -61,9 +65,6 @@ const FIBER_FRAME: u32 = 32;
 // The states of a subtask. The first is the only one in which its arguments are in use.
 const STARTING: i32 = 0;
 const RETURNED: i32 = 2;
-
-/// The module of the functions of the canonical ABI for exports outside of interfaces.
-const EXPORT_ROOT: &str = "[export]$root";
 
 const WORD: ValType = ValType::I32;
 
@@ -96,7 +97,7 @@ pub(super) fn load(offset: u32) -> I<'static> {
     I::I32Load(MemArg { offset: offset.into(), align: 2, memory_index: 0 })
 }
 
-fn store(offset: u32) -> I<'static> {
+pub(super) fn store(offset: u32) -> I<'static> {
     I::I32Store(MemArg { offset: offset.into(), align: 2, memory_index: 0 })
 }
 
@@ -525,7 +526,7 @@ impl Emitter<'_> {
     }
 
     /// Drops a value in memory.
-    fn drop_at(&mut self, body: &mut Body, (base, offset): (u32, u32), ty: &Type) {
+    pub(super) fn drop_at(&mut self, body: &mut Body, (base, offset): (u32, u32), ty: &Type) {
         self.load(body, &At::Memory(base, offset), ty);
         let slots: Slots = body.pop(&self.flat(ty));
         self.drop(body, &slots, ty);
@@ -534,7 +535,23 @@ impl Emitter<'_> {
 
     pub(super) fn drop_args(&mut self, ty: &Type) -> (u32, Body) {
         let (index, mut body) = self.new_function(vec![WORD], Vec::new());
+        if self.state.has_channel(ty) {
+            body.extend([I::LocalGet(0), load(NOT_STARTED), I::If(BlockType::Empty)]);
+            self.convert(&mut body, (0, ARGS), ty, Convert::Take);
+            body.push(I::Else);
+            self.convert(&mut body, (0, ARGS), ty, Convert::Forget);
+            body.push(I::End);
+        }
         self.drop_at(&mut body, (0, ARGS), ty);
+        (index, body)
+    }
+
+    /// Takes over the streams and futures in the result of an import.
+    pub(super) fn take_result(&mut self, ty: &Type) -> (u32, Body) {
+        let (index, mut body) = self.new_function(vec![WORD], Vec::new());
+        let parent = body.new_local(WORD);
+        body.extend([I::LocalGet(0), load(PARENT), I::LocalSet(parent)]);
+        self.convert(&mut body, (parent, RESULT), ty, Convert::Take);
         (index, body)
     }
 
@@ -560,12 +577,22 @@ impl Emitter<'_> {
         let leaf = body.new_local(WORD);
         let status = body.new_local(WORD);
         let mut params = self.flat(&args);
-        let in_memory = params.len() > MAX_IMPORT_PARAMS;
+        let has_many = params.len() > MAX_IMPORT_PARAMS;
+        let gives = self.state.has_channel(&args);
+        let takes = self.state.has_channel(&function.ret);
+        let in_memory = has_many || gives;
         if in_memory {
-            params = vec![WORD];
             self.new_frame(body, size, name.clone(), leaf);
             self.store(body, (leaf, ARGS), &slots, &args);
+        }
+        if gives {
+            self.convert(body, (leaf, ARGS), &args, Convert::Give);
+        }
+        if has_many {
+            params = vec![WORD];
             body.extend([I::LocalGet(leaf), I::I32Const(ARGS as i32), I::I32Add]);
+        } else if gives {
+            self.load(body, &At::Memory(leaf, ARGS), &args);
         } else {
             body.push_slots(&slots, &params);
         }
@@ -583,13 +610,21 @@ impl Emitter<'_> {
         if is_counted {
             body.extend([I::LocalGet(state), I::I32Const(STARTING), I::I32Ne]);
             body.push(I::If(BlockType::Empty));
-            self.drop(body, &slots, &args);
+            if gives {
+                self.convert(body, (leaf, ARGS), &args, Convert::Forget);
+                self.drop_at(body, (leaf, ARGS), &args);
+            } else {
+                self.drop(body, &slots, &args);
+            }
             body.push(I::End);
         }
         body.extend([I::LocalGet(state), I::I32Const(RETURNED), I::I32Eq]);
         body.push(I::If(BlockType::Empty));
         if in_memory {
             self.free_area(body, leaf);
+        }
+        if takes {
+            self.convert(body, (parent, RESULT), &function.ret, Convert::Take);
         }
         body.extend([I::I32Const(0), I::Return, I::End]);
         if !in_memory {
@@ -612,7 +647,13 @@ impl Emitter<'_> {
             true => self.table_slot(Key::DropResult(function.ret.clone())),
             false => I::I32Const(0),
         });
-        body.extend([store(DROP_RESULT), I::LocalGet(leaf), I::LocalGet(parent), store(PARENT)]);
+        body.extend([store(DROP_RESULT), I::LocalGet(leaf)]);
+        body.push(match takes {
+            true => self.table_slot(Key::TakeResult(function.ret.clone())),
+            false => I::I32Const(0),
+        });
+        body.extend([store(TAKE_RESULT), I::LocalGet(leaf), I::I32Const(0), store(NOT_STARTED)]);
+        body.extend([I::LocalGet(leaf), I::LocalGet(parent), store(PARENT)]);
         body.extend([I::LocalGet(leaf), I::LocalGet(status), I::I32Const(4), I::I32ShrU]);
         body.extend([store(SUBTASK), I::LocalGet(leaf)]);
     }
@@ -732,6 +773,7 @@ impl Emitter<'_> {
         } else {
             body.push_slots(&parameters(&flat, 0), &flat);
         }
+        self.take_popped(&mut body, &tuple(signature));
         if self.suspends(id) {
             body.push(I::LocalGet(base));
             self.enter(&mut body, Call::Function(&Callee::Def(id)), false);
@@ -748,13 +790,14 @@ impl Emitter<'_> {
     pub(super) fn done(&mut self, id: DefId) -> (u32, Body) {
         let (index, mut body) = self.new_function(vec![WORD], Vec::new());
         let ret = &self.state.signature(id).ret;
-        let name = self.lifted[&id].strip_prefix(LIFT).unwrap();
-        let (module, name) = match name.split_once('#') {
-            Some((interface, name)) => (format!("[export]{interface}"), name),
-            None => (EXPORT_ROOT.to_owned(), name),
-        };
+        let lifted = self.lifted[&id].clone();
+        let (module, name) = export_module(&lifted);
         let name = format!("[task-return]{name}");
         let mut flat = self.flat(ret);
+        let gives = self.state.has_channel(ret);
+        if gives {
+            self.convert(&mut body, (0, FIBER_FRAME + RESULT), ret, Convert::Give);
+        }
         if flat.len() > MAX_FLAT {
             flat = vec![WORD];
             let offset = (FIBER_FRAME + RESULT) as i32;
@@ -763,6 +806,9 @@ impl Emitter<'_> {
             self.load(&mut body, &At::Memory(0, FIBER_FRAME + RESULT), ret);
         }
         self.builtin(&mut body, &module, &name, &flat);
+        if gives {
+            self.convert(&mut body, (0, FIBER_FRAME + RESULT), ret, Convert::Forget);
+        }
         if self.layouts().is_counted(ret) {
             self.drop_at(&mut body, (0, FIBER_FRAME + RESULT), ret);
         }

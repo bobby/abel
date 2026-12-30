@@ -141,6 +141,8 @@ pub enum Op {
     /// Continues a task that waits in `TaskWait`.
     TaskWake,
     TaskStop,
+    /// Starts one that belongs to the call of the export, whatever scope is open.
+    TaskStartRoot,
     /// Whether the current task was started, maybe through others, by one.
     TaskWithin,
     ScopeOpen,
@@ -156,6 +158,30 @@ pub enum Op {
     Recoveries,
     /// Calls a function, and then another one, even if the first is cancelled.
     Finally,
+    /// Makes a function value that nothing calls. When its last reference is dropped, that
+    /// calls the function that this is given.
+    OnDrop,
+    /// How many items like those of an array fit in some bytes, if there is no limit to those
+    /// that take none.
+    ArrayFits,
+    /// An array without items, like those of another one, that has room for some.
+    ArrayRoom,
+    /// Such an array once something has put items there.
+    ArrayFilled,
+    /// Operations of the canonical ABI on the streams of a component, or on its futures if
+    /// the second operand is true. The first operand, an array, tells the type of the items.
+    /// Reads fill it and writes read it.
+    ChannelNew,
+    ChannelRead,
+    ChannelWrite,
+    ChannelCancelRead,
+    ChannelCancelWrite,
+    ChannelDropReader,
+    ChannelDropWriter,
+    /// Asks for the result of such an operation, which is then put into an array after the
+    /// task that waits for it.
+    WaitableWatch,
+    WaitableForget,
     /// Changes what is called instead of an import, given the value that holds it, and
     /// returns what was before.
     Replace(DefId),
@@ -170,6 +196,12 @@ pub enum Unable {
     JoinsItself,
     /// The initializer of a lazy value needs that value.
     NeedsItself,
+    /// Two tasks that use the same end of a stream.
+    Busy,
+    /// A promise that is gone without its value.
+    Undelivered,
+    /// Something that needs a task to go on after the function is done.
+    NoTask,
 }
 
 /// The type of an operand or result, for operations on values with parts.
@@ -244,6 +276,7 @@ pub enum Builtin {
     WithScope,
     /// Evaluates several expressions at the same time.
     Par,
+    Select,
     Make(Maker),
 }
 
@@ -346,6 +379,7 @@ pub const BUILTINS: &[(&str, Builtin)] = {
         ("spawn", Spawn),
         ("with-scope", WithScope),
         ("par", Par),
+        ("select", Select),
     ]
 };
 
@@ -375,6 +409,23 @@ const INTERNAL: &[(&str, Builtin)] = &[
     ("fail-cancelled", Builtin::Exact(Op::Fail(Unable::Cancelled), 0)),
     ("fail-joins-itself", Builtin::Exact(Op::Fail(Unable::JoinsItself), 0)),
     ("fail-needs-itself", Builtin::Exact(Op::Fail(Unable::NeedsItself), 0)),
+    ("fail-busy", Builtin::Exact(Op::Fail(Unable::Busy), 0)),
+    ("fail-undelivered", Builtin::Exact(Op::Fail(Unable::Undelivered), 0)),
+    ("fail-no-task", Builtin::Exact(Op::Fail(Unable::NoTask), 0)),
+    ("on-drop", Builtin::Exact(Op::OnDrop, 1)),
+    ("array-fits", Builtin::Exact(Op::ArrayFits, 2)),
+    ("array-room", Builtin::Exact(Op::ArrayRoom, 2)),
+    ("array-filled", Builtin::Exact(Op::ArrayFilled, 2)),
+    ("channel-new", Builtin::Exact(Op::ChannelNew, 2)),
+    ("channel-read", Builtin::Exact(Op::ChannelRead, 4)),
+    ("channel-write", Builtin::Exact(Op::ChannelWrite, 3)),
+    ("channel-cancel-read", Builtin::Exact(Op::ChannelCancelRead, 3)),
+    ("channel-cancel-write", Builtin::Exact(Op::ChannelCancelWrite, 3)),
+    ("channel-drop-reader", Builtin::Exact(Op::ChannelDropReader, 3)),
+    ("channel-drop-writer", Builtin::Exact(Op::ChannelDropWriter, 3)),
+    ("waitable-watch", Builtin::Exact(Op::WaitableWatch, 2)),
+    ("waitable-forget", Builtin::Exact(Op::WaitableForget, 1)),
+    ("task-start-root", Builtin::Exact(Op::TaskStartRoot, 1)),
     ("task-start", Builtin::Exact(Op::TaskStart, 1)),
     ("task-current", Builtin::Exact(Op::TaskCurrent, 0)),
     ("task-wake", Builtin::Exact(Op::TaskWake, 1)),
@@ -414,6 +465,7 @@ impl Builtin {
             | Builtin::Spawn
             | Builtin::WithScope
             | Builtin::Par
+            | Builtin::Select
             | Builtin::Make(_) => None,
         }
     }
@@ -438,6 +490,8 @@ impl Op {
     pub fn of_tasks(self) -> Option<&'static str> {
         Some(match self {
             Op::TaskStart => "fiber_spawn",
+            Op::TaskStartRoot => "fiber_spawn_root",
+            Op::WaitableForget => "fiber_unwatch",
             Op::TaskCurrent => "fiber_current",
             Op::TaskWake => "fiber_wake",
             Op::TaskStop => "fiber_stop",
@@ -473,7 +527,25 @@ impl Op {
                     | Op::ArraySlice
                     | Op::Hash
                     | Op::SameKey
+                    | Op::ArrayFits
+                    | Op::ArrayRoom
+                    | Op::WaitableWatch
             )
+            || self.is_channel()
+    }
+
+    /// Whether it is an operation on a component's streams or futures.
+    pub fn is_channel(self) -> bool {
+        matches!(
+            self,
+            Op::ChannelNew
+                | Op::ChannelRead
+                | Op::ChannelWrite
+                | Op::ChannelCancelRead
+                | Op::ChannelCancelWrite
+                | Op::ChannelDropReader
+                | Op::ChannelDropWriter
+        )
     }
 
     /// For an operation on any collection, the end of the names of the functions that
@@ -510,6 +582,7 @@ impl Op {
         const ARRAY: Scheme = Array(&Any);
         const ATOM: Scheme = Atom(&Any);
         const UNIT: Scheme = Prim(crate::types::Prim::Unit);
+        const BOOL: Scheme = Prim(crate::types::Prim::Bool);
         const TASK: Scheme = Prim(crate::types::Prim::U32);
         const ORDERED: Scheme = Collection(Collections::ORDERED);
         const KEYED: Scheme = Collection(Collections::KEYED);
@@ -568,7 +641,18 @@ impl Op {
             Op::AtomCompare => (&[ATOM, Any, Any], Prim(crate::types::Prim::Bool)),
             Op::Assert => (&[Prim(crate::types::Prim::Bool)], UNIT),
             Op::Fail(_) => (&[], Any),
-            Op::TaskStart => (&[Thunk(&UNIT, Some(true))], UNIT),
+            Op::OnDrop => (&[Thunk(&UNIT, Some(false))], Thunk(&UNIT, Some(false))),
+            Op::ArrayFits => (&[ARRAY, INDEX], INDEX),
+            Op::ArrayRoom | Op::ArrayFilled => (&[ARRAY, INDEX], ARRAY),
+            Op::ChannelNew => (&[ARRAY, BOOL], Prim(crate::types::Prim::U64)),
+            Op::ChannelRead => (&[ARRAY, BOOL, TASK, INDEX], TASK),
+            Op::ChannelWrite | Op::ChannelCancelRead | Op::ChannelCancelWrite => {
+                (&[ARRAY, BOOL, TASK], TASK)
+            }
+            Op::ChannelDropReader | Op::ChannelDropWriter => (&[ARRAY, BOOL, TASK], UNIT),
+            Op::WaitableWatch => (&[Array(&TASK), TASK], UNIT),
+            Op::WaitableForget => (&[TASK], UNIT),
+            Op::TaskStart | Op::TaskStartRoot => (&[Thunk(&UNIT, Some(true))], UNIT),
             Op::TaskCurrent | Op::ScopeOpen | Op::Recoveries => (&[], TASK),
             Op::TaskWake | Op::TaskStop | Op::ScopeClose => (&[TASK], UNIT),
             Op::TaskWithin => (&[TASK], Prim(crate::types::Prim::Bool)),

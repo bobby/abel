@@ -568,10 +568,11 @@ kind of value isn't finished until it follows all of them.
 | `Vec`, `Map`, `Set`, `Array` | Source | If their parts do | If their parts do |
 | Atoms | `(atom 1)` | No, it would be another one | By identity |
 | Tasks | `#<task>` | No | By identity |
+| Ends of streams and futures | `#<reader>`, `#<writer>`, `#<future>`, `#<promise>` | No | By identity |
 | Functions | `#<function>` | No | No |
 
 Atoms are the one exception to rule 2: their text is source, but makes another atom.
-Kinds of values that are planned, such as resources, streams, futures, buffers, weak
+Kinds of values that are planned, such as resources, buffers, weak
 references and `Dyn`, get a row here when they are designed.
 
 To keep these rules, the compiler's decisions about them name every type constructor and have
@@ -768,7 +769,59 @@ A task can't run code of its own when it is cancelled (section 14).
 
 WIT `stream<T>` and `future<T>` are owned values with separate read and write ends.
 Reads and writes move `Array` chunks, suspend for backpressure, and report the end of
-the stream as `none`. `select` waits for the first of several operations.
+the stream as `none`.
+
+```clojure
+(match (stream)
+  (tuple writer reader)
+    (do
+      (spawn (write! writer (array 1 2)) (close! writer))
+      (read! reader)))                     ; (some (array 1 2)), and later (none)
+```
+
+| Form | Does |
+|---|---|
+| `(stream)` | Makes a `(Writer a)` and a `(Reader a)` |
+| `(read! reader)`, `(read! reader max)` | Waits for items. `none` is the end of the stream |
+| `(write! writer items)` | Waits until all are read. `false` if nobody can read any more |
+| `(close! writer)` | Waits until all are read, and ends the stream |
+| `(promise)` | Makes a `(Promise a)` and a `(Future a)` |
+| `(deliver promise value)` | Gives the future its value, without waiting. `false` if nobody can use it |
+| `(await future)` | Waits for the value, and traps if the promise is gone |
+| `(try-await future)` | The same, but `none` if the promise is gone |
+
+- A chunk has at least one item. How items are divided into chunks means nothing: the
+  component model may join what was written separately.
+- Dropping an end closes it. The end of a stream is therefore also the end of the scope that
+  its writer is in.
+- A write that is cancelled before anything was read is withdrawn. Otherwise the rest is
+  still sent, by the next operation of the writer. Dropping the writer drops that rest.
+- A read that is cancelled loses nothing: what came anyway is what the next read returns.
+- Reading a future doesn't use it up, unless its value has an owner.
+- In the component model a future can't be closed without a value. If a program drops a
+  promise whose future another component has, that is a trap. If it was cancelled, the
+  future stays without a value.
+
+Only the ends that are read, `Reader` and `Future`, can be passed between components. They can
+be in records, variants, options, results and tuples, but not in lists, or in other streams
+and futures. An end that a component gives away can still have items that were read or written:
+these are sent first, by a task of the call's root. That task goes on if the call is cancelled,
+because the other component relies on it. An export that isn't `async` has no such task, so
+there this is a trap.
+
+`select` waits for the first of several operations:
+
+```clojure
+(select
+  [items (read! reader)] (use items)
+  [_ (pause 100)] (give-up)
+  :default (do-something-else))
+```
+
+Each vector has a name and an operation, which can be any expression. They start in source
+order, each as a task. The first that is done wins, the others are cancelled before they can
+do anything more, and only then does the winner's body run. With `:default` nothing waits. The
+bodies are in tail position, and `?` works in the operations.
 
 CSP channels, `go` blocks and agents are not in the first version. They can be built
 as libraries on `spawn`, atoms and futures.
@@ -844,7 +897,8 @@ The prototypes add these rules for generated code:
 - A cancelled call may already have returned, so its result must be dropped.
 - Component streams can't be read and written by the same instance unless their
   elements are numbers. A stream whose two ends stay in one component is therefore
-  implemented in Abel. It becomes a component stream only when an end leaves.
+  implemented in Abel. It becomes a component stream only when an end leaves. If another
+  component returns that very end to the one that writes, Wasmtime traps when it is read.
 
 ## 6. WIT and components
 

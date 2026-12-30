@@ -145,3 +145,32 @@ error: `t` is used after it was given away
    |                                             - `close` takes it over here
    |                                                             ^ used here
    = it has one owner at a time, and that is no longer this code
+
+error: `reader` is used after it was given away
+  --> owned.abel:80:28
+80 |   (par [a (read! reader) b (read! reader)] ()))
+   |           -------------- a task takes it over here
+   |                            ^^^^^^^^^^^^^^ used here
+   = it has one owner at a time, and that is no longer this code
+
+error: `promise` is used after it was given away
+  --> owned.abel:83:12
+82 |   (deliver promise 1)
+   |            ------- `deliver` takes it over here
+83 |   (deliver promise 2))
+   |            ^^^^^^^ used here
+   = it has one owner at a time, and that is no longer this code
+
+error: `writer` is used after it was given away
+  --> owned.abel:86:11
+85 |   (close! writer)
+   |           ------ `close!` takes it over here
+86 |   (write! writer (array 1)))
+   |           ^^^^^^ used here
+   = it has one owner at a time, and that is no longer this code
+
+error: a `(Future s64)` can't be in something that is shared
+  --> owned.abel:88:3
+88 |   (read! reader)
+   |   ^^^^^^^^^^^^^^ this has a `(Array (Future s64))`
+   = a `(Future s64)` has one owner, which a local, record, variant or tuple can be

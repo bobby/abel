@@ -123,3 +123,14 @@ nope
 ;=> error: `with-redefs` can only replace an import
 (defn ^:test needs [x] x)
 ;=> error: a test must be a function without parameters
+
+; What has no value is in tail position in `when`.
+(let [log (atom [])]
+  (loop [n 0]
+    (when (< n 5)
+      (swap! log conj n)
+      (let [next (inc n)]
+        (when (not= next 3)
+          (recur next)))))
+  @log)
+;=> [0 1 2] : (Vec s64)

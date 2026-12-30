@@ -50,7 +50,7 @@ fn module_for(world: &str, text: &str, options: Options) -> emit::Output {
     let compiler = compile_for(world, text).unwrap_or_else(|e| panic!("{e}"));
     let state = compiler.state();
     let exports = state.defs().filter_map(|(id, def)| Some((def.export_name.clone()?, id)));
-    emit::component(state, &exports.collect::<Vec<_>>(), options)
+    emit::component(state, &exports.collect::<Vec<_>>(), &[], options)
 }
 
 /// What happens to a call that the export makes.

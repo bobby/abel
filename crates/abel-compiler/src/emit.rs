@@ -112,6 +112,9 @@ pub enum Holder {
     Finally,
 }
 
+/// Where the arguments of `Holder::Arguments` are.
+pub const ARGUMENTS: u32 = suspend::ARGS;
+
 /// The function that puts back what `with-redefs` replaced.
 pub const RESTORE: &str = "with-redefs-end";
 
@@ -174,9 +177,16 @@ pub fn global_name(global: u32, part: usize) -> String {
     format!("global-{global}-{part}")
 }
 
-/// Emits a module that exports `exports` and contains only what they use.
-pub fn component(state: &State, exports: &[(String, DefId)], options: Options) -> Output {
+/// Emits a module that exports `exports` and contains only what they use. It can import what
+/// `imports` has.
+pub fn component(
+    state: &State,
+    exports: &[(String, DefId)],
+    imports: &[Import],
+    options: Options,
+) -> Output {
     let mut emitter = Emitter::new(state, false, options);
+    emitter.find_channels(exports, imports);
     emitter.find_replacements(exports);
     let exports = exports.iter().flat_map(|(name, id)| emitter.export(name, *id)).collect();
     emitter.finish(exports, &[], &[])
@@ -294,6 +304,8 @@ enum Key {
     DropEnv,
     /// Frees an environment with these types of values.
     DropCaptures(Vec<Type>),
+    /// Frees the one of `Op::OnDrop` and calls the function that it holds.
+    DropGuard(Type),
     DropArray(Type),
     /// Adds references for all items of an array, given its address and count.
     RetainItems(Type),
@@ -326,6 +338,9 @@ enum Key {
     Cancel(Option<DefId>, usize),
     /// Drops the arguments of a call of an import, given its frame.
     DropArgs(Type),
+    TakeResult(Type),
+    /// Converts the streams and futures in a value, given its address.
+    Convert(Type, wit::Convert),
     /// Drops the result of such a call, which nobody will read.
     DropResult(Type),
     /// Drops a result of this type that was returned in memory.
@@ -387,6 +402,9 @@ struct Emitter<'a> {
     replacements: BTreeSet<DefId>,
     /// The names of the async exports.
     lifted: HashMap<DefId, String>,
+    /// For the items of streams or, if the first part is true, futures: the module and name of
+    /// a function that has one, and which of its streams and futures it is.
+    channels: HashMap<(bool, Type), (String, String, u32)>,
     old: Vec<String>,
     steps: Vec<Type>,
 }
@@ -440,6 +458,7 @@ impl<'a> Emitter<'a> {
             replaced: Vec::new(),
             replacements: BTreeSet::new(),
             lifted: HashMap::new(),
+            channels: HashMap::new(),
             old: Vec::new(),
             steps: Vec::new(),
         }
@@ -887,6 +906,7 @@ impl<'a> Emitter<'a> {
         for (key, slot) in self.table.iter().zip(self.free_slot..) {
             let holder = match key {
                 Key::DropCaptures(types) => Holder::Environment(types.clone()),
+                Key::DropGuard(ty) => Holder::Environment(vec![ty.clone()]),
                 Key::DropArgs(ty) => Holder::Arguments(ty.clone()),
                 Key::Cancel(owner, index) => Holder::Frame(self.saved(*owner, *index)),
                 Key::Runtime(function) if function.name() == "fiber_guard_cancel" => {
@@ -944,6 +964,7 @@ impl<'a> Emitter<'a> {
             Key::Box(ty) => helper("box", ty),
             Key::DropBox(ty) => helper("drop-box", ty),
             Key::DropEnv | Key::DropCaptures(_) => "drop-function".into(),
+            Key::DropGuard(_) => "on-drop".into(),
             Key::RetainItems(ty) => helper("retain-items", ty),
             Key::Conj(ty) => helper("conj", ty),
             Key::Append(ty) => helper("append", ty),
@@ -961,6 +982,7 @@ impl<'a> Emitter<'a> {
             Key::Cancel(id, i) => format!("cancel {}", code(&self.owner_code(*id), *i)),
             Key::DropArgs(ty) => helper("drop-args", ty),
             Key::DropResult(ty) => helper("drop-result", ty),
+            Key::TakeResult(ty) | Key::Convert(ty, _) => helper("convert", ty),
             Key::PostReturn(ty) => helper("post-return", ty),
             Key::Literal(..) => "literal".into(),
         }
@@ -982,6 +1004,8 @@ impl<'a> Emitter<'a> {
             Key::Cancel(id, index) => return self.cancel(id, index),
             Key::DropArgs(ty) => return self.drop_args(&ty),
             Key::DropResult(ty) => return self.drop_result(&ty),
+            Key::TakeResult(ty) => return self.take_result(&ty),
+            Key::Convert(ty, how) => return self.converter(&ty, how),
             Key::PostReturn(ty) => return self.post_return(&ty),
             Key::InitOne(id) => {
                 let (ty, mut body) = self.new_function(Vec::new(), Vec::new());

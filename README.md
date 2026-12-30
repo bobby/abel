@@ -125,6 +125,19 @@ collection. If one fails, the others are cancelled:
   (ok (->Offer stock price)))
 ```
 
+A stream has an end that is written to and one that is read from, which another component can
+have. `select` goes on with the first of several operations and cancels the others:
+
+```clojure
+(match (stream)
+  (tuple writer reader)
+    (do
+      (spawn (write! writer (array 1 2 3)))
+      (select
+        [items (read! reader)] (str items)       ; (some (array 1 2 3))
+        [_ (pause 1000)] "nothing came")))
+```
+
 At the REPL, tasks go on while you type, and `:repl/cancel` stops them.
 
 `def` in a file can't wait or call imports. `deflazy` can, since it computes its value when

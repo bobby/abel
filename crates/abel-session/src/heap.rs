@@ -165,7 +165,7 @@ impl Heap<'_> {
             }
             found.push((fiber.leaf, Contents::Nothing));
             if let Some(Holder::Arguments(ty)) = self.holders.get(&word(fiber.leaf)) {
-                self.in_memory(memory, ty, fiber.leaf + 16, found);
+                self.in_memory(memory, ty, fiber.leaf + abel_compiler::emit::ARGUMENTS, found);
             }
         }
     }

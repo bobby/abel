@@ -28,8 +28,11 @@ const TRUSTED: &str = "trusted";
 /// The mark of such a function that takes over its arguments.
 const TAKES: &str = "takes";
 
+/// The same if the type of an argument is applied to one whose values have one owner.
+const TAKES_OWNED: &str = "takes-owned";
+
 /// Library functions that run a function they are given before they return.
-const NOW: &[&str] = &["with-scope*", "par*"];
+const NOW: &[&str] = &["with-scope*", "par*", "select*", "select-start"];
 /// Library functions that run it once, at some time.
 const ONCE: &[&str] = &["spawn*", "par-start", "par-try"];
 
@@ -66,8 +69,7 @@ impl State {
     }
 
     fn is_lazy_type(&self, ty: &Type) -> bool {
-        let lazy = self.core_def("Lazy");
-        ty.named().is_some_and(|named| lazy == Some(self.type_def(named.id).def))
+        self.is_library_type(ty, "Lazy")
     }
 
     /// The part of a type that would share an owned value, and that value's type.
@@ -237,6 +239,13 @@ impl<'a> Checker<'a> {
         if is_marked(TAKES) {
             let owned = |l: &LocalId| self.is_owned(&code.locals[l.0 as usize]);
             takes = code.functions[0].params.iter().map(owned).collect();
+        }
+        if is_marked(TAKES_OWNED) {
+            let holds_owned = |l: &LocalId| match &code.locals[l.0 as usize] {
+                Type::Con(_, parts) => parts.iter().any(|part| self.is_owned(part)),
+                Type::Prim(_) | Type::Var(_) => false,
+            };
+            takes = code.functions[0].params.iter().map(holds_owned).collect();
         }
         let mut misuse = None;
         if let Some(def) = def

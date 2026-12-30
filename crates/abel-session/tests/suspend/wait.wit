@@ -78,3 +78,20 @@ world tasks {
   /// One of several programs.
   export run: async func(n: s64) -> string;
 }
+
+/// Streams and futures whose other end is in the test.
+interface flows {
+  /// The characters of a text, one by one or several at once.
+  feed: async func(text: string) -> stream<string>;
+  /// Joins the texts. It reads no more once it has three.
+  drain: async func(texts: stream<string>) -> string;
+  later: async func(text: string) -> future<string>;
+  reply: async func(text: future<string>) -> string;
+}
+
+world flowing {
+  import source;
+  import log;
+  import flows;
+  export run: async func(n: s64) -> string;
+}

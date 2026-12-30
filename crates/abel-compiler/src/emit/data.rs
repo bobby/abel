@@ -36,7 +36,7 @@ struct Equality {
 }
 
 /// The address that stands for every empty string, array and environment.
-const EMPTY: i32 = 24;
+pub(super) const EMPTY: i32 = 24;
 
 fn mem(offset: u32, align: u32) -> MemArg {
     MemArg { offset: offset.into(), align, memory_index: 0 }
@@ -418,6 +418,36 @@ impl Emitter<'_> {
         }
     }
 
+    /// Runs `emit` for each field of a value whose address is in the first local, with the
+    /// field's offset and type.
+    pub(super) fn each_field(
+        &mut self,
+        body: &mut Body,
+        ty: &Type,
+        mut emit: impl FnMut(&mut Self, &mut Body, u32, &Type),
+    ) {
+        let Some(cases) = self.layouts().cases(ty) else { return };
+        let tag = body.new_local(ValType::I32);
+        if cases.tag > 0 {
+            self.push_tag(body, &At::Memory(0, 0), &cases);
+            body.push(I::LocalSet(tag));
+        }
+        self.each_case(
+            body,
+            tag,
+            &cases,
+            |_, _| true,
+            |this, body, case| {
+                let offsets = this.layouts().offsets(&cases, case);
+                for (slot, offset) in cases.cases[case].iter().zip(offsets) {
+                    if !slot.boxed {
+                        emit(this, body, offset, &slot.ty);
+                    }
+                }
+            },
+        );
+    }
+
     fn is_case_counted(&self, cases: &Cases, case: usize) -> bool {
         cases.cases[case].iter().any(|s| s.boxed || self.layouts().is_counted(&s.ty))
     }
@@ -620,7 +650,18 @@ impl Emitter<'_> {
             self.expr(body, capture, false);
         }
         let types: Vec<_> = captures.iter().map(|c| c.ty.clone()).collect();
-        let (env, cases) = env_type(&types);
+        let is_counted = types.iter().any(|ty| self.layouts().is_counted(ty));
+        let drop = match is_counted {
+            true => self.table_slot(Key::DropCaptures(types.clone())),
+            false => I::I32Const(0),
+        };
+        self.environment(body, &types, drop);
+    }
+
+    /// Makes an environment from the values on the stack. `drop` is the index of the function
+    /// that drops it.
+    fn environment(&mut self, body: &mut Body, types: &[Type], drop: I<'static>) {
+        let (env, cases) = env_type(types);
         let (size, _) = self.layouts().size_align(&env);
         let value = body.pop(&self.flat(&env)[1..]);
         body.push(I::I32Const(size as i32));
@@ -630,11 +671,7 @@ impl Emitter<'_> {
         self.runtime_call(body, "alloc");
         let address = body.temp(ValType::I32);
         body.extend([I::LocalTee(address), I::LocalGet(address)]);
-        let is_counted = types.iter().any(|ty| self.layouts().is_counted(ty));
-        body.push(match is_counted {
-            true => self.table_slot(Key::DropCaptures(types)),
-            false => I::I32Const(0),
-        });
+        body.push(drop);
         let slots: Slots =
             [(I::I32Const(0), ValType::I32)].into_iter().chain(value.clone()).collect();
         body.push(store_word(0));
@@ -937,6 +974,38 @@ impl Emitter<'_> {
                 body.extend([I::LocalGet(address), I::LocalGet(size)]);
                 [size, address, at].into_iter().for_each(|temp| body.free_word(temp));
             }
+            Op::OnDrop => {
+                body.push_slots(slots[0], &self.flat(&args[0].ty));
+                let drop = self.table_slot(Key::DropGuard(args[0].ty.clone()));
+                self.environment(body, std::slice::from_ref(&args[0].ty), drop);
+                let environment = body.temp(ValType::I32);
+                body.extend([I::LocalSet(environment), I::I32Const(0)]);
+                body.push(I::LocalGet(environment));
+                body.free_word(environment);
+            }
+            Op::ArrayFits => {
+                let size = self.layouts().size_align(item.as_ref().unwrap()).0;
+                body.push(slots[1][0].0.clone());
+                if size > 0 {
+                    body.extend([I::I64Const(size.into()), I::I64DivS]);
+                }
+            }
+            Op::ArrayRoom => {
+                let size = self.layouts().size_align(item.as_ref().unwrap()).0;
+                let count = body.temp(ValType::I32);
+                body.extend([slots[1][0].0.clone(), I::I32WrapI64, I::LocalSet(count)]);
+                let address = self.new_items(body, &expr.ty, count, size);
+                body.extend([I::LocalGet(address), I::I32Const(0)]);
+                [count, address].into_iter().for_each(|temp| body.free_word(temp));
+            }
+            Op::ArrayFilled => {
+                body.extend([slots[0][0].0.clone(), slots[1][0].0.clone(), I::I32WrapI64]);
+            }
+            Op::WaitableWatch => {
+                body.extend([slots[0][0].0.clone(), slots[1][0].0.clone()]);
+                self.runtime_call(body, "fiber_watch");
+            }
+            op if op.is_channel() => self.channel(body, op, item.as_ref().unwrap(), &slots),
             Op::ByteCount | Op::ArrayCount => {
                 word(body, &slots[0][1]);
                 body.push(I::I64ExtendI32U);
@@ -1410,6 +1479,20 @@ impl Emitter<'_> {
                 for (value, ty) in values {
                     self.drop(&mut body, &value, ty);
                 }
+                (index, body)
+            }
+            Key::DropGuard(ty) => {
+                let (index, mut body) = self.new_function(vec![word], Vec::new());
+                let (_, cases) = env_type(std::slice::from_ref(ty));
+                let offset = self.layouts().offsets(&cases, 0)[1];
+                self.load(&mut body, &At::Memory(0, offset), ty);
+                let function = body.pop(&self.flat(ty));
+                body.push(I::LocalGet(0));
+                self.counted_call(&mut body, "free");
+                body.extend([function[1].0.clone(), function[0].0.clone()]);
+                let type_index = self.type_index(vec![word], Vec::new());
+                self.uses_table = true;
+                body.push(I::CallIndirect { type_index, table_index: 0 });
                 (index, body)
             }
             Key::DropArray(ty) => self.drop_array(key, ty),

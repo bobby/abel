@@ -19,7 +19,7 @@ fn compile(text: &str) -> Contents {
     compiler.load_file("test", text).unwrap_or_else(|e| panic!("{e:?}"));
     let state = compiler.state();
     let main = state.defs().find(|(_, def)| def.name == "main").unwrap().0;
-    let wasm = emit::component(state, &[("main".into(), main)], Options::default()).wasm;
+    let wasm = emit::component(state, &[("main".into(), main)], &[], Options::default()).wasm;
     let mut found =
         Contents { size: wasm.len(), functions: 0, indirect_calls: 0, sections: BTreeSet::new() };
     for payload in Parser::new(0).parse_all(&wasm) {

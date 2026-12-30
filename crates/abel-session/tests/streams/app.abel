@@ -1,0 +1,84 @@
+(ns app (:require ["demo:streams/source" :as s]))
+
+(defn all ^(~> string) [^(Reader u32) reader ^string text]
+  (match (read! reader)
+    (some items) (recur reader (reduce (fn [^string a n] (str a n " ")) text items))
+    (none) text))
+
+(defn names ^(~> string) [^(Reader s/item) reader ^string text]
+  (match (read! reader)
+    (some items) (recur reader (reduce (fn [^string a i] (str a (:id i) (:name i) ";")) text items))
+    (none) text))
+
+(defn numbers ^(~> unit) [^(Writer u32) writer ^u32 n]
+  (when (> n 0) (when (write! writer (array n n)) (recur writer (dec n)))))
+
+(defn some-items ^(~> bool) [^(Writer s/item) writer]
+  (and
+    (write! writer (array (s/->item 1 "a") (s/->item 2 "b") (s/->item 3 "c")))
+    (write! writer (array (s/->item 4 "d")))))
+
+(defn beats ^(~> s64) [^(Reader unit) reader ^s64 n]
+  (match (read! reader) (some items) (recur reader (+ n (count items))) (none) n))
+
+(defn ^:export run [what]
+  (case what
+    0 (all (s/count-up 6) "")
+    1 (names (s/items 3) "")
+    2 (await (s/later "wait"))
+    3 (match (s/both 4)
+        (tuple reader future) (let [text (all reader "")] (str text (await future))))
+    4 (match (stream)
+        (tuple writer reader) (do (spawn (numbers writer 3)) (str (s/sum-all reader))))
+    5 (match (stream)
+        (tuple writer reader)
+          (let [writing (spawn (some-items writer))
+                text (s/first-two reader)]
+            (str text " " (join writing))))
+    6 (match (stream)
+        (tuple writer reader) (do (spawn (some-items writer)) (names (s/upper reader) "")))
+    7 (all (s/pass (s/count-up 4)) "")
+    8 (match (promise)
+        (tuple promise future)
+          (let [greeting (spawn (s/greet future))]
+            (str (deliver promise "you") (join greeting))))
+    9 (str (beats (s/ticks 3) 0))
+    10 (match (s/maybe (some (s/count-up 3))) (ok reader) (all reader "") (err e) e)
+    11 (match (s/maybe (none)) (ok reader) (all reader "") (err e) e)
+    ; Reads part of what came, and hands on the rest.
+    12 (let [reader (s/count-up 6)
+             first (read! reader)
+             second (read! reader 1)]
+         (str first second (s/sum-all reader)))
+    ; A read that is cancelled while it waits.
+    13 (let [waiting (s/never)]
+         (select
+           [text (await waiting)] text
+           [reader (s/count-up 2)] (all reader "after ")))
+    ; A call that is cancelled while it has a stream.
+    14 (match (stream)
+         (tuple writer reader)
+           (let [call (spawn (s/forever reader))]
+             (write! writer (array 1))
+             (cancel call)
+             (str (write! writer (array 2)))))
+    ; Nothing reads what comes.
+    15 (do (s/count-up 100) (s/items 100) (s/later "x") "ignored")
+    ; A write that is cancelled.
+    16 (match (stream)
+         (tuple writer reader)
+           (let [sum (spawn (s/sum-all reader))]
+             (write! writer (array 1 2))
+             (select [_ (write! writer (array 4))] () :default ())
+             (close! writer)
+             (str (<= (join sum) 7))))
+    ; Many at once
+    17 (match (stream)
+         (tuple writer reader)
+           (do (spawn (numbers writer 200)) (str (s/sum-all (s/pass reader)))))
+    ; A future that was read already, and one whose value waits here.
+    18 (match (promise)
+         (tuple promise future)
+           (do (deliver promise "now") (str (await future) (s/greet future))))
+    19 (let [text (s/later "in")] (str (await text) (s/greet text)))
+    (str "no case " what)))

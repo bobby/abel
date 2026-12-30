@@ -210,9 +210,9 @@ impl Packages {
         state: &State,
         exports: &[(String, DefId)],
     ) -> Result<Component, Vec<Diagnostic>> {
-        let output = emit::component(state, exports, emit::Options::default());
         let world = self.inner.world.expect("a component has a world");
         let known = describe::world_imports(self.resolve(), world);
+        let output = emit::component(state, exports, &known, emit::Options::default());
         let missing = output.imports.iter().filter(|import| !known.contains(import));
         let missing: Vec<_> = missing.map(|import| self.missing_import(state, import)).collect();
         if !missing.is_empty() {

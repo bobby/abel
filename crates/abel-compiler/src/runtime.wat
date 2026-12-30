@@ -475,7 +475,9 @@
   ;;   leaf + 0    the function that drops the arguments of the call, or 0
   ;;   leaf + 4    the function that drops its result, or 0
   ;;   leaf + 8    the caller's frame
-  ;;   leaf + 12   the subtask, or 0 if another fiber wakes this one
+  ;;   leaf + 12   the subtask, or 0 if another fiber wakes this one, which ends the leaf
+  ;;   leaf + 16   the function that takes over the streams and futures in the result, or 0
+  ;;   leaf + 20   1 if the call was cancelled before it took over those in the arguments
   ;;
   ;; A fiber's block ends with the result of its code, which takes the place that this has
   ;; in a frame. The code's caller's frame is therefore fiber + 32, and its words that
@@ -487,7 +489,8 @@
   ;;   fiber + 12  the scope that it belongs to
   ;;   fiber + 16  the next fiber of that scope, and the one before
   ;;   fiber + 24  the next fiber that is ready
-  ;;   fiber + 28  1 if it is ready, plus 2 if it must stop when it waits
+  ;;   fiber + 28  1 if it is ready, plus 2 if it must stop when it waits, plus 4 if it goes
+  ;;               on when the call is cancelled, because others still need it
   ;;   fiber + 32  the function that hands over its result, or 0
   ;;   fiber + 36  the innermost guard
   ;;   fiber + 40  the frame that is running, to find out where a trap was
@@ -627,9 +630,12 @@
             (i32.store offset=24 (local.get $root) (i32.const 0))
             (if (i32.load offset=32 (local.get $fiber))
               (then
+                ;; A stream in the result can need a task that goes on.
+                (i32.store (i32.const 0) (local.get $fiber))
                 (call_indirect (param i32)
                   (local.get $fiber)
-                  (i32.load offset=32 (local.get $fiber))))
+                  (i32.load offset=32 (local.get $fiber)))
+                (i32.store (i32.const 0) (i32.const 0)))
               (else
                 (call $fiber_unlink (local.get $fiber))
                 (i32.store (i32.const 12) (local.get $fiber))
@@ -645,6 +651,16 @@
         (call $set_join (local.get $subtask) (call $fiber_set (local.get $root)))))
     (if (i32.and (i32.load offset=28 (local.get $fiber)) (i32.const 2))
       (then (call $fiber_stop (local.get $fiber)))))
+
+  ;; Takes over the streams and futures in the result of a call.
+  (func $fiber_take (export "fiber_take") (param $leaf i32)
+    (if (i32.load offset=12 (local.get $leaf))
+      (then
+        (if (i32.load offset=16 (local.get $leaf))
+          (then
+            (call_indirect (param i32)
+              (local.get $leaf)
+              (i32.load offset=16 (local.get $leaf))))))))
 
   ;; Frees all that belongs to a call that is over, returning the caller's frame.
   (func $fiber_end_leaf (export "fiber_end_leaf") (param $leaf i32) (result i32)
@@ -670,6 +686,7 @@
     (local.set $leaf (i32.load (local.get $fiber)))
     (i32.store (local.get $fiber) (i32.const 0))
     (call $fiber_leave_set (local.get $leaf))
+    (call $fiber_take (local.get $leaf))
     (local.set $frame (call $fiber_end_leaf (local.get $leaf)))
     (i32.store (i32.const 0) (local.get $fiber))
     (local.set $leaf (i32.const 0))
@@ -690,10 +707,10 @@
     (i32.store (i32.const 0) (i32.const 0))
     (call $fiber_settle (local.get $fiber) (local.get $leaf)))
 
-  ;; Cancels a fiber, which must wait. One that runs is stopped when it waits next.
+  ;; Cancels a fiber, which must wait. No fiber is the current one meanwhile. One that runs is stopped when it waits next.
   (func $fiber_stop (export "fiber_stop") (param $fiber i32)
     (local $leaf i32) (local $frame i32) (local $parent i32) (local $root i32)
-    (local $before i32)
+    (local $before i32) (local $state i32) (local $current i32)
     (local.set $leaf (i32.load (local.get $fiber)))
     (if (i32.eqz (local.get $leaf))
       (then
@@ -702,6 +719,9 @@
           (i32.or (i32.load offset=28 (local.get $fiber)) (i32.const 2)))
         (return)))
     (i32.store (local.get $fiber) (i32.const 0))
+    ;; What its values do when they are dropped can depend on this.
+    (local.set $current (i32.load (i32.const 0)))
+    (i32.store (i32.const 0) (i32.const 0))
     (local.set $root (i32.load offset=4 (local.get $fiber)))
     (if (i32.and (i32.load offset=28 (local.get $fiber)) (i32.const 1))
       (then
@@ -724,11 +744,13 @@
     (if (i32.load offset=12 (local.get $leaf))
       (then
         (call $fiber_leave_set (local.get $leaf))
+        (local.set $state (call $subtask_cancel (i32.load offset=12 (local.get $leaf))))
+        (if (i32.eq (local.get $state) (i32.const 3))
+          (then (i32.store offset=20 (local.get $leaf) (i32.const 1))))
         ;; It may have been done before it could be cancelled.
-        (if (i32.eq
-              (call $subtask_cancel (i32.load offset=12 (local.get $leaf)))
-              (i32.const 2))
+        (if (i32.eq (local.get $state) (i32.const 2))
           (then
+            (call $fiber_take (local.get $leaf))
             (if (i32.load offset=4 (local.get $leaf))
               (then
                 (call_indirect (param i32)
@@ -746,7 +768,8 @@
     (if (i32.eq (local.get $fiber) (i32.load offset=24 (local.get $root)))
       (then (i32.store offset=24 (local.get $root) (i32.const 0))))
     (call $fiber_unlink (local.get $fiber))
-    (call $free (local.get $fiber)))
+    (call $free (local.get $fiber))
+    (i32.store (i32.const 0) (local.get $current)))
 
   ;; Runs the fibers that are ready until all wait. Returns what the root's export and its
   ;; callback do. For a session, that is 1 once the form is done.
@@ -800,15 +823,25 @@
         (local.set $unfinished (i32.load offset=24 (local.get $root)))
         (loop $fibers
           (local.set $fiber (i32.load (local.get $root)))
-          (if (local.get $fiber)
-            (then
-              (call $fiber_stop (local.get $fiber))
-              (br $fibers))))
+          (loop $skip
+            (if (local.get $fiber)
+              (then
+                (if (i32.and (i32.load offset=28 (local.get $fiber)) (i32.const 4))
+                  (then
+                    (local.set $fiber (i32.load offset=16 (local.get $fiber)))
+                    (br $skip)))
+                (call $fiber_stop (local.get $fiber))
+                (br $fibers)))))
         (if (local.get $unfinished) (then (call $task_cancel)))
         (return (call $fiber_proceed (local.get $root)))))
-    ;; Another root woke a fiber of this one.
-    (if (i32.eq (local.get $event) (i32.const 4))
-      (then (call $fiber_signalled (local.get $root))))
+    (if (i32.and
+          (i32.ge_u (local.get $event) (i32.const 2))
+          (i32.le_u (local.get $event) (i32.const 5)))
+      (then
+        (if (i32.eq (local.get $handle) (i32.load offset=32 (local.get $root)))
+          ;; Another root woke a fiber of this one.
+          (then (call $fiber_signalled (local.get $root)))
+          (else (call $fiber_happened (local.get $handle) (local.get $state))))))
     (if (i32.eq (local.get $event) (i32.const 1))
       (then
         (local.set $fiber
@@ -827,6 +860,35 @@
                 (i32.store (local.get $leaf) (i32.const 0))))))))
     (call $fiber_proceed (local.get $root)))
 
+  ;; Asks for the result of an operation on a stream or future, given its handle and a block
+  ;; that begins with the fiber that waits for it. The result is put after that. In the
+  ;; table, the lowest bit tells such a block from a fiber.
+  (func (export "fiber_watch") (param $event i32) (param $handle i32)
+    (call $fiber_await
+      (local.get $handle)
+      (i32.or (local.get $event) (i32.const 1)))
+    (call $set_join
+      (local.get $handle)
+      (call $fiber_set (i32.load offset=4 (i32.load (local.get $event))))))
+
+  (func $fiber_unwatch (export "fiber_unwatch") (param $handle i32)
+    (call $fiber_awaited (local.get $handle))
+    (call $set_join (local.get $handle) (i32.const 0)))
+
+  ;; Hands over such a result.
+  (func $fiber_happened (export "fiber_happened") (param $handle i32) (param $result i32)
+    (local $event i32)
+    (local.set $event
+      (i32.sub
+        (i32.load
+          (i32.add
+            (i32.load (i32.const 248))
+            (i32.add (i32.const 4) (i32.shl (local.get $handle) (i32.const 2)))))
+        (i32.const 1)))
+    (call $fiber_unwatch (local.get $handle))
+    (i32.store offset=4 (local.get $event) (local.get $result))
+    (call $fiber_ready (i32.load (local.get $event))))
+
   ;; Stops the form that a session runs.
   (func (export "fiber_interrupt") (result i32)
     (local $root i32)
@@ -839,13 +901,30 @@
   ;; Runs a function, given as its index in the table and its environment, in a fiber of
   ;; the current scope until it waits.
   (func (export "fiber_spawn") (param $function i32) (param $environment i32)
+    (call $fiber_launch
+      (local.get $function)
+      (local.get $environment)
+      (i32.load offset=8 (i32.load (i32.const 0)))
+      (i32.const 0)))
+
+  ;; The same in the scope of the root, for what goes on when the call is cancelled.
+  (func (export "fiber_spawn_root") (param $function i32) (param $environment i32)
+    (call $fiber_launch
+      (local.get $function)
+      (local.get $environment)
+      (i32.load offset=4 (i32.load (i32.const 0)))
+      (i32.const 4)))
+
+  (func $fiber_launch (export "fiber_launch")
+    (param $function i32) (param $environment i32) (param $scope i32) (param $flags i32)
     (local $before i32) (local $fiber i32) (local $leaf i32)
     (local.set $before (i32.load (i32.const 0)))
     (local.set $fiber
       (call $fiber_new
         (i32.const 0)
         (i32.load offset=4 (local.get $before))
-        (i32.load offset=8 (local.get $before))))
+        (local.get $scope)))
+    (i32.store offset=28 (local.get $fiber) (local.get $flags))
     (i32.store (i32.const 0) (local.get $fiber))
     (local.set $leaf
       (call_indirect (param i32 i32) (result i32)
@@ -878,6 +957,18 @@
     (local.get $leaf))
 
   (func (export "fiber_wake") (param $fiber i32)
+    (local $root i32)
+    (local.set $root (i32.load offset=4 (local.get $fiber)))
+    (call $fiber_ready (local.get $fiber))
+    (if (i32.and
+          (i32.ne (local.get $root) (i32.load (i32.const 4)))
+          (i32.eqz (i32.load offset=28 (local.get $root))))
+      (then
+        (if (i32.and (i32.load offset=28 (local.get $fiber)) (i32.const 1))
+          (then (call $fiber_signal (local.get $root)))))))
+
+  ;; Lets a fiber that waits go on when its root runs next.
+  (func $fiber_ready (export "fiber_ready") (param $fiber i32)
     (local $leaf i32) (local $root i32)
     (local.set $leaf (i32.load (local.get $fiber)))
     (if (i32.or
@@ -892,11 +983,7 @@
     (if (i32.load offset=16 (local.get $root))
       (then (i32.store offset=24 (i32.load offset=20 (local.get $root)) (local.get $fiber)))
       (else (i32.store offset=16 (local.get $root) (local.get $fiber))))
-    (i32.store offset=20 (local.get $root) (local.get $fiber))
-    (if (i32.and
-          (i32.ne (local.get $root) (i32.load (i32.const 4)))
-          (i32.eqz (i32.load offset=28 (local.get $root))))
-      (then (call $fiber_signal (local.get $root)))))
+    (i32.store offset=20 (local.get $root) (local.get $fiber)))
 
   ;; Makes the host call a root's callback, although none of its calls is done.
   (func $fiber_signal (export "fiber_signal") (param $root i32)

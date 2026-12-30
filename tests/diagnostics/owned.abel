@@ -74,3 +74,16 @@
 (deflazy later (->Token 1))
 (defn use-later [] (close later))
 (defn takes-any [^Token t x f] (f x) (close t) (str x (show t)))
+
+; Streams and futures
+(defn reads-twice ^(~> unit) [^(Reader s64) reader]
+  (par [a (read! reader) b (read! reader)] ()))
+(defn delivers-twice [^(Promise s64) promise]
+  (deliver promise 1)
+  (deliver promise 2))
+(defn writes-late ^(~> bool) [^(Writer s64) writer]
+  (close! writer)
+  (write! writer (array 1)))
+(defn collects ^(~> unit) [^(Reader (Future s64)) reader]
+  (read! reader)
+  ())

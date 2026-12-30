@@ -768,22 +768,22 @@
 ;;; This accepts what the compiler's own reader does, except that it finds duplicates in
 ;;; maps and sets only when they become values.
 
-(defrecord ^:private Reader
+(defrecord ^:private TextReader
   [^(Array char) text ^(Atom s64) at])
 
-(defn ^:private peek ^(Option char) [^Reader reader]
+(defn ^:private peek ^(Option char) [^TextReader reader]
   (array-get (:text reader) (deref (:at reader))))
 
-(defn ^:private skip-char ^unit [^Reader reader]
+(defn ^:private skip-char ^unit [^TextReader reader]
   (swap! (:at reader) + 1)
   ())
 
 (defn ^:private error-from
   "Blames the text from `start` to where the reader is."
-  ^ReadError [^Reader reader ^s64 start ^string message]
+  ^ReadError [^TextReader reader ^s64 start ^string message]
   (->ReadError message (u32 start) (u32 (deref (:at reader)))))
 
-(defn ^:private make-form ^Syntax [^Reader reader ^s64 start ^abel.syntax/Kind kind]
+(defn ^:private make-form ^Syntax [^TextReader reader ^s64 start ^abel.syntax/Kind kind]
   (abel.syntax/->Syntax kind
             (abel.syntax/->Span 0xffffffff (u32 start) (u32 (deref (:at reader))))
             (array)))
@@ -810,7 +810,7 @@
 
 (defn ^:private skip-token
   "Goes to the end of a symbol, number or name."
-  ^unit [^Reader reader]
+  ^unit [^TextReader reader]
   (match (peek reader)
     (some c) (if (ends-token c)
                ()
@@ -818,10 +818,10 @@
                    (recur reader)))
     (none) ()))
 
-(defn ^:private text-from ^string [^Reader reader ^s64 start]
+(defn ^:private text-from ^string [^TextReader reader ^s64 start]
   (chars->string (array-slice (:text reader) start (deref (:at reader)))))
 
-(defn ^:private skip-line ^unit [^Reader reader]
+(defn ^:private skip-line ^unit [^TextReader reader]
   (match (peek reader)
     (some \newline) ()
     (some _) (do (skip-char reader)
@@ -850,7 +850,7 @@
           :else (none))))
 
 (defn ^:private read-number
-  ^(Result abel.syntax/Kind ReadError) [^Reader reader ^s64 start ^string text]
+  ^(Result abel.syntax/Kind ReadError) [^TextReader reader ^s64 start ^string text]
   (let [all (bytes text)
         size (array-count all)
         first (array-nth all 0)
@@ -897,7 +897,7 @@
     _ (none)))
 
 (defn ^:private read-string-kind
-  ^(Result abel.syntax/Kind ReadError) [^Reader reader ^s64 start]
+  ^(Result abel.syntax/Kind ReadError) [^TextReader reader ^s64 start]
   (loop [all (array)]
     (let [at (deref (:at reader))
           next (peek reader)]
@@ -926,7 +926,7 @@
         (some c) (recur (array-conj all c))))))
 
 (defn ^:private read-char-kind
-  ^(Result abel.syntax/Kind ReadError) [^Reader reader ^s64 start]
+  ^(Result abel.syntax/Kind ReadError) [^TextReader reader ^s64 start]
   (match (peek reader)
     (none) (err (error-from reader start "expected a character after `\\`"))
     (some first)
@@ -964,7 +964,7 @@
 ;; These call each other, so they pass on what may be a form, or nothing at the end.
 (defn ^:private read-next
   "The next form, if there is one before the end of the text."
-  ^(Result (Option Syntax) ReadError) [^Reader reader ^s64 depth]
+  ^(Result (Option Syntax) ReadError) [^TextReader reader ^s64 depth]
   (match (peek reader)
     (none) (ok (none))
     (some c)
@@ -983,7 +983,7 @@
 
 (defn ^:private read-required
   "The form that a prefix applies to."
-  ^(Result Syntax ReadError) [^Reader reader ^s64 start ^s64 depth]
+  ^(Result Syntax ReadError) [^TextReader reader ^s64 start ^s64 depth]
   (if (= depth (max-depth))
     (err (error-from reader start "forms are nested too deeply"))
     (match (? (read-next reader (+ depth 1)))
@@ -991,13 +991,13 @@
       (none) (err (error-from reader start "expected a form after this")))))
 
 (defn ^:private read-prefixed
-  ^(Result Syntax ReadError) [^Reader reader ^s64 start ^string name ^s64 depth]
+  ^(Result Syntax ReadError) [^TextReader reader ^s64 start ^string name ^s64 depth]
   (let [prefix (make-form reader start (abel.syntax/symbol (none) name))
         form (? (read-required reader start depth))]
     (ok (make-form reader start (abel.syntax/list (array prefix form))))))
 
 (defn ^:private read-items
-  ^(Result (Array Syntax) ReadError) [^Reader reader ^s64 start ^char close ^s64 depth]
+  ^(Result (Array Syntax) ReadError) [^TextReader reader ^s64 start ^char close ^s64 depth]
   (if (= depth (max-depth))
     (err (error-from reader start "forms are nested too deeply"))
     (loop [all (array)]
@@ -1012,7 +1012,7 @@
 
 (defn ^:private read-until
   "The next form, if there is one before a closing bracket."
-  ^(Result (Option Syntax) ReadError) [^Reader reader ^char close ^s64 depth]
+  ^(Result (Option Syntax) ReadError) [^TextReader reader ^char close ^s64 depth]
   (match (peek reader)
     (none) (ok (none))
     (some c)
@@ -1032,7 +1032,7 @@
 
 (defn ^:private read-form
   "The form that starts with `c`, which was read already."
-  ^(Result Syntax ReadError) [^Reader reader ^s64 start ^char c ^s64 depth]
+  ^(Result Syntax ReadError) [^TextReader reader ^s64 start ^char c ^s64 depth]
   (match c
     \( (let [items (? (read-items reader start \) depth))]
          (ok (make-form reader start (abel.syntax/list items))))
@@ -1096,7 +1096,7 @@
 
 (defn ^:private read-token
   "A symbol, a number, `true` or `false`."
-  ^(Result Syntax ReadError) [^Reader reader ^s64 start]
+  ^(Result Syntax ReadError) [^TextReader reader ^s64 start]
   (skip-token reader)
   (let [text (text-from reader start)
         all (bytes text)
@@ -1120,7 +1120,7 @@
   other than those of constructors are errors, and nothing is called. A `Syntax` can be made
   of any form."
   [^string text]
-  (let [reader (->Reader (chars text) (atom 0))]
+  (let [reader (->TextReader (chars text) (atom 0))]
     (match (? (read-next reader 0))
       (none) (err (error-from reader 0 "expected a value, found nothing"))
       (some form)

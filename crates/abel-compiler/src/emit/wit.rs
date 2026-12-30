@@ -6,15 +6,107 @@
 use super::data::{At, Slots, parameters};
 use super::{Body, Emitter, Key};
 use crate::DefId;
+use crate::ir::Callee;
+use crate::op::Op;
 use crate::suspend::LIFT;
 use crate::types::{Con, Signature, Type};
 use crate::wit::Import;
-use wasm_encoder::{Instruction as I, ValType};
+use wasm_encoder::{BlockType, Instruction as I, ValType};
 
 /// More flat parameters than this are passed in memory.
 const MAX_PARAMS: usize = 16;
 
+/// The streams and futures in a value are numbers for other components, but blocks here.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum Convert {
+    /// To another component.
+    Give,
+    /// From one.
+    Take,
+    /// Leaves nothing where the numbers are that others have now, so that the rest of the value
+    /// can be dropped.
+    Forget,
+}
+
+/// The module of the functions of the canonical ABI for an export, and its name there.
+pub(super) fn export_module(name: &str) -> (String, &str) {
+    let name = name.strip_prefix(LIFT).unwrap_or(name);
+    match name.split_once('#') {
+        Some((interface, name)) => (format!("[export]{interface}"), name),
+        None => ("[export]$root".to_owned(), name),
+    }
+}
+
 impl Emitter<'_> {
+    /// Finds the functions that the names of those for streams and futures can refer to.
+    pub(super) fn find_channels(&mut self, exports: &[(String, DefId)], imports: &[Import]) {
+        for (key, all) in &self.state.channels {
+            if let Some((import, index)) = all.iter().find(|(import, _)| imports.contains(import)) {
+                let found = (import.module.clone(), import.name.clone(), *index);
+                self.channels.insert(key.clone(), found);
+            }
+        }
+        for (name, id) in exports {
+            let (module, name) = export_module(name);
+            let all = self.state.channels_of(self.state.signature(*id));
+            for (index, key) in all.into_iter().enumerate() {
+                self.channels.insert(key, (module.clone(), name.to_owned(), index as u32));
+            }
+        }
+    }
+
+    /// Converts the streams and futures in a value in memory.
+    pub(super) fn convert(
+        &mut self,
+        body: &mut Body,
+        (base, offset): (u32, u32),
+        ty: &Type,
+        how: Convert,
+    ) {
+        if self.state.has_channel(ty) {
+            body.extend([I::LocalGet(base), I::I32Const(offset as i32), I::I32Add]);
+            let function = self.function(Key::Convert(ty.clone(), how));
+            body.push(I::Call(function));
+        }
+    }
+
+    pub(super) fn converter(&mut self, ty: &Type, how: Convert) -> (u32, Body) {
+        let (index, mut body) = self.new_function(vec![ValType::I32], Vec::new());
+        let Some((is_future, item)) = self.state.channel(ty) else {
+            self.each_field(&mut body, ty, |this, body, offset, ty| {
+                this.convert(body, (0, offset), ty, how);
+            });
+            return (index, body);
+        };
+        let [give, take] = crate::library::converters(is_future);
+        body.push(I::LocalGet(0));
+        match how {
+            Convert::Forget => body.push(I::I32Const(super::data::EMPTY)),
+            _ => {
+                let name = if how == Convert::Give { give } else { take };
+                let generic = self.state.core_def(name).expect("the library has it");
+                let id = self.state.instances[&(generic, [item.clone()].into())];
+                body.extend([I::LocalGet(0), super::suspend::load(0)]);
+                self.call_function(&mut body, Callee::Def(id), false);
+            }
+        }
+        body.push(super::suspend::store(0));
+        (index, body)
+    }
+
+    /// Takes over the streams and futures in a value on the stack.
+    pub(super) fn take_popped(&mut self, body: &mut Body, ty: &Type) {
+        if !self.state.has_channel(ty) {
+            return;
+        }
+        let slots = body.pop(&self.flat(ty));
+        let area = self.area(body, ty);
+        self.store(body, (area, 0), &slots, ty);
+        self.convert(body, (area, 0), ty, Convert::Take);
+        self.load(body, &At::Memory(area, 0), ty);
+        self.free_area(body, area);
+    }
+
     pub(super) fn flat_params(&self, signature: &Signature) -> Vec<ValType> {
         signature.params.iter().flat_map(|ty| self.flat(ty)).collect()
     }
@@ -29,7 +121,8 @@ impl Emitter<'_> {
         let has_result_area = self.flat(&signature.ret).len() > 1;
         self.uses_realloc |=
             has_many || signature.params.iter().any(|ty| self.layouts().is_counted(ty));
-        if !has_many && !has_result_area {
+        let has_channel = !self.state.channels_of(signature).is_empty();
+        if !has_many && !has_result_area && !has_channel {
             return vec![(name.to_owned(), self.function(Key::Def(id, 0)))];
         }
         let mut exports = vec![(name.to_owned(), self.function(Key::Export(id)))];
@@ -73,13 +166,22 @@ impl Emitter<'_> {
         } else {
             body.push_slots(&parameters(&params, 0), &params);
         }
+        self.take_popped(&mut body, &tuple(signature));
         let function = self.function(Key::Def(id, 0));
         body.push(I::Call(function));
-        if has_result_area {
+        let gives = self.state.has_channel(&signature.ret);
+        if has_result_area || gives {
             let slots = body.pop(&ret);
             let area = self.area(&mut body, &signature.ret);
             self.store(&mut body, (area, 0), &slots, &signature.ret);
-            body.push(I::LocalGet(area));
+            self.convert(&mut body, (area, 0), &signature.ret, Convert::Give);
+            if has_result_area {
+                body.push(I::LocalGet(area));
+            } else {
+                // All that it has is the number of the stream or future.
+                self.load(&mut body, &At::Memory(area, 0), &signature.ret);
+                self.free_area(&mut body, area);
+            }
         }
         (index, body)
     }
@@ -87,6 +189,7 @@ impl Emitter<'_> {
     /// Drops a result once the caller has read it.
     pub(super) fn post_return(&mut self, ret: &Type) -> (u32, Body) {
         let (index, mut body) = self.new_function(vec![ValType::I32], Vec::new());
+        self.convert(&mut body, (0, 0), ret, Convert::Forget);
         if self.layouts().is_counted(ret) {
             self.load(&mut body, &At::Memory(0, 0), ret);
             let slots = body.pop(&self.flat(ret));
@@ -153,16 +256,22 @@ impl Emitter<'_> {
         let mut core_params = self.flat_params(&signature);
         let slots: Slots = params.iter().flat_map(|(slots, _)| slots.clone()).collect();
         let mut args = None;
-        if core_params.len() > MAX_PARAMS {
-            core_params = vec![ValType::I32];
-            let ty = tuple(&signature);
-            let area = self.area(body, &ty);
-            self.store(body, (area, 0), &slots, &ty);
+        let has_many = core_params.len() > MAX_PARAMS;
+        let all = tuple(&signature);
+        let gives = self.state.has_channel(&all);
+        if has_many || gives {
+            let area = self.area(body, &all);
+            self.store(body, (area, 0), &slots, &all);
+            self.convert(body, (area, 0), &all, Convert::Give);
             args = Some(area);
+        }
+        if has_many {
+            core_params = vec![ValType::I32];
         }
         let results = (flat_ret.len() > 1).then(|| self.area(body, ret));
         match args {
-            Some(area) => body.push(I::LocalGet(area)),
+            Some(area) if has_many => body.push(I::LocalGet(area)),
+            Some(area) => self.load(body, &At::Memory(area, 0), &all),
             None => body.push_slots(&slots, &core_params),
         }
         if let Some(area) = results {
@@ -174,15 +283,92 @@ impl Emitter<'_> {
         let function = self.imported_function(import, ty);
         self.uses_realloc |= self.layouts().is_counted(ret);
         body.push(I::Call(function));
-        for (slots, ty) in params {
-            self.drop(body, slots, ty);
+        if results.is_none() {
+            self.take_popped(body, ret);
+        }
+        if let Some(area) = args.filter(|_| gives) {
+            self.convert(body, (area, 0), &all, Convert::Forget);
+            self.drop_at(body, (area, 0), &all);
+        } else {
+            for (slots, ty) in params {
+                self.drop(body, slots, ty);
+            }
         }
         if let Some(area) = args {
             self.free_area(body, area);
         }
         if let Some(area) = results {
+            self.convert(body, (area, 0), ret, Convert::Take);
             self.load(body, &At::Memory(area, 0), ret);
             self.free_area(body, area);
+        }
+    }
+}
+
+impl Emitter<'_> {
+    /// Operations on the streams and futures of a component, which are functions of the
+    /// canonical ABI for each type of item.
+    pub(super) fn channel(&mut self, body: &mut Body, op: Op, item: &Type, slots: &[&Slots]) {
+        let word = ValType::I32;
+        let what = match op {
+            Op::ChannelNew => "new",
+            Op::ChannelRead => "read",
+            Op::ChannelWrite => "write",
+            Op::ChannelCancelRead => "cancel-read",
+            Op::ChannelCancelWrite => "cancel-write",
+            Op::ChannelDropReader => "drop-readable",
+            Op::ChannelDropWriter => "drop-writable",
+            _ => unreachable!("{op:?} isn't for streams"),
+        };
+        let results = match op {
+            Op::ChannelNew => vec![ValType::I64],
+            Op::ChannelDropReader | Op::ChannelDropWriter => Vec::new(),
+            _ => vec![word],
+        };
+        let result = match results.first() {
+            Some(ty) => BlockType::Result(*ty),
+            None => BlockType::Empty,
+        };
+        let transfers = matches!(op, Op::ChannelRead | Op::ChannelWrite);
+        self.uses_realloc |= op == Op::ChannelRead && self.layouts().is_counted(item);
+        body.extend([slots[1][0].0.clone(), I::If(result)]);
+        for is_future in [true, false] {
+            let kind = if is_future { "future" } else { "stream" };
+            match self.channels.get(&(is_future, item.clone())).cloned() {
+                // No other component has such a stream.
+                None => body.push(I::Unreachable),
+                Some((module, function, index)) => {
+                    let lower = if transfers { "[async-lower]" } else { "" };
+                    let index = match *item == Type::UNIT {
+                        true => "unit".to_owned(),
+                        false => index.to_string(),
+                    };
+                    let name = format!("{lower}[{kind}-{what}-{index}]{function}");
+                    let mut params = Vec::new();
+                    if op != Op::ChannelNew {
+                        params.push(word);
+                        body.push(slots[2][0].0.clone());
+                    }
+                    if transfers {
+                        params.push(word);
+                        body.push(slots[0][0].0.clone());
+                        if !is_future {
+                            params.push(word);
+                            match op {
+                                Op::ChannelRead => {
+                                    body.extend([slots[3][0].0.clone(), I::I32WrapI64]);
+                                }
+                                _ => body.push(slots[0][1].0.clone()),
+                            }
+                        }
+                    }
+                    let ty = self.type_index(params, results.clone());
+                    let import = Import { module, name, suspends: false };
+                    let function = self.imported_function(&import, ty);
+                    body.push(I::Call(function));
+                }
+            }
+            body.push(if is_future { I::Else } else { I::End });
         }
     }
 }

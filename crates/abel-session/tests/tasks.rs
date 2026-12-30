@@ -4,6 +4,7 @@
 //! calls of exports at once, each of which has several calls of imports.
 
 use abel_compiler::emit::{self, Options};
+use abel_compiler::wit::Import;
 use abel_compiler::{Compiler, NoLoader, runtime};
 use abel_session::Error;
 use abel_wit::Packages;
@@ -22,12 +23,18 @@ use self::random::{Generator, TYPES};
 
 const WIT: &str = include_str!("suspend/wait.wit");
 const TASKS: &str = include_str!("suspend/tasks.abel");
+const STREAMS: &str = include_str!("suspend/streams.abel");
 
+const STARTING: i32 = 0;
 const STARTED: i32 = 1;
 const RETURNED: i32 = 2;
 const BLOCKED: i32 = -1;
 const EVENT_SUBTASK: i32 = 1;
 const EVENT_READ: i32 = 4;
+/// The operations of streams and futures.
+const COMPLETED: i32 = 0;
+const DROPPED: i32 = 1;
+const CANCELLED: i32 = 2;
 const EVENT_CANCELLED: i32 = 6;
 const EXIT: i32 = 0;
 const WAIT: i32 = 2;
@@ -41,10 +48,40 @@ struct Call {
     at: i32,
     set: i32,
     is_done: bool,
+    /// The end of a stream that it takes once it starts, if it hasn't.
+    takes: Option<i32>,
+}
+
+/// What another component does with its end of a stream or future.
+enum Partner {
+    /// The program has both ends.
+    None,
+    /// It writes the texts that are left.
+    Writes(Vec<String>),
+    /// It has read these.
+    Reads(Vec<String>),
+    /// Its end is gone.
+    Gone(Vec<String>),
+}
+
+/// Both ends have the same number, apart from the lowest bit, which is set for the one that
+/// writes.
+struct Channel {
+    is_future: bool,
+    partner: Partner,
+    /// Whether the program still has each end, and what that end waits for: where the texts
+    /// are and how many.
+    has: [bool; 2],
+    pending: [Option<(i32, i32)>; 2],
+    sets: [i32; 2],
 }
 
 #[derive(Clone)]
 enum Reply {
+    /// A new stream or future with these texts.
+    Flow(bool, Vec<String>),
+    /// What came from one.
+    Drained(i32),
     Unit,
     Text(String),
     /// A list with one text, as a success.
@@ -77,6 +114,7 @@ struct Model {
     choices: Vec<usize>,
     calls: BTreeMap<i32, Call>,
     futures: BTreeMap<i32, Future>,
+    channels: BTreeMap<i32, Channel>,
     sets: HashSet<i32>,
     roots: Vec<Root>,
     /// The root whose code runs.
@@ -101,21 +139,92 @@ impl Model {
     fn handle(&mut self) -> i32 {
         // Subtasks share a table with everything else, and small numbers are reused.
         let used = |id: &i32| {
-            self.calls.contains_key(id) || self.sets.contains(id) || self.futures.contains_key(id)
+            self.calls.contains_key(id)
+                || self.sets.contains(id)
+                || self.futures.contains_key(id)
+                || self.channels.contains_key(id)
         };
         (1..).map(|i| i * 2).find(|id| !used(id)).unwrap()
+    }
+
+    fn new_channel(&mut self, is_future: bool, partner: Partner) -> i32 {
+        let id = self.handle();
+        let has = [true, matches!(partner, Partner::None)];
+        let (pending, sets) = ([None; 2], [0; 2]);
+        self.channels.insert(id, Channel { is_future, partner, has, pending, sets });
+        id
+    }
+
+    /// Another component takes the end that reads.
+    fn take_reader(&mut self, id: i32) {
+        let channel = self.channels.get_mut(&id).unwrap();
+        assert!(std::mem::replace(&mut channel.has[0], false), "it was given away already");
+        assert!(channel.pending[0].is_none() && channel.sets[0] == 0, "it is in use");
+        channel.partner = match std::mem::replace(&mut channel.partner, Partner::None) {
+            Partner::None => Partner::Reads(Vec::new()),
+            Partner::Writes(texts) => Partner::Gone(texts.into_iter().take(3).collect()),
+            _ => panic!("nobody can read from it"),
+        };
+    }
+
+    /// Whether what reads from a channel has all that it wants.
+    fn is_drained(&self, id: i32) -> bool {
+        let channel = &self.channels[&id];
+        match &channel.partner {
+            Partner::Reads(texts) => match channel.is_future {
+                true => !texts.is_empty(),
+                false => !channel.has[1],
+            },
+            _ => true,
+        }
+    }
+
+    /// Removes a channel that nobody has.
+    fn tidy(&mut self, id: i32) {
+        let channel = &self.channels[&id];
+        let is_reading = matches!(channel.partner, Partner::Reads(_));
+        let is_awaited = (self.calls.values())
+            .any(|call| !call.is_done && matches!(call.result, Reply::Drained(of) if of == id));
+        if channel.has == [false, false] && !is_reading && !is_awaited {
+            self.channels.remove(&id);
+        }
+    }
+
+    /// The other component drops the end that it reads from.
+    fn stop_reading(&mut self, id: i32) -> Vec<String> {
+        let channel = self.channels.get_mut(&id).unwrap();
+        match std::mem::replace(&mut channel.partner, Partner::Gone(Vec::new())) {
+            Partner::Reads(texts) | Partner::Gone(texts) => texts,
+            _ => panic!("nobody reads from it"),
+        }
     }
 }
 
 fn write(caller: &mut StoreContextMut<Model>, at: i32, reply: Reply) -> Result<()> {
+    let memory = caller.data().exports.as_ref().unwrap().0;
+    let bytes = |words: &[i32]| words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
+    if let Reply::Flow(is_future, texts) = reply {
+        let id = caller.data_mut().new_channel(is_future, Partner::Writes(texts));
+        return Ok(memory.write(caller, at as usize, &id.to_le_bytes())?);
+    }
+    let reply = match reply {
+        Reply::Drained(id) => {
+            let model = caller.data_mut();
+            assert!(model.is_drained(id));
+            let text = model.stop_reading(id).concat();
+            model.tidy(id);
+            Reply::Text(text)
+        }
+        reply => reply,
+    };
     let (memory, allocate) = caller.data().exports.clone().unwrap();
     let mut new = |bytes: &[u8]| -> Result<[i32; 2]> {
         let at = allocate.call(&mut *caller, (0, 0, 4, bytes.len() as i32))?;
         memory.write(&mut *caller, at as usize, bytes)?;
         Ok([at, bytes.len() as i32])
     };
-    let bytes = |words: &[i32]| words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
     let words = match reply {
+        Reply::Flow(..) | Reply::Drained(_) => unreachable!(),
         Reply::Unit => return Ok(()),
         Reply::Text(text) => new(text.as_bytes())?.to_vec(),
         Reply::One(text) => {
@@ -135,8 +244,140 @@ fn call(mut caller: Context, result: Reply, at: i32) -> Result<i32> {
     }
     let model = caller.data_mut();
     let id = model.handle();
-    model.calls.insert(id, Call { result, at, set: 0, is_done: false });
+    model.calls.insert(id, Call { result, at, set: 0, is_done: false, takes: None });
     Ok(id << 4 | STARTED)
+}
+
+/// Calls something that reads from a stream or future.
+fn drain(mut caller: Context, reader: i32, at: i32) -> Result<i32> {
+    let model = caller.data_mut();
+    let result = Reply::Drained(reader);
+    let id = model.handle();
+    if model.choose(2) == 1 {
+        let takes = Some(reader);
+        model.calls.insert(id, Call { result, at, set: 0, is_done: false, takes });
+        return Ok(id << 4 | STARTING);
+    }
+    model.take_reader(reader);
+    if model.is_drained(reader) && model.choose(2) == 1 {
+        write(&mut caller.as_context_mut(), at, result)?;
+        return Ok(RETURNED);
+    }
+    model.calls.insert(id, Call { result, at, set: 0, is_done: false, takes: None });
+    Ok(id << 4 | STARTED)
+}
+
+fn load(caller: &StoreContextMut<Model>, at: i32) -> i32 {
+    let memory = caller.data().exports.as_ref().unwrap().0;
+    i32::from_le_bytes(memory.data(caller)[at as usize..][..4].try_into().unwrap())
+}
+
+/// Copies texts for an end of a stream or future of the program, some if it isn't sure that
+/// all are copied. Returns what the operation does, or `None` if there is nothing to do yet.
+fn transfer(
+    caller: &mut StoreContextMut<Model>,
+    handle: i32,
+    (at, room): (i32, i32),
+) -> Result<Option<i32>> {
+    let (id, is_writer) = (handle & !1, handle & 1 == 1);
+    let model = caller.data_mut();
+    let channel = model.channels.get_mut(&id).unwrap();
+    let is_future = channel.is_future;
+    let code = |count: usize, status| if is_future { status } else { (count as i32) << 4 | status };
+    match &mut channel.partner {
+        Partner::None => Ok(None),
+        Partner::Gone(_) => Ok(Some(code(0, DROPPED))),
+        Partner::Writes(texts) => {
+            assert!(!is_writer);
+            if texts.is_empty() {
+                assert!(!is_future, "its value was read");
+                return Ok(Some(code(0, DROPPED)));
+            }
+            let mut texts = std::mem::take(texts);
+            let most = texts.len().min(room as usize);
+            assert!(most > 0, "it has no room");
+            let count = most - model.choose(most);
+            let rest = texts.split_off(count);
+            // The other end can go with the last items.
+            let is_last = !is_future && rest.is_empty() && model.choose(2) == 1;
+            model.channels.get_mut(&id).unwrap().partner = Partner::Writes(rest);
+            for (i, text) in (0..).zip(texts) {
+                write(caller, at + 8 * i, Reply::Text(text))?;
+            }
+            Ok(Some(code(count, if is_last { DROPPED } else { COMPLETED })))
+        }
+        Partner::Reads(texts) => {
+            assert!(is_writer);
+            let most = (room as usize).min(3 - texts.len());
+            assert!(most > 0, "it has nothing to write");
+            let count = most - model.choose(most);
+            let memory = caller.data().exports.as_ref().unwrap().0;
+            for i in 0..count as i32 {
+                let (from, length) = (load(caller, at + 8 * i), load(caller, at + 8 * i + 4));
+                let bytes = memory.data(&*caller)[from as usize..][..length as usize].to_vec();
+                let channel = caller.data_mut().channels.get_mut(&id).unwrap();
+                let Partner::Reads(texts) = &mut channel.partner else { unreachable!() };
+                texts.push(String::from_utf8(bytes)?);
+            }
+            let channel = caller.data_mut().channels.get_mut(&id).unwrap();
+            let Partner::Reads(texts) = &mut channel.partner else { unreachable!() };
+            let is_full = texts.len() == 3;
+            if is_full {
+                channel.partner = Partner::Gone(std::mem::take(texts));
+            }
+            Ok(Some(code(count, if is_full { DROPPED } else { COMPLETED })))
+        }
+    }
+}
+
+fn begin(mut caller: Context, handle: i32, at: i32, room: i32) -> Result<i32> {
+    let caller = &mut caller.as_context_mut();
+    let model = caller.data_mut();
+    let (id, end) = (handle & !1, handle as usize & 1);
+    let channel = &model.channels[&id];
+    assert!(channel.has[end] && channel.pending[end].is_none() && channel.sets[end] == 0);
+    if model.choose(2) == 0
+        && let Some(code) = transfer(caller, handle, (at, room))?
+    {
+        return Ok(code);
+    }
+    caller.data_mut().channels.get_mut(&id).unwrap().pending[end] = Some((at, room));
+    Ok(BLOCKED)
+}
+
+fn cancel(mut caller: Context, handle: i32) -> Result<i32> {
+    let caller = &mut caller.as_context_mut();
+    let model = caller.data_mut();
+    let channel = model.channels.get_mut(&(handle & !1)).unwrap();
+    let end = handle as usize & 1;
+    assert_eq!(channel.sets[end], 0);
+    let place = channel.pending[end].take().expect("nothing to cancel");
+    // It can be done although that isn't known yet.
+    if model.choose(2) == 1
+        && let Some(code) = transfer(caller, handle, place)?
+    {
+        return Ok(code);
+    }
+    Ok(CANCELLED)
+}
+
+fn drop_end(mut caller: Context, handle: i32) {
+    let model = caller.data_mut();
+    let (id, end) = (handle & !1, handle as usize & 1);
+    let channel = model.channels.get_mut(&id).unwrap();
+    assert!(std::mem::replace(&mut channel.has[end], false), "it doesn't have this end");
+    assert!(channel.pending[end].is_none() && channel.sets[end] == 0, "it is in use");
+    match (&mut channel.partner, end) {
+        (Partner::None, 0) => channel.partner = Partner::Gone(Vec::new()),
+        (Partner::None, _) => assert!(!channel.is_future, "a future needs a value"),
+        (Partner::Writes(_), 0) => channel.partner = Partner::Gone(Vec::new()),
+        (Partner::Reads(texts), 1) => {
+            assert!(!channel.is_future || !texts.is_empty(), "a future needs a value");
+        }
+        (Partner::Gone(_), _) => {}
+        _ => panic!("the other component has this end"),
+    }
+    model.tidy(id);
 }
 
 fn text(caller: &mut Context, at: i32, length: i32) -> String {
@@ -166,6 +407,47 @@ fn linker(engine: &Engine) -> Result<Linker<Model>> {
         let note = text(&mut c, a, n);
         c.data_mut().notes.push(note);
     })?;
+    let flows = "demo:wait/flows";
+    let feed = |is_future| {
+        move |mut c: Context, a: i32, n: i32, at: i32| {
+            let text = text(&mut c, a, n);
+            let texts = match is_future {
+                true => vec![text],
+                false => text.chars().map(String::from).collect(),
+            };
+            call(c, Reply::Flow(is_future, texts), at)
+        }
+    };
+    linker.func_wrap(flows, "[async-lower]feed", feed(false))?;
+    linker.func_wrap(flows, "[async-lower]later", feed(true))?;
+    linker.func_wrap(flows, "[async-lower]drain", drain)?;
+    linker.func_wrap(flows, "[async-lower]reply", drain)?;
+    for of in ["feed", "drain"] {
+        for name in ["read", "write"] {
+            linker.func_wrap(flows, &format!("[async-lower][stream-{name}-0]{of}"), begin)?;
+        }
+    }
+    for of in ["later", "reply"] {
+        for name in ["read", "write"] {
+            let name = format!("[async-lower][future-{name}-0]{of}");
+            linker.func_wrap(flows, &name, |c: Context, id: i32, at: i32| begin(c, id, at, 1))?;
+        }
+    }
+    for (kind, of) in
+        [("stream", "feed"), ("stream", "drain"), ("future", "later"), ("future", "reply")]
+    {
+        let is_future = kind == "future";
+        linker.func_wrap(flows, &format!("[{kind}-new-0]{of}"), move |mut c: Context| {
+            let id = c.data_mut().new_channel(is_future, Partner::None);
+            i64::from(id) | i64::from(id | 1) << 32
+        })?;
+        for end in ["read", "write"] {
+            linker.func_wrap(flows, &format!("[{kind}-cancel-{end}-0]{of}"), cancel)?;
+        }
+        for end in ["readable", "writable"] {
+            linker.func_wrap(flows, &format!("[{kind}-drop-{end}-0]{of}"), drop_end)?;
+        }
+    }
     let root = "$root";
     linker.func_wrap(root, "[context-get-0]", |c: Context| {
         let model = c.data();
@@ -184,6 +466,8 @@ fn linker(engine: &Engine) -> Result<Linker<Model>> {
         let model = c.data_mut();
         assert!(model.calls.values().all(|call| call.set != set), "the set isn't empty");
         assert!(model.futures.values().all(|future| future.set != set), "the set isn't empty");
+        let mut channels = model.channels.values();
+        assert!(channels.all(|channel| !channel.sets.contains(&set)), "the set isn't empty");
         assert!(model.sets.remove(&set));
     })?;
     linker.func_wrap(root, "[waitable-join]", |mut c: Context, id: i32, set: i32| {
@@ -191,6 +475,9 @@ fn linker(engine: &Engine) -> Result<Linker<Model>> {
         assert!(set == 0 || model.sets.contains(&set));
         match model.calls.get_mut(&id) {
             Some(call) => call.set = set,
+            None if model.channels.contains_key(&(id & !1)) => {
+                model.channels.get_mut(&(id & !1)).unwrap().sets[id as usize & 1] = set;
+            }
             None => model.futures.get_mut(&(id & !1)).unwrap().set = set,
         }
     })?;
@@ -200,13 +487,27 @@ fn linker(engine: &Engine) -> Result<Linker<Model>> {
     linker.func_wrap(root, "[subtask-cancel]", |mut c: Context, id: i32| -> Result<i32> {
         let caller = &mut c.as_context_mut();
         // It can be done although that isn't known yet.
-        let wins = caller.data_mut().choose(2) == 1;
-        let call = caller.data_mut().calls.get_mut(&id).unwrap();
-        assert!(!std::mem::replace(&mut call.is_done, true));
-        let (at, result) = (call.at, call.result.clone());
+        let model = caller.data_mut();
+        let call = &model.calls[&id];
+        assert!(!call.is_done);
+        let (at, result, is_waiting) = (call.at, call.result.clone(), call.takes.is_some());
+        let drained = match result {
+            Reply::Drained(of) => Some(of),
+            _ => None,
+        };
+        let can_win = !is_waiting && drained.is_none_or(|of| model.is_drained(of));
+        let wins = can_win && model.choose(2) == 1;
+        model.calls.get_mut(&id).unwrap().is_done = true;
         if wins {
             write(caller, at, result)?;
             return Ok(RETURNED);
+        }
+        if is_waiting {
+            return Ok(3);
+        }
+        if let Some(of) = drained {
+            model.stop_reading(of);
+            model.tidy(of);
         }
         Ok(4)
     })?;
@@ -270,15 +571,22 @@ struct Compiled {
 }
 
 fn compile(text: &str) -> Compiled {
-    let packages = Packages::parse(WIT, Some("tasks")).unwrap();
+    compile_for("tasks", text)
+}
+
+fn compile_for(world: &str, text: &str) -> Compiled {
+    let packages = Packages::parse(WIT, Some(world)).unwrap();
     let mut compiler = Compiler::new(Box::new(NoLoader), Box::new(packages));
     if let Err(errors) = compiler.load_file("app.abel", text) {
         panic!("{}", Error::Compile(errors).render(&compiler.sources, false));
     }
     let state = compiler.state();
     let exports = state.defs().filter_map(|(id, def)| Some((def.export_name.clone()?, id)));
+    let import =
+        |name: &str| Import { module: "demo:wait/flows".into(), name: name.into(), suspends: true };
+    let imports = ["feed", "drain", "later", "reply"].map(import);
     let options = Options { checked: true, fault: None };
-    let output = emit::component(state, &exports.collect::<Vec<_>>(), options);
+    let output = emit::component(state, &exports.collect::<Vec<_>>(), &imports, options);
     let engine = Engine::default();
     let module = Module::new(&engine, output.wasm).unwrap();
     let pre = linker(&engine).unwrap().instantiate_pre(&module).unwrap();
@@ -335,11 +643,24 @@ fn run(app: &Compiled, numbers: &[i64], script: &[usize]) -> Result<Outcome> {
             .filter(|(_, root)| !root.is_done)
             .map(|(i, root)| (root.set, i))
             .collect();
-        let calls = model.calls.iter().filter(|(_, call)| !call.is_done);
+        let calls = model.calls.iter().filter(|(_, call)| match call.result {
+            _ if call.is_done => false,
+            Reply::Drained(of) => call.takes.is_some() || model.is_drained(of),
+            _ => true,
+        });
         let mut events: Vec<_> =
             calls.map(|(id, call)| (roots.get(&call.set), EVENT_SUBTASK, *id)).collect();
         let futures = model.futures.iter().filter(|(_, future)| future.is_ready);
         events.extend(futures.map(|(id, future)| (roots.get(&future.set), EVENT_READ, *id)));
+        for (id, channel) in &model.channels {
+            for end in [0, 1] {
+                let is_idle = matches!(channel.partner, Partner::None);
+                if channel.pending[end].is_some() && !is_idle {
+                    let event = 2 + 2 * i32::from(channel.is_future) + end as i32;
+                    events.push((roots.get(&channel.sets[end]), event, id | end as i32));
+                }
+            }
+        }
         let mut events: Vec<_> = (events.into_iter())
             .map(|(root, event, id)| (*root.expect("somebody waits for it"), event, id))
             .collect();
@@ -355,6 +676,11 @@ fn run(app: &Compiled, numbers: &[i64], script: &[usize]) -> Result<Outcome> {
         let (root, event, id) = events[choice];
         model.current = root;
         let state = match event {
+            EVENT_SUBTASK if model.calls[&id].takes.is_some() => {
+                let reader = model.calls.get_mut(&id).unwrap().takes.take().unwrap();
+                model.take_reader(reader);
+                STARTED
+            }
             EVENT_SUBTASK => {
                 let call = model.calls.get_mut(&id).unwrap();
                 call.is_done = true;
@@ -366,6 +692,11 @@ fn run(app: &Compiled, numbers: &[i64], script: &[usize]) -> Result<Outcome> {
                 model.roots[root].is_cancelled = true;
                 0
             }
+            _ if model.channels.contains_key(&(id & !1)) => {
+                let channel = model.channels.get_mut(&(id & !1)).unwrap();
+                let place = channel.pending[id as usize & 1].take().unwrap();
+                transfer(&mut store.as_context_mut(), id, place)?.unwrap()
+            }
             _ => 0,
         };
         let code = callback.call(&mut store, (event, id, state))?;
@@ -376,6 +707,9 @@ fn run(app: &Compiled, numbers: &[i64], script: &[usize]) -> Result<Outcome> {
     let model = store.into_data();
     assert!(model.roots.iter().all(|root| root.is_done), "it waits forever");
     assert!(model.calls.is_empty() && model.sets.is_empty() && model.futures.is_empty());
+    // The end that writes to a future stays if whoever had to do that was cancelled.
+    let is_left = |c: &Channel| !c.is_future || c.has[0] || !matches!(c.partner, Partner::Gone(_));
+    assert!(!model.channels.values().any(is_left), "streams are left");
     if !numbers.iter().any(|n| [7, 11, 12].contains(n)) {
         assert_eq!(left, 0, "blocks are left");
     }
@@ -484,6 +818,46 @@ fn tasks_end_in_any_order() {
             });
         }
     });
+}
+
+#[test]
+fn streams_in_any_order() {
+    let app = compile_for("flowing", STREAMS);
+    let expected = [
+        "x3x2x1",
+        "x3x2x1",
+        "abcd",
+        "a1b true",
+        "a1bc true",
+        "abc",
+        "abc",
+        "abc",
+        "whole",
+        "l1l1",
+        "l1",
+        "r1",
+        "r1",
+        "s1",
+        "ignored",
+    ];
+    let failures = std::thread::scope(|scope| {
+        let runs: Vec<_> = (0..)
+            .zip(expected)
+            .map(|(number, expected)| {
+                let app = &app;
+                scope.spawn(move || {
+                    let mut cancelled = 0;
+                    let count = explore(app, &[number], |outcome| match &outcome.results[0][..] {
+                        "(cancelled)" => cancelled += 1,
+                        result => assert_eq!(result, expected),
+                    });
+                    println!("{number}: {count} orders, {cancelled} cancelled");
+                })
+            })
+            .collect();
+        runs.into_iter().filter_map(|run| run.join().err()).count()
+    });
+    assert_eq!(failures, 0);
 }
 
 #[test]

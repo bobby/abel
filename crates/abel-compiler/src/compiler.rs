@@ -1421,6 +1421,11 @@ impl Compiler {
             let samples = inferred.iter().filter_map(|id| self.sample(*id)).collect();
             self.add_instances(samples, None)?;
             self.finish_instances(recheck)?;
+            for id in &inferred {
+                if self.state.def(*id).export.is_some() && self.state.def(*id).broken.is_none() {
+                    self.add_channels(&self.state.signature(*id).clone())?;
+                }
+            }
             changed.extend(self.check_owned(recheck)?);
             return Ok(changed);
         }
@@ -1429,7 +1434,11 @@ impl Compiler {
     }
 
     /// Adds the specialized functions that new code refers to.
-    fn add_instances(&mut self, requests: Vec<Request>, parent: Option<DefId>) -> Result<()> {
+    pub(crate) fn add_instances(
+        &mut self,
+        requests: Vec<Request>,
+        parent: Option<DefId>,
+    ) -> Result<()> {
         for Request { generic, args } in requests {
             let id = DefId(self.state.defs.len() as u32);
             // A program can't use a function for endlessly many types, but redefining a
@@ -1461,7 +1470,7 @@ impl Compiler {
     }
 
     /// Compiles specialized functions, and those that they need in turn.
-    fn finish_instances(&mut self, recheck: bool) -> Result<()> {
+    pub(crate) fn finish_instances(&mut self, recheck: bool) -> Result<()> {
         while let Some(id) = self.unfinished.pop() {
             let Instance { generic: origin, args, .. } =
                 self.state.def(id).instance.clone().unwrap();

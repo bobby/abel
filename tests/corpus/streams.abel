@@ -1,0 +1,138 @@
+; Streams and futures that stay in one program. Tests in Rust cover those between components.
+(defn all [^(Reader s64) reader]
+  (loop [found []]
+    (match (read! reader)
+      (some items) (recur (conj found (into [] items)))
+      (none) found)))
+(match (stream)
+  (tuple writer reader)
+    (do
+      (spawn (write! writer (array 1 2)) (write! writer (array)) (write! writer (array 3)))
+      (all reader)))
+;=> [[1 2] [3]] : (Vec (Vec s64))
+
+; A write waits until everything is read.
+(match (stream)
+  (tuple writer reader)
+    (let [log (atom [])
+          task (spawn
+                 (swap! log conj (str "wrote " (write! writer (array "a" "b" "c"))))
+                 (swap! log conj (str "wrote " (write! writer (array "d")))))]
+      (swap! log conj (str (read! reader 2)))
+      (swap! log conj (str (read! reader 2)))
+      (swap! log conj (str (read! reader)))
+      (swap! log conj (str (read! reader)))
+      @log))
+;=> ["(some (array \"a\" \"b\"))" "(some (array \"c\"))" "wrote true" "(some (array \"d\"))" "wrote true" "(none)"] : (Vec string)
+
+; Nobody reads any more.
+(match (stream)
+  (tuple writer reader)
+    (let [task (spawn [(write! writer (array 1 2)) (write! writer (array 3))])
+          first (read! reader 1)]
+      (spawn (do (= reader reader) ()))
+      (tuple first (join task))))
+;=> (tuple (some (array 1)) [false false]) : (Tuple (Option (Array s64)) (Vec bool))
+(match (stream)
+  (tuple writer reader)
+    (let [task (spawn (let [a (write! writer (array 1 2))] (close! writer) a))]
+      (tuple (read! reader) (read! reader) (join task))))
+;=> (tuple (some (array 1 2)) (none) true) : (Tuple (Option (Array s64)) (Option (Array s64)) bool)
+
+; Futures
+(match (promise)
+  (tuple promise future)
+    (let [task (spawn (str "got " (await future)))]
+      [(str (deliver promise 5)) (join task)]))
+;=> ["true" "got 5"] : (Vec string)
+(match (promise)
+  (tuple promise future) (do (deliver promise "x") [(await future) (await future)]))
+;=> ["x" "x"] : (Vec string)
+(defn close-over ^unit [^(Promise s64) promise] (let [kept (tuple promise 1)] ()))
+(defn never ^(Option s64) [^(Future s64) future] (none))
+(defn dropped ^(~> (Option s64)) []
+  (match (promise) (tuple promise future) (do (close-over promise) (try-await future))))
+(dropped)
+;=> (none) : (Option s64)
+(match (promise) (tuple promise future) (do (close-over promise) (never future) (await future)))
+;=> trap: the promise of this future is gone without a value
+(match (promise)
+  (tuple promise future) (do (let [kept (tuple future 1)] ()) (deliver promise 5)))
+;=> false : bool
+
+; They print and compare by what they are.
+(match (stream)
+  (tuple writer reader) (do (spawn (write! writer (array 1)) ()) [(str reader) (str (= reader reader))]))
+;=> ["#<reader>" "true"] : (Vec string)
+
+; Values with one owner can't be read twice.
+(defrecord ^:owned Token [^s64 id])
+(match (promise)
+  (tuple promise future) (do (deliver promise (->Token 3)) (:id (await future))))
+;=> 3 : s64
+
+; `select`
+(select [x (+ 1 2)] (str "first " x) [y (str "b")] y)
+;=> "first 3" : string
+(match (stream)
+  (tuple writer reader)
+    (match (promise)
+      (tuple promise stop)
+        (do
+          (spawn (write! writer (array 1)) (write! writer (array 2)) (deliver promise "stop")
+            (join (spawn (await stop))) ())
+          0)))
+;=> 0 : s64
+(match (stream)
+  (tuple writer reader)
+    (match (promise)
+      (tuple promise stop)
+        (let [writing (spawn (write! writer (array 1)) (write! writer (array 2))
+                        (deliver promise "stop") (write! writer (array 3)))]
+          (loop [found []]
+            (select
+              [items (read! reader)] (recur (conj found (str items)))
+              [text (await stop)] (conj found text))))))
+;=> ["(some (array 1))" "(some (array 2))" "(some (array 3))" "stop"] : (Vec string)
+; Nothing is done by those that don't win.
+(match (stream)
+  (tuple a-writer a)
+    (match (stream)
+      (tuple b-writer b)
+        (let [writing (spawn (par [x (write! a-writer (array "a")) y (write! b-writer (array "b"))] ()))]
+          [(select [x (read! a)] (str "a" x) [x (read! b)] (str "b" x))
+           (str (read! b))])))
+;=> ["a(some (array \"a\"))" "(some (array \"b\"))"] : (Vec string)
+(match (stream)
+  (tuple writer reader)
+    (let [late (spawn (write! writer (array 3)))]
+      [(select [sent (join late)] "sent" :default "later")
+       (select [items (read! reader)] (str items) :default "nothing")
+       (select [sent (join late)] (str sent) :default "later")]))
+;=> ["later" "(some (array 3))" "later"] : (Vec string)
+(defn first-of ^(~> (Result s64 string)) [^(Result s64 string) a]
+  (ok (select [x (? a)] (* x 10) [y (inc 1)] y)))
+[(first-of (ok 4)) (first-of (err "no"))]
+;=> [(ok 40) (err "no")] : (Vec (Result s64 string))
+(loop [n 0] (select [m (inc n)] (if (< m 5) (recur m) m)))
+;=> 5 : s64
+(select [^(Option string) x (none)] x)
+;=> (none) : (Option string)
+
+; Everything in between
+(defn numbers ^(~> unit) [^(Writer s64) writer n]
+  (loop [i 0] (when (< i n) (write! writer (array i (* i i))) (recur (inc i)))))
+(defn pairs ^(~> unit) [^(Reader s64) from ^(Writer string) to]
+  (match (read! from)
+    (some items) (when (write! to (array (str (nth items 0) "^2=" (nth items 1)))) (recur from to))
+    (none) ()))
+(match (stream)
+  (tuple a-writer a)
+    (match (stream)
+      (tuple b-writer b)
+        (do
+          (spawn (numbers a-writer 4))
+          (spawn (pairs a b-writer))
+          (loop [text ""]
+            (match (read! b) (some items) (recur (str text (nth items 0) " ")) (none) text)))))
+;=> "0^2=0 1^2=1 2^2=4 3^2=9 " : string

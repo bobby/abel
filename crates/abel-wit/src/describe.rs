@@ -23,9 +23,36 @@ fn unsupported(what: &str) -> String {
     format!("{what} aren't supported yet")
 }
 
+/// Whether a type has a stream or future.
+fn has_channel(resolve: &Resolve, ty: &Type) -> bool {
+    let has = |ty: &Type| has_channel(resolve, ty);
+    let Type::Id(id) = ty else { return false };
+    match &resolve.types[*id].kind {
+        TypeDefKind::Stream(_) | TypeDefKind::Future(_) => true,
+        TypeDefKind::Type(ty) | TypeDefKind::List(ty) | TypeDefKind::Option(ty) => has(ty),
+        TypeDefKind::Result(result) => [&result.ok, &result.err].into_iter().flatten().any(has),
+        TypeDefKind::Tuple(tuple) => tuple.types.iter().any(has),
+        TypeDefKind::Record(record) => record.fields.iter().any(|field| has(&field.ty)),
+        TypeDefKind::Variant(all) => all.cases.iter().any(|case| case.ty.as_ref().is_some_and(has)),
+        _ => false,
+    }
+}
+
+/// The type of the items of a list, stream or future, which can't have owners of their own.
+fn map_item(resolve: &Resolve, ty: &Type) -> Result<Box<WitType>, String> {
+    match has_channel(resolve, ty) {
+        true => Err(unsupported("lists, streams and futures of streams or futures")),
+        false => map_type(resolve, ty).map(Box::new),
+    }
+}
+
 pub fn map_type(resolve: &Resolve, ty: &Type) -> Result<WitType, String> {
     let optional = |ty: &Option<Type>| match ty {
         Some(ty) => map_type(resolve, ty).map(Box::new),
+        None => Ok(Box::new(WitType::Prim(Prim::Unit))),
+    };
+    let item_or_unit = |ty: &Option<Type>| match ty {
+        Some(ty) => map_item(resolve, ty),
         None => Ok(Box::new(WitType::Prim(Prim::Unit))),
     };
     Ok(match ty {
@@ -45,7 +72,7 @@ pub fn map_type(resolve: &Resolve, ty: &Type) -> Result<WitType, String> {
         Type::ErrorContext => return Err(unsupported("`error-context` values")),
         Type::Id(id) => match &resolve.types[*id].kind {
             TypeDefKind::Type(ty) => map_type(resolve, ty)?,
-            TypeDefKind::List(item) => WitType::List(Box::new(map_type(resolve, item)?)),
+            TypeDefKind::List(item) => WitType::List(map_item(resolve, item)?),
             TypeDefKind::Option(some) => WitType::Option(Box::new(map_type(resolve, some)?)),
             TypeDefKind::Result(result) => {
                 WitType::Result(optional(&result.ok)?, optional(&result.err)?)
@@ -66,6 +93,8 @@ pub fn map_type(resolve: &Resolve, ty: &Type) -> Result<WitType, String> {
                 let home = home.ok_or_else(|| unsupported("types of interfaces without a name"))?;
                 WitType::Named(home, ty.name.clone().unwrap())
             }
+            TypeDefKind::Stream(item) => WitType::Stream(item_or_unit(item)?),
+            TypeDefKind::Future(item) => WitType::Future(item_or_unit(item)?),
             TypeDefKind::Resource | TypeDefKind::Handle(_) => {
                 return Err(unsupported("resources"));
             }
@@ -139,6 +168,8 @@ fn show(resolve: &Resolve, ty: &Type) -> String {
             (Some(ok), Some(err)) => format!("result<{}, {}>", show(ok), show(err)),
         },
         TypeDefKind::Type(ty) => show(ty),
+        TypeDefKind::Stream(Some(item)) => format!("stream<{}>", show(item)),
+        TypeDefKind::Future(Some(item)) => format!("future<{}>", show(item)),
         kind => kind.as_str().into(),
     }
 }
@@ -183,6 +214,8 @@ fn expand(resolve: &Resolve, ty: &Type) -> String {
         TypeDefKind::Type(ty) => expand(ty),
         TypeDefKind::List(item) => format!("list<{}>", expand(item)),
         TypeDefKind::Option(some) => format!("option<{}>", expand(some)),
+        TypeDefKind::Stream(Some(item)) => format!("stream<{}>", expand(item)),
+        TypeDefKind::Future(Some(item)) => format!("future<{}>", expand(item)),
         TypeDefKind::Tuple(tuple) => {
             format!("tuple<{}>", join(tuple.types.iter().map(expand).collect()))
         }

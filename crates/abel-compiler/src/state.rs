@@ -4,6 +4,7 @@ use crate::ir::Code;
 use crate::library::always_visible;
 use crate::protocol::{Head, Implementation, Part};
 use crate::types::{Con, Generic, Named, Signature, Type, TypeId};
+use crate::wit::Import;
 use abel_syntax::{Diagnostic, Form, Span, Symbol};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -27,6 +28,9 @@ pub struct State {
     pub(crate) instances: HashMap<(DefId, Arc<[Type]>), DefId>,
     /// How types implement protocols.
     pub(crate) implementations: HashMap<(DefId, Head), Implementation>,
+    /// The imports that have a stream with items of a type or, if the first part is true, such
+    /// a future, and which of their streams and futures it is.
+    pub(crate) channels: HashMap<(bool, Type), Vec<(Import, u32)>>,
     /// The value of the last expression, which `*1` names, if a session keeps it.
     pub(crate) last: Option<DefId>,
 }
