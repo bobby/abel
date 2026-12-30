@@ -43,6 +43,8 @@ pub enum Trap {
     /// A position between the bytes of a character.
     InsideCharacter,
     OutOfMemory,
+    /// An atom whose value is taken out.
+    Atom,
     /// A checked build used memory after freeing it.
     UseAfterFree,
     /// The function no longer type-checks.

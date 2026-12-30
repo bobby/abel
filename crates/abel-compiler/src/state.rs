@@ -280,6 +280,7 @@ impl State {
             Con::Option => ["none", "some"][case].into(),
             Con::Result => ["ok", "err"][case].into(),
             Con::Tuple => "tuple".into(),
+            Con::Atom => "atom".into(),
             _ => panic!("{con:?} has no cases"),
         }
     }
@@ -340,7 +341,7 @@ impl State {
             },
             Con::Option | Con::Result => 2,
             Con::Tuple => 1,
-            Con::Fn | Con::Array | Con::String | Con::Suspension(_) => 0,
+            Con::Fn | Con::Array | Con::String | Con::Atom | Con::Suspension(_) => 0,
         }
     }
 

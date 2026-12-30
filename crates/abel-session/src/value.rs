@@ -29,6 +29,8 @@ enum Data {
     /// A constructor with its arguments, and how many arguments were left out.
     Call(String, Vec<Data>, usize),
     Function,
+    /// An atom whose value is lost.
+    Interrupted,
     /// A quoted form.
     Syntax(Form),
     /// A part that is too deep or too much to show.
@@ -179,6 +181,12 @@ impl Reader<'_> {
 
     fn call(&self, ty: &Type, case: usize, args: Vec<Data>) -> Data {
         let Type::Con(con, _) = ty else { unreachable!() };
+        if let (Con::Atom, [Data::Call(_, held, _)]) = (con, &args[..]) {
+            return match held.is_empty() {
+                true => Data::Interrupted,
+                false => Data::Call("atom".into(), held.clone(), 0),
+            };
+        }
         // A constructor around nothing that is shown says little.
         if !args.is_empty() && args.iter().all(|arg| matches!(arg, Data::Hidden)) {
             return Data::Hidden;
@@ -257,6 +265,7 @@ impl fmt::Display for Data {
                 f.write_str(")")
             }
             Data::Function => f.write_str("#<function>"),
+            Data::Interrupted => f.write_str("#<interrupted atom>"),
             Data::Syntax(form) => write!(f, "'{form}"),
             Data::Hidden => f.write_str("..."),
         }

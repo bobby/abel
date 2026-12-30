@@ -38,3 +38,13 @@ error: expected a function that can't suspend, but `fetch` may
    ...
 22 |   (quickly fetch))
    |            ^^^^^ `fetch` may suspend
+
+error: expected a function that can't suspend, but `fn` may
+  --> suspension.abel:25:16
+ 3 | (defn fetch ^(~> string) [key]
+   |              ----------- declared to suspend here
+   ...
+25 |   (swap! cache (fn [old] (str old (fetch key)))))
+   |    ----- `swap!` needs a function that can't suspend
+   |                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `fn` may suspend
+   |                                   ----------- `fetch` may suspend

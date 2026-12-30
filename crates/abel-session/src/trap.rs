@@ -26,6 +26,9 @@ pub fn explain<'a>(
         let message = match site.trap {
             Trap::Index => "the index is out of range".to_owned(),
             Trap::InsideCharacter => "the position is inside a character".to_owned(),
+            Trap::Atom => {
+                "the atom is being changed by `swap!`, or a trap interrupted that".to_owned()
+            }
             Trap::OutOfMemory => "out of memory".to_owned(),
             Trap::UseAfterFree => "memory was used after it was freed".to_owned(),
             Trap::Overflow => "integer overflow".to_owned(),

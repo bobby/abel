@@ -1,9 +1,9 @@
 # Abel
 
 A small, statically typed Lisp that compiles to WebAssembly components. So far it has
-records, variants, strings, arrays, generic functions and types, protocols, macros, and
-calls to other components through WIT. [DESIGN.md](DESIGN.md) describes where it is
-going, including persistent collections and WASI 0.3.
+records, variants, strings, arrays, atoms, generic functions and types, protocols,
+macros, and calls to other components through WIT. [DESIGN.md](DESIGN.md) describes
+where it is going, including persistent collections and WASI 0.3.
 
 ## Use
 

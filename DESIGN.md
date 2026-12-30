@@ -316,11 +316,13 @@ An atom is the only mutable reference in the core language.
 
 - `deref`/`@`, `reset!`, `swap!` and `compare-and-set!` work as Clojure
   programmers expect. `compare-and-set!` compares by identity for heap values and by
-  value for scalars.
+  value for scalars. `=` on two atoms tells whether they are the same one.
 - An instance runs one task at a time and switches only at suspension points. A
   function passed to `swap!` can't suspend, so `swap!` never retries.
-- `swap!` may move the value out while its function runs, which lets the update happen
-  in place. Using the same atom inside that function traps.
+- `swap!` moves the value out while its function runs, which lets the update happen
+  in place. Using the same atom inside that function traps, as does any use but `reset!`
+  after a trap interrupted `swap!`, which only the REPL survives. The other arguments of
+  `swap!` are evaluated before that.
 - To change two atoms together, use an `atomic` block (section 5.2). This is why
   Abel has no refs or STM.
 
@@ -465,6 +467,8 @@ allocations by type.
   canonical ABI's layout.
 - `cabi_realloc` reserves space for the header. Abel can therefore adopt strings and
   arrays received from the host without copying them.
+- An atom is a pointer to a counted block with an `Option`, which is `none` while `swap!`
+  works on the value.
 - A closure is a function-table index and a counted environment, which starts with the
   index of its drop function. A local function that is only called needs neither: what
   it captures is passed as arguments, so a recursive one doesn't refer to itself.

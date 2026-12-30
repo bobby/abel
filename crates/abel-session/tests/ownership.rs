@@ -16,6 +16,7 @@ const TYPES: &str = "
 (defn trim [^string s] (if (> (byte-count s) 40) \"cut\" s))
 (def shared (->Item (str \"sh\" \"ared\") 7 (some (->Item (str \"n\" \"\") 1 (none)))))
 (def shared-list (cons shared (more \"m\" (empty) (cons shared (empty)))))
+(defn new-cell [] (atom shared-list))
 ";
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -28,10 +29,11 @@ enum Ty {
     Maybe,
     Texts,
     Items,
+    Cell,
     Function,
 }
 
-const ALL: [Ty; 9] = [
+const ALL: [Ty; 10] = [
     Ty::Int,
     Ty::Bool,
     Ty::Text,
@@ -40,6 +42,7 @@ const ALL: [Ty; 9] = [
     Ty::Maybe,
     Ty::Texts,
     Ty::Items,
+    Ty::Cell,
     Ty::Function,
 ];
 
@@ -89,6 +92,7 @@ impl Generator {
                 Ty::Maybe => ["(no-text)", "(some \"s\")"][self.below(2)].into(),
                 Ty::Texts => "(array \"x\" \"y\")".into(),
                 Ty::Items => "(array shared shared)".into(),
+                Ty::Cell => "(new-cell)".into(),
                 Ty::Function => "same-text".into(),
             };
         }
@@ -160,6 +164,10 @@ impl Generator {
             (Ty::Int, 0..3) => format!("(byte-count {})", self.expr(Ty::Text, d)),
             (Ty::Int, 3) => format!("(count {})", self.expr(Ty::Items, d)),
             (Ty::Int, _) => format!("(:cents {})", self.expr(Ty::Item, d)),
+            (Ty::Bool, 0) => {
+                let (cell, new) = (self.expr(Ty::Cell, d), self.expr(Ty::List, d));
+                format!("(compare-and-set! {cell} {} {new})", self.expr(Ty::List, d))
+            }
             (Ty::Bool, _) => {
                 let kind = ALL[self.below(ALL.len() - 1)];
                 let op = ["=", "not="][self.below(2)];
@@ -182,7 +190,21 @@ impl Generator {
                 let (name, next) = (self.expr(Ty::Text, d), self.expr(Ty::Item, d));
                 format!("(->Item {name} {} (some {next}))", self.expr(Ty::Int, d))
             }
-            (Ty::List, 0..3) => {
+            (Ty::List, 0) => format!("(deref {})", self.expr(Ty::Cell, d)),
+            (Ty::List, 1) => {
+                let (cell, name) = (self.expr(Ty::Cell, d), self.name());
+                // The atom can't be used in its function, not even through others.
+                let scope = self.scope.clone();
+                self.scope.retain(|(_, ty)| !matches!(ty, Ty::Cell | Ty::Function));
+                let can_return = std::mem::replace(&mut self.can_return, false);
+                let body = self.with(&[(&name, Ty::List)], Ty::List, d);
+                (self.scope, self.can_return) = (scope, can_return);
+                format!("(swap! {cell} (fn [^List {name}] {body}))")
+            }
+            (Ty::List, 2) => {
+                format!("(reset! {} {})", self.expr(Ty::Cell, d), self.expr(Ty::List, d))
+            }
+            (Ty::List, 3) => {
                 format!("(cons {} {})", self.expr(Ty::Item, d), self.expr(Ty::List, d))
             }
             (Ty::List, _) => {
@@ -216,6 +238,7 @@ impl Generator {
             (Ty::Items, _) => {
                 format!("(array {} {})", self.expr(Ty::Item, d), self.expr(Ty::Item, d))
             }
+            (Ty::Cell, _) => format!("(atom {})", self.expr(Ty::List, d)),
             (Ty::Function, _) => {
                 let name = self.name();
                 let can_return = std::mem::replace(&mut self.can_return, false);

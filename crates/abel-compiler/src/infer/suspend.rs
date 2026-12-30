@@ -63,6 +63,11 @@ impl<'a> Engine<'a> {
         let caller = (self.current, self.function);
         let user = self.types[caller.0].suspensions[caller.1];
         let name = name.to_owned();
+        if let Some(head) = self.steady {
+            let text = "`swap!` needs a function that can't suspend".to_owned();
+            let user = self.known_suspension(false, head, text);
+            self.bounds.push(Bound { user, used, caller: None, target, name: name.clone(), span });
+        }
         self.bounds.push(Bound { user, used, caller: Some(caller), target, name, span });
     }
 

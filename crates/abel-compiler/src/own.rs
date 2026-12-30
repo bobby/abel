@@ -139,13 +139,12 @@ impl Pass<'_> {
                 // keeps it until the operation is done.
                 let after = live.clone();
                 self.all(args, live);
-                if op.borrows() {
-                    for arg in args {
-                        if let ExprKind::Local(local, usage) = &mut arg.kind
-                            && after.contains(local)
-                        {
-                            *usage = Use::Borrow;
-                        }
+                for (index, arg) in args.iter_mut().enumerate() {
+                    if let ExprKind::Local(local, usage) = &mut arg.kind
+                        && op.borrows(index)
+                        && after.contains(local)
+                    {
+                        *usage = Use::Borrow;
                     }
                 }
             }

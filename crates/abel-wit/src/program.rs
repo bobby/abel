@@ -59,6 +59,7 @@ impl Types<'_> {
             Con::Fn | Con::Suspension(_) => {
                 return Err("functions can't be passed between components".into());
             }
+            Con::Atom => return Err("atoms can't be passed between components".into()),
             Con::Array => format!("list<{}>", self.show(&parts[0])?),
             Con::Option => format!("option<{}>", self.show(&parts[0])?),
             Con::Tuple => self.tuple(parts)?,

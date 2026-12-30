@@ -192,6 +192,8 @@ pub enum Con {
     Tuple,
     Array,
     String,
+    /// A mutable reference.
+    Atom,
 }
 
 /// How a part is written that says that a function may suspend.
@@ -242,6 +244,7 @@ impl Con {
             (Con::Tuple, _) => "Tuple",
             (Con::Array, _) => "Array",
             (Con::String, _) => "string",
+            (Con::Atom, _) => "Atom",
         };
         match parts {
             [] => name.to_owned(),

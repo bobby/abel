@@ -185,7 +185,13 @@ fn component_results(cases: &[Case], program: &str, results: &mut [String]) {
         let mut program = program.to_owned();
         for error in errors {
             let message = &error.message;
-            let reasons = ["functions can't be", "contains itself", "no `unit` values", "is empty"];
+            let reasons = [
+                "functions can't be",
+                "atoms can't be",
+                "contains itself",
+                "no `unit` values",
+                "is empty",
+            ];
             assert!(reasons.iter().any(|reason| message.contains(reason)), "{message}");
             let name = message.split('`').nth(1).unwrap();
             let index: usize = name.strip_prefix("case-").unwrap().parse().unwrap();
@@ -331,11 +337,15 @@ fn corpus() {
     let mut files: Vec<_> = directory.read_dir().unwrap().map(|e| e.unwrap().path()).collect();
     files.sort();
     assert!(!files.is_empty());
-    let mut report = String::new();
-    for path in files {
+    let check_file = |path: std::path::PathBuf| {
         let name = path.file_name().unwrap().to_str().unwrap();
-        report += &check(name, &std::fs::read_to_string(&path).unwrap());
-    }
+        check(name, &std::fs::read_to_string(&path).unwrap())
+    };
+    let report: String = std::thread::scope(|scope| {
+        let threads: Vec<_> =
+            files.into_iter().map(|path| scope.spawn(|| check_file(path))).collect();
+        threads.into_iter().map(|thread| thread.join().unwrap()).collect()
+    });
     assert!(report.is_empty(), "\n{report}");
 }
 

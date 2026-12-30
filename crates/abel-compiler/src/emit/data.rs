@@ -10,6 +10,7 @@ use crate::layout::{Cases, align_to};
 use crate::op::Op;
 use crate::quote::SPAN_FIELD;
 use crate::types::{Con, Prim, Type};
+use abel_syntax::Span;
 use std::collections::HashSet;
 use wasm_encoder::{BlockType, Instruction as I, MemArg, ValType};
 
@@ -712,6 +713,11 @@ impl Emitter<'_> {
     fn equal(&mut self, body: &mut Body, a: &At, b: &At, ty: &Type, tail: bool) {
         match ty {
             Type::Prim(Prim::Unit) => body.push(I::I32Const(1)),
+            Type::Con(Con::Atom, _) => {
+                self.load(body, a, ty);
+                self.load(body, b, ty);
+                body.push(I::I32Eq);
+            }
             Type::Prim(prim) => {
                 self.load(body, a, ty);
                 self.load(body, b, ty);
@@ -773,7 +779,7 @@ impl Emitter<'_> {
         };
         // What refers to memory must still be there.
         for (arg, slots) in args.iter().zip(&slots) {
-            if matches!(arg.ty, Type::Con(Con::String | Con::Array, _)) {
+            if matches!(arg.ty, Type::Con(Con::String | Con::Array | Con::Atom, _)) {
                 self.check(body, slots[0].0.clone());
             }
         }
@@ -967,17 +973,79 @@ impl Emitter<'_> {
                 body.free_word(address);
                 body.free_word(count);
             }
+            Op::AtomGet | Op::AtomTake | Op::AtomPut | Op::AtomReset | Op::AtomCompare => {
+                self.atom_op(body, op, &slots, args, span);
+            }
             _ => unreachable!("{op:?} works on scalars"),
         }
-        if op.borrows() {
-            for ((slots, owned), arg) in operands.iter().zip(args) {
-                if *owned {
-                    self.drop(body, slots, &arg.ty);
-                }
+        for (index, ((slots, owned), arg)) in operands.iter().zip(args).enumerate() {
+            if *owned && op.borrows(index) {
+                self.drop(body, slots, &arg.ty);
             }
         }
         let temps = std::mem::replace(&mut body.owned_temps, outer);
         body.free_slots(temps);
+    }
+
+    /// An atom refers to an `Option` that is `none` while its value is taken out.
+    fn atom_op(&mut self, body: &mut Body, op: Op, slots: &[&Slots], args: &[Expr], span: Span) {
+        let Type::Con(Con::Atom, parts) = &args[0].ty else { unreachable!() };
+        let (ty, held) = (&parts[0], Type::new(Con::Option, parts.iter().cloned()));
+        let address = body.temp(ValType::I32);
+        body.push_slots(slots[0], &[ValType::I32]);
+        body.push(I::LocalSet(address));
+        let full = [I::LocalGet(address), I::I32Load8U(mem(0, 0))];
+        if op != Op::AtomReset {
+            body.extend(full);
+            if op != Op::AtomPut {
+                body.push(I::I32Eqz);
+            }
+            body.trap_if(span, Trap::Atom);
+        }
+        let flat = self.flat(ty);
+        let filled = |value: &Slots| -> Slots {
+            [(I::I32Const(1), ValType::I32)].into_iter().chain(value.iter().cloned()).collect()
+        };
+        self.load(body, &At::Memory(address, 0), &held);
+        let old = body.pop(&self.flat(&held));
+        match op {
+            Op::AtomGet => {
+                self.retain(body, &old[1..], ty);
+                body.push_slots(&old[1..], &flat);
+            }
+            Op::AtomTake => {
+                body.extend([I::LocalGet(address), I::I32Const(0), I::I32Store8(mem(0, 0))]);
+                body.push_slots(&old[1..], &flat);
+            }
+            Op::AtomPut | Op::AtomReset => {
+                self.retain(body, slots[1], ty);
+                self.store(body, (address, 0), &filled(slots[1]), &held);
+                self.drop(body, &old, &held);
+                body.push_slots(slots[1], &flat);
+            }
+            _ => {
+                // Compare the bits, so that the same value is always the same.
+                body.push(I::I32Const(1));
+                for (a, b) in old[1..].iter().zip(slots[1]) {
+                    let (bits, equal) = match a.1 {
+                        ValType::I32 | ValType::F32 => (ValType::I32, I::I32Eq),
+                        _ => (ValType::I64, I::I64Eq),
+                    };
+                    body.push_slots(&[a.clone(), b.clone()], &[bits; 2]);
+                    body.extend([equal, I::I32And]);
+                }
+                let same = body.temp(ValType::I32);
+                body.extend([I::LocalTee(same), I::If(BlockType::Empty)]);
+                self.store(body, (address, 0), &filled(slots[2]), &held);
+                self.drop(body, &old[1..], ty);
+                body.push(I::Else);
+                self.drop(body, slots[2], ty);
+                body.extend([I::End, I::LocalGet(same)]);
+                body.free_word(same);
+            }
+        }
+        body.free_slots(old);
+        body.free_word(address);
     }
 
     /// Allocates the items of an array or string, returning a local with the address.

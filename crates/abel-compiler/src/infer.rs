@@ -179,6 +179,8 @@ struct Engine<'a> {
     locals: Vec<Type>,
     requests: Vec<Request>,
     bounds: Vec<Bound>,
+    /// What needs the calls being inferred to finish without suspending.
+    steady: Option<Span>,
     /// Types that must implement protocols.
     needs: Vec<(Ty, Arc<ProtocolName>, Chain)>,
     /// Whether a missing implementation is reported here. Otherwise that is done once
@@ -269,6 +271,7 @@ fn solve<'a>(
         locals: Vec::new(),
         requests: Vec::new(),
         bounds: Vec::new(),
+        steady: None,
         needs: Vec::new(),
         is_final: false,
     };
@@ -868,6 +871,12 @@ impl<'a> Engine<'a> {
                 expected
             }
             ExprKind::Op(op, name, head, args) => self.op(expr, *op, name, *head, args),
+            ExprKind::Steady(inner, head) => {
+                let outer = self.steady.replace(*head);
+                let ty = self.expr(inner);
+                self.steady = outer;
+                ty
+            }
             ExprKind::Error => unreachable!("resolution failed"),
         }
     }
@@ -1197,6 +1206,7 @@ impl<'a> Engine<'a> {
             Shape::Con(Con::String, _) => Some(true),
             Shape::Con(con, parts) if op.is_equality() => match con {
                 Con::Fn => Some(false),
+                Con::Atom => Some(true),
                 Con::Named(named) if self.has_function(named) => Some(false),
                 _ => {
                     let parts: Vec<_> = parts.iter().map(|p| self.comparable(*p, op)).collect();
@@ -1300,10 +1310,12 @@ impl<'a> Engine<'a> {
             }
             Scheme::Array(inner) => (Con::Array, inner),
             Scheme::Option(inner) => (Con::Option, inner),
+            Scheme::Atom(inner) => (Con::Atom, inner),
         };
         let inner = self.instantiate(inner, var, name, head);
         let text = match con {
             Con::Array => format!("`{name}` needs an array"),
+            Con::Atom => format!("`{name}` needs an atom"),
             _ => format!("`{name}` returns an `Option`"),
         };
         self.new_type(Shape::Con(con, vec![inner]), Some(Reason { span: head, text }))
@@ -1841,6 +1853,12 @@ impl<'a> Engine<'a> {
             ExprKind::Op(op, _, _, args) if op.is_comparison() => {
                 self.lower_comparison(*op, args, span)
             }
+            ExprKind::Op(Op::Atom, _, _, args) => {
+                let value = self.lower_all(args);
+                let inner = Type::new(Con::Option, [value[0].ty.clone()]);
+                let inner = ir::Expr::new(inner, span, ir::ExprKind::Make(1, value));
+                ir::ExprKind::Make(0, vec![inner])
+            }
             ExprKind::Op(op, _, _, args) => ir::ExprKind::Op(*op, self.lower_all(args)),
             ExprKind::CallDef(id, args) => {
                 let callee = self.callee(expr, *id);
@@ -1954,7 +1972,7 @@ impl<'a> Engine<'a> {
             ExprKind::Recur(id, params, args) => {
                 ir::ExprKind::Recur(*id, params.clone(), self.lower_all(args))
             }
-            ExprKind::Ascribe(_, inner) => return self.lower(inner),
+            ExprKind::Ascribe(_, inner) | ExprKind::Steady(inner, _) => return self.lower(inner),
             ExprKind::Error => unreachable!(),
         };
         ir::Expr { ty, span, kind }
@@ -2124,6 +2142,7 @@ mod tests {
             locals: Vec::new(),
             requests: Vec::new(),
             bounds: Vec::new(),
+            steady: None,
             needs: Vec::new(),
             is_final: false,
         };

@@ -72,6 +72,18 @@ pub enum Op {
     ArrayAssoc,
     ArrayConcat,
     ArraySlice,
+    /// Makes an atom. Lowering replaces it by constructors.
+    Atom,
+    /// The value of an atom. This and the others trap while the value is taken out.
+    AtomGet,
+    /// Moves the value out of an atom.
+    AtomTake,
+    /// Puts a value back in an atom that it was taken out of, and returns it.
+    AtomPut,
+    /// Replaces the value even if it was taken out, and returns the new one.
+    AtomReset,
+    /// Replaces the value if it is identical to the second operand.
+    AtomCompare,
 }
 
 /// The type of an operand or result, for operations on values with parts.
@@ -85,6 +97,7 @@ pub enum Scheme {
     String,
     Array(&'static Scheme),
     Option(&'static Scheme),
+    Atom(&'static Scheme),
 }
 
 /// What a constructor makes.
@@ -120,6 +133,7 @@ pub enum Builtin {
     Array,
     /// Replaces fields of a record or an element of an array.
     Assoc,
+    Swap,
     Make(Maker),
 }
 
@@ -207,6 +221,11 @@ pub const BUILTINS: &[(&str, Builtin)] = {
         ("assoc", Assoc),
         ("concat", Exact(Op::ArrayConcat, 2)),
         ("slice", Exact(Op::ArraySlice, 3)),
+        ("atom", Exact(Op::Atom, 1)),
+        ("deref", Exact(Op::AtomGet, 1)),
+        ("reset!", Exact(Op::AtomReset, 2)),
+        ("swap!", Swap),
+        ("compare-and-set!", Exact(Op::AtomCompare, 3)),
     ]
 };
 
@@ -221,7 +240,7 @@ impl Builtin {
             Builtin::Exact(_, arity) => Some(arity),
             Builtin::Fold(_) | Builtin::Chain(_) | Builtin::Minus | Builtin::Str => Some(2),
             Builtin::With(..) | Builtin::Zero(_) | Builtin::Not => Some(1),
-            Builtin::Array | Builtin::Assoc | Builtin::Make(_) => None,
+            Builtin::Array | Builtin::Assoc | Builtin::Swap | Builtin::Make(_) => None,
         }
     }
 }
@@ -236,8 +255,11 @@ impl Op {
         self.is_equality() || matches!(self, Op::Lt | Op::Le | Op::Gt | Op::Ge)
     }
 
-    /// Whether it only looks at its operands, so that whoever owns them keeps them.
-    pub fn borrows(self) -> bool {
+    /// Whether it only looks at an operand, so that whoever owns that keeps it.
+    pub fn borrows(self, operand: usize) -> bool {
+        if let Op::AtomGet | Op::AtomTake | Op::AtomPut | Op::AtomReset | Op::AtomCompare = self {
+            return operand == 0 || (self == Op::AtomCompare && operand == 1);
+        }
         self.is_comparison()
             || matches!(
                 self,
@@ -262,6 +284,7 @@ impl Op {
         const CHARS: Scheme = Array(&Prim(crate::types::Prim::Char));
         const BYTES: Scheme = Array(&Prim(crate::types::Prim::U8));
         const ARRAY: Scheme = Array(&Any);
+        const ATOM: Scheme = Atom(&Any);
         Some(match self {
             Op::CheckedAdd | Op::CheckedSub | Op::CheckedMul => {
                 (&[Integer, Integer], Option(&Integer))
@@ -280,6 +303,10 @@ impl Op {
             Op::ArrayAssoc => (&[ARRAY, INDEX, Any], ARRAY),
             Op::ArrayConcat => (&[ARRAY, ARRAY], ARRAY),
             Op::ArraySlice => (&[ARRAY, INDEX, INDEX], ARRAY),
+            Op::Atom => (&[Any], ATOM),
+            Op::AtomGet | Op::AtomTake => (&[ATOM], Any),
+            Op::AtomPut | Op::AtomReset => (&[ATOM, Any], Any),
+            Op::AtomCompare => (&[ATOM, Any, Any], Prim(crate::types::Prim::Bool)),
             _ => return None,
         })
     }

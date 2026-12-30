@@ -49,11 +49,6 @@ pub const SPECIAL: &[&str] = &[
 /// Forms in the design that aren't implemented yet.
 const PLANNED: &[&str] = &[
     "deflazy",
-    "atom",
-    "swap!",
-    "reset!",
-    "deref",
-    "compare-and-set!",
     "atomic",
     "par",
     "spawn",
@@ -154,6 +149,8 @@ pub enum ExprKind {
     Loop(LoopId, Vec<LocalId>, Vec<(LocalId, Expr)>, Box<Expr>),
     Recur(LoopId, Vec<LocalId>, Vec<Expr>),
     Ascribe(Annotation, Box<Expr>),
+    /// A call that must finish without suspending, because of what is at the span.
+    Steady(Box<Expr>, Span),
     /// Reported already.
     Error,
 }
@@ -384,6 +381,7 @@ pub fn parse_part(
             Some("Option") => (Con::Option, 1),
             Some("Result") => (Con::Result, 2),
             Some("Array") => (Con::Array, 1),
+            Some("Atom") => (Con::Atom, 1),
             Some("Tuple") if !args.is_empty() => (Con::Tuple, args.len()),
             _ => return Err(unknown_type(form, head)),
         };
@@ -402,7 +400,7 @@ fn unknown_type(form: &Form, head: &Form) -> Diagnostic {
     match head.name() {
         Some("~>") => Diagnostic::at(form.span, "`~>` marks the result of a function", "")
             .note("such as `(defn f ^(~> s64) [x] ...)` or `(Fn [s64] (~> s64))`"),
-        Some("Vec" | "Map" | "Set" | "Atom" | "Dyn") => {
+        Some("Vec" | "Map" | "Set" | "Dyn") => {
             Diagnostic::at(form.span, format!("the type `{form}` isn't supported yet"), "")
         }
         Some(SELF) => diagnostic.note("`Self` is only for the methods of a protocol"),
@@ -411,7 +409,7 @@ fn unknown_type(form: &Form, head: &Form) -> Diagnostic {
         }
         Some("double" | "float") => diagnostic.note("Abel's decimal types are `f64` and `f32`"),
         Some("String" | "str") => diagnostic.note("did you mean `string`?"),
-        Some(name @ ("Option" | "Result" | "Array" | "Tuple" | "Fn")) => {
+        Some(name @ ("Option" | "Result" | "Array" | "Atom" | "Tuple" | "Fn")) => {
             diagnostic.note(format!("`{name}` is applied to types, as in `({name} ...)`"))
         }
         _ => diagnostic,
@@ -1531,6 +1529,9 @@ impl<'a> Resolver<'a> {
             }
             return ExprKind::Update(Box::new(record), fields);
         }
+        if let Builtin::Swap = builtin {
+            return self.swap(form, head, args);
+        }
         let args = self.args(args);
         let wrong = |arity: &str| {
             let message = format!("`{name}` needs {arity}, found {}", args.len());
@@ -1547,7 +1548,7 @@ impl<'a> Resolver<'a> {
             ),
             (Builtin::Array, _) => ExprKind::Array(args),
             (Builtin::Str, _) => op(Op::Str, args),
-            (Builtin::Make(_), _) => unreachable!("found as a constructor"),
+            (Builtin::Make(_) | Builtin::Swap, _) => unreachable!("handled before"),
             (Builtin::Minus, 1) => op(Op::Neg, args),
             (Builtin::Minus, 0) => self.report(wrong("at least 1 argument")),
             (Builtin::Fold(_) | Builtin::Chain(_), 0 | 1) => {
@@ -1603,6 +1604,68 @@ impl<'a> Resolver<'a> {
                 self.report(wrong("1 argument"))
             }
         }
+    }
+
+    /// Resolves `(swap! atom f args...)`. Everything but the call of `f` comes first, since
+    /// the atom can't be used while its value is taken out.
+    fn swap(&mut self, form: &Form, head: &Form, args: &[Form]) -> ExprKind {
+        let [atom, function, rest @ ..] = args else {
+            self.args(args);
+            let message = format!("`swap!` needs an atom and a function, found {}", args.len());
+            return self.report(Diagnostic::at(form.span, message, ""));
+        };
+        let scope = self.scope.len();
+        let mut bindings = Vec::new();
+        let mut bind = |this: &mut Self, form: &Form, name: &str| {
+            let value = this.expr(form, None);
+            let local = this.new_local("", form.span, None);
+            bindings.push((local, value, name.to_owned()));
+            let symbol = Symbol { namespace: None, name: name.into() };
+            Form::new(Kind::Symbol(symbol), form.span)
+        };
+        bind(self, atom, "(atom)");
+        // What can be called without making a function value is.
+        let is_direct = match &function.kind {
+            _ if !function.meta.is_empty() => false,
+            Kind::Symbol(_) => {
+                !matches!(self.lookup(function), Ok(Found::Def(id)) if self.state.is_macro(id))
+                    && self.lookup(function).is_ok()
+            }
+            Kind::Keyword(_) => true,
+            Kind::List(items) => items.first().and_then(Form::name) == Some("fn"),
+            _ => false,
+        };
+        let mut call = vec![match is_direct {
+            true => function.clone(),
+            false => bind(self, function, "(function)"),
+        }];
+        let taken = Symbol { namespace: None, name: "(taken)".into() };
+        call.push(Form::new(Kind::Symbol(taken), atom.span));
+        for (i, arg) in rest.iter().enumerate() {
+            call.push(bind(self, arg, &format!("(arg {i})")));
+        }
+        let atom_local = bindings[0].0;
+        let mut all = Vec::new();
+        for (local, value, name) in bindings {
+            self.scope.push((name, Binding::Local(local)));
+            all.push((local, value));
+        }
+        let op = |this: &mut Self, op: Op, rest: Option<Expr>| {
+            let read = this.new_expr(atom.span, ExprKind::Local(atom_local));
+            let args = [read].into_iter().chain(rest).collect();
+            ExprKind::Op(op, "swap!".into(), head.span, args)
+        };
+        let take = op(self, Op::AtomTake, None);
+        let take = self.new_expr(atom.span, take);
+        let taken = self.new_local("", atom.span, None);
+        self.scope.push(("(taken)".into(), Binding::Local(taken)));
+        all.push((taken, take));
+        let call = self.expr(&Form::new(Kind::List(call), function.span), None);
+        let call = self.new_expr(function.span, ExprKind::Steady(Box::new(call), head.span));
+        self.scope.truncate(scope);
+        let put = op(self, Op::AtomPut, Some(call));
+        let put = self.new_expr(form.span, put);
+        ExprKind::Let(all, Box::new(put))
     }
 
     fn fold(&mut self, o: Op, op: impl Fn(Op, Vec<Expr>) -> ExprKind, args: Vec<Expr>) -> ExprKind {
