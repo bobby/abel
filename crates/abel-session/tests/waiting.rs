@@ -60,7 +60,11 @@ struct Test {
 
 impl Test {
     fn new() -> Self {
-        let packages = Packages::parse(WIT, Some("app")).unwrap();
+        Self::for_world("app")
+    }
+
+    fn for_world(world: &str) -> Self {
+        let packages = Packages::parse(WIT, Some(world)).unwrap();
         let mut session = Session::with_options(Box::new(NoLoader), packages, CHECKED).unwrap();
         let shared = Arc::new(Shared::default());
         *shared.interrupter.lock().unwrap() = Some(session.interrupter());
@@ -784,4 +788,89 @@ fn tests_leave_no_tasks() {
     assert_eq!(failed, [0, 1]);
     assert!(!test.session.has_tasks());
     assert_eq!(test.shared.active.load(SeqCst), 0);
+}
+
+/// The other side of the streams, which waits for the host now and then.
+const FLOWS: &str =
+    "(ns flows (:require [\"demo:wait/source\" :as source] [\"demo:wait/flows\" :as w]))
+
+(defn write-all ^(~> unit) [^(Writer string) writer ^string text]
+  (when (not= text \"\")
+    (source/pause 1)
+    (when (write! writer (array (subs text 0 1))) (recur writer (subs text 1 (count (bytes text)))))))
+
+(defn ^:export feed [text]
+  (match (stream)
+    (tuple writer reader) (do (spawn (write-all writer text)) reader)))
+
+(defn ^:export drain [texts]
+  (loop [n 0 all \"\"]
+    (if (>= n 3)
+      all
+      (match (read! texts 1)
+        (some items) (do (source/pause 1) (recur (inc n) (reduce str all items)))
+        (none) all))))
+
+(defn ^:export later [text]
+  (match (promise)
+    (tuple promise future)
+      (do (spawn (source/pause 1) (deliver promise text) ()) future)))
+
+(defn ^:export reply [text] (let [text (await text)] (source/pause 1) text))";
+
+/// The programs that `tasks.rs` tries as components, at the prompt.
+#[test]
+fn streams_in_any_order() {
+    const EXPECTED: [&str; 15] = [
+        "x3x2x1",
+        "x3x2x1",
+        "abcd",
+        "a1b true",
+        "a1bc true",
+        "",
+        "",
+        "abc",
+        "whole",
+        "l1l1",
+        "l1",
+        "r1",
+        "r1",
+        "s1",
+        "ignored",
+    ];
+    let mut test = Test::for_world("flowing");
+    let provider = component("flows-provider", FLOWS);
+    test.session.host().add("flows", &provider).unwrap();
+    let program = include_str!("suspend/streams.abel");
+    if let Err(error) = test.session.load_file("app.abel", program) {
+        panic!("{}", error.render(&test.session.compiler.sources, false));
+    }
+    for (number, expected) in EXPECTED.iter().enumerate() {
+        let text = format!("(run {number})");
+        test.calls();
+        if expected.is_empty() {
+            // It returns a stream to the component that writes it.
+            let error = eval_with_tasks(&mut test, &text).unwrap_err();
+            assert!(error.contains("non-numeric payload"), "{error}");
+            continue;
+        }
+        // What the host does depends on how many calls it had, so each turn is different.
+        for interrupted in 0..12 {
+            test.shared.interrupted.store(interrupted, SeqCst);
+            match eval_with_tasks(&mut test, &text) {
+                Ok(found) => {
+                    let found = found.trim_end_matches(" : string").trim_matches('"');
+                    assert_eq!(found, *expected, "{number}, {interrupted}");
+                }
+                Err(error) => {
+                    assert!(interrupted > 0, "{number}: {error}");
+                    assert_eq!(error, "error: interrupted\n", "{number}, {interrupted}");
+                }
+            }
+            test.shared.calls.store(0, SeqCst);
+        }
+        test.shared.interrupted.store(0, SeqCst);
+    }
+    test.session.cancel_tasks();
+    test.session.check_memory().unwrap();
 }

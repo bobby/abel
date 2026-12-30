@@ -330,10 +330,36 @@ impl Emitter<'_> {
             None => BlockType::Empty,
         };
         let transfers = matches!(op, Op::ChannelRead | Op::ChannelWrite);
+        if self.session && op != Op::ChannelNew {
+            let mut params = vec![word];
+            body.push(slots[2][0].0.clone());
+            if transfers {
+                params.extend([word, word]);
+                body.push(slots[0][0].0.clone());
+                match op {
+                    Op::ChannelRead => body.extend([slots[3][0].0.clone(), I::I32WrapI64]),
+                    _ => body.push(slots[0][1].0.clone()),
+                }
+            }
+            let ty = self.type_index(params, results);
+            let import =
+                Import { module: super::CHANNEL.into(), name: what.into(), suspends: false };
+            let function = self.imported_function(&import, ty);
+            return body.push(I::Call(function));
+        }
         self.uses_realloc |= op == Op::ChannelRead && self.layouts().is_counted(item);
         body.extend([slots[1][0].0.clone(), I::If(result)]);
         for is_future in [true, false] {
             let kind = if is_future { "future" } else { "stream" };
+            if self.session {
+                let name = format!("{what} {}", crate::library::channel_name(is_future, item));
+                let ty = self.type_index(Vec::new(), results.clone());
+                let import = Import { module: super::CHANNEL.into(), name, suspends: false };
+                let function = self.imported_function(&import, ty);
+                body.push(I::Call(function));
+                body.push(if is_future { I::Else } else { I::End });
+                continue;
+            }
             match self.channels.get(&(is_future, item.clone())).cloned() {
                 // No other component has such a stream.
                 None => body.push(I::Unreachable),

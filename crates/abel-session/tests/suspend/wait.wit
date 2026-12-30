@@ -95,3 +95,8 @@ world flowing {
   import flows;
   export run: async func(n: s64) -> string;
 }
+
+world flows-provider {
+  import source;
+  export flows;
+}

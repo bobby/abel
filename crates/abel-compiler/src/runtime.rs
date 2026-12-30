@@ -226,6 +226,11 @@ impl Block {
     }
 }
 
+/// How many bytes a block of a class has room for.
+pub fn capacity(class: u32) -> u32 {
+    ((3 + (class & 1)) << (class / 2 - 1)) - 8
+}
+
 /// Finds all blocks, starting at the address `start`. Fails if memory isn't as the
 /// allocator leaves it.
 pub fn blocks(memory: &[u8], start: u32) -> Result<Vec<Block>, String> {
@@ -243,7 +248,7 @@ pub fn blocks(memory: &[u8], start: u32) -> Result<Vec<Block>, String> {
             return Err(format!("the header of the block at {at} was overwritten"));
         }
         blocks.push(Block { address: at + 8, class, tag: header >> 8, count });
-        at += (3 + (class & 1)) << (class / 2 - 1);
+        at += capacity(class) + 8;
     }
     Ok(blocks)
 }

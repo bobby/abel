@@ -61,6 +61,18 @@ fn frames(memory: &[u8], fiber: &Fiber) -> Vec<u32> {
     all
 }
 
+/// The tasks that wait for operations of streams and futures, with the numbers of these.
+pub fn watched(memory: &[u8]) -> Vec<(u32, u32)> {
+    let word = |at: u32| number(memory, at, 4) as u32;
+    let table = word(runtime::WAITS);
+    if table == 0 {
+        return Vec::new();
+    }
+    let count = runtime::capacity(memory[table as usize - 8].into()) / 4 - 1;
+    let entries = (0..count).map(|id| (word(table + 4 + 4 * id), id));
+    entries.filter(|(event, _)| event & 1 == 1).map(|(event, id)| (word(event - 1), id)).collect()
+}
+
 /// The functions that some task that waits will call at its end.
 pub fn guards(memory: &[u8], fibers: &[Fiber]) -> Vec<u32> {
     let word = |at: u32| number(memory, at, 4) as u32;
@@ -170,7 +182,8 @@ impl Heap<'_> {
         }
     }
 
-    /// Counts the references to each block that can be reached from some flat values.
+    /// Counts the references to each block that can be reached from some flat values. Also
+    /// finds the numbers of the ends of streams and futures whose other end is elsewhere.
     /// What is in a block that has been freed means nothing.
     fn references(
         &self,
@@ -179,7 +192,7 @@ impl Heap<'_> {
         roots: &[(Type, Vec<u64>)],
         tasks: Option<u32>,
         mut open: Vec<(u32, Contents)>,
-    ) -> HashMap<u32, u32> {
+    ) -> (HashMap<u32, u32>, HashSet<u32>) {
         let freed: HashSet<u32> =
             blocks.iter().filter(|b| b.is_free()).map(|b| b.address).collect();
         for (ty, bits) in roots {
@@ -188,7 +201,7 @@ impl Heap<'_> {
         if let Some(root) = tasks {
             self.in_tasks(memory, root, &mut open);
         }
-        let mut counts = HashMap::new();
+        let (mut counts, mut links) = (HashMap::new(), HashSet::new());
         while let Some((address, contents)) = open.pop() {
             let count = counts.entry(address).or_insert(0);
             *count += 1;
@@ -197,6 +210,13 @@ impl Heap<'_> {
             }
             match contents {
                 Contents::Nothing => {}
+                // An atom holds an option. This is `some`, and the other end is in a component.
+                Contents::Value(Type::Con(Con::Option, parts)) if self.state.is_link(&parts[0]) => {
+                    let at = address as usize;
+                    if memory[at] != 0 && memory[at + 4] != 0 {
+                        links.insert(number(memory, address + 8, 4) as u32);
+                    }
+                }
                 Contents::Value(ty) => self.in_memory(memory, &ty, address, &mut open),
                 Contents::Items(ty, count) => {
                     let (size, _) = self.layouts().size_align(&ty);
@@ -221,18 +241,19 @@ impl Heap<'_> {
                 }
             }
         }
-        counts
+        (counts, links)
     }
 
-    /// Compares every block's count with the references to it.
+    /// Compares every block's count with the references to it. Returns the numbers of the
+    /// ends of streams and futures that these lead to.
     pub fn check(
         &self,
         memory: &[u8],
         roots: &[(Type, Vec<u64>)],
         tasks: Option<u32>,
-    ) -> Result<(), String> {
+    ) -> Result<HashSet<u32>, String> {
         let blocks = runtime::blocks(memory, runtime::START)?;
-        let expected = self.references(memory, &blocks, roots, tasks, Vec::new());
+        let (expected, links) = self.references(memory, &blocks, roots, tasks, Vec::new());
         let mut problems: BTreeMap<String, usize> = BTreeMap::new();
         for block in blocks {
             let found = expected.get(&block.address).copied().unwrap_or(0);
@@ -248,7 +269,7 @@ impl Heap<'_> {
             };
             *problems.entry(problem).or_default() += 1;
         }
-        report(problems)
+        report(problems).map(|()| links)
     }
 
     fn name(&self, block: &Block) -> String {
@@ -258,21 +279,22 @@ impl Heap<'_> {
     /// Makes every count right and frees what nothing refers to. Code that stopped
     /// before its end leaves such blocks.
     ///
-    /// `result` is a task that is done, with the type of its result.
+    /// `result` is a task that is done, with the type of its result. Returns the numbers of
+    /// the ends of streams and futures that are left.
     pub fn repair(
         &self,
         memory: &mut [u8],
         roots: &[(Type, Vec<u64>)],
         tasks: Option<u32>,
         result: Option<(u32, &Type)>,
-    ) {
+    ) -> HashSet<u32> {
         let blocks = runtime::blocks(memory, runtime::START).expect("traps leave memory valid");
         let mut found = Vec::new();
         if let Some((address, ty)) = result {
             found.push((address, Contents::Nothing));
             self.in_memory(memory, ty, address + 48, &mut found);
         }
-        let expected = self.references(memory, &blocks, roots, tasks, found);
+        let (expected, links) = self.references(memory, &blocks, roots, tasks, found);
         let mut write = |at: u32, word: u32| {
             memory[at as usize..][..4].copy_from_slice(&word.to_le_bytes());
         };
@@ -291,6 +313,7 @@ impl Heap<'_> {
         for class in runtime::CLASSES {
             write(4 * class, lists[class as usize]);
         }
+        links
     }
 }
 

@@ -4,6 +4,7 @@ mod bridge;
 mod caller;
 mod calls;
 mod component;
+mod flow;
 pub mod heap;
 mod host;
 mod join;

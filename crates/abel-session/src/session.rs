@@ -1,5 +1,7 @@
 use crate::bridge::{self, core_value};
+use crate::calls::Expected;
 use crate::calls::Signal;
+use crate::flow::{self, Done, Lost};
 use crate::heap::{self, Heap};
 use crate::host::{Host, ImportFailed, Running};
 use crate::macros::MacroHost;
@@ -151,6 +153,9 @@ struct Outside {
     context: i32,
     /// The last set of calls that was made.
     last_set: i32,
+    /// For each kind of stream and future, an import that has it, and which of its streams and
+    /// futures it is.
+    channels: HashMap<String, (Import, u32)>,
 }
 
 /// Functions of a module of the session that is always there. All but the first are for tasks,
@@ -203,10 +208,14 @@ impl Outside {
             Some(running) => running,
             None => self.host.start(&self.packages)?,
         };
-        let result = action(&mut self.host, &mut running, &self.packages)?;
+        let result = action(&mut self.host, &mut running, &self.packages);
         // After a failure they can't be used again, so they aren't kept.
-        self.running = Some(running);
-        Ok(result)
+        match &result {
+            Ok(_) => self.running = Some(running),
+            Err(e) if e.is::<Lost>() => self.running = Some(running),
+            Err(_) => self.host.retire(&running),
+        }
+        result
     }
 }
 
@@ -224,11 +233,13 @@ fn call_import(
         host.find(running, import, packages)
     };
     let (func, signature) = caller.data_mut().with(find)?;
-    let args = signature.lift(memory.data(&caller), &params)?;
+    let mut args = signature.lift(memory.data(&caller), &params)?;
     let mut values = vec![wasmtime::component::Val::Bool(false); signature.has_result() as usize];
     caller.data_mut().with(|host, running, _| {
+        host.give(running, &signature, &mut args)?;
         running.store.set_epoch_deadline(1);
-        host.call(&mut running.store, func, &args, &mut values).map_err(|e| failed(import, e))
+        host.call(&mut running.store, func, &args, &mut values).map_err(|e| failed(import, e))?;
+        values.iter_mut().try_for_each(|value| host.take(running, &signature, value))
     })?;
     let mut guest = Guest::new(caller.as_context_mut());
     let direct = signature.lower(&mut guest, &params, values.first())?;
@@ -244,6 +255,8 @@ const EVENT_CANCELLED: i32 = 6;
 const STARTED: i32 = 1;
 const RETURNED: i32 = 2;
 const CANCELLED: i32 = 4;
+/// What starting to read or write returns if it isn't done at once.
+const BLOCKED: i32 = -1;
 /// What a session's code returns when it has nothing to wait for any more.
 const DONE: i32 = 1;
 
@@ -267,15 +280,100 @@ fn begin_import(
     Ok((call as i32) << 4 | STARTED)
 }
 
-/// Writes the result of a call that has ended.
+/// Writes the result of a call that has ended. Returns the event for that and what it tells.
 fn write_result(
-    store: StoreContextMut<'_, Outside>,
+    mut store: StoreContextMut<'_, Outside>,
+    id: u32,
+    mut value: wasmtime::component::Val,
+) -> wasmtime::Result<[i32; 2]> {
+    let calls = &mut store.data_mut().running.as_mut().unwrap().calls;
+    let (expected, to) = (calls[&id].expected.clone(), calls[&id].to);
+    match expected {
+        Expected::Result(signature) => {
+            signature.store(&mut Guest::new(store), to, &value)?;
+            Ok([EVENT_SUBTASK, RETURNED])
+        }
+        Expected::Items(flow) => {
+            // The session's code drops only calls of imports.
+            calls.remove(&id);
+            let done = Done::new(flow.is_future, &mut value);
+            flow.store(&mut Guest::new(store), to, &done)?;
+            Ok([done.event, done.code as i32])
+        }
+    }
+}
+
+/// Ends a call before it is done. It may have been done already.
+fn cancel(
+    caller: &mut Caller<'_, Outside>,
     call: u32,
-    value: &wasmtime::component::Val,
+) -> wasmtime::Result<Option<wasmtime::component::Val>> {
+    let signal = caller.data().signal.clone();
+    let count = caller.data().signals;
+    caller.data_mut().with(|host, running, _| {
+        let import = running.calls[&call].import.clone();
+        let ended = host.cancel(running, call, (&signal, count));
+        ended.map_err(|e| failed(&import, e))
+    })
+}
+
+/// The operations of streams and futures whose other end is in a component.
+fn channel(
+    mut caller: Caller<'_, Outside>,
+    name: &str,
+    params: &[Val],
+    results: &mut [Val],
 ) -> wasmtime::Result<()> {
-    let call = &store.data().running.as_ref().unwrap().calls[&call];
-    let (signature, to) = (call.signature.clone(), call.to);
-    signature.store(&mut Guest::new(store), to, value)
+    let word = |i: usize| params[i].unwrap_i32() as u32;
+    if let Some(name) = name.strip_prefix("new ") {
+        let (import, number) = caller.data().channels[name].clone();
+        let ends = caller.data_mut().with(|host, running, packages| {
+            let flows = host.flows(running, &import, packages)?;
+            host.new_ends(running, &flows[number as usize])
+        })?;
+        results[0] = Val::I64((u64::from(ends[1]) << 32 | u64::from(ends[0])) as i64);
+        return Ok(());
+    }
+    let id = word(0);
+    results[..].iter_mut().for_each(|result| *result = Val::I32(BLOCKED));
+    match name {
+        "read" | "write"
+            if caller.data().running.as_ref().is_none_or(|r| r.flow_of(id).is_none()) =>
+        {
+            Err(Lost.into())
+        }
+        "read" => caller
+            .data_mut()
+            .with(|host, running, _| host.transfer(running, id, word(1), word(2), None)),
+        "write" => {
+            let memory = caller.data().memory.unwrap();
+            let flow = caller.data().running.as_ref().and_then(|running| running.flow_of(id));
+            let items = match flow {
+                Some(flow) => flow.load(memory.data(&caller), word(1), word(2))?,
+                None => Vec::new(),
+            };
+            caller
+                .data_mut()
+                .with(|host, running, _| host.transfer(running, id, 0, word(2), Some(items)))
+        }
+        "drop-readable" | "drop-writable" if caller.data().running.is_none() => Ok(()),
+        "drop-readable" | "drop-writable" => caller
+            .data_mut()
+            .with(|host, running, _| host.drop_end(running, id, name == "drop-writable")),
+        "cancel-read" | "cancel-write" => {
+            let running = caller.data().running.as_ref();
+            let code = if running.is_none_or(|running| !running.calls.contains_key(&id)) {
+                // It was lost with the components.
+                flow::CANCELLED as i32
+            } else {
+                let value = cancel(&mut caller, id)?.expect("it tells how it ended");
+                write_result(caller.as_context_mut(), id, value)?[1]
+            };
+            results[0] = Val::I32(code);
+            Ok(())
+        }
+        _ => unreachable!("Abel uses no other operations"),
+    }
 }
 
 /// The canonical ABI's own functions, for the one root that a session has. A call that isn't
@@ -311,16 +409,9 @@ fn builtin(
                 results[0] = Val::I32(CANCELLED);
                 return Ok(());
             }
-            let signal = caller.data().signal.clone();
-            let count = caller.data().signals;
-            let value = caller.data_mut().with(|host, running, _| {
-                let import = running.calls[&call].import.clone();
-                let ended = host.cancel(running, call, (&signal, count));
-                ended.map_err(|e| failed(&import, e))
-            })?;
-            match value {
+            match cancel(&mut caller, call)? {
                 Some(value) => {
-                    write_result(caller.as_context_mut(), call, &value)?;
+                    write_result(caller.as_context_mut(), call, value)?;
                     RETURNED
                 }
                 None => CANCELLED,
@@ -340,9 +431,13 @@ fn builtin(
     Ok(())
 }
 
+fn is_interrupt(error: &wasmtime::Error) -> bool {
+    matches!(error.downcast_ref(), Some(wasmtime::Trap::Interrupt))
+}
+
 /// Explains a failure in another component, unless it is an interrupt.
 fn failed(import: &Import, error: wasmtime::Error) -> wasmtime::Error {
-    if let Some(wasmtime::Trap::Interrupt) = error.downcast_ref() {
+    if is_interrupt(&error) {
         return wasmtime::Trap::Interrupt.into();
     }
     let message = format!("the import `{}` failed: {}", import.name, error.root_cause());
@@ -376,6 +471,7 @@ impl Session {
             signals: 0,
             context: 0,
             last_set: 0,
+            channels: HashMap::new(),
         };
         let mut store = Store::new(&engine, outside);
         let ty = TableType::new(RefType::FUNCREF, 0, None)?;
@@ -416,7 +512,9 @@ impl Session {
     /// The components and host functions that the session can import. Those that are
     /// running are stopped.
     pub fn host(&mut self) -> &mut Host {
-        if self.store.data_mut().running.take().is_some() {
+        let outside = self.store.data_mut();
+        if let Some(running) = outside.running.take() {
+            outside.host.retire(&running);
             self.clean_up();
         }
         &mut self.store.data_mut().host
@@ -488,7 +586,12 @@ impl Session {
     pub fn check_memory(&mut self) -> Result<(), String> {
         let roots = self.roots();
         let heap = Heap { state: self.compiler.state(), holders: &self.holders, tags: &self.tags };
-        heap.check(self.memory.data(&self.store), &roots, self.root())
+        let links = heap.check(self.memory.data(&self.store), &roots, self.root())?;
+        let running = self.store.data().running.as_ref();
+        match running.map_or(0, |running| running.unused_ends(&links).count()) {
+            0 => Ok(()),
+            count => Err(format!("{count} ends of streams or futures are still open")),
+        }
     }
 
     /// Bytes of memory that are set aside for values, whether in use or not.
@@ -553,17 +656,23 @@ impl Session {
                 self.repair_memory();
             }
         }
+        let mut waiting = Vec::new();
         if let Some(root) = self.root() {
-            let mut waiting = Vec::new();
             for fiber in self.fibers() {
                 let call = self.word(fiber.leaf + 12);
                 if call != 0 {
                     waiting.push((fiber.address, call));
                 }
             }
+            // Those that wait for streams and futures.
+            let memory = self.memory.data(&self.store);
+            waiting.extend(heap::watched(memory));
             match &mut self.store.data_mut().running {
                 Some(running) => {
-                    running.calls.retain(|id, _| waiting.iter().any(|(_, call)| call == id));
+                    running.calls.retain(|id, call| {
+                        matches!(call.expected, Expected::Items(_))
+                            || waiting.iter().any(|(_, call)| call == id)
+                    });
                 }
                 None if !waiting.is_empty() => {
                     let args = [waiting[0].0, root].map(|word| Val::I32(word as i32));
@@ -576,14 +685,29 @@ impl Session {
                 None => {}
             }
         } else if let Some(running) = &mut self.store.data_mut().running {
-            running.calls.clear();
+            running.calls.retain(|_, call| matches!(call.expected, Expected::Items(_)));
         }
-        self.repair_memory();
+        let links = self.repair_memory();
+        // Nothing can use the others any more, and nothing waits for what these do.
+        let outside = self.store.data_mut();
+        if outside.running.is_some() {
+            let waiting: HashSet<_> = waiting.iter().map(|(_, call)| *call).collect();
+            let signal = outside.signal.clone();
+            let signal = (&*signal, signal.count());
+            let keep = |host: &mut Host, running: &mut Running, _: &Packages| {
+                host.keep_ends(running, &links, &waiting, signal)
+            };
+            if outside.with(keep).is_err() {
+                // The components are gone.
+                self.clean_up();
+            }
+        }
     }
 
     /// Frees what code that trapped was working on, and stops replacing imports, unless a
     /// task that waits will do that.
-    fn repair_memory(&mut self) {
+    /// Returns the numbers of the ends of streams and futures that are left.
+    fn repair_memory(&mut self) -> HashSet<u32> {
         let guards = heap::guards(self.memory.data(&self.store), &self.fibers());
         let state = self.compiler.state();
         if !guards.iter().any(|function| self.restores.contains(function)) {
@@ -601,7 +725,7 @@ impl Session {
         let result = self.result.as_ref().filter(|_| finished != 0).map(|ty| (finished, ty));
         let tasks = self.root();
         let heap = Heap { state: self.compiler.state(), holders: &self.holders, tags: &self.tags };
-        heap.repair(self.memory.data_mut(&mut self.store), &roots, tasks, result);
+        heap.repair(self.memory.data_mut(&mut self.store), &roots, tasks, result)
     }
 
     fn explain(&self, error: &wasmtime::Error) -> Diagnostic {
@@ -714,6 +838,8 @@ impl Session {
         self.tags.extend(output.tags);
         self.holders.extend(output.holders);
         self.restores.extend(output.restores);
+        let sources = self.compiler.state().channel_sources();
+        self.store.data_mut().channels = sources.map(|(name, at)| (name, at.clone())).collect();
         let missing = u64::from(self.compiler.slots()).saturating_sub(self.table.size(&self.store));
         if missing > 0 {
             // Grow geometrically, since most evaluations add a slot.
@@ -830,7 +956,8 @@ impl Session {
     }
 
     /// Runs some of the session's code, and what can go on after that. A trap ends only the
-    /// tasks that it interrupts. If that is the form, this fails.
+    /// tasks that it interrupts. If that is the form, this fails. An interrupt always ends the
+    /// form as well: it would go on without what the task was doing.
     fn step(&mut self, func: Func, args: &[i32]) -> wasmtime::Result<i32> {
         let (mut func, mut args) = (func, args.to_vec());
         let mut failure = None;
@@ -839,7 +966,13 @@ impl Session {
             let words: Vec<_> = args.iter().map(|word| Val::I32(*word)).collect();
             self.store.set_epoch_deadline(1);
             if let Err(error) = func.call(&mut self.store, &words, &mut code) {
+                let is_interrupt = is_interrupt(&error);
                 failure = self.recover(error).or(failure);
+                if is_interrupt && self.has_form() {
+                    failure = Some(wasmtime::Trap::Interrupt.into());
+                    (func, args) = (self.store.data().support.unwrap().interrupt, Vec::new());
+                    continue;
+                }
                 // Others can be waiting for those that it ended.
                 if let Some(root) = self.root() {
                     (func, args) = (self.store.data().support.unwrap().proceed, vec![root as i32]);
@@ -873,8 +1006,13 @@ impl Session {
             Ok(Some(next)) => next,
             Ok(None) => return Ok(None),
             Err(error) => {
+                let is_interrupt = is_interrupt(&error);
                 if let Some(error) = self.recover(error) {
                     return Err(error);
+                }
+                if is_interrupt && self.has_form() {
+                    // The form would go on without what the components were doing.
+                    return Ok(None);
                 }
                 return match self.root() {
                     Some(root) => {
@@ -886,9 +1024,9 @@ impl Session {
             }
         };
         let value = value.expect("only the session cancels calls");
-        write_result(self.store.as_context_mut(), call, &value)?;
+        let [event, code] = write_result(self.store.as_context_mut(), call, value)?;
         let deliver = self.store.data().support.unwrap().deliver;
-        self.step(deliver, &[EVENT_SUBTASK, call as i32, RETURNED]).map(Some)
+        self.step(deliver, &[event, call as i32, code]).map(Some)
     }
 
     /// Reads a value from the globals that hold it.
@@ -907,6 +1045,7 @@ impl Session {
         if let Some(func) = self.imports.get(&import) {
             return Ok(*func);
         }
+        let is_channel = import.module == emit::CHANNEL;
         let is_builtin = import.module.ends_with("$root") && import.name.starts_with('[');
         if self.store.data().support.is_none() && !(is_builtin && self.is_starting) {
             self.is_starting = true;
@@ -935,6 +1074,8 @@ impl Session {
         let func = Func::new(&mut self.store, ty.clone(), move |caller, params, results| {
             if is_builtin {
                 builtin(caller, &import.name, params, results)
+            } else if is_channel {
+                channel(caller, &import.name, params, results)
             } else if import.suspends {
                 results[0] = Val::I32(begin_import(caller, &import, params)?);
                 Ok(())

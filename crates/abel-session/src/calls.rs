@@ -4,6 +4,7 @@
 //! it when all of its own code waits, and stops it once a call is done.
 
 use crate::bridge::Signature;
+use crate::flow::Flow;
 use crate::host::{Host, Running};
 use abel_compiler::wit::Import;
 use std::collections::HashMap;
@@ -56,13 +57,31 @@ pub struct Call {
     /// The number that no other call has, for `stop`.
     ticket: u32,
     pub import: Import,
-    pub signature: Arc<Signature>,
+    pub expected: Expected,
     /// Where the session wants the result.
     pub to: u32,
     /// The set of the session that it is in, or zero.
     pub set: u32,
     result: oneshot::Receiver<Result<Vec<Val>>>,
     stop: Option<oneshot::Sender<()>>,
+}
+
+/// What a call returns.
+#[derive(Clone)]
+pub enum Expected {
+    /// The result of an import.
+    Result(Arc<Signature>),
+    /// What an operation of a stream or future did.
+    Items(Arc<Flow>),
+}
+
+/// A call that starts.
+pub struct New {
+    pub id: u32,
+    pub ticket: u32,
+    pub import: Import,
+    pub expected: Expected,
+    pub to: u32,
 }
 
 /// A call that has ended, with its result unless it was cancelled.
@@ -90,15 +109,24 @@ impl Host {
         running: &mut Running,
         import: &Import,
         (func, signature): (Func, Arc<Signature>),
-        args: Vec<Val>,
+        mut args: Vec<Val>,
         to: u32,
     ) -> Result<u32> {
-        running.last_call += 1;
-        let ticket = running.last_call;
+        self.give(running, &signature, &mut args)?;
+        let (id, ticket) = (running.new_id(), running.next_ticket());
+        let args = signature.caller_args(ticket, args);
+        let import = import.clone();
+        let expected = Expected::Result(signature);
+        self.spawn(running, New { id, ticket, import, expected, to }, func, args)?;
+        Ok(id)
+    }
+
+    /// Starts a call of a function that also waits for `stop`.
+    pub fn spawn(&self, running: &mut Running, new: New, func: Func, args: Vec<Val>) -> Result<()> {
+        let New { id, ticket, import, expected, to } = new;
         let (done, result) = oneshot::channel();
         let (stop, stopped) = oneshot::channel();
         self.stops.lock().unwrap().insert(ticket, stopped);
-        let args = signature.caller_args(ticket, args);
         running.store.spawn(async move |accessor: &Accessor<()>| {
             let mut results = [Val::Bool(false)];
             let ended = func.call_concurrent(accessor, &args, &mut results).await;
@@ -106,12 +134,9 @@ impl Host {
             let _ = done.send(ended.map(|()| results.to_vec()));
             Ok(())
         })?;
-        let import = import.clone();
-        let call = Call { ticket, import, signature, to, set: 0, result, stop: Some(stop) };
-        let is_free = |id: &u32| !running.calls.contains_key(id);
-        let id = (1..).find(is_free).unwrap();
+        let call = Call { ticket, import, expected, to, set: 0, result, stop: Some(stop) };
         running.calls.insert(id, call);
-        Ok(id)
+        Ok(())
     }
 
     /// Runs the components until one of the calls that `is_wanted` accepts has ended.
@@ -140,7 +165,10 @@ impl Host {
         let Some((id, result)) = self.runtime.block_on(next)? else { return Ok(None) };
         // A call that returned at once never asked for this.
         self.stops.lock().unwrap().remove(&calls[&id].ticket);
-        let has_result = calls[&id].signature.has_result();
+        let Expected::Result(signature) = calls[&id].expected.clone() else {
+            return Ok(Some((id, result.map(|mut values| values.pop()))));
+        };
+        let has_result = signature.has_result();
         let result = result.map(|mut values| match values.pop() {
             // A function without a result returns an item that means nothing.
             Some(Val::List(mut items)) => match (items.pop(), has_result) {
@@ -150,6 +178,13 @@ impl Host {
             },
             _ => unreachable!("callers return lists"),
         });
+        let result = match result {
+            Ok(Some(mut value)) => {
+                self.take(running, &signature, &mut value)?;
+                Ok(Some(value))
+            }
+            result => result,
+        };
         Ok(Some((id, result)))
     }
 

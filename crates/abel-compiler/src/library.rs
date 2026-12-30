@@ -8,6 +8,7 @@ use crate::DefId;
 use crate::compiler::Compiler;
 use crate::state::{Class, Def, Scope, State};
 use crate::types::{Collection, Con, Named, Signature, Type};
+use crate::wit::Import;
 use abel_syntax::{Diagnostic, Sources, Span, Symbol};
 use std::sync::{Arc, LazyLock};
 
@@ -41,6 +42,11 @@ pub(crate) fn converters(is_future: bool) -> [&'static str; 2] {
         true => ["give-future", "take-future"],
         false => ["give-reader", "take-reader"],
     }
+}
+
+/// The name of a session's function that makes streams or futures with items of a type.
+pub(crate) fn channel_name(is_future: bool, item: &Type) -> String {
+    format!("{} {item:?}", if is_future { "future" } else { "stream" })
 }
 
 /// The namespace for writing tests.
@@ -152,6 +158,21 @@ impl State {
         let kinds = [("Reader", false), ("Future", true)];
         let found = kinds.iter().find(|(name, _)| self.is_library_type(ty, name));
         found.map(|(_, is_future)| (*is_future, &parts[0]))
+    }
+
+    /// The imports that have streams and futures of each type, by the name that a session's
+    /// code asks for these with.
+    pub fn channel_sources(&self) -> impl Iterator<Item = (String, &(Import, u32))> {
+        let all = self.channels.iter();
+        all.filter_map(|((is_future, item), all)| {
+            Some((channel_name(*is_future, item), all.first()?))
+        })
+    }
+
+    /// Whether this is what the end of a stream refers to its other end with, if that is in
+    /// another component.
+    pub fn is_link(&self, ty: &Type) -> bool {
+        self.is_library_type(ty, "Link")
     }
 
     /// Whether a type has a stream or future that components can give each other.

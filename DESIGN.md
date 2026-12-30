@@ -1060,8 +1060,12 @@ The bridge calls imports through small **generated components**:
   it has started, but a component can. A caller therefore waits for either the result or a
   signal from the host, and cancels the call in the second case.
 - **A stream component for each element type.** Wasmtime's host API needs a stream's
-  element type when the host is compiled. The generated component reads and writes
-  chunks as `list<T>` instead, which works for any type.
+  element type when the host is compiled. The generated component makes, reads and writes
+  streams or futures of one type, and exchanges chunks with the bridge as `list<T>`, which
+  works for any type. The session knows each end by a number. An operation that waits is
+  a call like any other, so it is cancelled in the same way as the calls of a caller. Bytes
+  take this path as well: a session passed about 30 MB/s through another component and
+  back (M4.11).
 
 They depend only on layouts, so they are simple to generate. A forwarder is compiled like
 any Abel program: it exports the functions that it imports. Compiling them is slow
@@ -1098,10 +1102,17 @@ can disagree with the real one, so every test runs through both (section 11).
   all. `abel test` cancels those that a test leaves behind.
 - Ctrl-C interrupts the running form. If the form is waiting for a call, the bridge
   cancels the call through its caller, and the form cleans up as a cancelled task does. A
-  second Ctrl-C stops waiting for that and rebuilds the component store.
+  second Ctrl-C stops waiting for that and rebuilds the component store. If the interrupt
+  hits a task or a component instead, that ends as well, but never without the form.
+- A `def` can hold a stream or future, and later forms can read it. They can't give it away
+  or close it, because the name still owns it (section 4.3). A new definition of the name
+  drops it. The component at the other end goes on only while the session waits for
+  something.
 - A trap or interrupt returns to the prompt and keeps the session. The host then frees
-  what the form had allocated, by following references from the top-level values. A trap inside a component also closes open streams, calls
-  and resources, because the component store is rebuilt. An atom interrupted during `swap!` is marked invalid until
+  what the form had allocated, by following references from the top-level values, and
+  closes the ends of streams that nothing refers to any more. A trap inside a component also
+  closes open streams, calls and resources, because the component store is rebuilt. Using
+  such a stream afterwards is an error. An atom interrupted during `swap!` is marked invalid until
   `reset!`.
 - WASI capabilities are granted with flags such as `--dir`, as in Wasmtime.
 - `abel repl --listen` for editor connections is planned. It will use a small protocol
@@ -1240,7 +1251,7 @@ suspension only in hand-written modules.
 | Risk | Response |
 |---|---|
 | The bridge depends on details of Wasmtime's component support | Pin the version; keep the M0 tests that record those details |
-| Byte streams are slow in the REPL | Measure in M4; add a direct path for `stream<u8>` |
+| Byte streams are slow in the REPL | Measured in M4: about 30 MB/s. If that isn't enough, add a direct path for `stream<u8>` |
 | Bridge and component behavior drift apart | Run the whole corpus through both |
 | Specialization makes components large | Share identical layouts; track size in CI |
 | Compiled values don't survive suspension or cancellation correctly | Compile one small case at the start of M3 |

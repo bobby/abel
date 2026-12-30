@@ -115,6 +115,11 @@ pub enum Holder {
 /// Where the arguments of `Holder::Arguments` are.
 pub const ARGUMENTS: u32 = suspend::ARGS;
 
+/// The module of a session's functions for streams and futures. `new` is followed by the name
+/// of what it makes. The others get the number of an end and, except for those that only
+/// drop it, where the items are and how many.
+pub const CHANNEL: &str = "channel";
+
 /// The function that puts back what `with-redefs` replaced.
 pub const RESTORE: &str = "with-redefs-end";
 

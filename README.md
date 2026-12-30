@@ -138,7 +138,8 @@ have. `select` goes on with the first of several operations and cancels the othe
         [_ (pause 1000)] "nothing came")))
 ```
 
-At the REPL, tasks go on while you type, and `:repl/cancel` stops them.
+At the REPL, tasks go on while you type, and `:repl/cancel` stops them. A `def` can hold a stream
+that later forms read.
 
 `def` in a file can't wait or call imports. `deflazy` can, since it computes its value when
 that is first needed:

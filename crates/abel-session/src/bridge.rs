@@ -6,7 +6,9 @@
 //! tests which run both ways compare the two.
 
 use crate::caller;
+use crate::flow::Flow;
 use abel_compiler::layout::{Flat, align_to, join};
+use std::sync::Arc;
 use wasmtime::component::Val;
 use wasmtime::component::types::{ComponentFunc, Type};
 use wasmtime::{Result, ValType, bail};
@@ -27,6 +29,8 @@ enum Kind {
     Scalar(Type),
     String,
     List(Box<Layout>),
+    /// An end of a stream or future: a number for the session. Those of a function are counted.
+    Channel(usize),
     /// Each case has fields with their offsets.
     Cases(Shape, u32, Vec<Vec<(u32, Layout)>>),
 }
@@ -46,6 +50,8 @@ pub struct Signature {
     ret: Option<Layout>,
     /// How to call an async function through its caller.
     shape: Option<caller::Shape>,
+    /// What handles the streams and futures in its type.
+    pub flows: Vec<Arc<Flow>>,
 }
 
 /// Session memory while a function runs that an import calls.
@@ -69,7 +75,8 @@ fn write(memory: &mut [u8], at: u32, size: u32, bits: u64) {
 }
 
 impl Layout {
-    pub fn new(ty: &Type) -> Result<Self> {
+    /// `channels` counts the streams and futures so far.
+    fn new(ty: &Type, channels: &mut usize) -> Result<Self> {
         let scalar = |size, flat| Layout {
             size,
             align: size,
@@ -87,29 +94,39 @@ impl Layout {
             Type::Float32 => scalar(4, Flat::F32),
             Type::Float64 => scalar(8, Flat::F64),
             Type::String => pointer(Kind::String),
-            Type::List(list) => pointer(Kind::List(Box::new(Self::new(&list.ty())?))),
+            Type::List(list) => pointer(Kind::List(Box::new(Self::new(&list.ty(), channels)?))),
             Type::Record(record) => {
                 let shape = Shape::Record(names(record.fields().map(|f| f.name).collect()));
-                Self::cases(shape, vec![record.fields().map(|f| f.ty).collect()])?
+                Self::cases(shape, vec![record.fields().map(|f| f.ty).collect()], channels)?
             }
-            Type::Tuple(tuple) => Self::cases(Shape::Tuple, vec![tuple.types().collect()])?,
+            Type::Tuple(tuple) => {
+                Self::cases(Shape::Tuple, vec![tuple.types().collect()], channels)?
+            }
             Type::Variant(variant) => {
                 let shape = Shape::Variant(names(variant.cases().map(|c| c.name).collect()));
-                Self::cases(shape, variant.cases().map(|c| payload(c.ty)).collect())?
+                Self::cases(shape, variant.cases().map(|c| payload(c.ty)).collect(), channels)?
             }
             Type::Enum(all) => {
                 let cases = all.names().map(|_| Vec::new()).collect();
-                Self::cases(Shape::Enum(names(all.names().collect())), cases)?
+                Self::cases(Shape::Enum(names(all.names().collect())), cases, channels)?
             }
-            Type::Option(option) => Self::cases(Shape::Option, vec![vec![], vec![option.ty()]])?,
-            Type::Result(result) => {
-                Self::cases(Shape::Result, vec![payload(result.ok()), payload(result.err())])?
+            Type::Option(option) => {
+                Self::cases(Shape::Option, vec![vec![], vec![option.ty()]], channels)?
+            }
+            Type::Result(result) => Self::cases(
+                Shape::Result,
+                vec![payload(result.ok()), payload(result.err())],
+                channels,
+            )?,
+            Type::Stream(_) | Type::Future(_) => {
+                *channels += 1;
+                Layout { kind: Kind::Channel(*channels - 1), ..scalar(4, Flat::I32) }
             }
             _ => bail!("Abel doesn't support this type yet"),
         })
     }
 
-    fn cases(shape: Shape, cases: Vec<Vec<Type>>) -> Result<Self> {
+    fn cases(shape: Shape, cases: Vec<Vec<Type>>, channels: &mut usize) -> Result<Self> {
         let tag = match (&shape, cases.len()) {
             (Shape::Record(_) | Shape::Tuple, _) => 0,
             (_, 0..=0x100) => 1,
@@ -117,7 +134,7 @@ impl Layout {
             _ => 4,
         };
         let cases: Vec<Vec<_>> = (cases.iter())
-            .map(|fields| fields.iter().map(Self::new).collect::<Result<_>>())
+            .map(|fields| fields.iter().map(|ty| Self::new(ty, channels)).collect::<Result<_>>())
             .collect::<Result<_>>()?;
         let payload_align = cases.iter().flatten().map(|f| f.align).max().unwrap_or(1);
         let start = align_to(tag, payload_align);
@@ -152,6 +169,7 @@ impl Layout {
     fn lift(&self, memory: &[u8], bits: &[u64]) -> Result<Val> {
         match &self.kind {
             Kind::Scalar(ty) => scalar(ty, bits[0]),
+            Kind::Channel(_) => Ok(Val::U32(bits[0] as u32)),
             Kind::String | Kind::List(_) => self.lift_block(memory, bits[0] as u32, bits[1] as u32),
             Kind::Cases(shape, tag, cases) => {
                 let (case, mut rest) = match tag {
@@ -172,6 +190,7 @@ impl Layout {
     fn load(&self, memory: &[u8], at: u32) -> Result<Val> {
         match &self.kind {
             Kind::Scalar(ty) => scalar(ty, read(memory, at, self.size)?),
+            Kind::Channel(_) => Ok(Val::U32(read(memory, at, 4)? as u32)),
             Kind::String | Kind::List(_) => {
                 let (pointer, length) = (read(memory, at, 4)?, read(memory, at + 4, 4)?);
                 self.lift_block(memory, pointer as u32, length as u32)
@@ -193,14 +212,44 @@ impl Layout {
             let Some(text) = text else { bail!("a string is invalid") };
             return Ok(Val::String(text.into()));
         };
-        let items = (0..length).map(|i| item.load(memory, pointer + i * item.size));
-        Ok(Val::List(items.collect::<Result<_>>()?))
+        Ok(Val::List(item.load_all(memory, pointer, length)?))
+    }
+
+    /// Reads values that follow each other.
+    pub fn load_all(&self, memory: &[u8], at: u32, count: u32) -> Result<Vec<Val>> {
+        (0..count).map(|i| self.load(memory, at + i * self.size)).collect()
+    }
+
+    /// Writes values one after the other.
+    pub fn store_all(&self, memory: &mut dyn Memory, at: u32, values: &[Val]) -> Result<()> {
+        let mut places = (at..).step_by(self.size as usize);
+        values.iter().try_for_each(|value| self.store(memory, places.next().unwrap(), value))
+    }
+
+    /// Calls `convert` with each stream and future in a value and its number.
+    fn channels(
+        &self,
+        value: &mut Val,
+        convert: &mut dyn FnMut(&mut Val, usize) -> Result<()>,
+    ) -> Result<()> {
+        match &self.kind {
+            Kind::Channel(number) => convert(value, *number),
+            Kind::Cases(shape, _, cases) => {
+                let (case, values) = shape.take_apart_mut(value);
+                let mut all = cases[case].iter().zip(values);
+                all.try_for_each(|((_, field), value)| field.channels(value, convert))
+            }
+            // Items of lists can't have an owner.
+            Kind::Scalar(_) | Kind::String | Kind::List(_) => Ok(()),
+        }
     }
 
     /// Writes a value to memory.
     fn store(&self, memory: &mut dyn Memory, at: u32, value: &Val) -> Result<()> {
         match &self.kind {
-            Kind::Scalar(_) => write(memory.data(), at, self.size, scalar_bits(value)),
+            Kind::Scalar(_) | Kind::Channel(_) => {
+                write(memory.data(), at, self.size, scalar_bits(value))
+            }
             Kind::String | Kind::List(_) => {
                 let (pointer, length) = self.lower_block(memory, value)?;
                 write(memory.data(), at, 4, pointer.into());
@@ -220,7 +269,7 @@ impl Layout {
     /// Turns a value into flat parts.
     fn lower(&self, memory: &mut dyn Memory, value: &Val) -> Result<Vec<u64>> {
         Ok(match &self.kind {
-            Kind::Scalar(_) => vec![scalar_bits(value)],
+            Kind::Scalar(_) | Kind::Channel(_) => vec![scalar_bits(value)],
             Kind::String | Kind::List(_) => {
                 let (pointer, length) = self.lower_block(memory, value)?;
                 vec![pointer.into(), length.into()]
@@ -249,9 +298,7 @@ impl Layout {
                     bail!("a list is too long");
                 };
                 let at = memory.allocate(size, item.align)?;
-                for (i, value) in items.iter().enumerate() {
-                    item.store(memory, at + i as u32 * item.size, value)?;
-                }
+                item.store_all(memory, at, items)?;
                 Ok((at, items.len() as u32))
             }
             _ => unreachable!("Wasmtime checks the types of values"),
@@ -290,6 +337,19 @@ impl Shape {
             (Shape::Result, Val::Result(Err(value))) => (1, payload(value)),
             _ => unreachable!("Wasmtime checks the types of values"),
         }
+    }
+
+    fn take_apart_mut<'v>(&self, value: &'v mut Val) -> (usize, Vec<&'v mut Val>) {
+        let (case, _) = self.take_apart(value);
+        let values = match value {
+            Val::Record(fields) => fields.iter_mut().map(|field| &mut field.1).collect(),
+            Val::Tuple(values) => values.iter_mut().collect(),
+            Val::Variant(_, value) | Val::Option(value) | Val::Result(Ok(value) | Err(value)) => {
+                value.iter_mut().map(|value| &mut **value).collect()
+            }
+            _ => Vec::new(),
+        };
+        (case, values)
     }
 }
 
@@ -351,6 +411,14 @@ fn expand(ty: &Type) -> String {
         Type::Float32 => "f32".into(),
         Type::Float64 => "f64".into(),
         Type::List(list) => format!("list<{}>", expand(&list.ty())),
+        Type::Stream(stream) => match stream.ty() {
+            Some(item) => format!("stream<{}>", expand(&item)),
+            None => "stream".into(),
+        },
+        Type::Future(future) => match future.ty() {
+            Some(item) => format!("future<{}>", expand(&item)),
+            None => "future".into(),
+        },
         Type::Option(option) => format!("option<{}>", expand(&option.ty())),
         Type::Tuple(tuple) => {
             format!("tuple<{}>", join(tuple.types().map(|ty| expand(&ty)).collect()))
@@ -374,10 +442,13 @@ fn expand(ty: &Type) -> String {
 
 impl Signature {
     pub fn new(ty: &ComponentFunc) -> Result<Self> {
+        let channels = &mut 0;
+        let params = vec![ty.params().map(|(_, ty)| ty).collect()];
         Ok(Self {
-            params: Layout::cases(Shape::Tuple, vec![ty.params().map(|(_, ty)| ty).collect()])?,
-            ret: ty.results().next().map(|ty| Layout::new(&ty)).transpose()?,
+            params: Layout::cases(Shape::Tuple, params, channels)?,
+            ret: ty.results().next().map(|ty| Layout::new(&ty, channels)).transpose()?,
             shape: None,
+            flows: Vec::new(),
         })
     }
 
@@ -393,11 +464,43 @@ impl Signature {
             params = all.types().collect();
         }
         let ret = ty.results().next().filter(|_| shape.has_result);
+        let channels = &mut 0;
         Ok(Self {
-            params: Layout::cases(Shape::Tuple, vec![params])?,
-            ret: ret.map(|ty| Layout::new(&item(ty))).transpose()?,
+            params: Layout::cases(Shape::Tuple, vec![params], channels)?,
+            ret: ret.map(|ty| Layout::new(&item(ty), channels)).transpose()?,
             shape: Some(shape),
+            flows: Vec::new(),
         })
+    }
+
+    /// The layout of the items in a list that is the first part of a result.
+    pub fn item_of_list(ty: &ComponentFunc) -> Result<Option<Layout>> {
+        let Some(Type::Tuple(parts)) = ty.results().next() else { return Ok(None) };
+        let Some(Type::List(list)) = parts.types().next() else { return Ok(None) };
+        Layout::new(&list.ty(), &mut 0).map(Some)
+    }
+
+    /// Converts the streams and futures in arguments.
+    pub fn in_args(
+        &self,
+        args: &mut [Val],
+        convert: &mut dyn FnMut(&mut Val, &Arc<Flow>) -> Result<()>,
+    ) -> Result<()> {
+        let Kind::Cases(_, _, cases) = &self.params.kind else { unreachable!("it is a tuple") };
+        let mut all = cases[0].iter().zip(args);
+        all.try_for_each(|((_, layout), arg)| {
+            layout.channels(arg, &mut |value, number| convert(value, &self.flows[number]))
+        })
+    }
+
+    /// The same in a result.
+    pub fn in_result(
+        &self,
+        result: &mut Val,
+        convert: &mut dyn FnMut(&mut Val, &Arc<Flow>) -> Result<()>,
+    ) -> Result<()> {
+        let Some(ret) = &self.ret else { return Ok(()) };
+        ret.channels(result, &mut |value, number| convert(value, &self.flows[number]))
     }
 
     /// The arguments for the caller.
