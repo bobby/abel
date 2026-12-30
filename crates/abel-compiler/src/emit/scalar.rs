@@ -65,20 +65,24 @@ impl Emitter<'_> {
                 self.args(body, args);
                 body.extend([I::I32Popcnt, I::I64ExtendI32U]);
             }
-            Op::CheckIndex | Op::CheckRange | Op::CheckItems => {
+            Op::CheckIndex | Op::CheckRange | Op::CheckItems | Op::CheckArgument => {
                 self.args(body, args);
                 let types = vec![ValType::I64; args.len()];
                 let slots = body.pop(&types);
                 let get = |i: usize| slots[i].0.clone();
                 match op {
                     Op::CheckIndex => body.extend([get(0), get(1), I::I64GeU]),
-                    Op::CheckItems => body.extend([get(0), I::I64Eqz]),
+                    Op::CheckItems | Op::CheckArgument => body.extend([get(0), I::I64Eqz]),
                     _ => {
                         body.extend([get(0), get(1), I::I64GtU]);
                         body.extend([get(1), get(2), I::I64GtU, I::I32Or]);
                     }
                 }
-                let trap = if op == Op::CheckItems { Trap::NoItems } else { Trap::Index };
+                let trap = match op {
+                    Op::CheckItems => Trap::NoItems,
+                    Op::CheckArgument => Trap::Argument,
+                    _ => Trap::Index,
+                };
                 body.trap_if(span, trap);
                 body.push(get(0));
                 body.free_slots(slots);

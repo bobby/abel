@@ -7,7 +7,7 @@
 
 use abel_compiler::emit::{self, Options};
 use abel_compiler::{Compiler, NoLoader, NoWit, State, Type, TypeKind, runtime};
-use abel_session::{Error, Program, Session, Value, explain, heap};
+use abel_session::{Error, MacroHost, Program, Session, Value, explain, heap};
 use abel_syntax::{Form, read_one};
 use abel_wit::Packages;
 use std::path::Path;
@@ -79,6 +79,7 @@ fn session_results(cases: &[Case]) -> Vec<String> {
 
 fn compile(text: &str) -> Result<Compiler, Error> {
     let mut compiler = Compiler::new(Box::new(NoLoader), Box::new(NoWit));
+    compiler.macros = Box::new(MacroHost::new().unwrap());
     compiler.load_file("corpus", text).map_err(Error::Compile)?;
     Ok(compiler)
 }
@@ -274,7 +275,8 @@ fn show(state: &State, ty: &Type, value: Option<&component::Val>) -> String {
                         panic!("`{ty}` isn't a variant")
                     };
                     let case = cases.iter().find(|case| case.name == *name).unwrap();
-                    let types: Vec<_> = case.fields.iter().map(|f| f.ty.clone()).collect();
+                    let types: Vec<_> =
+                        case.fields.iter().map(|f| f.ty.substitute(parts)).collect();
                     call(
                         name,
                         match (&types[..], payload.as_deref()) {
@@ -363,4 +365,30 @@ fn the_harness_detects_failures() {
     let results = [("session", vec!["1 : s64".into()]), ("module", vec!["2 : s64".into()])];
     let report = failures("paths", &cases, &results);
     assert!(report.contains("session: 1 : s64") && report.contains("module: 2 : s64"));
+}
+
+/// Everything that a program can use without requiring it says what it does, and is used
+/// in a test.
+#[test]
+fn the_library_is_documented_and_tested() {
+    let compiler = Compiler::new(Box::new(NoLoader), Box::new(NoWit));
+    let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus");
+    let files = std::fs::read_dir(directory).unwrap();
+    let texts: Vec<_> =
+        files.map(|file| std::fs::read_to_string(file.unwrap().path()).unwrap()).collect();
+    let is_part = |c: char| !c.is_whitespace() && !"()[]{};\"`^".contains(c);
+    let words: std::collections::HashSet<_> = texts
+        .iter()
+        .flat_map(|text| text.lines().filter(|line| !line.starts_with(';')))
+        .flat_map(|line| line.split(|c| !is_part(c)))
+        .collect();
+    let state = compiler.state();
+    let mut count = 0;
+    for def in state.public_library() {
+        count += 1;
+        assert!(def.docs.is_some(), "`{}` has no documentation", def.name);
+        assert!(words.contains(&*def.name), "`{}` has no test", def.name);
+    }
+    // It found them at all.
+    assert!(count > 80, "{count}");
 }

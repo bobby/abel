@@ -43,11 +43,15 @@ pub enum Trap {
     Index,
     /// The last item of a collection that has none.
     NoItems,
+    /// An argument that can't be zero, or less.
+    Argument,
     /// A position between the bytes of a character.
     InsideCharacter,
     OutOfMemory,
     /// An atom whose value is taken out.
     Atom,
+    /// Something that this call of a library function does.
+    Inside,
     /// A checked build used memory after freeing it.
     UseAfterFree,
     /// The function no longer type-checks.
@@ -935,7 +939,15 @@ impl<'a> Emitter<'a> {
             }
             ExprKind::Call(callee, args) => {
                 self.args(body, args);
-                self.call_function(body, *callee, tail);
+                let is_library = |id| self.state.is_library(self.state.origin(id));
+                let enters = matches!(callee, Callee::Def(id) if is_library(*id))
+                    && !body.owner.is_some_and(is_library);
+                if enters {
+                    // The caller stays on the stack, to be blamed for a trap in the library.
+                    let at = body.instructions.len() + usize::from(self.session);
+                    body.sites.push((at, Some(expr.span), Trap::Inside));
+                }
+                self.call_function(body, *callee, tail && !enters);
             }
             ExprKind::CallValue(parts) => self.call_value(body, parts, &expr.ty, tail),
             ExprKind::Closure(callee, captures) => self.closure(body, *callee, captures),

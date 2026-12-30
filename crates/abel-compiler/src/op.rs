@@ -88,6 +88,8 @@ pub enum Op {
     CheckRange,
     /// Traps if the operand, which it returns, is zero.
     CheckItems,
+    /// The same for an argument that can't be zero.
+    CheckArgument,
     /// A number that is the same for equal values.
     Hash,
     /// Equality of keys. Unlike `=`, it holds for a value and itself if that has a NaN.
@@ -296,6 +298,8 @@ const INTERNAL: &[(&str, Builtin)] = &[
     ("array-take", Builtin::Exact(Op::ArrayTake, 3)),
     ("array-insert", Builtin::Exact(Op::ArrayInsert, 3)),
     ("array-remove", Builtin::Exact(Op::ArrayRemove, 2)),
+    ("check-items", Builtin::Exact(Op::CheckItems, 1)),
+    ("check-argument", Builtin::Exact(Op::CheckArgument, 1)),
     ("same-key?", Builtin::Exact(Op::SameKey, 2)),
     ("bit-count", Builtin::Exact(Op::BitCount, 1)),
     ("set-nodes", Builtin::Exact(Op::SetNodes, 1)),
@@ -417,6 +421,7 @@ impl Op {
             Op::Hash => (&[Any], Prim(crate::types::Prim::U32)),
             Op::SameKey => (&[Any, Any], Prim(crate::types::Prim::Bool)),
             Op::BitCount => (&[Prim(crate::types::Prim::U32)], INDEX),
+            Op::CheckItems | Op::CheckArgument => (&[INDEX], INDEX),
             Op::SetNodes => (
                 &[Library("MapNode", &Pair(&Any, &Prim(crate::types::Prim::Unit)))],
                 Library("MapNode", &Any),

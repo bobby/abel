@@ -344,10 +344,49 @@ Maps are homogeneous: every value has the same type. Data with a fixed set of
 differently typed fields is a record, not a keyword map. This is the largest change
 in habit for Clojure programmers.
 
-`map`, `filter` and similar functions are eager. Pipelines that should avoid
-intermediate collections use transducers, which specialization can compile to a single
-loop. Laziness is not the default because it would cost an allocation per element, and
-because delayed work could suspend, or use a resource, far from where it was written.
+#### Functions of the core library
+
+`abel.core` needs no `:require`, and a program can define any of its names again. Its
+functions take every type of collection. They go through it with an internal iterator that
+gives out one leaf after another as an `Array`, so a `reduce` costs about as much for a
+vector as for an array.
+
+`map`, `filter` and similar functions are eager and return a `Vec`, whatever they are given.
+Laziness is not the default because it would cost an allocation per element, and because
+delayed work could suspend, or use a resource, far from where it was written.
+
+With one argument less, they return a **transducer**, which changes the step of a
+reduction. Pipelines of those make no collections in between, and stop early:
+
+```clojure
+(transduce (comp (map inc) (filter even?)) + 0 items)
+(into [] (comp (remove even?) (take 3)) items)
+```
+
+A step returns a `Step`, which is `(continue result)` or `(reduced result)`. There is no
+step at the end as in Clojure, so `partition-all` is only eager. Transducers are functions
+that are called through function values: on a million integers, the first example took
+103 ms, the same with eager functions 116 ms, and one `reduce` with everything in its
+function 12 ms. What they save is memory and, with `take` and the like, work. The compiler
+could later copy a function for the functions it is given, and so make one loop of them.
+A transducer in a `def` has no type yet; a function that returns it works.
+
+Function parameters have no annotations in the library, so all of these functions accept
+functions that may suspend, and may suspend themselves then.
+
+Where Clojure's functions depend on `nil` or on changing types, Abel's differ:
+
+- `first`, `last`, `find-first` and `index-of` return an `Option`. `any?` is Clojure's
+  `some`, whose name constructs an `Option` here. There is no `rest`, because it would copy.
+- `keep` takes a function that returns an `Option`. So do all steps of `some->`.
+- `update` gives its function an `Option`; `update-or` has a default instead.
+- `reduce` without a first value traps if there are no items.
+- `case` and `condp` need a last form for everything else.
+- `sort-with` takes a function like `<`. `sort` needs a type that works with `<`.
+- `doseq` and `for` accept `:when` and `:let`. Their bodies are functions, so `recur` and
+  `?` can't leave them.
+
+A trap in the library is reported at the call that led to it.
 
 ### 3.6 State
 
@@ -410,6 +449,10 @@ They also carry metadata, so macros can read, keep and add types and `^:export`.
 - A macro and its helpers must be in a module compiled before its use. The REPL
   compiles each form in turn, so a macro is usable in the next form.
 - A macro can make definitions, several with `do`.
+- `->`, `->>`, `as->`, `cond->`, `cond->>`, `some->`, `some->>`, `doto`, `if-not`,
+  `when-not`, `case`, `condp`, `while`, `dotimes`, `doseq`, `for` and `comment` are macros
+  written in Abel. `and`, `or`, `cond`, `when`, `if-let` and `when-let` are part of the
+  compiler, because the library itself uses them, and macros only run once it is compiled.
 - Names that syntax quote qualified work wherever the macro is used, even if the user's
   namespace doesn't require the one they are in.
 - Code that isn't in the source of a use gets the position of the whole use. Messages
@@ -730,7 +773,7 @@ crates, with WASI 0.3.1.
 
 The runtime itself (allocator, counts, task scheduler) is small. The standard library
 is written in Abel, in the namespaces `abel.core` and `abel.syntax`. A process checks it
-once, in a few milliseconds, and every session and build starts from the result. Its
+once, in about 20 ms, and every session and build starts from the result. Its
 functions are compiled when something first uses them.
 
 ## 8. REPL

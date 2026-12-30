@@ -6,10 +6,10 @@
 
 use crate::DefId;
 use crate::compiler::Compiler;
-use crate::state::{Scope, State};
+use crate::state::{Def, Scope, State};
 use crate::types::{Collection, Con, Named, Type};
 use abel_syntax::{Diagnostic, Sources, Span, Symbol};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 /// The namespace of everything that needs no prefix, including what is built in.
 pub const CORE: &str = "abel.core";
@@ -42,6 +42,13 @@ static COMPILED: LazyLock<Library> = LazyLock::new(|| {
         }
     }
     let mut state = compiler.state;
+    for def in &mut state.defs {
+        // Messages name a function as programs do.
+        if let Some((name, _)) = def.name.split_once('*').filter(|(name, _)| !name.is_empty()) {
+            let name = name.into();
+            Arc::make_mut(def).name = name;
+        }
+    }
     state.library = state.defs.len() as u32;
     state.installed.clear();
     Library { sources: compiler.sources, state, slots: compiler.slots }
@@ -107,10 +114,14 @@ impl State {
     /// The functions that operations on collections are replaced by.
     pub(crate) fn implementations_of_collections(&self) -> impl Iterator<Item = DefId> {
         let defs = self.namespaces.get(CORE).into_iter().flat_map(|core| &core.defs);
+        const NAMES: &[&str] = &[
+            "count", "nth", "get", "contains", "conj", "assoc", "concat", "slice", "pop", "empty",
+            "chunks", "of",
+        ];
         let is_one = |name: &str| {
             Collection::ALL.into_iter().any(|kind| {
-                name.strip_prefix(&kind.name().to_lowercase())
-                    .is_some_and(|rest| rest.starts_with('-'))
+                let rest = name.strip_prefix(&kind.name().to_lowercase());
+                rest.and_then(|r| r.strip_prefix('-')).is_some_and(|name| NAMES.contains(&name))
             })
         };
         defs.filter(move |(name, id)| is_one(name) && self.is_function(**id)).map(|(_, id)| *id)
@@ -121,6 +132,50 @@ impl State {
         let id = self.core_def(name).unwrap_or_else(|| panic!("the library defines `{name}`"));
         let Type::Con(con, _) = self.type_of_def(id) else { unreachable!() };
         con
+    }
+
+    /// The version of one of the library's functions that takes another number of arguments.
+    /// Its name ends with that, as in `map*1`. It is an ordinary function to anything else.
+    pub(crate) fn overload(&self, id: DefId, count: usize) -> Option<DefId> {
+        if !self.is_library(id) {
+            return None;
+        }
+        self.core_def(&format!("{}*{count}", self.def(id).name))
+    }
+
+    /// Whether more arguments than two make more calls, as for `+`.
+    pub(crate) fn is_folded(&self, id: DefId) -> bool {
+        const FOLDED: &[&str] =
+            &["comp", "dissoc", "disj", "merge", "union", "intersection", "difference"];
+        FOLDED.iter().any(|name| self.core_def(name) == Some(id))
+    }
+
+    /// What programs can use of `abel.core`, apart from what is built in.
+    pub fn public_library(&self) -> impl Iterator<Item = &Def> {
+        let all = self.defs().map(|(_, def)| def);
+        all.filter(|def| def.namespace == CORE && !def.is_private && def.instance.is_none())
+    }
+
+    /// The constructor of a variant that needs no prefix.
+    pub(crate) fn library_case(&self, name: &str) -> Option<(DefId, usize)> {
+        let found = self.namespaces.get(CORE)?.cases.get(name).copied();
+        found.filter(|(id, _)| !self.def(*id).is_private)
+    }
+
+    /// Whether something in the library can't be named in a namespace, not even with its
+    /// prefix.
+    pub(crate) fn is_internal(&self, id: DefId, ns: &str) -> bool {
+        self.is_library(id) && self.def(id).is_private && self.def(id).namespace != ns
+    }
+
+    /// Whether source is the library's.
+    pub fn is_library_file(&self, span: Span) -> bool {
+        (span.file.index() as usize) < FILES.len()
+    }
+
+    /// The generic function that a version for some types was made from, or the same.
+    pub(crate) fn origin(&self, id: DefId) -> DefId {
+        self.def(id).instance.as_ref().map_or(id, |instance| instance.generic)
     }
 
     pub(crate) fn library_names(&self) -> impl Iterator<Item = String> {
@@ -136,7 +191,8 @@ impl State {
         span: Span,
     ) -> Result<Option<DefId>, Diagnostic> {
         let scope = scope.into();
-        if let Some(id) = self.lookup(scope, symbol, span)? {
+        let is_seen = |id: &DefId| !self.is_internal(*id, scope.ns);
+        if let Some(id) = self.lookup(scope, symbol, span)?.filter(is_seen) {
             return Ok(Some(id));
         }
         // A case hides it like a definition does.

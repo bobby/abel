@@ -1,0 +1,129 @@
+; The functions of `abel.core` that are written in Abel.
+
+; Functions.
+(array (identity 5) ((constantly 1) "a") ((comp inc inc) 1) ((comp inc inc dec inc) 1))
+;=> (array 5 1 3 3) : (Array s64)
+(array ((complement even?) 1) (even? 2) (odd? 2) (even? -3) (odd? (u8 3)))
+;=> (array true true false false true) : (Array bool)
+(array (compare 1 2) (compare "b" "a") (compare 1.5 1.5))
+;=> (array -1 1 0) : (Array s64)
+
+; `reduce` works on every collection.
+(array (reduce + 0 [1 2 3]) (reduce + 0 (array 1 2)) (reduce + 0 #{5 6}) (reduce (fn [sum entry] (match entry (tuple _ n) (+ sum n))) 0 {"a" 1 "b" 2}))
+;=> (array 6 3 11 3) : (Array s64)
+(array (reduce max [3 9 2]) (reduce - (range 1 100)) (reduce + (range 1 41)))
+;=> (array 9 -4948 820) : (Array s64)
+(let [^(Vec s64) none []] (reduce + none))
+;=> trap: the collection is empty
+(reduce + 0 5)
+;=> error: expected a collection, found a number
+(reduce + 1.5 [1 2])
+;=> 4.5 : f64
+(reduce-while (fn [sum x] (if (> x 3) (reduced sum) (continue (+ sum x)))) 0 (range 100))
+;=> 6 : s64
+(continue 1)
+;=> (continue 1) : (Step s64)
+(defn until-negative ^(Step s64) [^s64 sum ^s64 x] (if (neg? x) (reduced sum) (continue (+ sum x))))
+(array (reduce-while until-negative 0 [1 2 -1 5]) (reduce-while until-negative 0 [1 2]))
+;=> (array 3 3) : (Array s64)
+
+; Eager functions return vectors.
+(tuple (map inc (array 1 2)) (map + [1 2 3] (array 10 20)) (map (fn [x] (str x "!")) #{"a"}))
+;=> (tuple [2 3] [11 22] ["a!"]) : (Tuple (Vec s64) (Vec s64) (Vec string))
+(tuple (filter even? (range 7)) (remove even? (range 7)) (keep (fn [x] (get [5 6] x)) [1 2 0]))
+;=> (tuple [0 2 4 6] [1 3 5] [6 5]) : (Tuple (Vec s64) (Vec s64) (Vec s64))
+(tuple (mapcat (fn [n] (range n)) [1 0 3]) (map-indexed (fn [i x] (tuple i x)) ["a" "b"]))
+;=> (tuple [0 0 1 2] [(tuple 0 "a") (tuple 1 "b")]) : (Tuple (Vec s64) (Vec (Tuple s64 string)))
+[(take 2 [1 2 3]) (take 5 [1 2]) (take 0 [1]) (take -1 [1]) (drop 2 [1 2 3]) (drop 5 [1]) (drop -1 [1])]
+;=> [[1 2] [1 2] [] [] [3] [] [1]] : (Vec (Vec s64))
+[(take-while pos? [1 2 0 3]) (drop-while pos? [1 2 0 3]) (distinct [1 2 1 3 2])]
+;=> [[1 2] [0 3] [1 2 3]] : (Vec (Vec s64))
+(count (map inc (range 5000)))
+;=> 5000 : s64
+
+; Without a collection they return transducers.
+(transduce (comp (map inc) (filter even?)) + 0 (range 10))
+;=> 30 : s64
+(into [] (comp (remove even?) (map (fn [x] (* x x))) (take 3)) (range 1000))
+;=> [1 9 25] : (Vec s64)
+(into #{} (keep (fn [x] (if (> x 1) (some (rem x 3)) (none)))) [1 2 3 5])
+;=> #{0 2} : (Set s64)
+(into [] (comp (mapcat (fn [n] (range n))) (drop 1) (take 3)) [2 3 4])
+;=> [1 0 1] : (Vec s64)
+(into [] (comp (map-indexed (fn [i x] (+ (* i 10) x))) (take-while (fn [x] (< x 30))) (drop-while zero?) (distinct)) [0 1 1 1])
+;=> [11 21] : (Vec s64)
+(defn squares-of-odd [] (comp (filter odd?) (map (fn [x] (* x x)))))
+(tuple (into [] (squares-of-odd) [1 2 3]) (transduce (squares-of-odd) + 0 [1 2 3]))
+;=> (tuple [1 9] 10) : (Tuple (Vec s64) s64)
+(tuple (into [1] (array 2 3)) (into {} [(tuple "a" 1)]) (into (array) #{7}))
+;=> (tuple [1 2 3] {"a" 1} (array 7)) : (Tuple (Vec s64) (Map string s64) (Array s64))
+
+; Questions.
+(array (empty? [1]) (empty? #{}) (every? pos? [1 2]) (every? pos? [1 0]) (any? pos? [0 1]) (any? pos? [0]))
+;=> error: can't infer the type of this
+(let [^(Set s64) none #{}] (array (empty? [1]) (empty? none) (every? pos? [1 2]) (every? pos? [1 0]) (any? pos? [0 1]) (any? pos? none)))
+;=> (array false true true false true false) : (Array bool)
+(array (first [1 2]) (last [1 2]) (first #{3}) (find-first even? [1 4 6]) (find-first even? [1]) (index-of [5 6] 6) (index-of [5] 6) (first (slice [1] 1 1)) (last (slice [1] 1 1)))
+;=> (array (some 1) (some 2) (some 3) (some 4) (none) (some 1) (none) (none) (none)) : (Array (Option s64))
+(first {"a" 1})
+;=> (some (tuple "a" 1)) : (Option (Tuple string s64))
+
+; Making and rearranging.
+[(range 3) (range 2 5) (range 0 10 4) (range 5 0 -2) (range 5 0) (range 0 5 -1) (range -3)]
+;=> [[0 1 2] [2 3 4] [0 4 8] [5 3 1] [] [] []] : (Vec (Vec s64))
+(range 0 5 0)
+;=> trap: an argument is out of range
+(tuple (repeat 2 "a") (let [n (atom 0)] (repeatedly 3 (fn [] (swap! n inc)))) (reverse [1 2 3]) (interpose 0 [1 2 3]))
+;=> (tuple ["a" "a"] [1 2 3] [3 2 1] [1 0 2 0 3]) : (Tuple (Vec string) (Vec s64) (Vec s64) (Vec s64))
+[(partition-all 2 [1 2 3]) (partition-all 5 [1 2]) (partition-all 1 [])]
+;=> [[[1 2] [3]] [[1 2]] []] : (Vec (Vec (Vec s64)))
+(partition-all 0 [1 2])
+;=> trap: an argument is out of range
+(tuple (sort [3 1 2 1]) (sort #{"b" "a"}) (sort-with > [1 3 2]) (sort-by count ["b"]))
+;=> error: expected a collection, found `string`
+(tuple (sort [3 1 2 1]) (sort #{"b" "a"}) (sort-with > [1 3 2]) (sort-by byte-count ["ccc" "a" "bb" "c"]))
+;=> (tuple [1 1 2 3] ["a" "b"] [3 2 1] ["a" "c" "bb" "ccc"]) : (Tuple (Vec s64) (Vec string) (Vec s64) (Vec string))
+(sort [[1] [0]])
+;=> error: expected a number, character or string, found `(Vec number)`
+(let [xs (map (fn [i] (rem (* i 7919) 1000)) (range 1000))] (= (sort xs) (range 1000)))
+;=> true : bool
+
+; Maps.
+[(update {:a 1} :a (fn [x] (inc (or-else x 0)))) (update {} :a (fn [x] (inc (or-else x 0)))) (update-or {:a 1} :b 5 inc)]
+;=> [{:a 2} {:a 1} {:a 1, :b 6}] : (Vec (Map Keyword s64))
+(update-or ["a" "b"] 1 "" (fn [x] (str x "!")))
+;=> ["a" "b!"] : (Vec string)
+[(merge {1 "a"} {2 "b" 1 "c"}) (merge {1 "a"} {1 "b"} {1 "c"}) (merge-with (fn [a b] (str a b)) {1 "a"} {1 "b" 2 "c"})]
+;=> [{1 "c", 2 "b"} {1 "c"} {1 "ab", 2 "c"}] : (Vec (Map s64 string))
+[(select-keys {1 2 3 4} [1 5]) (update-vals {1 2} inc) (update-keys {1 2} inc) (zipmap [1 2] [3 4]) (dissoc {1 1 2 2 3 3} 1 3)]
+;=> [{1 2} {1 3} {2 2} {1 3, 2 4} {2 2}] : (Vec (Map s64 s64))
+(tuple (group-by even? [1 2 3]) (frequencies ["a" "b" "a"]))
+;=> (tuple {false [1 3], true [2]} {"a" 2, "b" 1}) : (Tuple (Map bool (Vec s64)) (Map string s64))
+(merge {1 2} [1])
+;=> error: expected `(Map number number)`, found `(Vec number)`
+
+; Sets.
+(array (= (union #{1} #{2 3} #{1 4}) #{1 2 3 4}) (= (intersection #{1 2 3} #{2 3 4} #{3}) #{3}) (= (difference #{1 2 3} #{1} #{2 5}) #{3}) (= (disj #{1 2 3} 1 2) #{3}) (subset? #{1} #{1 2}) (subset? #{3} #{1 2}))
+;=> (array true true true true true false) : (Array bool)
+
+; Options and results.
+(array (some? (some 1)) (none? (some 1)) (ok? (ok-or (some 1) "e")) (err? (ok-or (some 1) "e")) (= (or-else (get [1] 5) 9) 9))
+;=> (array true false true false true) : (Array bool)
+(let [^(Option s64) none (none)] (ok-or none "missing"))
+;=> (err "missing") : (Result s64 string)
+
+; Text.
+(array (join ", " ["a" "b" "c"]) (join "-" ["é"]) (join "x" (slice ["a"] 1 1)))
+;=> (array "a, b, c" "é" "") : (Array string)
+
+; Suspending functions work wherever others do.
+(defn fetch ^(~> s64) [^s64 key] (* key 10))
+(tuple (map fetch [1 2]) (reduce (fn [sum x] (+ sum (fetch x))) 0 [1 2]) (into [] (comp (map fetch) (take 1)) [1 2]) (filter (fn [x] (> (fetch x) 10)) [1 2]))
+;=> (tuple [10 20] 30 [10] [2]) : (Tuple (Vec s64) s64 (Vec s64) (Vec s64))
+(defn plain ^(Vec s64) [^(Vec s64) xs] (map inc xs))
+(plain [1])
+;=> [2] : (Vec s64)
+(defn plain-map ^(Vec s64) [^(Vec s64) xs] (map fetch xs))
+;=> error: `plain-map` can't suspend, but it calls `map`, which may
+(defn plain-into ^(Vec s64) [^(Vec s64) xs] (into [] (comp (filter pos?) (map fetch)) xs))
+;=> error: `plain-into` can't suspend, but it calls `into`, which may

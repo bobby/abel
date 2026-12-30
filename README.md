@@ -1,9 +1,9 @@
 # Abel
 
 A small, statically typed Lisp that compiles to WebAssembly components. So far it has
-records, variants, strings, vectors, maps, sets, arrays, atoms, generic functions and types, protocols,
-macros, and calls to other components through WIT. [DESIGN.md](DESIGN.md) describes
-where it is going, including WASI 0.3.
+records, variants, strings, vectors, maps, sets, arrays, atoms, generic functions and
+types, protocols, macros, a core library, and calls to other components through WIT.
+[DESIGN.md](DESIGN.md) describes where it is going, including WASI 0.3.
 
 ## Use
 
@@ -71,6 +71,15 @@ types. Anything that can be compared can be a key:
 (get {"tea" 450} "tea")                         ;=> (some 450)
 (get {"tea" 450} "milk" 0)                      ;=> 0
 (contains? (conj #{1 2} 3) 3)                   ;=> true
+```
+
+The core library has the functions and macros that Clojure programmers expect:
+
+```clojure
+(->> (range 10) (filter odd?) (map (fn [x] (* x x))) (reduce +))     ;=> 165
+(for [x [1 2 3] :when (odd? x)] (tuple x (* x x)))                   ;=> [(tuple 1 1) (tuple 3 9)]
+(frequencies ["a" "b" "a"])                                          ;=> {"a" 2, "b" 1}
+(into [] (comp (map inc) (filter even?) (take 2)) (range 1000000))   ;=> [2 4]
 ```
 
 Whether a function may suspend is inferred too, starting from async functions in WIT. The

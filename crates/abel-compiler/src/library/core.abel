@@ -12,7 +12,7 @@
 ;;; `array-take` moves a node out of its parent for a change, so that nodes which nothing
 ;;; else refers to are changed in place.
 
-(defvariant Node
+(defvariant ^:private Node
   "A part of a vector's tree."
   (leaf [^(Array a) items])
   (branch [^(Array (Node a)) nodes]))
@@ -189,7 +189,7 @@
 ;;;
 ;;; The compiler knows this type, to compare the keys as keys, and such nodes in any order.
 
-(defrecord MapNode
+(defrecord ^:private MapNode
   "A part of a map's tree. The entries are tuples of a key and a value."
   [^u32 data ^u32 nodes ^(Array a) entries ^(Array (MapNode a)) children])
 
@@ -405,7 +405,7 @@
 
 ;;; Traversal
 
-(defvariant Chunks
+(defvariant ^:private Chunks
   "What is left of a traversal."
   (finished)
   (one-array [^(Array a) items])
@@ -521,3 +521,824 @@
                  (match (array-nth entries i)
                    (tuple _ value) (recur (vec-conj all value) (+ i 1)))))
              rest))))
+
+;;; Functions
+;;;
+;;; A function whose name ends with `*` and a number is the version of the function
+;;; without that ending for so many arguments. Functions as arguments have no annotations
+;;; here, because `(Fn [a] b)` would promise that they don't suspend.
+
+(defn identity
+  "Returns its argument."
+  [x]
+  x)
+
+(defn constantly
+  "A function that returns the same for every argument."
+  [x]
+  (fn [_] x))
+
+(defn complement
+  "A function that is true where the given one is false."
+  [pred]
+  (fn [x] (not (pred x))))
+
+(defn comp
+  "A function that calls the last function, then the one before it with the result, and so
+  on. It takes two or more functions of one argument."
+  [f g]
+  (fn [x] (f (g x))))
+
+;;; Reducing
+
+(defvariant Step
+  "What a step of a reduction returns: the result so far, and whether to go on."
+  (continue [^a result])
+  (reduced [^a result]))
+
+(defn reduce
+  "Combines the items of a collection: calls `f` with `init` and the first item, then with
+  the result and the next item, and so on. Without `init`, starts with the first item, and
+  traps if there is none."
+  [f init items]
+  (loop [all init
+         chunks (chunks items)]
+    (match (next-chunk chunks)
+      (none) all
+      (some (tuple items rest))
+      (recur (loop [all all
+                    i 0]
+               (if (= i (array-count items))
+                 all
+                 (recur (f all (array-nth items i)) (+ i 1))))
+             rest))))
+
+(defn ^:private reduce*2 [f items]
+  (match (next-chunk (chunks items))
+    (none) (array-nth (into-array items) (check-items 0))
+    (some (tuple items rest))
+    (loop [all (loop [all (array-nth items 0)
+                      i 1]
+                 (if (= i (array-count items))
+                   all
+                   (recur (f all (array-nth items i)) (+ i 1))))
+           chunks rest]
+      (match (next-chunk chunks)
+        (none) all
+        (some (tuple items rest))
+        (recur (loop [all all
+                      i 0]
+                 (if (= i (array-count items))
+                   all
+                   (recur (f all (array-nth items i)) (+ i 1))))
+               rest)))))
+
+(defn ^:private steps
+  "Reduces until a step returns `reduced`, and says whether one did."
+  [step init items]
+  (loop [all init
+         chunks (chunks items)]
+    (match (next-chunk chunks)
+      (none) (continue all)
+      (some (tuple items rest))
+      (match (loop [all all
+                    i 0]
+               (if (= i (array-count items))
+                 (continue all)
+                 (match (step all (array-nth items i))
+                   (continue all) (recur all (+ i 1))
+                   (reduced all) (reduced all))))
+        (continue all) (recur all rest)
+        (reduced all) (reduced all)))))
+
+(defn reduce-while
+  "Like `reduce`, but `step` returns `(continue result)` to go on, or `(reduced result)` to
+  stop."
+  [step init items]
+  (match (steps step init items)
+    (continue all) all
+    (reduced all) all))
+
+;;; Transducers
+;;;
+;;; A transducer changes a step of a reduction. A step is a function of the result so far
+;;; and an item, and returns a `Step`. Those that have state make it when they get the
+;;; step, so each reduction has its own.
+
+(defn transduce
+  "Reduces the items that a transducer makes of a collection's, without collections in
+  between: `(transduce (comp (map inc) (filter pos?)) + 0 items)`."
+  [xform f init items]
+  (reduce-while (xform (fn [all item] (continue (f all item)))) init items))
+
+(defn into
+  "Adds the items of a collection to another. With a transducer between them, adds what
+  that makes of the items."
+  [to from]
+  (reduce (fn [all item] (conj all item)) to from))
+
+(defn ^:private into*3 [to xform from]
+  (transduce xform (fn [all item] (conj all item)) to from))
+
+(defn map
+  "A vector of the results of calling `f` with each item. With two collections, calls it
+  with an item of each until one ends. Without a collection, returns a transducer."
+  [f items]
+  (loop [all (vec-of (array))
+         chunks (chunks items)]
+    (match (next-chunk chunks)
+      (none) all
+      (some (tuple items rest))
+      (recur (loop [all all
+                    i 0]
+               (if (= i (array-count items))
+                 all
+                 (recur (vec-conj all (f (array-nth items i))) (+ i 1))))
+             rest))))
+
+(defn ^:private map*1 [f]
+  (fn [step] (fn [all item] (step all (f item)))))
+
+(defn ^:private map*3 [f as bs]
+  (let [as (into-array as)
+        bs (into-array bs)
+        size (min (array-count as) (array-count bs))]
+    (loop [all (vec-of (array))
+           i 0]
+      (if (= i size)
+        all
+        (recur (vec-conj all (f (array-nth as i) (array-nth bs i))) (+ i 1))))))
+
+(defn filter
+  "A vector of the items for which `pred` is true. Without a collection, returns a
+  transducer."
+  [pred items]
+  (reduce (fn [all item] (if (pred item) (vec-conj all item) all)) (vec-of (array)) items))
+
+(defn ^:private filter*1 [pred]
+  (fn [step] (fn [all item] (if (pred item) (step all item) (continue all)))))
+
+(defn remove
+  "A vector of the items for which `pred` is false. Without a collection, returns a
+  transducer."
+  [pred items]
+  (reduce (fn [all item] (if (pred item) all (vec-conj all item))) (vec-of (array)) items))
+
+(defn ^:private remove*1 [pred]
+  (fn [step] (fn [all item] (if (pred item) (continue all) (step all item)))))
+
+(defn keep
+  "A vector of what is inside of the results of `f` that aren't `none`. Without a
+  collection, returns a transducer."
+  [f items]
+  (reduce (fn [all item] (match (f item) (some x) (vec-conj all x) (none) all))
+          (vec-of (array))
+          items))
+
+(defn ^:private keep*1 [f]
+  (fn [step] (fn [all item] (match (f item) (some x) (step all x) (none) (continue all)))))
+
+(defn mapcat
+  "A vector of the items of all collections that `f` returns. Without a collection,
+  returns a transducer."
+  [f items]
+  (reduce (fn [all item] (into all (f item))) (vec-of (array)) items))
+
+(defn ^:private mapcat*1 [f]
+  (fn [step] (fn [all item] (steps step all (f item)))))
+
+(defn map-indexed
+  "Like `map`, but calls `f` with the position of each item, too."
+  [f items]
+  (into*3 (vec-of (array)) (map-indexed*1 f) items))
+
+(defn ^:private map-indexed*1 [f]
+  (fn [step]
+    (let [next (atom 0)]
+      (fn [all item] (step all (f (- (swap! next inc) 1) item))))))
+
+(defn take
+  "A vector of the first `n` items, or of all if there are fewer. Without a collection,
+  returns a transducer."
+  [^s64 n items]
+  (into*3 (vec-of (array)) (take*1 n) items))
+
+(defn ^:private take*1 [^s64 n]
+  (fn [step]
+    (let [left (atom n)]
+      (fn [all item]
+        (let [now (swap! left dec)]
+          (if (< now 0)
+            (reduced all)
+            (match (step all item)
+              (continue all) (if (= now 0) (reduced all) (continue all))
+              (reduced all) (reduced all))))))))
+
+(defn drop
+  "A vector of the items after the first `n`. Without a collection, returns a transducer."
+  [^s64 n items]
+  (into*3 (vec-of (array)) (drop*1 n) items))
+
+(defn ^:private drop*1 [^s64 n]
+  (fn [step]
+    (let [left (atom n)]
+      (fn [all item]
+        (if (> (deref left) 0)
+          (do (swap! left dec) (continue all))
+          (step all item))))))
+
+(defn take-while
+  "A vector of the items before the first for which `pred` is false. Without a collection,
+  returns a transducer."
+  [pred items]
+  (into*3 (vec-of (array)) (take-while*1 pred) items))
+
+(defn ^:private take-while*1 [pred]
+  (fn [step] (fn [all item] (if (pred item) (step all item) (reduced all)))))
+
+(defn drop-while
+  "A vector of the items from the first for which `pred` is false. Without a collection,
+  returns a transducer."
+  [pred items]
+  (into*3 (vec-of (array)) (drop-while*1 pred) items))
+
+(defn ^:private drop-while*1 [pred]
+  (fn [step]
+    (let [dropping (atom true)]
+      (fn [all item]
+        (if (and (deref dropping) (pred item))
+          (continue all)
+          (do (reset! dropping false) (step all item)))))))
+
+(defn distinct
+  "A vector of the items without those that came before. Without a collection, returns a
+  transducer."
+  [items]
+  (into*3 (vec-of (array)) (distinct*0) items))
+
+(defn ^:private distinct*0 []
+  (fn [step]
+    (let [seen (atom (set-of (array)))]
+      (fn [all item]
+        (if (set-contains (deref seen) item)
+          (continue all)
+          (do (swap! seen set-conj item) (step all item)))))))
+
+;;; Questions about collections
+
+(defn empty?
+  "Whether a collection has no items."
+  [items]
+  (= (count items) 0))
+
+(defn first
+  "The first item, or `none`."
+  [items]
+  (match (next-chunk (chunks items))
+    (some (tuple items _)) (some (array-nth items 0))
+    (none) (none)))
+
+(defn last
+  "The last item of a vector or array, or `none`."
+  [items]
+  (let [size (count items)]
+    (if (= size 0) (none) (some (nth items (- size 1))))))
+
+(defn every?
+  "Whether `pred` is true for all items. Stops at the first for which it is false."
+  [pred items]
+  (reduce-while (fn [_ item] (if (pred item) (continue true) (reduced false))) true items))
+
+(defn any?
+  "Whether `pred` is true for an item. Stops at the first."
+  [pred items]
+  (reduce-while (fn [_ item] (if (pred item) (reduced true) (continue false))) false items))
+
+(defn find-first
+  "The first item for which `pred` is true, or `none`."
+  [pred items]
+  (reduce-while (fn [_ item] (if (pred item) (reduced (some item)) (continue (none))))
+                (none)
+                items))
+
+(defn index-of
+  "The position of the first item that equals `x`, or `none`."
+  [items x]
+  (let [size (count items)]
+    (loop [i 0]
+      (cond
+        (= i size) (none)
+        (= (nth items i) x) (some i)
+        :else (recur (+ i 1))))))
+
+;;; Making and rearranging collections
+
+(defn range
+  "A vector of the integers from `start`, or 0, to before `end`, `step` or 1 apart. The
+  last argument of three is the step, which can be negative but not 0."
+  ^(Vec s64) [^s64 start ^s64 end]
+  (range*3 start end 1))
+
+(defn ^:private range*1 ^(Vec s64) [^s64 end]
+  (range*3 0 end 1))
+
+(defn ^:private range*3 ^(Vec s64) [^s64 start ^s64 end ^s64 step]
+  (let [step (check-argument step)
+        size (max 0 (quot (+ (- end start) (- step (if (> step 0) 1 -1))) step))]
+    (loop [all (vec-of (array))
+           i 0]
+      (if (= i size) all (recur (vec-conj all (+ start (* i step))) (+ i 1))))))
+
+(defn repeat
+  "A vector of the same item `n` times."
+  [^s64 n x]
+  (loop [all (vec-of (array))
+         i 0]
+    (if (>= i n) all (recur (vec-conj all x) (+ i 1)))))
+
+(defn repeatedly
+  "A vector of the results of calling `f`, which takes no arguments, `n` times."
+  [^s64 n f]
+  (loop [all (vec-of (array))
+         i 0]
+    (if (>= i n) all (recur (vec-conj all (f)) (+ i 1)))))
+
+(defn reverse
+  "A vector of the items from the last to the first."
+  [items]
+  (let [items (into-array items)]
+    (loop [all (vec-of (array))
+           i (array-count items)]
+      (if (= i 0) all (recur (vec-conj all (array-nth items (- i 1))) (- i 1))))))
+
+(defn interpose
+  "A vector of the items with a separator between them."
+  [separator items]
+  (reduce (fn [all item]
+            (if (= (vec-count all) 0)
+              (vec-conj all item)
+              (vec-conj (vec-conj all separator) item)))
+          (vec-of (array))
+          items))
+
+(defn partition-all
+  "A vector of vectors of `n` items in a row. The last has what is left."
+  [^s64 n items]
+  (let [n (check-argument (max n 0))
+        items (vec items)
+        size (vec-count items)]
+    (loop [all (vec-of (array))
+           i 0]
+      (if (>= i size)
+        all
+        (let [end (min size (+ i n))]
+          (recur (vec-conj all (vec-slice items i end)) end))))))
+
+(defn ^:private merge-runs
+  "Merges two sorted parts in a row, which start at `a` and `b`, and adds them to `all`."
+  [before? items ^s64 a ^s64 b ^s64 end all]
+  (loop [all all
+         i a
+         j b]
+    (cond
+      (and (= i b) (= j end)) all
+      ;; Items that are equal stay in order.
+      (or (= j end) (and (< i b) (not (before? (array-nth items j) (array-nth items i)))))
+      (recur (array-conj all (array-nth items i)) (+ i 1) j)
+      :else (recur (array-conj all (array-nth items j)) i (+ j 1)))))
+
+(defn sort-with
+  "A vector of the items in an order: `(before? a b)` says whether `a` must come before `b`.
+  Items of which neither must stay as they were."
+  [before? items]
+  (let [items (into-array items)
+        size (array-count items)]
+    (loop [items items
+           run 1]
+      (if (>= run size)
+        (vec-of items)
+        (recur (loop [all (array)
+                      i 0]
+                 (if (>= i size)
+                   all
+                   (let [middle (min size (+ i run))
+                         end (min size (+ middle run))]
+                     (recur (merge-runs before? items i middle end all) end))))
+               (* run 2))))))
+
+(defn sort
+  "A vector of the items from the least to the greatest."
+  [items]
+  (sort-with (fn [a b] (< a b)) items))
+
+(defn sort-by
+  "A vector of the items in the order of what `f` returns for them."
+  [f items]
+  (map (fn [entry] (match entry (tuple _ item) item))
+       (sort-with (fn [a b] (match a (tuple a _) (match b (tuple b _) (< a b))))
+                  (map (fn [item] (tuple (f item) item)) items))))
+
+;;; Maps
+
+(defn update
+  "Replaces the value at a key by the result of `f`, which gets the old one as an
+  `Option`. In a vector or array, the position must exist."
+  [items key f]
+  (assoc items key (f (get items key))))
+
+(defn update-or
+  "Replaces the value at a key by the result of `f`, which gets the old one, or `default`
+  if there is none: `(update-or counts word 0 inc)`."
+  [items key default f]
+  (assoc items key (f (match (get items key) (some x) x (none) default))))
+
+(defn merge
+  "A map with the entries of all given maps. The last one with a key decides its value."
+  ^(Map k v) [^(Map k v) a ^(Map k v) b]
+  (into a b))
+
+(defn merge-with
+  "Merges two maps, with `(f a b)` as the value of a key that both have."
+  [f ^(Map k v) a ^(Map k v) b]
+  (reduce (fn [all entry]
+            (match entry
+              (tuple key y)
+              (map-assoc all key (match (map-get all key) (some x) (f x y) (none) y))))
+          a
+          b))
+
+(defn select-keys
+  "The entries of a map whose keys are among the given ones."
+  [^(Map k v) m keys]
+  (reduce (fn [all key]
+            (match (map-get m key) (some value) (map-assoc all key value) (none) all))
+          (map-empty m)
+          keys))
+
+(defn update-vals
+  "A map with the same keys, and the results of `f` for its values."
+  [^(Map k v) m f]
+  (reduce (fn [all entry] (match entry (tuple key value) (map-assoc all key (f value))))
+          (map-of (array))
+          m))
+
+(defn update-keys
+  "A map with the results of `f` for its keys, and the same values. If two are equal, the
+  one that comes later in the map stays."
+  [^(Map k v) m f]
+  (reduce (fn [all entry] (match entry (tuple key value) (map-assoc all (f key) value)))
+          (map-of (array))
+          m))
+
+(defn zipmap
+  "A map from each key to the value in the same place."
+  [keys values]
+  (map-of (into-array (map*3 (fn [key value] (tuple key value)) keys values))))
+
+(defn group-by
+  "A map from each result of `f` to a vector of the items that it is for."
+  [f items]
+  (reduce (fn [all item]
+            (let [key (f item)]
+              (map-assoc all
+                         key
+                         (vec-conj (match (map-get all key)
+                                     (some items) items
+                                     (none) (vec-of (array)))
+                                   item))))
+          (map-of (array))
+          items))
+
+(defn frequencies
+  "A map from each item to how many times it occurs."
+  [items]
+  (reduce (fn [all item]
+            (map-assoc all item (+ 1 (match (map-get all item) (some n) n (none) 0))))
+          (map-of (array))
+          items))
+
+;;; Sets
+
+(defn union
+  "The items of all given sets."
+  ^(Set a) [^(Set a) a ^(Set a) b]
+  (if (< (set-count a) (set-count b)) (into b a) (into a b)))
+
+(defn intersection
+  "The items that all given sets have."
+  ^(Set a) [^(Set a) a ^(Set a) b]
+  (if (< (set-count b) (set-count a))
+    (intersection b a)
+    (reduce (fn [all item] (if (set-contains b item) all (disj all item))) a a)))
+
+(defn difference
+  "The items of the first set that none of the others has."
+  ^(Set a) [^(Set a) a ^(Set a) b]
+  (if (< (set-count a) (set-count b))
+    (reduce (fn [all item] (if (set-contains b item) (disj all item) all)) a a)
+    (reduce (fn [all item] (disj all item)) a b)))
+
+(defn subset?
+  "Whether the second set has all items of the first."
+  ^bool [^(Set a) a ^(Set a) b]
+  (and (<= (set-count a) (set-count b)) (every? (fn [item] (set-contains b item)) a)))
+
+;;; Options and results
+
+(defn some?
+  "Whether an option has a value."
+  ^bool [^(Option a) x]
+  (match x (some _) true (none) false))
+
+(defn none?
+  "Whether an option has no value."
+  ^bool [^(Option a) x]
+  (match x (some _) false (none) true))
+
+(defn or-else
+  "What is inside of an option, or `default` if there is nothing."
+  ^a [^(Option a) x ^a default]
+  (match x (some x) x (none) default))
+
+(defn ok-or
+  "What is inside of an option as an `ok`, or an `err` with the given error."
+  ^(Result a e) [^(Option a) x ^e error]
+  (match x (some x) (ok x) (none) (err error)))
+
+(defn ok?
+  "Whether a result is a success."
+  ^bool [^(Result a e) x]
+  (match x (ok _) true (err _) false))
+
+(defn err?
+  "Whether a result is a failure."
+  ^bool [^(Result a e) x]
+  (match x (ok _) false (err _) true))
+
+;;; Numbers and order
+
+(defn even?
+  "Whether an integer is a multiple of 2."
+  [n]
+  (zero? (rem n 2)))
+
+(defn odd?
+  "Whether an integer isn't a multiple of 2."
+  [n]
+  (not (even? n)))
+
+(defn compare
+  "-1 if `a` comes before `b`, 1 if it comes after `b`, and otherwise 0."
+  [a b]
+  (cond (< a b) -1
+        (< b a) 1
+        :else 0))
+
+;;; Text
+
+(defn join
+  "The given strings after each other, with a separator between them."
+  [^string separator items]
+  (let [separator (bytes separator)
+        all (reduce (fn [all item]
+                      (match all
+                        (some all)
+                        (some (array-concat (array-concat all separator) (bytes item)))
+                        (none) (some (bytes item))))
+                    (none)
+                    items)]
+    (match all
+      (some all) (match (bytes->string all) (some text) text (none) "")
+      (none) "")))
+
+;;; Macros
+;;;
+;;; They can't be used in this namespace itself. `and`, `or`, `cond`, `when`, `if-let` and
+;;; `when-let` are part of the language instead, so the library can use them.
+
+(defn ^:private with-argument
+  "Adds an argument to a call, as the first or last. Anything but a list is a function to
+  call."
+  ^Syntax [^Syntax form ^Syntax x ^bool as-last]
+  (match (:kind form)
+    (abel.syntax/list items)
+    (assoc form
+           :kind
+           (abel.syntax/list
+             (if (or as-last (= (count items) 0))
+               (conj items x)
+               (concat (array (nth items 0) x) (slice items 1 (count items))))))
+    _ `(~form ~x)))
+
+(defn ^:private check-pairs
+  "Fails if a form is left over."
+  ^(Result unit MacroError) [^(Array Syntax) forms ^string message]
+  (if (even? (count forms))
+    (ok ())
+    (err (abel.syntax/error (nth forms (dec (count forms))) message))))
+
+(defn ^:private vector-items
+  ^(Result (Array Syntax) MacroError) [^Syntax form ^string message]
+  (match (:kind form)
+    (abel.syntax/vector items) (ok items)
+    _ (err (abel.syntax/error form message))))
+
+(defmacro ->
+  "Passes a value through calls: it becomes the first argument of the first form, whose
+  result becomes the first argument of the next, and so on."
+  [x & forms]
+  (ok (reduce (fn [x form] (with-argument form x false)) x forms)))
+
+(defmacro ->>
+  "Like `->`, but adds the last argument."
+  [x & forms]
+  (ok (reduce (fn [x form] (with-argument form x true)) x forms)))
+
+(defmacro as->
+  "Evaluates each form with `name` bound to the result of the one before, starting with
+  `x`."
+  [x name & forms]
+  (let [bindings (reduce (fn [all form] (conj all name form)) (array name x) forms)]
+    (ok `(let [~@bindings] ~name))))
+
+(defn ^:private conditional-thread
+  ^(Result Syntax MacroError) [^Syntax x ^(Array Syntax) clauses ^bool as-last]
+  (let [_ (? (check-pairs clauses "expected a form after this condition"))
+        value `value#
+        bindings (loop [all (array value x)
+                        i 0]
+                   (if (= i (count clauses))
+                     all
+                     (let [step (with-argument (nth clauses (+ i 1)) value as-last)]
+                       (recur (conj all value `(if ~(nth clauses i) ~step ~value)) (+ i 2)))))]
+    (ok `(let [~@bindings] ~value))))
+
+(defmacro cond->
+  "Passes a value through those calls whose condition is true, as the first argument:
+  `(cond-> x condition call condition call)`."
+  [x & clauses]
+  (conditional-thread x clauses false))
+
+(defmacro cond->>
+  "Like `cond->`, but adds the last argument."
+  [x & clauses]
+  (conditional-thread x clauses true))
+
+(defn ^:private option-thread
+  ^Syntax [^Syntax x ^(Array Syntax) forms ^bool as-last]
+  (let [value `value#]
+    (loop [result (none)
+           i (count forms)]
+      ;; From the last form to the first.
+      (if (= i 0)
+        (match result (some inner) `(if-let [~value ~x] ~inner (none)) (none) x)
+        (let [call (with-argument (nth forms (- i 1)) value as-last)]
+          (recur (some (match result
+                         (some inner) `(if-let [~value ~call] ~inner (none))
+                         (none) call))
+                 (- i 1)))))))
+
+(defmacro some->
+  "Passes what is inside of an option through calls, each of which returns another option.
+  The result is `none` as soon as one of them is."
+  [x & forms]
+  (ok (option-thread x forms false)))
+
+(defmacro some->>
+  "Like `some->`, but adds the last argument."
+  [x & forms]
+  (ok (option-thread x forms true)))
+
+(defmacro doto
+  "Calls functions with a value as the first argument, for their effects, and returns the
+  value."
+  [x & forms]
+  (let [value `value#
+        calls (map (fn [form] (with-argument form value false)) forms)]
+    (ok `(let [~value ~x] ~@(into-array calls) ~value))))
+
+(defmacro if-not
+  "Like `if`, but with the opposite condition."
+  [condition then else]
+  (ok `(if ~condition ~else ~then)))
+
+(defmacro when-not
+  "Like `when`, but with the opposite condition."
+  [condition & body]
+  (ok `(when (not ~condition) ~@body)))
+
+(defmacro comment
+  "Ignores its body, which must still be readable, and returns nothing."
+  [& body]
+  (ok `(do)))
+
+(defmacro while
+  "Evaluates its body as long as a condition is true."
+  [condition & body]
+  (ok `(loop [] (when ~condition ~@body (recur)))))
+
+(defmacro dotimes
+  "Evaluates its body with a name bound to each integer from 0 to before `n`:
+  `(dotimes [i n] ...)`."
+  [binding & body]
+  (match (vector-items binding "expected a name and a number, as in `[i 10]`")
+    (err error) (err error)
+    (ok items)
+    (if (= (count items) 2)
+      (let [name (nth items 0)]
+        (ok `(let [end# (s64 ~(nth items 1))]
+               (loop [~name 0]
+                 (when (< ~name end#) ~@body (recur (inc ~name)))))))
+      (err (abel.syntax/error binding "expected a name and a number, as in `[i 10]`")))))
+
+(defn ^:private modifier
+  "The name of a keyword."
+  ^(Option string) [^Syntax form]
+  (match (:kind form)
+    (abel.syntax/keyword (none) name) (some name)
+    _ (none)))
+
+(defn ^:private traverse
+  "Wraps a form in what goes through the collections of `doseq` or `for`. `all` is the name
+  of the result so far."
+  ^(Result Syntax MacroError) [^Syntax bindings ^Syntax all ^Syntax body]
+  (let [items (? (vector-items bindings "expected names and collections, as in `[x items]`"))
+        _ (? (check-pairs items "expected a collection after this name"))]
+    (loop [body body
+           i (count items)]
+      (if (= i 0)
+        (ok body)
+        (let [name (nth items (- i 2))
+              value (nth items (- i 1))
+              body (match (modifier name)
+                     (none) `(reduce (fn [~all ~name] ~body) ~all ~value)
+                     (some "when") `(if ~value ~body ~all)
+                     (some "let") `(let ~value ~body)
+                     (some _)
+                     (? (err (abel.syntax/error name "expected `:when`, `:let` or a name"))))]
+          (recur body (- i 2)))))))
+
+(defmacro doseq
+  "Evaluates its body for each item of a collection: `(doseq [x items] ...)`. More names
+  and collections nest. `:when condition` skips items, and `:let [name value]` binds names.
+  The body is in a function of its own, so `recur` and `?` can't leave it."
+  [bindings & body]
+  (let [all `all#
+        inner (? (traverse bindings all `(do ~@body ~all)))]
+    (ok `(let [~all ()] ~inner))))
+
+(defmacro for
+  "A vector of the values of its body for each item of a collection. The bindings are those
+  of `doseq`."
+  [bindings body]
+  (let [all `all#
+        inner (? (traverse bindings all `(conj ~all ~body)))]
+    (ok `(let [~all []] ~inner))))
+
+(defn ^:private is-name ^bool [^Syntax form]
+  (match (:kind form) (abel.syntax/symbol _ _) true _ false))
+
+(defn ^:private choose
+  "Tests clauses in order: pairs of a test and a value, and a default."
+  ^(Result Syntax MacroError)
+  [^Syntax call ^(Array Syntax) clauses ^(Fn [Syntax] (Result Syntax MacroError)) test]
+  (if (even? (count clauses))
+    (err (abel.syntax/error call "the last form must be a value for everything else"))
+    (loop [result (nth clauses (dec (count clauses)))
+           i (dec (count clauses))]
+      (if (= i 0)
+        (ok result)
+        (recur `(if ~(? (test (nth clauses (- i 2)))) ~(nth clauses (- i 1)) ~result)
+               (- i 2))))))
+
+(defmacro case
+  "Compares a value with literals, and returns the value after the one that is equal, or
+  the last form. A list has several literals:
+  `(case x 1 \"one\" (2 3) \"few\" \"many\")`."
+  [x & clauses]
+  (let [value `value#
+        test (fn ^(Result Syntax MacroError) [^Syntax form]
+               (match (:kind form)
+                 (abel.syntax/symbol _ _)
+                 (err (abel.syntax/error form "expected a literal; `cond` can compare names"))
+                 (abel.syntax/list literals)
+                 (match (find-first is-name literals)
+                   (some name)
+                   (err (abel.syntax/error name "expected a literal; `cond` can compare names"))
+                   (none)
+                   (let [tests (map (fn [literal] `(= ~value ~literal)) literals)]
+                     (ok `(or ~@(into-array tests)))))
+                 _ (ok `(= ~value ~form))))
+        chosen (? (choose x clauses test))]
+    (ok `(let [~value ~x] ~chosen))))
+
+(defmacro condp
+  "Returns the value after the first test for which `(pred test x)` is true, or the last
+  form: `(condp < x 100 \"large\" 10 \"medium\" \"small\")`."
+  [pred x & clauses]
+  (let [value `value#
+        chosen (? (choose x
+                          clauses
+                          (fn ^(Result Syntax MacroError) [^Syntax test]
+                            (ok `(~pred ~test ~value)))))]
+    (ok `(let [~value ~x] ~chosen))))

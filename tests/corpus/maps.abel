@@ -8,6 +8,9 @@
 ;=> #{"a"} : (Set string)
 :name
 ;=> :name : Keyword
+(defn is-a [^Keyword k] (= k :a))
+(array (is-a :a) (is-a :b))
+;=> (array true false) : (Array bool)
 (array (= :a :a) (= :a :b) (= :a :x/a))
 ;=> (array true false false) : (Array bool)
 {:a 1 :b 2.5}

@@ -303,7 +303,10 @@ impl State {
         let def = self.type_def(named.id).def;
         let home = &self.def(def).namespace;
         let is_visible = home == ns
-            || current.refers.values().any(|id| *id == def) && !current.cases.contains_key(&plain);
+            || current.refers.values().any(|id| *id == def) && !current.cases.contains_key(&plain)
+            || self.library_case(&plain) == Some((def, case))
+                && !current.cases.contains_key(&plain)
+                && !current.defs.contains_key(&plain);
         if is_visible {
             return plain;
         }
@@ -566,8 +569,9 @@ impl State {
             }
             Some(prefix) => {
                 let full = current.aliases.get(prefix).map_or(prefix, |s| s.as_str());
-                let names = self.namespaces.get(full).map(|n| n.defs.keys());
-                names.into_iter().flatten().cloned().collect()
+                let defs = self.namespaces.get(full).into_iter().flat_map(|n| &n.defs);
+                let is_seen = |(_, id): &(&String, &DefId)| !self.is_internal(**id, ns);
+                defs.filter(is_seen).map(|(name, _)| name.clone()).collect()
             }
         }
     }

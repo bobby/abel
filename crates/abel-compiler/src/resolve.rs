@@ -48,20 +48,7 @@ pub const SPECIAL: &[&str] = &[
 ];
 
 /// Forms in the design that aren't implemented yet.
-const PLANNED: &[&str] = &[
-    "deflazy",
-    "atomic",
-    "par",
-    "spawn",
-    "with-scope",
-    "defer",
-    "select",
-    "->",
-    "->>",
-    "map",
-    "filter",
-    "reduce",
-];
+const PLANNED: &[&str] = &["deflazy", "atomic", "par", "spawn", "with-scope", "defer", "select"];
 
 #[derive(Clone, Debug)]
 pub struct Annotation {
@@ -889,10 +876,13 @@ impl<'a> Resolver<'a> {
         {
             return Ok(found);
         }
-        if let Some(id) = self.state.lookup(self.names(), symbol, form.span)? {
+        let is_seen = |id: &DefId| !self.state.is_internal(*id, self.ns);
+        if let Some(id) = self.state.lookup(self.names(), symbol, form.span)?.filter(is_seen) {
             return Ok(Found::Def(id));
         }
-        if let Some((id, case)) = self.state.lookup_case(self.names(), symbol, form.span)? {
+        if let Some((id, case)) = self.state.lookup_case(self.names(), symbol, form.span)?
+            && is_seen(&id)
+        {
             return Ok(Found::Make(Maker::Case(id, case)));
         }
         let name = &*symbol.name;
@@ -910,6 +900,9 @@ impl<'a> Resolver<'a> {
             }
             if let Some(id) = self.state.library_def(name) {
                 return Ok(Found::Def(id));
+            }
+            if let Some((id, case)) = self.state.library_case(name) {
+                return Ok(Found::Make(Maker::Case(id, case)));
             }
         }
         if let Some(reason) = self.state.lookup_unsupported(self.names(), symbol, form.span) {
@@ -1037,8 +1030,17 @@ impl<'a> Resolver<'a> {
             Ok(Found::Builtin(builtin)) => self.builtin(form, head, builtin, args),
             Ok(Found::Lambda(index)) => self.call_local(form, index, args),
             Ok(Found::Def(id)) if self.state.is_function(id) => {
+                let id = self.state.overload(id, args.len()).unwrap_or(id);
                 self.deps.insert(id);
                 let arity = self.state.arity(id);
+                if args.len() > 2 && self.state.is_folded(id) {
+                    let mut args = self.args(args).into_iter();
+                    let mut result = args.next().unwrap();
+                    for arg in args {
+                        result = self.new_expr(form.span, ExprKind::CallDef(id, vec![result, arg]));
+                    }
+                    return result.kind;
+                }
                 if arity != args.len() {
                     let name = head.to_string();
                     let def = self.state.def(id);

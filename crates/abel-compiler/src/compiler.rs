@@ -221,6 +221,16 @@ pub(crate) fn export_mark(name: &Form) -> std::result::Result<Option<Export>, Di
     Ok(None)
 }
 
+/// The string after the name of a definition.
+fn documentation(form: &Form) -> Option<Arc<str>> {
+    let items = form.list()?;
+    match &items.get(2)?.kind {
+        // Alone, it is the value of a `def`.
+        Kind::String(text) if items.len() > 3 => Some((&**text).into()),
+        _ => None,
+    }
+}
+
 /// Whether `^:private` marks the name of a definition.
 fn is_private(form: &Form) -> bool {
     let name = form.list().and_then(|items| items.get(1));
@@ -874,6 +884,7 @@ impl Compiler {
             macro_params,
             expanded: scope.expanded,
             is_private: is_private(form),
+            docs: documentation(form),
             ..Def::new(ns, syntax.name, syntax.span, form.clone(), class)
         };
         match old {
