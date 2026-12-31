@@ -156,29 +156,34 @@ Operations on two types first convert both to one type, which is also the result
 | The same type | That type |
 | Both signed, or both unsigned | The wider one |
 | Signed and unsigned | The smallest signed type that holds both |
-| `u64` and a signed type | `s64`; traps if the `u64` doesn't fit |
+| `f32` and `f64` | `f64` |
 | `f32` and an integer of up to 16 bits | `f32` |
-| Any other mix with `f32` or `f64` | `f64` |
+| `f32` and an integer of 32 bits | `f64` |
+| `f64` and an integer of up to 32 bits | `f64` |
+| `u64` and a signed type | An error |
+| `s64` or `u64` and a decimal | An error |
 
-These conversions are exact, except that `s64` and `u64` are rounded when they become
-`f64`.
+The type is the smallest that holds every value of both, so a conversion that isn't written
+never changes a number and never traps. Where there is no such type, the program says what it
+wants: `(f64 n)` rounds an integer beyond 2^53, and `(s64 n)` traps if a `u64` doesn't fit.
 
 - **Where a type is expected**, as for an argument, a field, a result or an annotated
-  binding, a number converts if the table gives the expected type. `u64` to `s64` is the
-  exception: it must be written. So must anything narrower. Types that contain numbers
-  don't convert: an `(Array u8)` is never an `(Array s64)`.
+  binding, a number converts if the table gives the expected type. Anything else must be
+  written. Types that contain numbers don't convert: an `(Array u8)` is never an
+  `(Array s64)`.
 - **Literals** take the type of the other operand, or the type that is expected. One
-  that doesn't fit the other operand counts as `s64`, or `f64` for a decimal. With
-  nothing to decide, they are `s64` and `f64`.
-- **A `let` or `loop` name** that starts as an integer literal is `s64`, or `f64` if it
-  meets decimals. The total in a loop that starts at 0 and adds bytes is therefore not a
-  `u8`. An annotation, as in `(loop [^u32 i 2] …)`, chooses another type.
+  that doesn't fit the other operand counts as `s64`, or `f64` if there are decimals. With
+  nothing to decide, they are `s64` and `f64`. A literal is never rounded to fit.
+- **A `let` or `loop` name** that starts as an integer literal is `s64`, or `u64` or `f64`
+  if that is what it meets. It is only one of them, wherever it is used. The total in a loop
+  that starts at 0 and adds bytes is therefore not a `u8`. An annotation, as in
+  `(loop [^u32 i 2] …)`, chooses another type.
 - **Division:** `/` always gives a decimal: `f32` for two `f32`s, otherwise `f64`. `quot`,
-  `rem` and `mod` are for integers.
-- **Comparison:** `<` and the like, and `==`, accept any two numbers. Integers are
-  compared exactly, whatever their types. `=` also accepts integers of different types,
-  but an integer and a decimal are an error that suggests `==`, because Clojure's `=`
-  would always be false.
+  `rem` and `mod` are for integers. Dividing 64-bit integers therefore needs a conversion,
+  `(/ (f64 a) (f64 b))`, or is meant to be `quot`.
+- **Comparison** follows the same table, so it is exact: `=`, `<` and the like convert both
+  numbers and compare the values. `(= (s32 1) 1.0)` is true, unlike in Clojure, where the
+  type counts. `==` does the same as `=`, but accepts only numbers.
 - **Overflow** and integer division by zero trap. A result never changes type to fit its
   value. `(wrapping-add a b)` keeps the low bits, `(add-overflows? a b)` tells whether
   `(+ a b)` would trap, and `(checked-add a b)` returns an `Option`.
@@ -254,8 +259,7 @@ specialized for each concrete layout it is used with.
 ```
 
 An implementation must live with its protocol or its type, so there is at most one
-per pair. `(Dyn Show)` is an explicit dynamically dispatched value. A protocol method
-that may suspend must say so in its declaration, with `(~> r)`.
+per pair. A protocol method that may suspend must say so in its declaration, with `(~> r)`.
 
 - The first parameter of a method has the type that implements the protocol. Other
   parameters and the result need types, in which `Self` is that type and single letters
@@ -269,7 +273,32 @@ that may suspend must say so in its declaration, with `(~> r)`.
 - An error about a missing implementation shows the calls that need it, down to the
   method.
 
-Which implementation a call uses depends on types, so the compiler finds out what
+`(dyn Show x)` makes a `(Dyn Show)`, a value of which only the protocol is known. So one
+collection can hold values of different types, and a call finds the implementation when the
+program runs:
+
+```clojure
+(def shown [(dyn Show 1) (dyn Show (->Item "tea" 2))])
+(map show shown)
+```
+
+- Nothing becomes a `Dyn` by itself, because the call through it costs more and the value
+  is copied to the heap.
+- A `(Dyn Show)` implements `Show` itself, so generic code works with it as with any other
+  type. It implements no other protocol unless `extend` says so. To have several, a protocol
+  can have the methods of all.
+- It is made of one function for each method, which hold the value. So suspension, memory and
+  the tags of section 4.4 work as they do for functions, and a method takes no more to call
+  than a function value.
+- A protocol has no `Dyn` if a call would need a type that isn't known: if `Self` is in
+  another place than the first parameter, or if a method has a type variable of its own. The
+  error shows the method.
+- Something with one owner can't be in a `Dyn`, since that can be copied. A record with a
+  `Shared` can.
+- In a session, a new implementation is used by the values that exist. If the protocol
+  itself changes, they keep their old type, like those of a redefined record.
+
+Which implementation other calls use depends on types, so the compiler finds out what
 implementations need only after it has inferred all types. This works because a protocol
 never decides a type. For the same reason, the order in which values are initialized
 follows compiled code, and not names.
@@ -615,10 +644,11 @@ kind of value isn't finished until it follows all of them.
 | Resources | Their type, such as `#<http/request>` | No | By identity |
 | `Shared` | `#<shared>` | No | By identity |
 | Functions | `#<function>` | No | No |
+| `Dyn` | Their protocol, such as `#<dyn Show>` | No | No |
 
 Atoms are the one exception to rule 2: their text is source, but makes another atom.
-Kinds of values that are planned, such as weak references and `Dyn`, get a row here when
-they are designed.
+Kinds of values that are planned, such as weak references, get a row here when they
+are designed.
 
 To keep these rules, the compiler's decisions about them name every type constructor and have
 no default, so adding one doesn't compile until each is made. Tests in
@@ -669,10 +699,9 @@ is a compile error, which shows where that happened.
 - A record, variant or tuple containing an owned value is itself owned.
 - A function takes over an argument if it gives it away in turn: by returning it, putting
   it into another value or passing it to something that takes it over. Otherwise the
-  function only borrows it, and its caller can go on using it. This is inferred. It isn't
-  part of the function's type yet, so when a session redefines a function that borrowed an
-  argument as one that takes it over, callers that rely on that are reported as broken.
-  A call through a function value takes over all of its arguments. The next section changes both.
+  function only borrows it, and its caller can go on using it. This is inferred. When a
+  session redefines a function that borrowed an argument as one that takes it over, callers
+  that rely on that are reported as broken. The next section is about how types say this.
 - `let` gives a value another name. A `match` or a field access can take a part out,
   after which the other parts can still be used.
 - A value that is given away in a loop must be new each time, or be what `recur` passes on.
@@ -691,10 +720,8 @@ is a compile error, which shows where that happened.
 
 ### 4.4 Ownership in types
 
-This is designed, and not implemented yet.
-
-Whether a function takes over or borrows an argument with one owner becomes part of its type.
-Where there is a body, that is inferred, as now. Where there is none, the type has to say it:
+Whether a function takes over or borrows an argument with one owner is shown with its type.
+Where there is a body, that is inferred. Where there is none, the type has to say it:
 
 ```clojure
 (defn each-line [^(Fn [^:borrow http/fields string] unit) f ^http/fields headers] ...)
@@ -709,7 +736,7 @@ Where there is a body, that is inferred, as now. Where there is none, the type h
 - **`^:borrow` marks a parameter that is only borrowed.** It is a tag beside the type and not part
   of it, and can be written for a parameter in a `Fn` type, a method or a `defn`, and nowhere
   else: a result, a field or a type argument always owns what it has. A plain `T` in a `Fn` type
-  or a method is taken over, which is what a call through a function value does today. For a `T`
+  or a method is taken over, unless a body says more. For a `T`
   without a single owner, the tag means nothing and is allowed, so generic code can use it:
   `(Fn [^:borrow a] b)`.
 - **A function that borrows fits where one that takes over is expected**, but not the other way
@@ -721,14 +748,19 @@ Where there is a body, that is inferred, as now. Where there is none, the type h
   a library sees a change there, and can fix it with an annotation.
 - **`^:take` marks a parameter that is taken over**, even if the body only borrows it. It goes on
   the parameter too, as others of the same function may differ. In a `Fn` type or a method it is
-  allowed, but says what holds anyway. It replaces `^:takes` before a function's name, which is
-  for all parameters at once.
+  allowed, but says what holds anyway.
 - A function that calls its parameter gets a requirement if it needs one:
   `(defn twice [f x] (f x) (f x))` works for an `x` with one owner if `f` borrows it. This is
-  inferred together with what the function takes over, by the same pass. Its type shows it as
-  `(Fn [(Fn [^:borrow a] b) a] b)`.
+  inferred together with what the function takes over, by the same pass. If the types are
+  known, the function's type shows it: `(Fn [(Fn [^:borrow Token] s64) ^:borrow Token] s64)`. For
+  a function that works with any types, this depends on those it is used with, so its type shows
+  only what was written.
 - An implementation of a method may borrow what the method takes over. If it gives away what the
   method borrows, that is an error in the implementation, with the declaration as a second place.
+- What is known about a function value stays with it in locals, records, options, results,
+  tuples and what functions return. If it goes through a collection, an atom or a type
+  variable, it counts as one that takes over its arguments. A record with an annotated field
+  keeps it there.
 - WIT says the same with `borrow<T>` and `own<T>`, so imports and exports need no annotations.
 - An error names both places: where the callback is given and what gives its argument away, or
   where the value is used again and which parameter took it.
@@ -872,7 +904,32 @@ Cancellation arrives only at suspension points. The task's live values are dropp
 which releases memory and handles; pending reads, writes and calls are cancelled
 first. `with-redefs` puts back what it replaced.
 
-A task can't run code of its own when it is cancelled (section 13).
+`(defer cleanup...)` runs code of the program's own when the function or task that it is in
+ends: after its result is known, when `?` returns early, or when the task is cancelled. It is
+for what no value stands for, such as a change to an atom that must be undone:
+
+```clojure
+(defn with-turn ^(~> string) [url]
+  (swap! active inc)
+  (defer (swap! active dec))
+  (fetch url))
+```
+
+- **It covers what follows it in the body.** So it must be where the rest of the body is the
+  last thing that the function does: in the function's own body, or in a `let`, `do`, `when`,
+  `if` or `match` at its end. Anywhere else it is an error, since it would seem to run at the
+  end of the inner form. `recur` can't leave what it covers.
+- **Several run in the opposite order**, the last one first.
+- **It can't suspend**, which is checked like the body of `atomic`: a cancelled task has no
+  time to wait. `?` can't leave it, because the function already has a result.
+- What it names is kept until then. If it takes over a value with one owner, the rest of the
+  body can only borrow that.
+- A trap ends a component's instance, so nothing is cleaned up. In a session, a trap ends a
+  task or form as if it was cancelled, so this runs, but only for functions that may suspend:
+  the others keep no record of what they must do.
+- A form at the prompt isn't a function, so it can't have one.
+
+Memory, handles and pending calls need no `defer`: they belong to values, which are dropped.
 
 ### 5.5 Streams and futures
 
@@ -1684,10 +1741,8 @@ checks need no import and work in any code.
 
 ## 13. Deferred
 
-- `defer`, or another way to run code when a task is cancelled. Memory, handles and pending
-  calls are released without it, and cleanup that waits, such as flushing a stream, couldn't
-  use it. What is missing is undoing a change to an atom. Cleanup that belongs to a value may
-  turn out better.
+- Cleanup that waits, such as flushing a stream when a task is cancelled, and cleanup that
+  belongs to a value and runs when that is dropped.
 - Named scopes, for starting a task in an outer scope.
 - A limit for `pmap`.
 - Anonymous records, for data that doesn't deserve a named type. Reconsider after M3.

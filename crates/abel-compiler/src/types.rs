@@ -1,4 +1,5 @@
 use crate::DefId;
+use crate::modes::{Modes, write_modes};
 use crate::op::Op;
 use abel_syntax::Span;
 use std::fmt;
@@ -112,7 +113,9 @@ impl Mask {
     pub const NUMBER: Mask = Mask(Self::INT.0 | Self::FLOAT.0);
     /// Numbers that can be negated.
     pub const SIGNED: Mask = Mask(Self::SIGNED_INT.0 | Self::FLOAT.0);
-    pub const S64_OR_F64: Mask = Mask(Mask::of(Prim::S64).0 | Mask::of(Prim::F64).0);
+    /// What a name that starts as an integer literal can be.
+    pub(crate) const NAMED: Mask =
+        Mask(Mask::of(Prim::S64).0 | Mask::of(Prim::U64).0 | Mask::of(Prim::F64).0);
     pub const ORDERED: Mask = Mask(Self::NUMBER.0 | Mask::of(Prim::Char).0);
 
     pub const fn of(prim: Prim) -> Mask {
@@ -139,6 +142,21 @@ impl Mask {
         self.0 & !other.0 == 0
     }
 
+    /// Whether this is the undecided type of a name that starts as an integer literal.
+    pub(crate) fn is_named(self) -> bool {
+        self.is_within(Mask::NAMED) && self.contains(Prim::S64) && self.single().is_none()
+    }
+
+    pub(crate) fn with(self, prims: impl IntoIterator<Item = Prim>) -> Mask {
+        prims.into_iter().fold(self, |all, prim| Mask(all.0 | Mask::of(prim).0))
+    }
+
+    /// The sets of up to `max` of its types, apart from the empty one.
+    pub(crate) fn subsets(self, max: usize) -> impl Iterator<Item = Mask> {
+        let all = (1..=self.0).filter(move |set| set & !self.0 == 0);
+        all.filter(move |set| set.count_ones() as usize <= max).map(Mask)
+    }
+
     pub fn single(self) -> Option<Prim> {
         self.0.is_power_of_two().then(|| Prim::ALL[self.0.trailing_zeros() as usize])
     }
@@ -153,7 +171,8 @@ impl fmt::Display for Mask {
             Mask::SIGNED_INT => "a signed integer",
             Mask::INT => "an integer",
             Mask::FLOAT => "a decimal number",
-            Mask::NUMBER | Mask::S64_OR_F64 => "a number",
+            Mask::NUMBER => "a number",
+            mask if mask.is_named() => "a number",
             Mask::SIGNED => "a signed number",
             Mask::ORDERED => "a number or character",
             _ => {
@@ -570,6 +589,13 @@ impl Generic {
 /// Writes the function's type, followed by what limits its variables.
 impl fmt::Display for Generic {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.show(&Modes::Plain))
+    }
+}
+
+impl Generic {
+    /// Writes the function's type with what it borrows, followed by what limits its variables.
+    pub(crate) fn show(&self, modes: &Modes) -> String {
         // Name only those that are shown.
         let mut names = 0..;
         let mut name = |index| match self.is_used(index) {
@@ -577,7 +603,8 @@ impl fmt::Display for Generic {
             false => Type::Var(index),
         };
         let names: Vec<_> = (0..self.vars.len() as u32).map(&mut name).collect();
-        self.specialize(&names).fmt(f)?;
+        let ty = self.specialize(&names).ty();
+        let mut shown = write_modes(&ty, modes, &|ty| ty.to_string());
         let mut limits = Vec::new();
         for (var, name) in self.vars.iter().zip(&names) {
             limits.extend(var.mask.map(|mask| format!("{name} is {mask}")));
@@ -609,11 +636,11 @@ impl fmt::Display for Generic {
             format!("{} implements `{}`", need.ty.substitute(&names), need.protocol.name)
         }));
         if !limits.is_empty() {
-            write!(f, ", where {}", limits.join(" and "))?;
+            shown += &format!(", where {}", limits.join(" and "));
         }
-        match self.signature.suspension {
-            Type::Var(_) => f.write_str(", which suspends if a function it is given does"),
-            _ => Ok(()),
+        if let Type::Var(_) = self.signature.suspension {
+            shown += ", which suspends if a function it is given does";
         }
+        shown
     }
 }

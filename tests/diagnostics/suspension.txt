@@ -73,3 +73,39 @@ error: expected a function that can't suspend, but `fetch` may
    ...
 38 |   (pass-on fetch))
    |            ^^^^^ `fetch` may suspend
+
+error: `defer` can't suspend, but it calls `load-user`, which may
+  --> suspension.abel:41:10
+ 3 | (defn fetch ^(~> string) [key]
+   |              ----------- declared to suspend here
+   ...
+ 7 |   (str "user " (fetch id)))
+   |                ---------- `fetch` may suspend
+   ...
+41 |   (defer (load-user id) (f id))
+   |    ----- `defer` needs cleanup that can't suspend
+   |          ^^^^^^^^^^^^^^ `load-user` may suspend
+
+error: `defer` can't be used here
+  --> suspension.abel:45:12
+45 |   (str (do (defer (reset! active 0)) id)))
+   |            ^^^^^^^^^^^^^^^^^^^^^^^^^
+   = it is for the body of a function, where what follows it is the last thing that the function does
+
+error: nothing follows this `defer`
+  --> suspension.abel:49:3
+49 |   (defer (reset! active 0)))
+   |   ^^^^^^^^^^^^^^^^^^^^^^^^^
+   = it runs when what follows it in the body has ended
+
+error: `recur` can't go back over a `defer`
+  --> suspension.abel:53:15
+53 |   (if (> n 0) (recur (dec n)) n))
+   |               ^^^^^^^^^^^^^^^
+   = each round would need its own cleanup: call a function with it
+
+error: `?` can't be used in `defer`
+  --> suspension.abel:56:3
+56 |   (defer (? r))
+   |   ^^^^^^^^^^^^^
+   = the function already has its result when this runs

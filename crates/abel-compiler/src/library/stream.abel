@@ -263,10 +263,10 @@
     (keep-end writer)
     (or @(:reads flow) (and @(:begun flow) (not @(:lost flow))))))
 
-(defn ^:trusted ^:takes close!
+(defn ^:trusted close!
   "Ends a stream after everything that was written is read. A stream also ends once nothing
   uses its writer any more, but that doesn't wait for the rest of a cancelled write."
-  ^(~> unit) [^(Writer a) writer]
+  ^(~> unit) [^:take ^(Writer a) writer]
   (settle (flow-of (:end writer)))
   (keep-end writer))
 
@@ -287,9 +287,9 @@
             (reset! (:link flow) (link-none))
             (channel-drop-writer @(:items flow) (:single flow) handle)))))))
 
-(defn ^:trusted ^:takes deliver
+(defn ^:trusted deliver
   "Gives a future its value. Returns whether something can still use that."
-  ^bool [^(Promise a) promise value]
+  ^bool [^:take ^(Promise a) promise ^:take value]
   (let [flow (flow-of (:end promise))]
     (when @(:reads flow)
       (reset! (:items flow) (array value))
@@ -299,17 +299,17 @@
     (keep-end promise)
     @(:reads flow)))
 
-(defn ^:trusted ^:takes-owned try-await
+(defn ^:trusted try-await
   "Waits for the value of a future. It is `none` if the promise is gone."
-  ^(~> (Option a)) [^(Future a) future]
+  ^(~> (Option a)) [^:take-owned ^(Future a) future]
   (let [flow (flow-of (:end future))]
     (let [result (if (arrives? flow 1) (some (array-nth @(:items flow) 0)) (none))]
       (keep-end future)
       result)))
 
-(defn ^:trusted ^:takes-owned await
+(defn ^:trusted await
   "Waits for the value of a future. If the promise is gone, there will be none, and this traps."
-  ^(~> a) [^(Future a) future]
+  ^(~> a) [^:take-owned ^(Future a) future]
   (match (try-await future)
     (some value) value
     (none) (fail-undelivered)))
@@ -324,7 +324,7 @@
 (defn ^:private ^:trusted ready-reader ^(Reader a) [^(Array a) items]
   (->Reader (reading-end (ready-flow false items))))
 
-(defn ^:private ^:trusted ^:takes ready-future ^(Future a) [^a value]
+(defn ^:private ^:trusted ready-future ^(Future a) [^:take ^a value]
   (->Future (reading-end (ready-flow true (array value)))))
 
 ;; Takes the end out of what shares it, for giving it to another component. What is left there
@@ -423,12 +423,12 @@
     (no-items flow)
     new))
 
-(defn ^:private ^:trusted ^:takes give-reader ^u32 [^(Reader a) reader]
+(defn ^:private ^:trusted give-reader ^u32 [^:take ^(Reader a) reader]
   (let [handle (give-flow (flow-of (:end reader)))]
     (keep-end reader)
     handle))
 
-(defn ^:private ^:trusted ^:takes give-future ^u32 [^(Future a) future]
+(defn ^:private ^:trusted give-future ^u32 [^:take ^(Future a) future]
   (let [handle (give-single (flow-of (:end future)))]
     (keep-end future)
     handle))
@@ -493,7 +493,7 @@
 
 (defn ^:private select-first ^s64 [^SelectGroup group] @(:first group))
 
-(defn ^:private ^:trusted ^:takes-owned select-take ^a [^(SelectCell a) cell]
+(defn ^:private ^:trusted select-take ^a [^:take-owned ^(SelectCell a) cell]
   (match @(:value cell)
     (some value) value
     (none) (fail-cancelled)))

@@ -13,6 +13,7 @@ use self::convert::{Literal, literal};
 use self::suspend::{Bound, Chain, Target};
 use crate::ir;
 use crate::layout::Layouts;
+use crate::modes::{Declared, Modes};
 use crate::op::{Maker, Op, Scheme};
 use crate::resolve::{
     Annotation, Body, Expr, ExprKind, Pattern, PatternKind, arity_error, count, unknown_field,
@@ -25,7 +26,7 @@ use crate::types::{
 use crate::{DefId, LocalId};
 use crate::{matching, own};
 use abel_syntax::{Diagnostic, Span};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -202,6 +203,8 @@ struct Engine<'a> {
     function: usize,
     /// Locals of the code being lowered.
     locals: Vec<Type>,
+    /// What was written about who owns their values.
+    declared: BTreeMap<LocalId, Declared>,
     requests: Vec<Request>,
     bounds: Vec<Bound>,
     /// What needs the calls being inferred to finish without suspending.
@@ -216,7 +219,12 @@ struct Engine<'a> {
 impl Output {
     /// What stands for a function that can't be compiled.
     pub fn broken(signature: Signature) -> Self {
-        let code = ir::Code { functions: Vec::new(), locals: Vec::new(), names: Vec::new() };
+        let code = ir::Code {
+            functions: Vec::new(),
+            locals: Vec::new(),
+            names: Vec::new(),
+            declared: BTreeMap::new(),
+        };
         Self { signature, code, suspension: Vec::new() }
     }
 }
@@ -295,6 +303,7 @@ fn solve<'a>(
         current: 0,
         function: 0,
         locals: Vec::new(),
+        declared: BTreeMap::new(),
         requests: Vec::new(),
         bounds: Vec::new(),
         steady: None,
@@ -670,7 +679,7 @@ impl<'a> Engine<'a> {
         {
             diagnostic = match expected.single() {
                 Some(to) if found.single().is_some() || found == Mask::FLOAT => diagnostic.note(
-                    format!("only a wider type is converted to automatically; use `({to} ...)`"),
+                    format!("numbers are converted only to types that hold all their values; use `({to} ...)`"),
                 ),
                 _ => diagnostic,
             };
@@ -1265,7 +1274,10 @@ impl<'a> Engine<'a> {
                     return true;
                 }
                 let found = match &shape {
-                    Shape::Con(Con::Named(named), args) if !self.is_hidden(named) => {
+                    // Only code that the compiler wrote has names of such fields.
+                    Shape::Con(Con::Named(named), args)
+                        if name.starts_with('(') || !self.is_hidden(named) =>
+                    {
                         let def = self.state.type_def(named.id);
                         match &def.kind {
                             TypeKind::Record(fields) => Some((named.clone(), fields, args.clone())),
@@ -1320,7 +1332,13 @@ impl<'a> Engine<'a> {
                              atom or a task"
                         ),
                         _ if op.is_equality() => {
-                            format!("{found} can't be compared, because it contains a function")
+                            let is_dynamic = matches!(self.shape(ty), Shape::Con(Con::Named(n), _)
+                                if self.state.is_dynamic(n.id));
+                            let why = match is_dynamic {
+                                true => "it can have a value of any type",
+                                false => "it contains a function",
+                            };
+                            format!("{found} can't be compared, because {why}")
                         }
                         _ => format!("expected a number, character or string, found {found}"),
                     };
@@ -1972,7 +1990,7 @@ impl<'a> Engine<'a> {
         }
         let mut args: Vec<Type> = vars.iter().map(|ty| self.complete(*ty)).collect();
         let (mut id, method) = (id, self.state.def(id));
-        if let Some(DefKind::Method { generic, protocol }) = &method.kind {
+        if let Some(DefKind::Method { generic, protocol, .. }) = &method.kind {
             let own = args.remove(0);
             let Some(found) = self.state.implementation(*protocol, &own) else {
                 if self.is_final {
@@ -2107,6 +2125,11 @@ impl<'a> Engine<'a> {
         };
         let suspensions: Vec<Type> = types.suspensions.iter().map(|t| self.complete(*t)).collect();
         let mut functions = Vec::new();
+        let locals = (0..).map(LocalId).zip(&body.locals);
+        self.declared = locals.filter_map(|(id, l)| Some((id, l.declared()?))).collect();
+        if let Some((params, _)) = &body.method {
+            self.declared.extend(main.params.iter().copied().zip(params.iter().cloned()));
+        }
         for (index, (function, ret)) in body.functions.iter().zip(returns).enumerate() {
             self.function = index;
             functions.push(ir::Function {
@@ -2117,6 +2140,10 @@ impl<'a> Engine<'a> {
                 captures: function.captures.len(),
                 params: function.captures.iter().chain(&function.params).copied().collect(),
                 suspends: suspensions[index] == Type::suspension(true),
+                ret_modes: match &body.method {
+                    Some((_, ret)) if index == 0 => Some(ret.clone()),
+                    _ => function.ret.as_ref().map(|annotation| annotation.modes.clone()),
+                },
                 body: match function.leaves {
                     Some(_) => {
                         let (value, ty) = (self.lower(&function.body), ret.clone());
@@ -2131,6 +2158,7 @@ impl<'a> Engine<'a> {
             functions,
             locals: std::mem::take(&mut self.locals),
             names: body.locals.iter().map(|local| local.name.clone()).collect(),
+            declared: std::mem::take(&mut self.declared),
         };
         if self.diagnostics.is_empty() {
             own::own(Layouts::new(self.state), &mut code);
@@ -2214,9 +2242,7 @@ impl<'a> Engine<'a> {
             ExprKind::LocalFunction(index) => {
                 ir::ExprKind::Closure(ir::Callee::Local(*index), self.captures(*index, span))
             }
-            ExprKind::Op(op, _, _, args) if op.is_comparison() => {
-                self.lower_comparison(*op, args, span)
-            }
+            ExprKind::Op(op, _, _, args) if op.is_comparison() => self.lower_comparison(*op, args),
             ExprKind::Op(Op::Atom, _, _, args) => {
                 let value = self.lower_all(args);
                 let inner = Type::new(Con::Option, [value[0].ty.clone()]);
@@ -2231,7 +2257,7 @@ impl<'a> Engine<'a> {
                 let args = args.into_iter().map(|arg| self.text_of(arg)).collect();
                 ir::ExprKind::Op(Op::Str, args)
             }
-            ExprKind::Op(op, _, _, args) if op.waits() => {
+            ExprKind::Op(op, name, _, args) if op.waits() => {
                 let mut args = self.lower_all(args);
                 let suspends = args.first().is_none_or(|function| function.ty.suspends());
                 match (op, suspends) {
@@ -2252,8 +2278,24 @@ impl<'a> Engine<'a> {
                         // Nothing can cancel it.
                         let [last, first] = [args.pop(), args.pop()].map(Option::unwrap);
                         let call = |function: ir::Expr, ty: Type| {
-                            ir::Expr::new(ty, span, ir::ExprKind::CallValue(vec![function]))
+                            let call = match function.kind {
+                                ir::ExprKind::Closure(callee, held) if name == "defer" => {
+                                    ir::ExprKind::Call(callee, held)
+                                }
+                                _ => ir::ExprKind::CallValue(vec![function]),
+                            };
+                            ir::Expr::new(ty, span, call)
                         };
+                        if name == "defer" {
+                            // Called directly, they can use values with one owner.
+                            let result = self.new_local(&ty);
+                            let then = vec![call(last, Type::UNIT)];
+                            let value = Box::new(self.read(result, span));
+                            let end =
+                                ir::Expr::new(ty.clone(), span, ir::ExprKind::Do(then, value));
+                            let bindings = vec![(result, call(first, ty))];
+                            return let_all(bindings, end);
+                        }
                         let locals = [&first, &last].map(|value| self.new_local(&value.ty));
                         let result = self.new_local(&ty);
                         let then = vec![call(self.read(locals[1], span), Type::UNIT)];
@@ -2476,6 +2518,15 @@ impl<'a> Engine<'a> {
             ExprKind::Replace(held, value) => {
                 ir::ExprKind::Op(Op::Replace(*held), vec![self.lower(value)])
             }
+            // What it promises about functions is checked when they get to the local.
+            ExprKind::Ascribe(Annotation { modes, .. }, inner) if *modes != Modes::Plain => {
+                let value = self.lower(inner);
+                let local = self.new_local(&value.ty);
+                let declared = Declared { mark: None, modes: Some(modes.clone()) };
+                self.declared.insert(local, declared);
+                let read = self.read(local, span);
+                ir::ExprKind::Let(local, Box::new(value), Box::new(read))
+            }
             ExprKind::Ascribe(_, inner) | ExprKind::Steady(inner, ..) => return self.lower(inner),
             ExprKind::Error => unreachable!(),
         };
@@ -2697,6 +2748,7 @@ mod tests {
             current: 0,
             function: 0,
             locals: Vec::new(),
+            declared: BTreeMap::new(),
             requests: Vec::new(),
             bounds: Vec::new(),
             steady: None,

@@ -293,6 +293,9 @@ impl State {
         if self.resource(ty).is_some() {
             return Some(format!("#<{ty}>").into());
         }
+        if let Some(protocol) = self.dynamic_protocol(ty) {
+            return Some(format!("#<dyn {}>", protocol.name).into());
+        }
         const ALL: &[(&str, &str)] = &[
             ("Task", "#<task>"),
             ("Reader", "#<reader>"),
@@ -308,7 +311,7 @@ impl State {
     /// Whether what a type consists of is hidden outside of the library.
     pub fn is_opaque(&self, named: &Named) -> bool {
         let def = self.type_def(named.id);
-        if def.resource.is_some() {
+        if def.resource.is_some() || self.is_dynamic(named.id) {
             return true;
         }
         let def = def.def;
@@ -373,7 +376,7 @@ impl State {
             def.namespace == namespace
                 && !def.is_private
                 && def.instance.is_none()
-                && !matches!(def.part, Some(Part::Implementation(..)))
+                && !matches!(def.part, Some(Part::Implementation(..) | Part::Dynamic(_)))
         })
     }
 

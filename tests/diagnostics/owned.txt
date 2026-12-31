@@ -120,6 +120,7 @@ error: `t` is used after it was given away
    |         - a function that isn't known takes it over here
    |               ^ used here
    = it has one owner at a time, and that is no longer this code
+   = a function that only borrows it has the type `(Fn [^:borrow Token] s64)`
 
 error: `global` can't be given away
   --> owned.abel:72:23
@@ -194,3 +195,114 @@ error: `t` is used after it was given away
    |                                             - `share` takes it over here
    |                                                                      ^ used here
    = it has one owner at a time, and that is no longer this code
+
+error: `shut` takes over an argument that is only lent to it
+  --> owned.abel:98:29
+ 7 | (defn shut [t] (show (close t)))
+   |             - this is taken over
+   ...
+97 | (defn views ^s64 [^(Fn [^:borrow Token] s64) f ^Token t] (+ (f t) (f t)))
+   |                                              - what `views` gives to this is only lent
+98 | (defn gives-taker [] (views shut (->Token 1)))
+   |                             ^^^^ given here
+   = expected `(Fn [^:borrow Token] s64)`, found `(Fn [Token] s64)`
+
+error: this function takes over an argument that is only lent to it
+  --> owned.abel:99:31
+97 | (defn views ^s64 [^(Fn [^:borrow Token] s64) f ^Token t] (+ (f t) (f t)))
+   |                                              - what `views` gives to this is only lent
+   ...
+99 | (defn gives-closure [] (views (fn [t] (shut t)) (->Token 1)))
+   |                               ^^^^^^^^^^^^^^^^^ given here
+   |                                             - given away here
+   = expected `(Fn [^:borrow Token] s64)`, found `(Fn [Token] s64)`
+
+error: `f` takes over an argument that is only lent to it
+   --> owned.abel:100:46
+ 97 | (defn views ^s64 [^(Fn [^:borrow Token] s64) f ^Token t] (+ (f t) (f t)))
+    |                                              - what `views` gives to this is only lent
+    ...
+100 | (defn passes-on [^(Fn [Token] s64) f] (views f (->Token 1)))
+    |                                              ^ given here
+    = expected `(Fn [^:borrow Token] s64)`, found `(Fn [Token] s64)`
+
+error: `shut` takes over an argument that is only lent to it
+   --> owned.abel:102:33
+  7 | (defn shut [t] (show (close t)))
+    |             - this is taken over
+    ...
+101 | (defn infers [f x] (+ (f x) (f x)))
+    |               - what `infers` gives to this is only lent
+102 | (defn gives-inferred [] (infers shut (->Token 1)))
+    |                                 ^^^^ given here
+    = expected `(Fn [^:borrow Token] s64)`, found `(Fn [Token] s64)`
+
+error: `t` can't be given away
+   --> owned.abel:103:41
+103 | (defn borrows [^:borrow ^Token t] (shut t))
+    |                 ------- this says that it is only borrowed
+    |                                         ^ `shut` takes it over here
+
+error: `t` is used after it was given away
+   --> owned.abel:105:48
+105 | (defn uses-after [^Token t] (+ (takes t) (show t)))
+    |                                       - `takes` takes it over here
+    |                                                ^ used here
+    = it has one owner at a time, and that is no longer this code
+
+error: `shut` takes over an argument that is only lent to it
+   --> owned.abel:107:32
+  7 | (defn shut [t] (show (close t)))
+    |             - this is taken over
+    ...
+107 | (defn holds-taker [] (->Viewer shut))
+    |                                ^^^^ given here
+    = expected `(Fn [^:borrow Token] s64)`, found `(Fn [Token] s64)`
+
+error: `views` doesn't fit, because of what functions borrow
+   --> owned.abel:109:34
+108 | (defn needs-more [^(Fn [(Fn [Token] s64) Token] s64) run] (run shut (->Token 1)))
+    |                                                      --- declared here
+109 | (defn gives-views [] (needs-more views))
+    |                                  ^^^^^ given here
+    = expected `(Fn [(Fn [Token] s64) Token] s64)`, found `(Fn [(Fn [^:borrow Token] s64) ^:borrow Token] s64)`
+
+error: `shut` takes over an argument that is only lent to it
+   --> owned.abel:110:51
+  7 | (defn shut [t] (show (close t)))
+    |             - this is taken over
+    ...
+110 | (defn returns-taker ^(Fn [^:borrow Token] s64) [] shut)
+    |                                                   ^^^^ given here
+    = expected `(Fn [^:borrow Token] s64)`, found `(Fn [Token] s64)`
+
+error: `shut` takes over an argument that is only lent to it
+   --> owned.abel:111:41
+  7 | (defn shut [t] (show (close t)))
+    |             - this is taken over
+    ...
+111 | (def viewing ^(Fn [^:borrow Token] s64) shut)
+    |                                         ^^^^ given here
+    = expected `(Fn [^:borrow Token] s64)`, found `(Fn [Token] s64)`
+
+error: `self` can't be given away
+   --> owned.abel:117:40
+115 |   (peek ^s64 [^:borrow self])
+    |                ------- this says that it is only borrowed
+    ...
+117 | (extend Store Token (peek [self] (shut self)) (finish [self] (show self)))
+    |                                        ^^^^ `shut` takes it over here
+
+error: `t` is used after it was given away
+   --> owned.abel:118:55
+118 | (defn finishes-twice [^Token t] (+ (finish t) (finish t)))
+    |                                            - `finish for Token` takes it over here
+    |                                                       ^ used here
+    = it has one owner at a time, and that is no longer this code
+
+error: a `Token` can't be in a `Dyn`
+   --> owned.abel:121:26
+121 | (defn dynamic [^Token t] (dyn Store t))
+    |                          ^^^^^^^^^^^^^
+    = it has one owner, but a `Dyn` can have several
+    = a record with a `(Shared Token)` can implement the protocol instead

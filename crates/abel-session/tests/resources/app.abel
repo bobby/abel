@@ -5,9 +5,14 @@
 
 (defn both ^string [^t/item a ^t/item b] (str (t/item.name a) "+" (t/item.name b)))
 
-(defn ^:takes finish ^string [^t/item item] (t/item.name item))
+(defn finish ^string [^:take ^t/item item] (t/item.name item))
 
 (defn name-of ^string [^(Shared t/item) shared] (t/item.name @shared))
+
+; A callback that borrows can be called more than once.
+(defn visit ^(~> string) [^(Fn [^:borrow t/item] (~> string)) f ^t/item item]
+  (str (f item) (f item)))
+(defn each-of [f item] (str (f item) (f item)))
 
 (defn wait-shared ^(~> string) [^(Shared t/item) a ^(Shared t/item) b]
   (t/item.wait @a @b))
@@ -158,6 +163,9 @@
                  all (write! writer (m/make (array "a" "b" "c")))]
              (str (cat (join names)) all (t/count))))
     43 (str (cat (m/names (array))) (count (m/make (array))) (count (m/notes (array))))
+    44 (let [a (t/->item "a") b (t/->item "b")]
+         (str (visit t/item.name a) (visit (fn [i] (t/item.wait i i)) a) (each-of t/item.name b)
+           (t/count)))
     100 (str (t/count))
     "?"))
 

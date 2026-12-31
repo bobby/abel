@@ -1,0 +1,20 @@
+error: `^:borrow` is only for parameters
+ --> misplaced.abel:3:19
+3 | (defrecord Item [^:borrow ^s64 id])
+  |                   ^^^^^^^ remove this
+  = such as `(defn f [^:borrow item] ...)` or `(Fn [^:borrow a] b)`
+  = anything else always owns what it has
+
+error: `^:take` is only for parameters
+ --> misplaced.abel:4:26
+4 | (defvariant Slot (full [^:take ^s64 id]))
+  |                          ^^^^^ remove this
+  = such as `(defn f [^:borrow item] ...)` or `(Fn [^:borrow a] b)`
+  = anything else always owns what it has
+
+error: `^:take` is only for parameters
+ --> misplaced.abel:5:8
+5 | (defn ^:take on-name [t] t)
+  |        ^^^^^ remove this
+  = such as `(defn f [^:borrow item] ...)` or `(Fn [^:borrow a] b)`
+  = anything else always owns what it has

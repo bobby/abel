@@ -775,6 +775,8 @@ fn tasks_end_in_any_order() {
         (17, "err bad!"),
         (18, "err bad!"),
         (19, "[\"p1P1\" \"p2P2\" \"p3P3\"]"),
+        (20, "U1U1?U"),
+        (22, "O1O1"),
     ];
     std::thread::scope(|scope| {
         for (number, expected) in expected {
@@ -818,6 +820,27 @@ fn tasks_end_in_any_order() {
             });
         }
     });
+}
+
+/// Whatever `defer` promises is done exactly once, wherever a task is cancelled.
+#[test]
+fn deferred_cleanup_always_runs() {
+    let app = compile(TASKS);
+    let (mut cancelled, mut begun) = (0, [0; 4]);
+    let mut check = |outcome: &Outcome| {
+        let count = |start| outcome.notes.iter().filter(|note| note.starts_with(start)).count();
+        assert_eq!(count("begin"), count("end"), "{:?}", outcome.notes);
+        assert!(outcome.notes.last().unwrap().starts_with("end 0"), "{:?}", outcome.notes);
+        cancelled += outcome.results.iter().filter(|result| *result == "(cancelled)").count();
+        begun[count("begin").min(4) - 1] += 1;
+    };
+    explore(&app, &[20], &mut check);
+    explore(&app, &[21], &mut check);
+    explore(&app, &[22], &mut check);
+    explore(&app, &[20, 21], &mut check);
+    explore(&app, &[22, 20], &mut check);
+    println!("{cancelled} cancelled, {begun:?} began");
+    assert!(cancelled > 100 && begun.iter().filter(|count| **count > 0).count() > 2);
 }
 
 #[test]

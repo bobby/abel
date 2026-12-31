@@ -316,6 +316,8 @@ pub enum Builtin {
     Swap,
     /// Traps if a condition is false. A message can follow it.
     Assert,
+    /// Makes a value whose implementation of a protocol is found at run time.
+    Dyn,
     /// Replaces imports while its body is evaluated.
     WithRedefs,
     /// Checks that its body can't suspend.
@@ -438,6 +440,7 @@ pub const BUILTINS: &[(&str, Builtin)] = {
         ("swap!", Swap),
         ("compare-and-set!", Exact(Op::AtomCompare, 3)),
         ("assert", Assert),
+        ("dyn", Dyn),
         ("with-redefs", WithRedefs),
         ("atomic", Atomic),
         ("spawn", Spawn),
@@ -537,6 +540,7 @@ impl Builtin {
             | Builtin::Assoc
             | Builtin::Swap
             | Builtin::Assert
+            | Builtin::Dyn
             | Builtin::WithRedefs
             | Builtin::Atomic
             | Builtin::Spawn

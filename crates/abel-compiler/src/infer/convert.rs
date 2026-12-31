@@ -1,5 +1,8 @@
 //! Numbers of different types that meet.
 //!
+//! A number is converted without being asked to only if the other type holds every value of
+//! its own, so this never rounds or traps. Everything else must be written.
+//!
 //! What an operation converts its operands to depends on all of their types, so it waits
 //! until they are known. If inference comes to a halt, `decide` settles what is left. It
 //! considers all remaining uses of a type together, so the order of expressions doesn't
@@ -44,7 +47,7 @@ enum Rule<'a> {
     /// The type is decided elsewhere. There is one part.
     Expected,
     /// The table decides it, and it must be one of these.
-    Operands(Mask),
+    Operands { accepts: Mask, name: &'a str },
     /// The arguments for a parameter that is only a type variable. The variable may be
     /// decided by the types of other arguments too.
     Shared { accepts: Option<Mask>, elsewhere: bool },
@@ -52,39 +55,25 @@ enum Rule<'a> {
     Compared { op: Op, name: &'a str, head: Span },
 }
 
-/// The type that an operation on two numbers converts them to.
-fn join(a: Prim, b: Prim) -> Prim {
-    let (narrow, wide) = if a.bits() <= b.bits() { (a, b) } else { (b, a) };
-    match (a.is_float(), b.is_float()) {
-        (true, true) => wide,
-        (true, false) | (false, true) => {
-            let int = if a.is_float() { b } else { a };
-            match a != Prim::F64 && b != Prim::F64 && int.bits() <= 16 {
-                true => Prim::F32,
-                false => Prim::F64,
-            }
-        }
-        _ if a.is_signed() == b.is_signed() => wide,
-        _ if wide.is_signed() && narrow.bits() < wide.bits() => wide,
-        // The signed type isn't wider, so it takes the next size.
-        _ => match wide.bits() {
-            8 => Prim::S16,
-            16 => Prim::S32,
-            _ => Prim::S64,
-        },
+/// Whether a type holds every value of another. This decides what is converted without being
+/// asked to where a type is expected.
+fn converts(from: Prim, to: Prim) -> bool {
+    match (from.is_float(), to) {
+        (true, _) => to.is_float() && from.bits() <= to.bits(),
+        (false, Prim::F32) => from.bits() <= 16,
+        (false, Prim::F64) => from.bits() <= 32,
+        _ => to.range().0 <= from.range().0 && from.range().1 <= to.range().1,
     }
 }
 
-/// Whether a number is converted without being asked to where another type is expected.
-fn converts(from: Prim, to: Prim) -> bool {
-    join(from, to) == to && (from, to) != (Prim::U64, Prim::S64)
-}
-
-/// The join of several types, which doesn't depend on their order.
-fn join_all(all: impl IntoIterator<Item = Prim>) -> Option<Prim> {
-    let mut all: Vec<_> = all.into_iter().collect();
-    all.sort();
-    all.into_iter().reduce(join)
+/// The smallest type that holds every value of some others, if there is one. Integers only
+/// become decimals if they meet some.
+fn join(types: Mask) -> Option<Prim> {
+    let has_float = types.meet(Mask::FLOAT).is_some();
+    let all = Prim::ALL.into_iter().filter(|to| Mask::NUMBER.contains(*to));
+    all.filter(|to| to.is_float() == has_float)
+        .filter(|to| types.filter(|from| !converts(from, *to)).is_none())
+        .min_by_key(|to| (to.bits(), to.is_signed()))
 }
 
 impl Literal {
@@ -106,9 +95,6 @@ impl Literal {
         }
     }
 }
-
-/// The type of a name that starts as an integer literal, before it is decided.
-const NAMED: Mask = Mask::S64_OR_F64;
 
 /// The number types a shape could still be, if nothing else is possible.
 fn number(shape: &Shape) -> Option<Mask> {
@@ -173,7 +159,7 @@ impl<'a> Engine<'a> {
         &mut self,
         args: &'a [Expr],
         accepts: Mask,
-        name: &str,
+        name: &'a str,
         head: Span,
     ) -> Ty {
         // Integers become decimals where those are needed.
@@ -190,7 +176,7 @@ impl<'a> Engine<'a> {
         let to = self.new_type(Shape::Scalar(accepts), Some(Reason { span: head, text }));
         // Anything else was reported.
         if parts.len() == args.len() {
-            self.require(Pending::Join(Join { parts, to, rule: Rule::Operands(accepts) }));
+            self.require(Pending::Join(Join { parts, to, rule: Rule::Operands { accepts, name } }));
         }
         to
     }
@@ -213,7 +199,8 @@ impl<'a> Engine<'a> {
     pub(super) fn name_literal(&mut self, value: &'a Expr, ty: Ty) {
         if literal(value).is_some()
             && let (root, Shape::Scalar(mask), reason) = self.root(ty)
-            && let Some(mask) = mask.meet(NAMED)
+            && let Some(mask) = mask.meet(Mask::NAMED)
+            && let Some(mask) = mask.filter(|prim| literal(value).unwrap().fits(prim))
         {
             let text = "this starts as a literal".to_owned();
             let reason = reason.clone().or(Some(Reason { span: value.span, text }));
@@ -279,9 +266,9 @@ impl<'a> Engine<'a> {
                     // The decimal types often lead to the same result, and so do those of
                     // a name.
                     Some(mask)
-                        if mask.single().is_some() || mask == NAMED || mask == Mask::FLOAT =>
+                        if mask.single().is_some() || mask.is_named() || mask == Mask::FLOAT =>
                     {
-                        fixed.push(mask);
+                        fixed.push((*part, mask));
                     }
                     _ => return false,
                 },
@@ -291,61 +278,129 @@ impl<'a> Engine<'a> {
             self.equate(join);
             return true;
         }
-        if let Rule::Compared { op: Op::Eq | Op::Ne, name, head } = join.rule {
-            let is_int = |mask: &Mask| mask.is_within(Mask::INT);
-            let is_float = |mask: &Mask| mask.is_within(Mask::FLOAT);
-            let has_float = fixed.iter().any(is_float)
-                || literals.iter().any(|(_, literal)| matches!(literal, Literal::Float));
-            if fixed.iter().any(is_int) && has_float {
-                let message = "an integer and a decimal number are never equal";
-                let mut diagnostic =
-                    Diagnostic::at(head, message, format!("`{name}` compares them"));
-                for (part, shape) in join.parts.iter().zip(&shapes) {
-                    let text = format!("this is {}", self.describe(shape));
-                    diagnostic = diagnostic.label(part.span, text);
-                }
-                self.diagnostics.push(diagnostic.note("use `==` to compare them by value"));
-                return true;
-            }
-        }
         let must_be_float = matches!(
             join.rule,
-            Rule::Operands(Mask::FLOAT) | Rule::Shared { accepts: Some(Mask::FLOAT), .. }
+            Rule::Operands { accepts: Mask::FLOAT, .. }
+                | Rule::Shared { accepts: Some(Mask::FLOAT), .. }
         );
-        let common = |prims: &[Prim]| {
-            let mut common = join_all(prims.iter().copied()).unwrap();
+        let common = |types: Mask| {
+            // Only decimals keep their size in a division.
+            let has_int = types.meet(Mask::INT).is_some();
+            let wide = (must_be_float && has_int).then_some(Prim::F64);
+            let mut common = self::join(types.with(wide))?;
             for (_, literal) in &literals {
-                if !literal.fits(common) && !(must_be_float && !common.is_float()) {
-                    common = self::join(common, literal.default());
+                if !literal.fits(common) {
+                    let own = if common.is_float() { Prim::F64 } else { literal.default() };
+                    common = self::join(Mask::of(common).with(Some(own)))?;
                 }
             }
-            // Only decimals keep their size in a division.
-            match must_be_float && prims.iter().any(|prim| !prim.is_float()) {
-                true => Prim::F64,
-                false => common,
-            }
+            literals.iter().all(|(_, literal)| literal.fits(common)).then_some(common)
         };
-        let mut choices: Vec<Vec<Prim>> = vec![Vec::new()];
-        for mask in &fixed {
-            let prims = Prim::ALL.into_iter().filter(|prim| mask.contains(*prim));
-            choices = prims
-                .flat_map(|prim| choices.iter().map(move |all| [&all[..], &[prim]].concat()))
+        // Each choice has what those with the same possibilities could be.
+        let mut groups: Vec<(Mask, usize)> = Vec::new();
+        for (_, mask) in &fixed {
+            match groups.iter_mut().find(|(other, _)| other == mask) {
+                Some((_, count)) => *count += 1,
+                None => groups.push((*mask, 1)),
+            }
+        }
+        let mut choices: Vec<Vec<Mask>> = vec![Vec::new()];
+        for (mask, count) in &groups {
+            choices = (mask.subsets(*count))
+                .flat_map(|set| choices.iter().map(move |all| [&all[..], &[set]].concat()))
                 .collect();
         }
-        let to = common(&choices[0]);
-        if choices.iter().any(|prims| common(prims) != to) {
+        let choices: Vec<_> = (choices.into_iter())
+            .filter_map(|sets| {
+                let types = sets.iter().fold(sets[0], |all, set| {
+                    all.with(Prim::ALL.into_iter().filter(|prim| set.contains(*prim)))
+                });
+                Some((sets, common(types)?))
+            })
+            .collect();
+        let Some((_, to)) = choices.first() else {
+            self.report_unmixable(join, &shapes, must_be_float);
+            return true;
+        };
+        // What a name that starts as a literal meets can decide its type.
+        for (i, (mask, _)) in groups.iter().enumerate() {
+            let left = mask.filter(|prim| choices.iter().any(|(sets, _)| sets[i].contains(prim)));
+            if let Some(left) = left.filter(|left| left != mask) {
+                for (part, _) in fixed.iter().filter(|(_, other)| other == mask) {
+                    let text = format!("this is used as {left}");
+                    self.narrow(part.ty, left, Reason { span: part.span, text }, part.span);
+                }
+                return self.try_join(join);
+            }
+        }
+        if choices.iter().any(|(_, other)| other != to) {
             return false;
         }
-        let span = join.parts[0].span;
+        let (to, span) = (*to, join.parts[0].span);
         let ty = self.scalar(to, span, format!("this uses `{to}`"));
-        for (part, literal) in literals {
-            let own = if literal.fits(to) { to } else { literal.default() };
-            let own = self.scalar(own, part.span, format!("this is `{own}`"));
+        for (part, _) in literals {
+            let own = self.scalar(to, part.span, format!("this is `{to}`"));
             self.unify(part.ty, own, part.span);
         }
         self.unify(ty, join.to, span);
         self.convert_parts(join);
         true
+    }
+
+    /// Reports numbers for which there is no type that holds all of their values.
+    fn report_unmixable(&mut self, join: &Join<'a>, shapes: &[Shape], must_be_float: bool) {
+        let mut diagnostic = Diagnostic::at(join.parts[0].span, "", "");
+        diagnostic.labels.clear();
+        let mut found: Vec<String> = Vec::new();
+        for (part, shape) in join.parts.iter().zip(shapes) {
+            let what = match part.literal {
+                Some(Literal::Int(value)) => value.to_string(),
+                _ if number(shape) == Some(Mask::FLOAT) => "`f64`".to_owned(),
+                _ if number(shape).is_some_and(Mask::is_named) => "`s64`".to_owned(),
+                _ => self.describe(shape),
+            };
+            let text = format!("this is {what}");
+            let reason = self.root(part.ty).2.clone();
+            diagnostic = diagnostic.label(part.span, text);
+            if let Some(reason) =
+                reason.filter(|reason| part.literal.is_none() && reason.span != part.span)
+            {
+                diagnostic = diagnostic.label(reason.span, reason.text);
+            }
+            // In a division, only what can't become a decimal is the problem.
+            let is_fine = |prim: Prim| converts(prim, Prim::F64);
+            let is_fine = match part.literal {
+                Some(literal) => literal.fits(Prim::F64),
+                None => number(shape).and_then(Mask::single).is_some_and(is_fine),
+            };
+            if !found.contains(&what) && !(must_be_float && is_fine) {
+                found.push(what);
+            }
+        }
+        let has_float = must_be_float
+            || shapes.iter().any(|shape| number(shape).is_some_and(|m| m.is_within(Mask::FLOAT)));
+        diagnostic.message = match join.rule {
+            Rule::Operands { name, .. } if must_be_float => format!(
+                "`{name}` needs decimal numbers, but `f64` can't hold every {}",
+                found.join(" or ")
+            ),
+            _ => format!(
+                "{} can't be mixed, because no type holds all their values",
+                found.join(" and ")
+            ),
+        };
+        diagnostic = diagnostic.note(match has_float {
+            true => "convert it with `(f64 ...)`, which rounds large integers",
+            false => "convert one with `(s64 ...)` or `(u64 ...)`, which trap if it doesn't fit",
+        });
+        if let Rule::Operands { name: "/", .. } = join.rule {
+            diagnostic = diagnostic.note("`quot` divides integers");
+        }
+        self.diagnostics.push(diagnostic);
+        // Whatever uses the result needn't be reported too.
+        let (span, to) = (join.parts[0].span, if has_float { Prim::F64 } else { Prim::S64 });
+        let to = self.scalar(to, span, format!("this is taken to be `{to}`"));
+        self.unify(join.to, to, span);
     }
 
     fn convert_parts(&mut self, join: &Join<'a>) {
@@ -362,10 +417,22 @@ impl<'a> Engine<'a> {
             return true;
         }
         let (Some(from), Some(to)) = (number(from_shape), number(to_shape)) else { return false };
-        if from.is_within(Mask::FLOAT) && to == NAMED {
+        if from.is_within(Mask::FLOAT) && to.is_named() {
             let reason = Reason { span: part.span, text: "this is a decimal number".into() };
             self.narrow(join.to, Mask::of(Prim::F64), reason, part.span);
             return false;
+        }
+        // A name that starts as a literal is what it is used as, if it can be.
+        let allowed = [
+            (part.ty, from, from.filter(|from| to.single().is_none_or(|to| converts(from, to)))),
+            (join.to, to, to.filter(|to| from.single().is_none_or(|from| converts(from, to)))),
+        ];
+        for (ty, mask, left) in allowed {
+            if let Some(left) = left.filter(|left| mask.is_named() && *left != mask) {
+                let reason = Reason { span: part.span, text: format!("this is used as {left}") };
+                self.narrow(ty, left, reason, part.span);
+                return self.try_expected(join);
+            }
         }
         let (Some(from), Some(to)) = (from.single(), to.single()) else { return false };
         match converts(from, to) {
@@ -427,7 +494,7 @@ impl<'a> Engine<'a> {
             let decided = |ty: Ty| number(self.shape(ty)).and_then(Mask::single);
             let is_open = |ty: Ty| {
                 let (root, shape, _) = self.root(ty);
-                !shape.is_decided() && shape.mask() != Some(NAMED) && may_set(root)
+                !shape.is_decided() && !shape.mask().is_some_and(Mask::is_named) && may_set(root)
             };
             let mut known: Vec<_> =
                 join.parts.iter().filter_map(|part| Some((decided(part.ty)?, part.ty))).collect();
@@ -479,7 +546,10 @@ impl<'a> Engine<'a> {
                 self.unify(ty, *to, span);
                 continue;
             }
-            let mut to = join_all(lower.iter().map(|(prim, _)| *prim)).unwrap();
+            // If nothing holds them all, that is reported where they meet.
+            let first = lower.iter().map(|(prim, _)| *prim).min().unwrap();
+            let all = Mask::of(first).with(lower.iter().map(|(prim, _)| *prim));
+            let mut to = join(all).unwrap_or(first);
             if self.shape(ty).mask() == Some(Mask::FLOAT) && !to.is_float() {
                 to = Prim::F64;
             }
@@ -503,14 +573,17 @@ impl<'a> Engine<'a> {
             if let Rule::Shared { elsewhere: true, .. } = join.rule
                 && join.parts.iter().all(|part| part.literal.is_some())
                 && let Shape::Any | Shape::Scalar(_) = self.shape(join.to)
-                && self.shape(join.to).mask().is_none_or(|mask| !mask.is_within(NAMED))
+                && self.shape(join.to).mask().is_none_or(|mask| !mask.is_within(Mask::NAMED))
             {
                 let to = join.to;
                 for part in &join.parts {
                     self.unify(part.ty, to, part.span);
                 }
                 if let (root, Shape::Scalar(mask), reason) = self.root(to)
-                    && let Some(mask) = mask.meet(NAMED)
+                    && let Some(mask) = mask.meet(Mask::NAMED)
+                    && let Some(mask) = mask.filter(|prim| {
+                        join.parts.iter().all(|part| part.literal.unwrap().fits(prim))
+                    })
                 {
                     self.nodes[root.0] = Node::Root(Shape::Scalar(mask), reason.clone());
                     changed = true;
@@ -524,7 +597,9 @@ impl<'a> Engine<'a> {
         let all = joins.iter().flat_map(|join| join.parts.iter().map(|p| p.ty).chain([join.to]));
         let mut changed = false;
         for ty in all {
-            if let (root, Shape::Scalar(NAMED), reason) = self.root(ty) {
+            if let (root, Shape::Scalar(mask), reason) = self.root(ty)
+                && mask.is_named()
+            {
                 let shape = Shape::Scalar(Mask::of(Prim::S64));
                 self.nodes[root.0] = Node::Root(shape, reason.clone());
                 changed = true;
@@ -549,96 +624,8 @@ impl<'a> Engine<'a> {
         ir::Expr::new(to, span, ir::ExprKind::Op(op, vec![value]))
     }
 
-    pub(super) fn lower_comparison(
-        &mut self,
-        op: Op,
-        args: &'a [Expr],
-        span: Span,
-    ) -> ir::ExprKind {
+    pub(super) fn lower_comparison(&mut self, op: Op, args: &'a [Expr]) -> ir::ExprKind {
         let op = if op == Op::SameNumber { Op::Eq } else { op };
-        let [a, b] = args else { unreachable!() };
-        let (a, b) = (self.lower_value(a), self.lower_value(b));
-        let is_signed =
-            |ty: &Type| matches!(ty, Type::Prim(prim) if prim.is_int() && prim.is_signed());
-        let is_wide = |ty: &Type| *ty == Prim::U64.into();
-        let first_signed = is_signed(&a.ty) && is_wide(&b.ty);
-        if !first_signed && !(is_wide(&a.ty) && is_signed(&b.ty)) {
-            let to = match a.ty == b.ty {
-                true => a.ty.clone(),
-                false => join(a.ty.prim(), b.ty.prim()).into(),
-            };
-            let args = vec![self.convert(a, to.clone()), self.convert(b, to)];
-            return ir::ExprKind::Op(op, args);
-        }
-        // No type holds both, but a negative number is less than any `u64`.
-        let locals = [self.new_local(&a.ty), self.new_local(&b.ty)];
-        let [mut x, mut y] = locals.map(|local| self.read(local, span));
-        let signed = if first_signed { &mut x } else { &mut y };
-        let zero = ir::Expr::new(signed.ty.clone(), span, ir::ExprKind::Int(0));
-        let test = ir::ExprKind::Op(Op::Lt, vec![signed.clone(), zero]);
-        let wrap = ir::ExprKind::Op(Op::Wrap(Prim::U64), vec![signed.clone()]);
-        *signed = ir::Expr::new(Prim::U64.into(), span, wrap);
-        let if_negative = match op {
-            Op::Eq => false,
-            Op::Ne => true,
-            Op::Lt | Op::Le => first_signed,
-            _ => !first_signed,
-        };
-        let new = |kind| ir::Expr::new(Prim::Bool.into(), span, kind);
-        let choice = new(ir::ExprKind::If(
-            Box::new(new(test)),
-            Box::new(new(ir::ExprKind::Bool(if_negative))),
-            Box::new(new(ir::ExprKind::Op(op, vec![x, y]))),
-        ));
-        let inner = new(ir::ExprKind::Let(locals[1], Box::new(b), Box::new(choice)));
-        ir::ExprKind::Let(locals[0], Box::new(a), Box::new(inner))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    const NUMBERS: [Prim; 10] = [
-        Prim::S8,
-        Prim::S16,
-        Prim::S32,
-        Prim::S64,
-        Prim::U8,
-        Prim::U16,
-        Prim::U32,
-        Prim::U64,
-        Prim::F32,
-        Prim::F64,
-    ];
-
-    /// The smallest type that holds every value of both, found by looking at ranges.
-    #[test]
-    fn the_table() {
-        let holds = |to: Prim, from: Prim| {
-            if from.is_float() {
-                return to.is_float() && to.bits() >= from.bits();
-            }
-            let (min, max) = from.range();
-            match to {
-                Prim::F32 => from.bits() <= 16,
-                // Rounding is accepted here.
-                Prim::F64 => true,
-                _ => to.range().0 <= min && max <= to.range().1,
-            }
-        };
-        for a in NUMBERS {
-            for b in NUMBERS {
-                let all = NUMBERS.into_iter().filter(|to| holds(*to, a) && holds(*to, b));
-                let has_float = a.is_float() || b.is_float();
-                let best = all
-                    .filter(|to| to.is_float() == has_float)
-                    .min_by_key(|to| (to.bits(), to.is_signed()));
-                // Only `u64` with a signed type has none.
-                assert_eq!(join(a, b), best.unwrap_or(Prim::S64), "{a} {b}");
-                assert_eq!(join(a, b), join(b, a));
-                assert_eq!(converts(a, b), best == Some(b), "{a} {b}");
-            }
-        }
+        ir::ExprKind::Op(op, args.iter().map(|arg| self.lower(arg)).collect())
     }
 }

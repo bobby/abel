@@ -614,11 +614,10 @@ impl Session {
                 let def = state.def(id);
                 let ty = match def.kind() {
                     _ if def.is_macro() => "macro".to_owned(),
-                    DefKind::Function { signature, .. } => signature.to_string(),
-                    DefKind::Generic { generic, .. } | DefKind::Method { generic, .. } => {
-                        generic.to_string()
+                    DefKind::Function { .. } | DefKind::Generic { .. } | DefKind::Method { .. } => {
+                        state.show_function(id)
                     }
-                    DefKind::Value { .. } => state.show_type(def.value_type().unwrap()),
+                    DefKind::Value { .. } => state.show_value(id),
                     DefKind::Type(_) => "type".to_owned(),
                     DefKind::Protocol { .. } => "protocol".to_owned(),
                 };
@@ -977,8 +976,9 @@ impl Session {
         }
         last.call(&mut self.store, &[], &mut results)?;
         let memory = self.memory.data(&self.store);
-        let value =
-            Value::read(self.compiler.state(), self.compiler.namespace(), ty, &results, memory);
+        let state = self.compiler.state();
+        let value = Value::read(state, self.compiler.namespace(), ty, &results, memory)
+            .with_type(state.show_modes(ty, &unit.entry_modes));
         if let Some(release) = instance.get_func(&mut self.store, RELEASE) {
             release.call(&mut self.store, &results, &mut [])?;
         }
@@ -1120,7 +1120,8 @@ impl Session {
         let parts: Vec<_> = (0..count).map(|i| self.globals[&global_name(*global, i)]).collect();
         let flat: Vec<_> = parts.iter().map(|part| part.get(&mut self.store)).collect();
         let memory = self.memory.data(&self.store);
-        Value::read(state, self.compiler.namespace(), ty, &flat, memory)
+        let value = Value::read(state, self.compiler.namespace(), ty, &flat, memory);
+        value.with_type(state.show_value(id))
     }
 
     /// The function that stands for an import in the session's modules.

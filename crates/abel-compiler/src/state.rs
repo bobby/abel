@@ -2,6 +2,7 @@ use crate::DefId;
 use crate::infer::Input;
 use crate::ir::Code;
 use crate::library::{CLI, HTTP, always_visible};
+use crate::modes::{Declared, Modes};
 use crate::protocol::{Head, Implementation, Part};
 use crate::types::{Con, Generic, Named, Prim, Signature, Type, TypeId};
 use crate::wit::Import;
@@ -28,6 +29,8 @@ pub struct State {
     pub(crate) instances: HashMap<(DefId, Arc<[Type]>), DefId>,
     /// How types implement protocols.
     pub(crate) implementations: HashMap<(DefId, Head), Implementation>,
+    /// For each protocol, the type of its dynamic values.
+    pub(crate) dynamics: HashMap<DefId, Dynamic>,
     /// The imports that have a stream with items of a type or, if the first part is true, such
     /// a future, and which of their streams and futures it is.
     pub(crate) channels: HashMap<(bool, Type), Vec<(Import, u32)>>,
@@ -35,6 +38,15 @@ pub struct State {
     pub(crate) bundled_files: Vec<abel_syntax::FileId>,
     /// The value of the last expression, which `*1` names, if a session keeps it.
     pub(crate) last: Option<DefId>,
+}
+
+/// The type `(Dyn P)`.
+#[derive(Clone)]
+pub(crate) enum Dynamic {
+    /// A hidden record with a function for each method.
+    Type(DefId),
+    /// There is none, because of the method at the span.
+    Unable(Span, String),
 }
 
 /// A record or variant type. It never changes: redefining a name makes a new type.
@@ -66,6 +78,8 @@ pub enum TypeKind {
 pub struct Field {
     pub name: String,
     pub ty: Type,
+    /// What the type says about which arguments functions borrow.
+    pub modes: Modes,
     pub span: Span,
 }
 
@@ -284,6 +298,10 @@ pub enum DefKind {
     /// A protocol's method. The first variable is the type that implements the protocol.
     Method {
         generic: Generic,
+        /// What was written about each parameter and the result. Those without a mark are
+        /// taken over.
+        declared: Arc<[Declared]>,
+        ret_modes: Modes,
         protocol: DefId,
     },
 }
@@ -313,6 +331,19 @@ impl State {
             let is_current = matches!(self.def(ty.def).kind, Some(DefKind::Type(now)) if now == id);
             Some((id, &**ty.exported.as_ref().filter(|_| is_current)?))
         })
+    }
+
+    /// Whether a type is that of a protocol's dynamic values.
+    pub(crate) fn is_dynamic(&self, id: TypeId) -> bool {
+        matches!(self.def(self.type_def(id).def).part, Some(Part::Dynamic(_)))
+    }
+
+    /// The protocol whose dynamic values a type has.
+    pub fn dynamic_protocol(&self, ty: &Type) -> Option<&Def> {
+        match self.def(self.type_def(ty.named()?.id).def).part {
+            Some(Part::Dynamic(protocol)) => Some(self.def(protocol)),
+            _ => None,
+        }
     }
 
     /// Whether another definition is exported in its place, because its types have resources of

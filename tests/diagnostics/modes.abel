@@ -1,0 +1,10 @@
+(ns modes)
+
+(defrecord ^:owned Token [^s64 id])
+(defn both-marks [^:borrow ^:take ^Token t] (:id t))
+(defn on-result ^:borrow ^s64 [^Token t] (:id t))
+(defn in-result [^(Fn [Token] ^:borrow Token) f] f)
+(defn in-argument [^(Option ^:borrow Token) t] t)
+(defn on-local [^Token t] (let [^:borrow u t] (:id u)))
+(defprotocol Store (peek ^s64 [^:borrow self]))
+(extend Store Token (peek [^:take self] (:id self)))

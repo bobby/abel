@@ -7,6 +7,7 @@ use crate::infer::{Inferred, Input, Output, Request, Solved, infer, specialize};
 use crate::ir::{self, Code};
 use crate::layout::Layouts;
 use crate::library::{BUNDLED, CLI, HTTP, LAST, Library, always_visible};
+use crate::modes::{Modes, no_mark};
 use crate::owned::{Checker, OWNED, has_mark};
 use crate::protocol::{Extended, Part, check_methods, method_names};
 use crate::resolve::{
@@ -58,6 +59,8 @@ pub struct Unit {
     pub values: Vec<DefId>,
     /// An expression to evaluate, as a function with no parameters.
     pub entry: Option<(Type, Arc<Code>)>,
+    /// What is known about functions in its value.
+    pub entry_modes: Modes,
     /// The definition that holds the value of such an expression instead, if it is kept.
     pub last: Option<DefId>,
     /// Functions that no longer type-check.
@@ -395,6 +398,7 @@ fn def_syntax(form: &Form) -> std::result::Result<DefSyntax<'_>, Diagnostic> {
             .note(format!("write `{name}`; its type variables are those that its parts use")));
     }
     let name = def_name(name_form)?;
+    no_mark(name_form)?;
     if is_type && is_type_variable(name) {
         let message = format!("`{name}` can't name a type");
         return Err(Diagnostic::at(name_form.span, message, "")
@@ -624,10 +628,10 @@ impl Compiler {
             captures: 0,
             params: Vec::new(),
             ret: ret.clone(),
+            ret_modes: None,
             body: ir::Expr::new(ret.clone(), def.span, call),
         };
-        let code =
-            Arc::new(ir::Code { functions: vec![function], locals: Vec::new(), names: Vec::new() });
+        let code = Arc::new(ir::Code::of(function, Vec::new()));
         self.change(|c| {
             c.unit.entry = Some((ret, code));
             Ok(())
@@ -688,8 +692,14 @@ impl Compiler {
                 let id = c.declare(scope, form, true)?;
                 c.unit.defined = Some(id);
                 let new = c.methods(id);
-                if c.define_protocols(&[id])? || old != new {
+                if c.define_protocols(&[id], true)? || old != new {
+                    let methods = c.implement_dynamics(&[id])?;
+                    c.compile(&methods, false)?;
                     let mut changed = vec![id];
+                    let is_its_type =
+                        |def: &Def| matches!(def.part, Some(Part::Dynamic(p)) if p == id);
+                    let types = c.state.defs().filter(|(_, def)| is_its_type(def));
+                    changed.extend(types.map(|(id, _)| id));
                     changed.extend(old.into_values().chain(new.into_values()));
                     c.recheck_dependents(&changed, &[])?;
                 }
@@ -928,10 +938,11 @@ impl Compiler {
         // Nothing that uses a broken type or protocol can be checked.
         let mut result = self.define_types(&types).map(|_| ());
         if result.is_ok() {
-            result = self.define_protocols(&protocols).map(|_| ());
+            result = self.define_protocols(&protocols, false).map(|_| ());
         }
         let mut unimplemented = Vec::new();
         if result.is_ok() && !has_broken_type {
+            others.extend(self.implement_dynamics(&protocols)?);
             for (form, scope) in implementations {
                 match self.extend(scope, form, false) {
                     Ok(extended) => others.extend(extended.methods),
@@ -1409,7 +1420,12 @@ impl Compiler {
                     diagnostics.push(diagnostic);
                     Type::UNIT
                 });
-                fields.push(Field { name: name.to_owned(), ty, span: form.span });
+                if let Err(diagnostic) = no_mark(form) {
+                    diagnostics.push(diagnostic);
+                }
+                let modes = annotation_form(form).ok().flatten().map(Modes::read);
+                let (name, modes) = (name.to_owned(), modes.unwrap_or_default());
+                fields.push(Field { name, ty, modes, span: form.span });
             }
             fields
         };
@@ -1447,7 +1463,7 @@ impl Compiler {
     }
 
     /// If the newest type repeats the previous definition of its name, goes back to that.
-    fn keep_same_type(&mut self, id: DefId) -> bool {
+    pub(crate) fn keep_same_type(&mut self, id: DefId) -> bool {
         let Some(DefKind::Type(new_id)) = self.state.def(id).kind else { unreachable!() };
         let is_older = |ty: &&TypeId| self.state.type_def(**ty).def == id;
         let ids: Vec<_> = (0..new_id.0).map(TypeId).collect();
@@ -1474,6 +1490,7 @@ impl Compiler {
             old.len() == new.len()
                 && (old.iter().zip(new))
                     .all(|(o, n)| o.name == n.name && o.ty == rename(&n.ty, new_id, old_id))
+                && old.iter().zip(new).all(|(o, n)| o.modes == n.modes)
         };
         let same = match (&self.state.type_def(old_id).kind, &self.state.type_def(new_id).kind) {
             _ if params != self.state.type_def(old_id).params => false,
@@ -1736,7 +1753,14 @@ impl Compiler {
                 unreachable!("only generic functions are specialized")
             };
             let (deps, form, span) = (def.deps.clone(), def.form.clone(), def.span);
-            let broken = def.broken.clone();
+            let (mut broken, mut is_unfit) = (def.broken.clone(), false);
+            if recheck && broken.is_none() && !self.state.fits(generic, &args) {
+                // What asked for it is broken, and must ask again once it no longer is.
+                let message = format!("`{}` doesn't work for these types", def.name);
+                let diagnostics = Arc::new(vec![Diagnostic::at(span, message, "")]);
+                broken = Some(Broken { diagnostics });
+                is_unfit = true;
+            }
             let result = match &broken {
                 Some(_) => Ok((Output::broken(generic.specialize(&args)), Vec::new())),
                 None if self.state.is_derived(origin) => {
@@ -1745,6 +1769,9 @@ impl Compiler {
                 }
                 None => specialize(&self.state, group, *index, &args),
             };
+            if is_unfit {
+                self.state.instances.remove(&(origin, args.clone()));
+            }
             let def = self.state.def_mut(id);
             (def.deps, def.form, def.span) = (deps, form, span);
             match result {
@@ -1800,7 +1827,9 @@ impl Compiler {
             }
         }
         if let Some((_, code)) = &self.unit.entry {
-            diagnostics.extend(Checker::new(&self.state).entry(code));
+            let (modes, mistakes) = Checker::new(&self.state).entry(code);
+            self.unit.entry_modes = modes;
+            diagnostics.extend(mistakes);
         }
         if diagnostics.is_empty() {
             return Ok(changed);
@@ -1984,6 +2013,10 @@ impl Compiler {
         let dependents = affected.into_iter().filter(|id| !changed.contains(id) && !is_done(id));
         let (types, dependents): (Vec<_>, Vec<_>) =
             dependents.partition(|id| self.state.def(*id).class == Class::Type);
+        // Other types can mention those of dynamic values, which follow from protocols.
+        let is_dynamic = |id: &DefId| matches!(self.state.def(*id).part, Some(Part::Dynamic(_)));
+        let (dynamic, types): (Vec<_>, Vec<_>) = types.into_iter().partition(is_dynamic);
+        dynamic.iter().for_each(|id| self.renew_dynamic(*id));
         for id in &types {
             let def = self.state.def(*id);
             let (form, ns) = (def.form.clone(), def.namespace.clone());
@@ -2000,7 +2033,7 @@ impl Compiler {
         }
         let (protocols, mut dependents): (Vec<_>, Vec<_>) =
             dependents.into_iter().partition(|id| self.state.def(*id).class == Class::Protocol);
-        self.define_protocols(&protocols)?;
+        self.define_protocols(&protocols, false)?;
         dependents.retain(|id| !matches!(self.state.def(*id).part, Some(Part::Method(_))));
         self.stale = dependents.iter().copied().collect();
         for step in self.before_expansion(&dependents) {

@@ -7,7 +7,7 @@ error: expected `s64`, found `f64`
   |                        --- declared `f64` here
 7 |   (price 100 rate))
   |              ^^^^ this is `f64`
-  = only a wider type is converted to automatically; use `(s64 ...)`
+  = numbers are converted only to types that hold all their values; use `(s64 ...)`
 
 error: expected `bool`, found `s64`
   --> types.abel:10:3
@@ -23,7 +23,7 @@ error: expected `s64`, found a decimal number
    |     ----------- `price` returns `s64`
 15 |     1.5))
    |     ^^^ this is a decimal number
-   = only a wider type is converted to automatically; use `(s64 ...)`
+   = numbers are converted only to types that hold all their values; use `(s64 ...)`
 
 error: expected `bool`, found `s64`
   --> types.abel:18:7
@@ -34,6 +34,16 @@ error: expected `bool`, found `s64`
    |       ^ this is `s64`
    = Abel has no truthiness: compare the value explicitly
 
+error: `s64` and `f64` can't be mixed, because no type holds all their values
+  --> types.abel:21:6
+20 | (defn mixed [^s64 a ^f64 b]
+   |               --- declared `s64` here
+   |                      --- declared `f64` here
+21 |   (+ a b))
+   |      ^ this is `s64`
+   |        - this is `f64`
+   = convert it with `(f64 ...)`, which rounds large integers
+
 error: expected `u8`, found `s64`
   --> types.abel:24:19
 23 | (defn narrowing [^s64 total]
@@ -41,12 +51,54 @@ error: expected `u8`, found `s64`
 24 |   (let [^u8 small total] small))
    |          -- declared `u8` here
    |                   ^^^^^ this is `s64`
-   = only a wider type is converted to automatically; use `(u8 ...)`
+   = numbers are converted only to types that hold all their values; use `(u8 ...)`
 
-error: an integer and a decimal number are never equal
-  --> types.abel:27:4
+error: `s64` and `f64` can't be mixed, because no type holds all their values
+  --> types.abel:27:6
+26 | (defn never-equal [^s64 a ^f64 b]
+   |                     --- declared `s64` here
+   |                            --- declared `f64` here
 27 |   (= a b))
-   |    ^ `=` compares them
-   |      - this is `s64`
+   |      ^ this is `s64`
    |        - this is `f64`
-   = use `==` to compare them by value
+   = convert it with `(f64 ...)`, which rounds large integers
+
+error: `/` needs decimal numbers, but `f64` can't hold every `s64`
+  --> types.abel:30:6
+29 | (defn divides [^s64 a ^s64 b]
+   |                 --- declared `s64` here
+   |                        --- declared `s64` here
+30 |   (/ a b))
+   |      ^ this is `s64`
+   |        - this is `s64`
+   = convert it with `(f64 ...)`, which rounds large integers
+   = `quot` divides integers
+
+error: `u64` and `s64` can't be mixed, because no type holds all their values
+  --> types.abel:34:8
+34 |     (+ (+ total size) (+ total offset))))
+   |        ^^^^^^^^^^^^^^ this is `u64`
+   |           ----- this uses `u64`
+   |                       ---------------- this is `s64`
+   |                          ----- this is taken to be `s64`
+   = convert one with `(s64 ...)` or `(u64 ...)`, which trap if it doesn't fit
+
+error: `u64` and `s64` can't be mixed, because no type holds all their values
+  --> types.abel:34:26
+32 | (defn name-meets-both [^u64 size ^s64 offset]
+   |                                   --- declared `s64` here
+   ...
+34 |     (+ (+ total size) (+ total offset))))
+   |           ----- this is used as `u64`
+   |                          ^^^^^ this is `u64`
+   |                                ------ this is `s64`
+   = convert one with `(s64 ...)` or `(u64 ...)`, which trap if it doesn't fit
+
+error: expected `f64`, found `s64`
+  --> types.abel:37:3
+36 | (defn expects-decimal ^f64 [^s64 a]
+   |                        --- declared `f64` here
+   |                              --- declared `s64` here
+37 |   a)
+   |   ^ this is `s64`
+   = numbers are converted only to types that hold all their values; use `(f64 ...)`

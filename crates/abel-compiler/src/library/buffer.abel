@@ -76,9 +76,9 @@
 (defn ^:private ^:trusted aclone*3 ^(Array a) [^(Buffer a) buffer ^s64 start ^s64 end]
   (array-slice @(:items buffer) start end))
 
-(defn ^:trusted ^:takes freeze
+(defn ^:trusted freeze
   "Turns a buffer into an array, without copying it. The buffer can't be used any more."
-  ^(Array a) [^(Buffer a) buffer]
+  ^(Array a) [^:take ^(Buffer a) buffer]
   @(:items buffer))
 
 (defn ^:trusted read-into!

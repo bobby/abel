@@ -779,6 +779,52 @@ fn tasks_replace_imports() {
     assert!(failures(test).contains("division by zero"));
 }
 
+/// A session undoes what cancelled tasks and interrupted forms did.
+#[test]
+fn deferred_cleanup() {
+    let (mut test, gate) = with_gates();
+    let test = &mut test;
+    let run = |test: &mut Test, text: &str| eval_with_tasks(test, text);
+    run(test, "(def active (atom 0))").unwrap();
+    let define = "(defn turn [k n]
+        (swap! active inc)
+        (defer (swap! active dec))
+        (let [a (jobs/quick k)] (str a (source/fetch k) (quot 4 n))))";
+    run(test, define).unwrap();
+    let active = |test: &mut Test| run(test, "@active").unwrap();
+    // It ends by itself.
+    run(test, "(def t (spawn (turn \"a\" 2)))").unwrap();
+    assert_eq!(active(test), "1 : s64");
+    gate.add_permits(1);
+    assert_eq!(run(test, "(join t)").unwrap(), "\"AA2\" : string");
+    assert_eq!(active(test), "0 : s64");
+    // The program, or whoever is at the prompt, cancels it.
+    run(test, "(def t (spawn (turn \"a\" 2)))").unwrap();
+    assert_eq!(run(test, "(do (cancel t) @active)").unwrap(), "0 : s64");
+    run(test, "(def t (spawn (turn \"a\" 2)))").unwrap();
+    assert_eq!(active(test), "1 : s64");
+    test.session.cancel_tasks();
+    assert_eq!(active(test), "0 : s64");
+    // A trap ends a task like that too, before or after it waits.
+    run(test, "(def t (spawn (turn \"a\" 0)))").unwrap();
+    gate.add_permits(1);
+    assert_eq!(run(test, "(try-join t)").unwrap(), "(none) : (Option string)");
+    assert_eq!(active(test), "0 : s64");
+    assert!(failures(test).contains("division by zero"));
+    gate.add_permits(1);
+    assert!(run(test, "(turn \"a\" 0)").is_err());
+    assert_eq!(active(test), "0 : s64");
+    run(test, "(defn early [n] (swap! active inc) (defer (swap! active dec)) (let [x (quot 4 n)] (source/fetch \"k\") x))").unwrap();
+    assert!(run(test, "(early 0)").is_err());
+    assert_eq!(active(test), "0 : s64");
+    // A function that can't suspend keeps no record of its cleanup.
+    run(test, "(defn steady [n] (swap! active inc) (defer (swap! active dec)) (quot 4 n))")
+        .unwrap();
+    assert!(run(test, "(steady 0)").is_err());
+    assert_eq!(active(test), "1 : s64");
+    test.session.check_memory().unwrap();
+}
+
 /// What a test leaves behind doesn't go on during the next one.
 #[test]
 fn tests_leave_no_tasks() {

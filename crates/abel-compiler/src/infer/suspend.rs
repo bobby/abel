@@ -10,7 +10,7 @@
 use super::{Engine, Node, Reason, Shape, Ty};
 use crate::DefId;
 use crate::ir::{Await, Expr, ExprKind};
-use crate::resolve::ATOMIC_IS_STEADY;
+use crate::resolve::{ATOMIC_IS_STEADY, DEFER_IS_STEADY};
 use crate::types::{Con, Generic, Type};
 use abel_syntax::{Diagnostic, Span};
 
@@ -32,7 +32,8 @@ pub(super) struct Bound {
     target: Target,
     name: String,
     span: Span,
-    is_atomic: bool,
+    /// The form whose body can't suspend, if the call is directly in one.
+    form: Option<&'static str>,
 }
 
 /// Why something may suspend: a call, why its callee may, and so on.
@@ -77,20 +78,21 @@ impl<'a> Engine<'a> {
         let name = name.to_owned();
         if let Some((head, why)) = self.steady {
             let user = self.known_suspension(false, head, why.to_owned());
-            let is_atomic = why == ATOMIC_IS_STEADY;
-            self.bounds.push(Bound { user, used, caller: None, target, name, span, is_atomic });
+            let form = [(ATOMIC_IS_STEADY, "atomic"), (DEFER_IS_STEADY, "defer")];
+            let form = form.into_iter().find(|(text, _)| *text == why).map(|(_, form)| form);
+            self.bounds.push(Bound { user, used, caller: None, target, name, span, form });
             // The caller doesn't suspend because of this.
             return;
         }
         let caller = Some(caller);
-        self.bounds.push(Bound { user, used, caller, target, name, span, is_atomic: false });
+        self.bounds.push(Bound { user, used, caller, target, name, span, form: None });
     }
 
     /// Returns the part for a mention of a function as a value.
     pub(super) fn mentioned(&mut self, target: Target, name: &str, used: Ty, span: Span) -> Ty {
         let user = self.unknown_suspension();
         let name = name.to_owned();
-        self.bounds.push(Bound { user, used, caller: None, target, name, span, is_atomic: false });
+        self.bounds.push(Bound { user, used, caller: None, target, name, span, form: None });
         user
     }
 
@@ -105,7 +107,7 @@ impl<'a> Engine<'a> {
                     target: Target::Value,
                     name: self.state.def(id).name.clone(),
                     span,
-                    is_atomic: false,
+                    form: None,
                 });
             }
         }
@@ -149,27 +151,22 @@ impl<'a> Engine<'a> {
     /// Reports what suspends although it promises not to.
     pub(super) fn check_suspension(&mut self) {
         for index in 0..self.bounds.len() {
-            let Bound { user, used, caller, ref name, is_atomic, .. } = self.bounds[index];
+            let Bound { user, used, caller, ref name, form, .. } = self.bounds[index];
             if self.suspends(user) != Some(false) || self.suspends(used) != Some(true) {
                 continue;
             }
-            let message = match caller {
-                Some((def, function)) => {
-                    let caller = &self.inputs[def].body.functions[function].name;
-                    match &name[..] {
-                        THIS => {
-                            format!("`{caller}` can't suspend, but it calls a function that may")
-                        }
-                        _ => format!("`{caller}` can't suspend, but it calls `{name}`, which may"),
-                    }
+            let who = match caller {
+                Some((def, function)) => Some(&*self.inputs[def].body.functions[function].name),
+                None => form,
+            };
+            let message = match (who, &name[..]) {
+                (Some(who), THIS) => {
+                    format!("`{who}` can't suspend, but it calls a function that may")
                 }
-                None if is_atomic && name == THIS => {
-                    "`atomic` can't suspend, but it calls a function that may".to_owned()
+                (Some(who), _) => {
+                    format!("`{who}` can't suspend, but it calls `{name}`, which may")
                 }
-                None if is_atomic => {
-                    format!("`atomic` can't suspend, but it calls `{name}`, which may")
-                }
-                None => format!("expected a function that can't suspend, but `{name}` may"),
+                (None, _) => format!("expected a function that can't suspend, but `{name}` may"),
             };
             let mut chain = self.chain(index, &mut Vec::new()).into_iter();
             let (span, text) = chain.next().unwrap();

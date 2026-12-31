@@ -5,6 +5,7 @@
 
 use crate::DefId;
 use crate::library::{CORE, SYNTAX};
+use crate::modes::Modes;
 use crate::op::{Maker, Op, builtin};
 use crate::resolve::{Annotation, Expr, ExprKind, Resolver, SPECIAL, is_type_variable};
 use crate::state::State;
@@ -96,7 +97,7 @@ impl Resolver<'_> {
             ty = Type::new(Con::Array, [ty]);
         }
         let value = self.operand(form);
-        let annotation = Annotation { ty, span: form.span, suspends: false };
+        let annotation = Annotation { ty, span: form.span, suspends: false, modes: Modes::Plain };
         self.new_expr(form.span, ExprKind::Ascribe(annotation, Box::new(value)))
     }
 

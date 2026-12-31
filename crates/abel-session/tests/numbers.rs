@@ -314,19 +314,19 @@ enum Number {
 
 const NUMBERS: [&str; 10] = ["s8", "s16", "s32", "s64", "u8", "u16", "u32", "u64", "f32", "f64"];
 
-/// The table in DESIGN.md, written out.
+/// The table in DESIGN.md, written out, with nothing for numbers that can't be mixed.
 fn common(a: &str, b: &str) -> &'static str {
     let row = match a {
-        "s8" => ["s8", "s16", "s32", "s64", "s16", "s32", "s64", "s64", "f32", "f64"],
-        "s16" => ["s16", "s16", "s32", "s64", "s16", "s32", "s64", "s64", "f32", "f64"],
-        "s32" => ["s32", "s32", "s32", "s64", "s32", "s32", "s64", "s64", "f64", "f64"],
-        "s64" => ["s64", "s64", "s64", "s64", "s64", "s64", "s64", "s64", "f64", "f64"],
+        "s8" => ["s8", "s16", "s32", "s64", "s16", "s32", "s64", "", "f32", "f64"],
+        "s16" => ["s16", "s16", "s32", "s64", "s16", "s32", "s64", "", "f32", "f64"],
+        "s32" => ["s32", "s32", "s32", "s64", "s32", "s32", "s64", "", "f64", "f64"],
+        "s64" => ["s64", "s64", "s64", "s64", "s64", "s64", "s64", "", "", ""],
         "u8" => ["s16", "s16", "s32", "s64", "u8", "u16", "u32", "u64", "f32", "f64"],
         "u16" => ["s32", "s32", "s32", "s64", "u16", "u16", "u32", "u64", "f32", "f64"],
         "u32" => ["s64", "s64", "s64", "s64", "u32", "u32", "u32", "u64", "f64", "f64"],
-        "u64" => ["s64", "s64", "s64", "s64", "u64", "u64", "u64", "u64", "f64", "f64"],
-        "f32" => ["f32", "f32", "f64", "f64", "f32", "f32", "f64", "f64", "f32", "f64"],
-        _ => ["f64"; 10],
+        "u64" => ["", "", "", "", "u64", "u64", "u64", "u64", "", ""],
+        "f32" => ["f32", "f32", "f64", "", "f32", "f32", "f64", "", "f32", "f64"],
+        _ => ["f64", "f64", "f64", "", "f64", "f64", "f64", "", "f64", "f64"],
     };
     row[NUMBERS.iter().position(|ty| *ty == b).unwrap()]
 }
@@ -397,6 +397,15 @@ fn convert(number: Number, to: &str) -> Result<Number, String> {
         }
         _ => number,
     })
+}
+
+/// Whether two numbers can be the operands of an operation.
+fn can_mix(op: &str, a: &str, b: &str) -> bool {
+    let is_wide = |ty: &str| ty == "s64" || ty == "u64";
+    match op {
+        "/" => !is_wide(a) && !is_wide(b),
+        _ => !common(a, b).is_empty(),
+    }
 }
 
 /// The smaller number, or the larger one if `larger`, as Wasm defines it.
@@ -522,7 +531,7 @@ fn mixed_operations() {
             .collect();
         threads.into_iter().map(|thread| thread.join().unwrap()).sum()
     });
-    assert!(count > 40_000, "{count}");
+    assert!(count > 30_000, "{count}");
 }
 
 fn mixed_operations_of(a: &str, seed: u64) -> usize {
@@ -531,9 +540,14 @@ fn mixed_operations_of(a: &str, seed: u64) -> usize {
     let mut all = Vec::new();
     for b in NUMBERS {
         let ints = is_int(a) && is_int(b);
-        let equality = is_int(a) == is_int(b);
-        let ops = ANY.iter().filter(|op| **op != "=" || equality);
-        for op in ops.chain(INTEGERS.iter().filter(|_| ints)) {
+        for op in ANY.iter().chain(INTEGERS.iter().filter(|_| ints)) {
+            if !can_mix(op, a, b) {
+                let error = compile(&format!("(defn f [^{a} a ^{b} b] ({op} a b))")).err();
+                let error = error.unwrap_or_else(|| panic!("{op} accepts {a} and {b}"));
+                let is_wide = error.starts_with("error: `/` needs decimal numbers, but");
+                assert!(is_wide == (*op == "/") && error.contains("can't"), "{error}");
+                continue;
+            }
             let name = format!("op-{}", all.len());
             writeln!(text, "(defn ^:export {name} [^{a} a ^{b} b] ({op} a b))").unwrap();
             all.push((name, *op, b));
@@ -595,7 +609,7 @@ fn expected_types() {
     let mut random = Random(7);
     for from in NUMBERS {
         for to in NUMBERS {
-            let converts = common(from, to) == to && (from, to) != ("u64", "s64");
+            let converts = common(from, to) == to;
             for text in places(from, to) {
                 if !converts {
                     let error = compile(&text).err().unwrap_or_else(|| panic!("{text}"));

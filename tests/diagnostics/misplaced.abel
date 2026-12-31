@@ -1,0 +1,5 @@
+(ns misplaced)
+
+(defrecord Item [^:borrow ^s64 id])
+(defvariant Slot (full [^:take ^s64 id]))
+(defn ^:take on-name [t] t)

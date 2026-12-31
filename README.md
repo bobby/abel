@@ -41,9 +41,9 @@ echo tea | wasmtime run -S p3=y -W component-model-async=y greet.wasm Ada
 
 `abel.cli` has `exit` and `env`, for environment variables that `--env` lets the program see.
 
-Numbers have WIT's types, such as `u8`, `s64` and `f64`. Operations can mix them, and
-convert to a type that holds both: `(+ (u8 1) 2.5)` is `3.5`. Making a number narrower
-must be written, as in `(u8 n)`.
+Numbers have WIT's types, such as `u8`, `s64` and `f64`. Operations can mix them if
+there is a type that holds all values of both: `(+ (u8 1) 2.5)` is `3.5`. Whatever could
+round or trap must be written, as in `(u8 n)` or `(f64 n)` for an `s64`.
 
 Records and variants are checked, and pass to other components as they are:
 
@@ -124,6 +124,16 @@ its body doesn't wait:
 (atomic (reset! from 0) (swap! to + amount))  ; an error if anything here may suspend
 ```
 
+`defer` runs something when its function ends, also if `?` returns early or the task is
+cancelled while it waits:
+
+```clojure
+(defn with-turn [url]
+  (swap! active inc)
+  (defer (swap! active dec))
+  (load url))
+```
+
 `spawn` starts a task that goes on while the program does something else, and `join` waits for
 its result. A task belongs to a scope, and leaving `with-scope` cancels what is still running:
 
@@ -188,6 +198,14 @@ Protocols are implemented for types, and calls are resolved when compiling:
   (show [self] (match self (some x) (show x) (none) "nothing")))
 
 (show (some "tea"))  ;=> "tea"
+```
+
+`dyn` makes values of different types fit in one collection. Calls then find the
+implementation when the program runs:
+
+```clojure
+(def shown [(dyn Show "tea") (dyn Show (some "milk"))])  ; a (Vec (Dyn Show))
+(map show shown)  ;=> ["tea" "milk"]
 ```
 
 Macros are written as in Clojure, but return a `Result`, so that they can reject their
@@ -313,6 +331,14 @@ last use. `share` lets several others use it:
 (let [headers (share (http/->fields))
       both [headers headers]]
   (map (fn [h] (accepts-all? @h)) both))
+```
+
+A function value takes over what it is called with, unless its type says `^:borrow`:
+
+```clojure
+(defn check-twice [^(Fn [^:borrow http/fields] bool) f ^http/fields headers]
+  (and (f headers) (f headers)))
+(check-twice accepts-all? (http/->fields))
 ```
 
 A program can also implement a resource. With a WIT world that exports one, `^:export` marks the

@@ -3,11 +3,13 @@
 //! `infer` produces it without regard to memory, and `own` then decides which uses move
 //! a value and where values are dropped.
 
+use crate::modes::{Declared, Modes};
 use crate::op::Op;
 use crate::types::Type;
 use crate::wit::Import;
 use crate::{DefId, LocalId};
 use abel_syntax::Span;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// The code of one definition. The first function is the definition itself (or a
@@ -20,6 +22,16 @@ pub struct Code {
     /// Their names, or nothing for those that the source doesn't name. Later phases add
     /// locals without names.
     pub names: Vec<String>,
+    /// What was written about who owns their values.
+    pub declared: BTreeMap<LocalId, Declared>,
+}
+
+impl Code {
+    /// Code that is one function.
+    pub(crate) fn of(function: Function, locals: Vec<Type>) -> Self {
+        let functions = vec![function];
+        Self { functions, locals, names: Vec::new(), declared: BTreeMap::new() }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -29,6 +41,8 @@ pub struct Function {
     pub captures: usize,
     pub params: Vec<LocalId>,
     pub ret: Type,
+    /// What the result's type says about functions in it, if it has an annotation.
+    pub ret_modes: Option<Modes>,
     /// Whether it is compiled so that it can wait. See `suspend`.
     pub suspends: bool,
     pub body: Expr,

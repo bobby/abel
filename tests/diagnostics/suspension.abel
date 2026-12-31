@@ -36,3 +36,23 @@
 
 (defn use-pass-on []
   (pass-on fetch))
+
+(defn cleans-up [f id]
+  (defer (load-user id) (f id))
+  (swap! active inc))
+
+(defn too-deep [id]
+  (str (do (defer (reset! active 0)) id)))
+
+(defn nothing-follows []
+  (reset! active 1)
+  (defer (reset! active 0)))
+
+(defn goes-back [n]
+  (defer (reset! active 0))
+  (if (> n 0) (recur (dec n)) n))
+
+(defn fails-late ^(Result s64 string) [^(Result s64 string) r]
+  (defer (? r))
+  r)
+(def active (atom 0))

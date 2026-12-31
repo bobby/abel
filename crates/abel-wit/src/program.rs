@@ -92,6 +92,12 @@ impl Types<'_> {
                             resources in arrays and streams"
                     .into());
             }
+            Con::Named(_) if self.state.dynamic_protocol(ty).is_some() => {
+                return Err(format!(
+                    "a `{ty}` can't be passed between components, because it holds functions; \
+                     use a variant"
+                ));
+            }
             Con::Named(_)
                 if self.state.unreadable(ty).is_some() && self.state.resource(ty).is_none() =>
             {

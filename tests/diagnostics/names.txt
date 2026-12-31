@@ -10,34 +10,29 @@ error: Abel has no `nil`
   |                   ^^^
   = a function with nothing to return ends with `()`
 
-error: `defer` isn't supported yet
- --> names.abel:7:20
-7 | (defn planned [x] (defer x))
-  |                    ^^^^^
-
 error: `total` needs 1 argument, found 2
- --> names.abel:8:22
+ --> names.abel:7:22
 3 | (defn total [amount] (+ amount 1))
   |       ----- defined here
   ...
-8 | (defn wrong-count [] (total 1 2))
+7 | (defn wrong-count [] (total 1 2))
   |                      ^^^^^^^^^^^
 
 error: `total` is already defined
- --> names.abel:9:7
+ --> names.abel:8:7
 3 | (defn total [amount] (+ amount 1))
   |       ----- defined here
   ...
-9 | (defn total [x] x)
+8 | (defn total [x] x)
   |       ^^^^^
 
 error: unknown type `int`
-  --> names.abel:10:15
-10 | (defn typed [^int x] x)
-   |               ^^^
-   = Abel's integers are named as in WIT, such as `s64`
+ --> names.abel:9:15
+9 | (defn typed [^int x] x)
+  |               ^^^
+  = Abel's integers are named as in WIT, such as `s64`
 
 error: a file can only contain definitions
-  --> names.abel:11:1
-11 | (println 1)
+  --> names.abel:10:1
+10 | (println 1)
    | ^^^^^^^^^^^ this would be evaluated and discarded

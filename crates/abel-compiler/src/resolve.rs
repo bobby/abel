@@ -4,9 +4,10 @@
 use crate::expand::{Expander, Expansion, endless, explain_expansion};
 use crate::ir::LoopId;
 use crate::library::{CORE, is_bundled};
+use crate::modes::{Declared, Mark, Modes, mark, no_mark};
 use crate::op::{Builtin, Maker, Op, Printed, builtin, internal};
 use crate::quote::core_name;
-use crate::state::{Class, Field, Scope, State, TypeKind};
+use crate::state::{Class, DefKind, Dynamic, Field, Scope, State, TypeKind};
 use crate::types::{Con, Prim, Type};
 use crate::{DefId, LocalId};
 use abel_syntax::{Diagnostic, Form, Kind, Span, Symbol};
@@ -34,6 +35,7 @@ pub const SPECIAL: &[&str] = &[
     "do",
     "loop",
     "recur",
+    "defer",
     "and",
     "or",
     "cond",
@@ -48,15 +50,14 @@ pub const SPECIAL: &[&str] = &[
     "unquote-splicing",
 ];
 
-/// Forms in the design that aren't implemented yet.
-const PLANNED: &[&str] = &["defer"];
-
 #[derive(Clone, Debug)]
 pub struct Annotation {
     pub ty: Type,
     pub span: Span,
     /// For a function's result, whether `~>` says that the function may suspend.
     pub suspends: bool,
+    /// What it says about which arguments functions borrow.
+    pub modes: Modes,
 }
 
 #[derive(Debug)]
@@ -64,6 +65,8 @@ pub struct Local {
     pub name: String,
     pub span: Span,
     pub annotation: Option<Annotation>,
+    /// For a parameter, whether it is borrowed or taken over, if that was written.
+    pub mark: Option<(Mark, Span)>,
     /// The local function that binds it, or zero for the definition itself.
     owner: usize,
 }
@@ -71,7 +74,13 @@ pub struct Local {
 impl Local {
     /// A local of the definition itself that the source doesn't name.
     pub(crate) fn hidden(span: Span) -> Self {
-        Self { name: String::new(), span, annotation: None, owner: 0 }
+        Self { name: String::new(), span, annotation: None, mark: None, owner: 0 }
+    }
+
+    /// What was written about who owns its value.
+    pub(crate) fn declared(&self) -> Option<Declared> {
+        let modes = self.annotation.as_ref().map(|annotation| annotation.modes.clone());
+        (modes.is_some() || self.mark.is_some()).then_some(Declared { mark: self.mark, modes })
     }
 }
 
@@ -109,6 +118,9 @@ pub struct Body {
     pub deps: BTreeSet<DefId>,
     /// The type variables that annotations use, with where each was first.
     pub vars: Vec<(String, Span)>,
+    /// For the implementation of a method, what the protocol says about its parameters and
+    /// its result.
+    pub(crate) method: Option<(Arc<[Declared]>, Modes)>,
     pub(crate) expansions: Vec<Expansion>,
 }
 
@@ -210,12 +222,17 @@ enum Binding {
 struct Target {
     id: LoopId,
     params: Vec<LocalId>,
+    /// Whether the function ends after what is in this position, if it isn't repeated.
+    ends: bool,
+    /// Whether `defer` must run something before.
+    is_deferred: bool,
 }
 
 /// Why what is in `Steady` can't suspend.
 const SWAP_IS_STEADY: &str = "`swap!` needs a function that can't suspend";
 /// This one is about each call in it, not about one function.
 pub(crate) const ATOMIC_IS_STEADY: &str = "`atomic` needs a body that can't suspend";
+pub(crate) const DEFER_IS_STEADY: &str = "`defer` needs cleanup that can't suspend";
 
 /// The parts of a function form after its name.
 pub struct FnSyntax<'f> {
@@ -326,6 +343,19 @@ pub fn parse_part(
     vars: &mut Vars,
     own: Option<DefId>,
 ) -> Result<Type, Diagnostic> {
+    no_mark(form)?;
+    parse_marked(state, scope, form, deps, vars, own)
+}
+
+/// Reads the type of a parameter in a function's type, which can have a mark.
+fn parse_marked(
+    state: &State,
+    scope: Scope,
+    form: &Form,
+    deps: &mut BTreeSet<DefId>,
+    vars: &mut Vars,
+    own: Option<DefId>,
+) -> Result<Type, Diagnostic> {
     if let Some(name) = form.name().filter(|name| is_type_variable(name)) {
         let known = vars.iter().position(|(known, _)| known == name);
         let index = known.unwrap_or_else(|| {
@@ -378,6 +408,7 @@ pub fn parse_part(
     }
     if let Some([head, args @ ..]) = form.list() {
         let mut defined = None;
+        let is_dynamic = head.symbol().and_then(core_name) == Some("Dyn");
         if let Some(symbol) = head.symbol()
             && let Some(id) = state.lookup_visible(scope, symbol, head.span)?
             && state.def(id).class == Class::Type
@@ -385,7 +416,16 @@ pub fn parse_part(
             deps.insert(id);
             defined = Some(state.type_of_def(id));
         }
-        let parse = |form: &Form| parse_part(state, scope, form, deps, vars, own);
+        if is_dynamic && defined.is_none() {
+            let [protocol] = args else {
+                let message = format!("`Dyn` needs 1 protocol, found {}", args.len());
+                return Err(Diagnostic::at(form.span, message, "such as `(Dyn Show)`"));
+            };
+            let (protocol, id) = dynamic_type(state, scope, protocol)?;
+            deps.extend([protocol, id]);
+            return Ok(state.type_of_def(id));
+        }
+        let mut parse = |form: &Form| parse_part(state, scope, form, deps, vars, own);
         let (con, arity) = match head.symbol().and_then(core_name) {
             _ if let Some(Type::Con(con, params)) = &defined => (con.clone(), params.len()),
             Some("Fn") => {
@@ -397,10 +437,14 @@ pub fn parse_part(
                         example,
                     ));
                 };
+                no_mark(ret)?;
                 let suspends = suspending_result(ret);
-                let ret = suspends.unwrap_or(ret);
-                let parts: Result<Vec<_>, _> = params.iter().chain([ret]).map(parse).collect();
-                let mut parts = parts?;
+                let mut parts = Vec::new();
+                for param in params {
+                    mark(param)?;
+                    parts.push(parse_marked(state, scope, param, deps, vars, own)?);
+                }
+                parts.push(parse_part(state, scope, suspends.unwrap_or(ret), deps, vars, own)?);
                 parts.push(Type::suspension(suspends.is_some()));
                 return Ok(Type::new(Con::Fn, parts));
             }
@@ -416,9 +460,35 @@ pub fn parse_part(
                 format!("`{}` needs {}, found {}", shown(head), count(arity, "type"), args.len());
             return Err(Diagnostic::at(form.span, message, ""));
         }
-        return Ok(Type::new(con, args.iter().map(parse).collect::<Result<Vec<_>, _>>()?));
+        return Ok(Type::new(con, args.iter().map(&mut parse).collect::<Result<Vec<_>, _>>()?));
     }
     Err(unknown_type(form, form))
+}
+
+/// The name of a value that `dyn` puts into functions. It can't be written.
+pub(crate) const DYNAMIC: &str = "(dyn)";
+
+/// Finds a protocol, and the type of its dynamic values.
+fn dynamic_type(state: &State, scope: Scope, form: &Form) -> Result<(DefId, DefId), Diagnostic> {
+    let Some(symbol) = form.symbol() else {
+        let label = format!("this is {}", form.describe());
+        return Err(Diagnostic::at(form.span, "expected a protocol", label));
+    };
+    let Some(protocol) = state.lookup_visible(scope, symbol, form.span)? else {
+        let message = format!("unknown protocol `{symbol}`");
+        return Err(Diagnostic::at(form.span, message, ""));
+    };
+    match state.dynamics.get(&protocol) {
+        Some(Dynamic::Type(id)) => Ok((protocol, *id)),
+        Some(Dynamic::Unable(span, reason)) => {
+            let message = format!("`{symbol}` can't be used with `Dyn`");
+            Err(Diagnostic::at(form.span, message, "").label(*span, reason.clone()).note(
+                "which method is called is only known when the program runs, but not its types",
+            ))
+        }
+        None => Err(Diagnostic::at(form.span, format!("`{symbol}` isn't a protocol"), "")
+            .label(state.def(protocol).span, "defined here")),
+    }
 }
 
 fn unknown_type(form: &Form, head: &Form) -> Diagnostic {
@@ -426,9 +496,7 @@ fn unknown_type(form: &Form, head: &Form) -> Diagnostic {
     match head.name() {
         Some("~>") => Diagnostic::at(form.span, "`~>` marks the result of a function", "")
             .note("such as `(defn f ^(~> s64) [x] ...)` or `(Fn [s64] (~> s64))`"),
-        Some("Dyn") => {
-            Diagnostic::at(form.span, format!("the type `{form}` isn't supported yet"), "")
-        }
+        Some("Dyn") => diagnostic.note("`Dyn` is applied to a protocol, as in `(Dyn Show)`"),
         Some(SELF) => diagnostic.note("`Self` is only for the methods of a protocol"),
         Some("int" | "long" | "i64") => {
             diagnostic.note("Abel's integers are named as in WIT, such as `s64`")
@@ -604,6 +672,7 @@ impl<'a> Resolver<'a> {
             exprs: self.exprs,
             deps: self.deps,
             vars: self.vars,
+            method: None,
             expansions: self.expansions,
         })
     }
@@ -625,7 +694,7 @@ impl<'a> Resolver<'a> {
         annotation: Option<Annotation>,
     ) -> LocalId {
         let owner = *self.active.last().unwrap();
-        self.locals.push(Local { name: name.to_owned(), span, annotation, owner });
+        self.locals.push(Local { name: name.to_owned(), span, annotation, mark: None, owner });
         LocalId(self.locals.len() as u32 - 1)
     }
 
@@ -649,7 +718,15 @@ impl<'a> Resolver<'a> {
         None
     }
 
+    /// Reads the annotation of something that isn't a parameter.
     fn annotation(&mut self, form: &Form) -> Option<Annotation> {
+        if let Err(diagnostic) = no_mark(form) {
+            self.diagnostics.push(diagnostic);
+        }
+        self.type_of(form)
+    }
+
+    fn type_of(&mut self, form: &Form) -> Option<Annotation> {
         match annotation_form(form) {
             Ok(ty) => self.parse_type(ty?),
             Err(diagnostic) => {
@@ -661,7 +738,10 @@ impl<'a> Resolver<'a> {
 
     fn parse_type(&mut self, form: &Form) -> Option<Annotation> {
         match parse_type(self.state, self.names(), form, &mut self.deps, &mut self.vars) {
-            Ok(ty) => Some(Annotation { ty, span: form.span, suspends: false }),
+            Ok(ty) => {
+                let modes = Modes::read(form);
+                Some(Annotation { ty, span: form.span, suspends: false, modes })
+            }
             Err(diagnostic) => {
                 self.diagnostics.push(diagnostic);
                 None
@@ -674,6 +754,9 @@ impl<'a> Resolver<'a> {
         if let Ok(Some(form)) = annotation_form(params)
             && let Some(result) = suspending_result(form)
         {
+            if let Err(diagnostic) = no_mark(form).and_then(|()| no_mark(params)) {
+                self.diagnostics.push(diagnostic);
+            }
             let annotation = self.parse_type(result)?;
             return Some(Annotation { span: form.span, suspends: true, ..annotation });
         }
@@ -693,7 +776,13 @@ impl<'a> Resolver<'a> {
         let Kind::Vector(names) = &syntax.params.kind else { unreachable!() };
         let mut params = Vec::new();
         for form in names {
-            let annotation = self.annotation(form);
+            let annotation = self.type_of(form);
+            let mark = mark(form).unwrap_or_else(|diagnostic| {
+                self.diagnostics.push(diagnostic);
+                None
+            });
+            let in_library = self.state.is_library_file(form.span);
+            let mark = mark.filter(|(mark, _)| in_library || *mark != Mark::TakeOwned);
             let Some(name) = self.binding_name(form) else { continue };
             if let Some(first) =
                 params.iter().map(|p: &LocalId| &self.locals[p.0 as usize]).find(|l| l.name == name)
@@ -704,13 +793,14 @@ impl<'a> Resolver<'a> {
                 self.diagnostics.push(diagnostic);
             }
             let local = self.new_local(name, form.span, annotation);
+            self.locals[local.0 as usize].mark = mark;
             self.scope.push((name.to_owned(), Binding::Local(local)));
             params.push(local);
         }
         let ret = self.result_annotation(syntax.params);
         self.loops += 1;
-        let target = Target { id: self.loops - 1, params: params.clone() };
-        let id = target.id;
+        let (id, is_deferred) = (self.loops - 1, false);
+        let target = Target { id, params: params.clone(), ends: true, is_deferred };
         let mut body = self.body(syntax.body, syntax.params.span, Some(&target));
         if self.used_loops.contains(&id) {
             body = self.new_expr(
@@ -781,6 +871,9 @@ impl<'a> Resolver<'a> {
 
     /// A sequence of expressions whose last one is the result.
     fn body(&mut self, forms: &[Form], span: Span, target: Option<&Target>) -> Expr {
+        if let Some(expr) = self.deferring(forms, span, target, Self::body) {
+            return expr;
+        }
         let Some((last, rest)) = forms.split_last() else {
             return self.new_expr(span, ExprKind::Unit);
         };
@@ -790,6 +883,67 @@ impl<'a> Resolver<'a> {
         let first = rest.iter().map(|form| self.expr(form, None)).collect();
         let last = self.expr(last, target);
         self.new_expr(forms[0].span.to(last.span), ExprKind::Do(first, Box::new(last)))
+    }
+
+    /// Resolves a body with a `defer` at the end of a function. What follows that is a function
+    /// of its own, which `?` can leave.
+    fn deferring(
+        &mut self,
+        forms: &[Form],
+        span: Span,
+        target: Option<&Target>,
+        body: fn(&mut Self, &[Form], Span, Option<&Target>) -> Expr,
+    ) -> Option<Expr> {
+        let target = target.filter(|target| target.ends)?;
+        let is_defer = |form: &Form| {
+            let head = form.list().and_then(|parts| parts.first());
+            head.and_then(Form::symbol).and_then(core_name) == Some("defer")
+        };
+        let index = forms.iter().position(is_defer)?;
+        let (form, rest) = (&forms[index], &forms[index + 1..]);
+        let (head, cleanup) = form.list().unwrap().split_first().unwrap();
+        let first: Vec<_> = forms[..index].iter().map(|form| self.expr(form, None)).collect();
+        let problem = match (cleanup, rest) {
+            ([], _) => {
+                Some(("`defer` needs something to do", "such as `(defer (reset! busy false))`"))
+            }
+            (_, []) => Some((
+                "nothing follows this `defer`",
+                "it runs when what follows it in the body has ended",
+            )),
+            _ => None,
+        };
+        if let Some((message, note)) = problem {
+            self.diagnostics.push(Diagnostic::at(form.span, message, "").note(note));
+            return Some(self.new_expr(form.span, ExprKind::Error));
+        }
+        let target = Target { is_deferred: true, ..target.clone() };
+        let (rest, is_left) =
+            self.inner("defer", span, |this| body(this, rest, span, Some(&target)));
+        let (cleanup, leaves) = self.inner("defer", form.span, |this| {
+            let body = this.body(cleanup, form.span, None);
+            let body = ExprKind::Steady(Box::new(body), head.span, DEFER_IS_STEADY);
+            let body = this.new_expr(form.span, body);
+            let unit = this.new_expr(form.span, ExprKind::Unit);
+            this.new_expr(form.span, ExprKind::Do(vec![body], Box::new(unit)))
+        });
+        if leaves {
+            let message = "`?` can't be used in `defer`";
+            let diagnostic = Diagnostic::at(form.span, message, "")
+                .note("the function already has its result when this runs");
+            self.diagnostics.push(diagnostic);
+        }
+        let functions =
+            [rest, cleanup].map(|index| self.new_expr(form.span, ExprKind::LocalFunction(index)));
+        let call = ExprKind::Op(Op::Finally, "defer".into(), form.span, functions.into());
+        let mut last = self.new_expr(form.span, call);
+        if is_left {
+            last = self.new_expr(form.span, ExprKind::Left(Box::new(last)));
+        }
+        if first.is_empty() {
+            return Some(last);
+        }
+        Some(self.new_expr(span, ExprKind::Do(first, Box::new(last))))
     }
 
     /// Resolves an expression that isn't in tail position.
@@ -1042,8 +1196,6 @@ impl<'a> Resolver<'a> {
         if name == "nil" {
             diagnostic = Diagnostic::at(form.span, "Abel has no `nil`", "")
                 .note("a function with nothing to return ends with `()`");
-        } else if PLANNED.contains(&name) {
-            diagnostic = Diagnostic::at(form.span, format!("`{name}` isn't supported yet"), "");
         } else if self.together.iter().any(|other| other == name) {
             diagnostic = diagnostic
                 .note("`par` evaluates its values at the same time, so they can't use each other")
@@ -1622,6 +1774,9 @@ impl<'a> Resolver<'a> {
                         continue;
                     };
                     if is_fn && name == "let" {
+                        if let Err(diagnostic) = no_mark(binding) {
+                            self.diagnostics.push(diagnostic);
+                        }
                         if let Some(index) = self.fn_form(value, local_name) {
                             self.scope.push((local_name.to_owned(), Binding::Lambda(index)));
                         }
@@ -1640,7 +1795,8 @@ impl<'a> Resolver<'a> {
                     self.loops += 1;
                     let id = self.loops - 1;
                     let params: Vec<_> = bindings.iter().map(|(local, _)| *local).collect();
-                    let target = Target { id, params: params.clone() };
+                    let ends = target.is_some_and(|target| target.ends);
+                    let target = Target { id, params: params.clone(), ends, is_deferred: false };
                     let body = self.body(body, form.span, Some(&target));
                     ExprKind::Loop(id, params, bindings, Box::new(body))
                 };
@@ -1659,6 +1815,13 @@ impl<'a> Resolver<'a> {
                         .note("`recur` must be the last thing a `loop` or function does"),
                     );
                 };
+                if target.is_deferred {
+                    let message = "`recur` can't go back over a `defer`";
+                    return self
+                        .report(Diagnostic::at(form.span, message, "").note(
+                            "each round would need its own cleanup: call a function with it",
+                        ));
+                }
                 if target.params.len() != args.len() {
                     let message = format!(
                         "`recur` needs {}, found {}",
@@ -1670,6 +1833,11 @@ impl<'a> Resolver<'a> {
                 self.used_loops.insert(target.id);
                 ExprKind::Recur(target.id, target.params.clone(), args)
             }
+            "defer" => self
+                .report(Diagnostic::at(form.span, "`defer` can't be used here", "").note(
+                "it is for the body of a function, where what follows it is the last thing that \
+                     the function does",
+            )),
             "fn" => {
                 let Some(index) = self.fn_form(form, "fn") else { return ExprKind::Error };
                 let user = *self.active.last().unwrap();
@@ -1692,6 +1860,9 @@ impl<'a> Resolver<'a> {
 
     /// A body evaluated for its effects.
     fn then_unit(&mut self, body: &[Form], span: Span, target: Option<&Target>) -> Expr {
+        if let Some(expr) = self.deferring(body, span, target, Self::then_unit) {
+            return expr;
+        }
         // What has no value can stay in tail position.
         if body.last().is_some_and(has_no_value) {
             return self.body(body, span, target);
@@ -1733,6 +1904,9 @@ impl<'a> Resolver<'a> {
         if let Builtin::Atomic = builtin {
             let body = self.body(args, form.span, target);
             return ExprKind::Steady(Box::new(body), head.span, ATOMIC_IS_STEADY);
+        }
+        if let Builtin::Dyn = builtin {
+            return self.dynamic(form, args);
         }
         if let Builtin::WithRedefs = builtin {
             return self.with_redefs(form, args);
@@ -1847,6 +2021,7 @@ impl<'a> Resolver<'a> {
                 Builtin::Make(_)
                 | Builtin::Swap
                 | Builtin::Assert
+                | Builtin::Dyn
                 | Builtin::WithRedefs
                 | Builtin::Atomic
                 | Builtin::Spawn
@@ -2190,6 +2365,51 @@ impl<'a> Resolver<'a> {
         let put = op(self, Op::AtomPut, Some(call));
         let put = self.new_expr(form.span, put);
         ExprKind::Let(all, Box::new(put))
+    }
+
+    /// Resolves `(dyn Protocol value)`, which makes a record of functions that hold the value.
+    fn dynamic(&mut self, form: &Form, args: &[Form]) -> ExprKind {
+        let [protocol, value] = args else {
+            let message = format!("`dyn` needs a protocol and a value, found {}", args.len());
+            return self.report(Diagnostic::at(form.span, message, "such as `(dyn Show item)`"));
+        };
+        let value = self.expr(value, None);
+        let found = dynamic_type(self.state, self.names(), protocol);
+        let (protocol, id) = match found {
+            Ok(found) => found,
+            Err(diagnostic) => return self.report(diagnostic),
+        };
+        self.deps.extend([protocol, id]);
+        let Some(DefKind::Protocol { methods }) = &self.state.def(protocol).kind else {
+            unreachable!("it has a type for its values")
+        };
+        let local = self.new_local(DYNAMIC, value.span, None);
+        let methods = methods.values().map(|method| self.method_of(*method, local, form.span));
+        let methods = methods.collect();
+        let make = ExprKind::Make(Maker::Case(id, 0), "dyn".into(), methods);
+        let make = self.new_expr(form.span, make);
+        ExprKind::Let(vec![(local, value)], Box::new(make))
+    }
+
+    /// A function that calls a method with a value and its own parameters.
+    fn method_of(&mut self, method: DefId, value: LocalId, span: Span) -> Expr {
+        self.deps.insert(method);
+        let user = *self.active.last().unwrap();
+        let index = self.functions.len();
+        self.functions.push(None);
+        self.captures.push(Default::default());
+        self.active.push(index);
+        self.capture(value);
+        let count = self.state.arity(method) - 1;
+        let params: Vec<_> = (0..count).map(|_| self.new_local("", span, None)).collect();
+        let args = [value].into_iter().chain(params.iter().copied());
+        let args: Vec<_> = args.map(|arg| self.new_expr(span, ExprKind::Local(arg))).collect();
+        let body = self.new_expr(span, ExprKind::CallDef(method, args));
+        self.active.pop();
+        let name = self.state.def(method).name.clone();
+        self.functions[index] = Some(Lambda::outermost(&name, params, body, span));
+        self.captures[user].1.insert(index);
+        self.new_expr(span, ExprKind::LocalFunction(index))
     }
 
     /// Resolves `(with-redefs [import function ...] body...)`. The functions are evaluated
