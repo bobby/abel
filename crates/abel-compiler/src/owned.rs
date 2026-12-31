@@ -22,7 +22,7 @@ use crate::resolve::DYNAMIC;
 use crate::state::{Def, DefKind, State, TypeKind};
 use crate::types::{Con, Type};
 use crate::{DefId, LocalId};
-use abel_syntax::{Diagnostic, Kind, Span};
+use abel_syntax::{Diagnostic, Span};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -44,9 +44,7 @@ const ONCE: &[&str] = &["spawn*", "par-start", "par-try"];
 /// Whether a definition's name has a mark such as `^:private`.
 pub(crate) fn has_mark(form: &abel_syntax::Form, mark: &str) -> bool {
     let name = form.list().and_then(|items| items.get(1));
-    let is_mark =
-        |meta: &abel_syntax::Form| matches!(&meta.kind, Kind::Keyword(k) if *k.name == *mark);
-    name.is_some_and(|name| name.meta.iter().any(is_mark))
+    name.is_some_and(|name| crate::meta::find_mark(name, mark).is_some())
 }
 
 impl State {

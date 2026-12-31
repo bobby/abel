@@ -88,8 +88,15 @@ parameter vector for the result:
 (def ^string greeting "hello")
 ```
 
-- `^` before a symbol or a list gives a type. Before a keyword or a map it is ordinary
-  metadata.
+- `^` before a symbol or a list gives a type, and before a keyword a mark. As in Clojure,
+  these stand for a map: `^string name` is `^{:tag string} name`, and `^:borrow ^Source from` is
+  `^{:tag Source :borrow true} from`. The short forms are the usual ones. A map helps where
+  something has a value, as in `^{:export "path"}`, and macros that put several things together.
+- A map describes one name, not a whole signature. Each place reads the types and marks that it
+  has a use for.
+- What nobody knows is an error, as is a second type. So a misspelled `:borrow` is found.
+  Clojure ignores it, since its metadata is open and there for libraries to read.
+- A form keeps the way that it was written, and macros see that.
 - `(~> r)` marks a result that may suspend. An annotated result without it promises
   that the function never suspends, and the compiler checks this.
 - `(Fn [a b] r)` is a function type: parameter types, then the result.

@@ -1,0 +1,64 @@
+error: `:tagg` means nothing before a form
+ --> metadata.abel:3:18
+3 | (defn unknown [^{:tagg s64} x] x)
+  |                  ^^^^^
+  = there are `:tag`, `:export`, `:borrow`, `:cyclic`, `:http-handler`, `:main`, `:owned`, `:private`, `:take`, `:test`
+
+error: `:type` means nothing before a form
+ --> metadata.abel:4:27
+4 | (defn from-other-lisps [^{:type s64} x] x)
+  |                           ^^^^^
+  = did you mean `:tag`?
+
+error: `:borow` means nothing before a form
+ --> metadata.abel:5:22
+5 | (defn unknown-mark [^:borow x] x)
+  |                      ^^^^^^
+  = there are `:tag`, `:export`, `:borrow`, `:cyclic`, `:http-handler`, `:main`, `:owned`, `:private`, `:take`, `:test`
+
+error: `:tag` needs a type
+ --> metadata.abel:6:23
+6 | (defn no-type [^{:tag "s64"} x] x)
+  |                       ^^^^^ this is a string
+  = such as `^{:tag string}` or `^{:tag (Vec s64)}`
+
+error: `:tag` needs a type
+ --> metadata.abel:7:18
+7 | (defn no-value [^:tag x] x)
+  |                  ^^^^
+  = write the type itself, such as `^string`
+
+error: `:borrow` is `true` or `false`
+ --> metadata.abel:8:26
+8 | (defn no-flag [^{:borrow 1} x] x)
+  |                          ^ this is an integer
+
+error: this already has a type
+ --> metadata.abel:9:31
+9 | (defn two-types [^{:tag s64} ^u8 x] x)
+  |                         --- first type
+  |                               ^^ second type
+
+error: this has `^:borrow` already
+  --> metadata.abel:10:35
+10 | (defn two-marks [^{:borrow true} ^:take x] x)
+   |                    -------
+   |                                   ^^^^^ remove one of them
+
+error: a type has no type itself
+  --> metadata.abel:11:32
+11 | (defn typed-type [^(Vec ^{:tag s64} u8) x] x)
+   |                                ^^^ remove this
+   |                                     -- this is a type
+
+error: `:doc` means nothing before a form
+  --> metadata.abel:12:24
+12 | (defn expression [x] ^{:doc "x"} (inc x))
+   |                        ^^^^
+   = there are `:tag`, `:export`, `:borrow`, `:cyclic`, `:http-handler`, `:main`, `:owned`, `:private`, `:take`, `:test`
+
+error: `:pure` means nothing before a form
+  --> metadata.abel:13:25
+13 | (defn result ^{:tag s64 :pure true} [x] (inc x))
+   |                         ^^^^^
+   = there are `:tag`, `:export`, `:borrow`, `:cyclic`, `:http-handler`, `:main`, `:owned`, `:private`, `:take`, `:test`

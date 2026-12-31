@@ -275,6 +275,7 @@ fn method_syntax(form: &Form) -> std::result::Result<MethodSyntax<'_>, Diagnosti
         return Err(error(form.span));
     }
     let span = name.span;
+    no_mark(name)?;
     if let Some(export) = export_mark(name)? {
         return Err(Diagnostic::at(export.span, "a protocol's method can't be exported", ""));
     }

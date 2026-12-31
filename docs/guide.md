@@ -347,7 +347,8 @@ error: this `match` doesn't cover `(full-price)`
 You rarely have to write types, since they follow from what the code does. They do help readers, and
 make the messages about mistakes better. `^Item item` is the type of a parameter, and what a
 function returns goes before the parameters: `(defn price ^s64 [^Item item discount] ...)`. A type
-with arguments is a list, as in `^(Vec Item)`. A single small letter stands for any type:
+with arguments is a list, as in `^(Vec Item)`. As in Clojure, `^Item item` is short for
+`^{:tag Item} item`, which you may meet in macros. A single small letter stands for any type:
 
 ```clojure repl
 user=> (defrecord Pair [^a left ^b right])
@@ -882,7 +883,7 @@ user=> (into [] (comp (map inc) (filter even?) (take 2)) (range 1000000))
 ```
 
 **`^` always gives a type or a property.** `^string name` is checked, and isn't a hint. `^:private` and
-the like are as in Clojure. A function's result type goes before its parameters.
+the like are as in Clojure, but one that Abel doesn't know is an error. A function's result type goes before its parameters.
 
 **A function has one parameter vector.** There are no functions with several arities.
 

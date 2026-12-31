@@ -72,8 +72,68 @@
       "match": "\\\\(?:[^\\s,()\\[\\]{}\";@^`~\\\\]+|.)"
     },
     "property": {
-      "name": "storage.modifier.abel",
-      "match": "\\^:[^\\s,()\\[\\]{}\";@^`~\\\\]+"
+      "patterns": [
+        {
+          "name": "storage.modifier.abel",
+          "match": "\\^:[^\\s,()\\[\\]{}\";@^`~\\\\]+"
+        },
+        {
+          "begin": "\\^\\{",
+          "end": "\\}",
+          "beginCaptures": {
+            "0": {
+              "name": "storage.modifier.abel"
+            }
+          },
+          "endCaptures": {
+            "0": {
+              "name": "storage.modifier.abel"
+            }
+          },
+          "patterns": [
+            {
+              "include": "#comment"
+            },
+            {
+              "include": "#string"
+            },
+            {
+              "contentName": "entity.name.type.abel",
+              "begin": "(:tag)(?=[\\s,(])[\\s,]*",
+              "end": "(?=[\\s,}])",
+              "beginCaptures": {
+                "1": {
+                  "name": "storage.modifier.abel"
+                }
+              },
+              "patterns": [
+                {
+                  "include": "#unquote"
+                },
+                {
+                  "begin": "\\(",
+                  "end": "\\)",
+                  "patterns": [
+                    {
+                      "include": "#type-inner"
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "name": "storage.modifier.abel",
+              "match": ":[^\\s,()\\[\\]{}\";@^`~\\\\]+"
+            },
+            {
+              "include": "#constant"
+            },
+            {
+              "include": "#unquote"
+            }
+          ]
+        }
+      ]
     },
     "type": {
       "patterns": [

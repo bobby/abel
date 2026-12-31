@@ -44,6 +44,27 @@ Types in macros
       (unquote_splicing (symbol)))))
 
 ==================
+Types in maps
+==================
+
+(def ^{:tag (Vec s64) :private true} x {:tag s64})
+
+---
+
+(source
+  (list
+    (symbol)
+    (annotated
+      (property
+        (map
+          (keyword)
+          (type_list (type_name) (type_name))
+          (keyword)
+          (boolean)))
+      (symbol))
+    (map (keyword) (symbol))))
+
+==================
 Brackets that don't match
 ==================
 

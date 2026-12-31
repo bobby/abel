@@ -14,6 +14,7 @@
 (keyword) @string.special.symbol
 (property "^" @attribute)
 (property (keyword) @attribute)
+(property (map (keyword) @attribute))
 
 ; Types are only written after `^`.
 (type "^" @type)

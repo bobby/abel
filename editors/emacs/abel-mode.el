@@ -37,7 +37,7 @@
 
 (defconst abel--name "[^][ \t\n\r\f,(){}\";@^`~\\]+" "Matches a name.")
 
-(defconst abel--annotations "\\(?:\\^\\(?:(.*?)\\|[^( \t\n]+\\)[ \t\n]+\\)*"
+(defconst abel--annotations "\\(?:\\^\\(?:(.*?)\\|{[^}]*}\\|[^( \t\n]+\\)[ \t\n]+\\)*"
   "Matches the types and properties in front of a name.")
 
 (defconst abel--definitions
@@ -78,9 +78,14 @@
           (let ((end (ignore-errors (scan-sexps (point) 1))))
             (when (and end (<= end (max limit (line-end-position))))
               (set-match-data
-               (if (eq (char-after) ?:)
-                   (list start end nil nil start end)
-                 (list start end start end)))
+               (cond
+                ((eq (char-after) ?:) (list start end nil nil start end))
+                ((not (eq (char-after) ?{)) (list start end start end))
+                ;; In a map, only what follows `:tag' is a type.
+                ((and (re-search-forward ":tag[ \t\n,]+" end t)
+                      (ignore-errors (scan-sexps (point) 1)))
+                 (list start end (point) (scan-sexps (point) 1) start (1+ start)))
+                (t (list start end nil nil start (1+ start)))))
               (goto-char end)
               (setq found t))))))
     found))

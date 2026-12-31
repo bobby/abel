@@ -1,0 +1,34 @@
+; A map before a form means the same as a type and marks before it.
+
+(defn joined ^{:tag string} [^{:tag string :borrow true} a ^{:borrow true :tag (Array string)} rest]
+  (reduce str a rest))
+(joined "a" (array "b" "c"))
+;=> "abc" : string
+
+(defrecord Named [^{:tag string} name ^{:tag (Option a)} value])
+(->Named "x" (some 1))
+;=> (->Named "x" (some 1)) : (Named s64)
+
+(def ^{:tag u8 :private true} small 200)
+small
+;=> 200 : u8
+
+(let [^{:tag f32} x 1.5] x)
+;=> 1.5 : f32
+
+; `false` says that a mark isn't there.
+(defn same [^{:borrow false :tag string} x] x)
+(same "x")
+;=> "x" : string
+
+; A function that may suspend, and one that borrows.
+(defn waits ^{:tag (~> s64)} [^{:tag (Fn [^{:borrow true} string] (~> s64))} f] (f "four"))
+(waits (fn [text] (if (= text "four") 4 0)))
+;=> 4 : s64
+
+(defprotocol Labels
+  (label ^{:tag string} [it ^{:tag string} before]))
+(extend Labels s64
+  (label ^{:tag string} [n before] (str before n)))
+(label 5 "no. ")
+;=> "no. 5" : string

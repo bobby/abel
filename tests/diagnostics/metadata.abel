@@ -1,0 +1,13 @@
+(ns metadata)
+
+(defn unknown [^{:tagg s64} x] x)
+(defn from-other-lisps [^{:type s64} x] x)
+(defn unknown-mark [^:borow x] x)
+(defn no-type [^{:tag "s64"} x] x)
+(defn no-value [^:tag x] x)
+(defn no-flag [^{:borrow 1} x] x)
+(defn two-types [^{:tag s64} ^u8 x] x)
+(defn two-marks [^{:borrow true} ^:take x] x)
+(defn typed-type [^(Vec ^{:tag s64} u8) x] x)
+(defn expression [x] ^{:doc "x"} (inc x))
+(defn result ^{:tag s64 :pure true} [x] (inc x))

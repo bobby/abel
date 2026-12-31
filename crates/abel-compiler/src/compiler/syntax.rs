@@ -1,6 +1,7 @@
 //! The parts of definitions as they are written.
 
 use super::*;
+use crate::meta::{EXPORT, Property};
 
 /// A parsed `def` or `defn`.
 pub(super) struct DefSyntax<'f> {
@@ -44,6 +45,7 @@ pub(super) fn check_case(case: &Form) -> std::result::Result<(), Diagnostic> {
     let Some(name) = head(case) else {
         return error(case.span, "expected a case".into());
     };
+    no_mark(&case.list().unwrap()[0])?;
     match &case.list().unwrap()[1..] {
         [] => Ok(()),
         [Form { kind: Kind::Vector(fields), .. }] if !fields.is_empty() => Ok(()),
@@ -86,36 +88,21 @@ pub(crate) fn head(form: &Form) -> Option<&str> {
 }
 
 pub(crate) fn export_mark(name: &Form) -> std::result::Result<Option<Export>, Diagnostic> {
-    for meta in &name.meta {
-        match &meta.kind {
-            Kind::Keyword(k) if k.namespace.is_none() && *k.name == *"export" => {
-                return Ok(Some(Export { path: None, span: meta.span }));
-            }
-            Kind::Map(items) => {
-                let entry = items
-                    .chunks(2)
-                    .find(|e| matches!(&e[0].kind, Kind::Keyword(k) if *k.name == *"export"));
-                match entry.map(|e| (&e[1], &e[1].kind)) {
-                    None | Some((_, Kind::Bool(false))) => {}
-                    Some((_, Kind::Bool(true))) => {
-                        return Ok(Some(Export { path: None, span: meta.span }));
-                    }
-                    Some((value, Kind::String(path))) => {
-                        return Ok(Some(Export { path: Some(path.to_string()), span: value.span }));
-                    }
-                    Some((value, _)) => {
-                        return Err(Diagnostic::at(
-                            value.span,
-                            "`:export` needs a string",
-                            "such as \"wasi:http/handler#handle\"",
-                        ));
-                    }
-                }
-            }
-            _ => {}
+    let mut all = crate::meta::properties(name).filter(|p| p.is(EXPORT) && p.is_set());
+    let Some(Property { key, value }) = all.next() else { return Ok(None) };
+    match value {
+        None | Some(Form { kind: Kind::Bool(_), .. }) => {
+            Ok(Some(Export { path: None, span: key.span }))
         }
+        Some(Form { kind: Kind::String(path), span, .. }) => {
+            Ok(Some(Export { path: Some(path.to_string()), span: *span }))
+        }
+        Some(value) => Err(Diagnostic::at(
+            value.span,
+            "`:export` needs a string",
+            "such as \"wasi:http/handler#handle\"",
+        )),
     }
-    Ok(None)
 }
 
 /// Makes an exported definition an ordinary one.
@@ -126,7 +113,7 @@ pub(super) fn remove_exports(form: &mut Form) {
     let Kind::List(items) = &mut form.kind else { return };
     let Some(name) = items.get_mut(1) else { return };
     let is_export = |key: &Form| {
-        let marks = ENTRIES.iter().map(|entry| entry.mark).chain(["export"]);
+        let marks = ENTRIES.iter().map(|entry| entry.mark).chain([EXPORT]);
         matches!(&key.kind, Kind::Keyword(k) if k.namespace.is_none()
             && marks.into_iter().any(|mark| *k.name == *mark))
     };
@@ -151,8 +138,7 @@ pub(super) fn documentation(form: &Form) -> Option<Arc<str>> {
 
 /// The mark that makes a definition a test.
 pub(super) fn test_mark(form: &Form) -> Option<Span> {
-    let is_mark = |meta: &&Form| matches!(&meta.kind, Kind::Keyword(k) if *k.name == *"test");
-    form.list()?.get(1)?.meta.iter().find(is_mark).map(|meta| meta.span)
+    crate::meta::find_mark(form.list()?.get(1)?, "test")
 }
 
 /// A mark that exports a definition through one of Abel's libraries.
@@ -186,10 +172,8 @@ pub(super) const ENTRIES: [Entry; 2] = [
 impl Entry {
     /// The mark in a definition.
     pub(super) fn find(&self, form: &Form) -> Option<Span> {
-        let is_mark =
-            |meta: &&Form| matches!(&meta.kind, Kind::Keyword(k) if *k.name == *self.mark);
         is_definition(form).then_some(())?;
-        form.list()?.get(1)?.meta.iter().find(is_mark).map(|meta| meta.span)
+        crate::meta::find_mark(form.list()?.get(1)?, self.mark)
     }
 
     /// The definition that exports what is marked.
@@ -215,7 +199,7 @@ impl Entry {
         let list = |items: Vec<Form>| make(Kind::List(items));
         // Names with parentheses can't be written in source, so they hide nothing.
         let mut name = symbol(&format!("({})", self.mark));
-        let key = make(Kind::Keyword(Symbol::plain("export")));
+        let key = make(Kind::Keyword(Symbol::plain(EXPORT)));
         name.meta.push(make(Kind::Map(vec![key, make(Kind::String(self.export.into()))])));
         let marked = symbol(syntax.name);
         let (own, body) = match (self.library, params) {

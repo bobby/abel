@@ -608,3 +608,20 @@ fn redefinition_agrees_with_a_new_session() {
     }
     assert!(compared > 300 && failed > 20 && failed * 2 < compared, "{failed} of {compared}");
 }
+
+/// Macros see metadata as it was written, and can write a type and marks either way.
+#[test]
+fn metadata_is_kept_as_written() {
+    let s = &mut session(&[]);
+    eval(
+        s,
+        "(ns shop (:require [abel.syntax :as syntax]))
+         (defmacro written [form] (ok (syntax/make (syntax/string (pr-str (:meta form))))))
+         (defmacro typed [name type]
+           (ok `(defn ~name ^{:tag ~type} [^{:tag ~type :borrow true} ~'x] ~'x)))",
+    );
+    assert_eq!(eval(s, "(written ^{:tag s64} x)"), "\"(array '{:tag s64})\" : string");
+    assert_eq!(eval(s, "(written ^s64 ^:borrow x)"), "\"(array 's64 ':borrow)\" : string");
+    assert_eq!(eval(s, "(typed byte u8)"), "byte : (Fn [u8] u8)");
+    assert_eq!(eval(s, "(typed bytes (Array u8))"), "bytes : (Fn [(Array u8)] (Array u8))");
+}

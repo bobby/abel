@@ -5,10 +5,7 @@ use super::*;
 /// Finds a type annotation in a form's metadata.
 pub fn annotation_form(form: &Form) -> Result<Option<&Form>, Diagnostic> {
     let mut found: Option<&Form> = None;
-    for meta in &form.meta {
-        if !matches!(meta.kind, Kind::Symbol(_) | Kind::List(_)) {
-            continue;
-        }
+    for meta in crate::meta::types(form) {
         if let Some(first) = found {
             return Err(Diagnostic::at(meta.span, "this already has a type", "second type")
                 .label(first.span, "first type"));
@@ -82,6 +79,10 @@ pub(super) fn parse_marked(
     vars: &mut Vars,
     own: Option<DefId>,
 ) -> Result<Type, Diagnostic> {
+    if let Some(ty) = annotation_form(form)? {
+        return Err(Diagnostic::at(ty.span, "a type has no type itself", "remove this")
+            .label(form.span, "this is a type"));
+    }
     if let Some(name) = form.name().filter(|name| is_type_variable(name)) {
         let known = vars.iter().position(|(known, _)| known == name);
         let index = known.unwrap_or_else(|| {
