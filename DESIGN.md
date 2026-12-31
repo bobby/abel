@@ -791,9 +791,10 @@ allocations by type.
 
 ### 4.6 Layout
 
-- Counted objects have a header of two words before the payload: the size class with a
-  number for the type, and the count. Pointers refer to the payload. A count of zero
-  marks a literal, which is never freed.
+- Counted objects have a header of two words before the payload: the size of the block with
+  three flags, and the count. Pointers refer to the payload. A count of zero marks a literal,
+  which is never freed. In sessions and checked builds a block also ends with a number for its
+  type, so that leaks can be named.
 - In locals and between functions, a value is the list of core values into which the
   canonical ABI would flatten it.
 - A field whose type contains the record or variant itself is a pointer to a counted
@@ -807,10 +808,16 @@ allocations by type.
 - A closure is a function-table index and a counted environment, which starts with the
   index of its drop function. A local function that is only called needs neither: what
   it captures is passed as arguments, so a recursive one doesn't refer to itself.
-- The allocator uses size classes with free lists: powers of two and the sizes halfway
-  between, so at most a third of a block is unused. It is written in WAT, and the
-  compiler copies only the functions a module needs. Its state is in the first 256
-  bytes of memory, which lets every module of a session use its own copy.
+- The allocator keeps freed blocks of up to 448 bytes on a list for each size, which makes most
+  allocations a few instructions. It joins larger ones with their free neighbors at once, and
+  finds and splits them with eight bins for each power of two, so at most a ninth of a block is
+  unused. Before memory grows, all small free blocks are joined too. Memory that a program
+  freed is therefore available for every size, and a service that runs for a long time needs
+  no more than at its busiest moment, except for gaps between blocks that are still in use.
+- An array or string that grows in place gets room for half as much again.
+- The allocator is written in WAT, and the compiler copies only the functions a module needs,
+  about 1 KB. Its state is in the first 1168 bytes of memory, which lets every module of a
+  session use its own copy.
 
 ## 5. Asynchronous execution
 
@@ -1657,7 +1664,7 @@ On the author's Mac (M3 Pro), on 2026-12-31:
 | `abel repl` to prompt, warm | 66 ms | Yes |
 | Evaluate `(+ 1 2)` | 2.8 ms | Yes |
 | Core module for three scalar functions | 157 bytes | Yes |
-| HTTP "hello" core module | 70 KB | No |
+| HTTP "hello" core module | 71 KB | No |
 
 The first run of a new binary takes about a second, because the system checks it. In the HTTP
 "hello", streams of bytes take about 13 KB, WASI's two types of futures 12 KB and maps with

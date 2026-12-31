@@ -1600,8 +1600,9 @@ impl Emitter<'_> {
                 body.extend([I::I32GeU, I::Else, I::I32Const(0), I::End, I::I32Eqz]);
                 body.push(I::If(BlockType::Empty));
                 let tag = self.tag(ty);
-                body.extend([I::LocalGet(needed), I::I32Const(size as i32), I::I32Const(tag)]);
-                self.runtime_call(&mut body, "alloc_items");
+                body.extend([I::LocalGet(0), I::LocalGet(needed)]);
+                body.extend([I::I32Const(size as i32), I::I32Const(tag)]);
+                self.runtime_call(&mut body, "grow_items");
                 body.extend([I::LocalTee(new), I::LocalGet(0), I::LocalGet(1)]);
                 body.extend(byte_size);
                 body.push(I::MemoryCopy { src_mem: 0, dst_mem: 0 });
@@ -1633,8 +1634,9 @@ impl Emitter<'_> {
                 body.extend([I::I64GeU, I::Else, I::I32Const(0), I::End, I::I32Eqz]);
                 body.push(I::If(BlockType::Empty));
                 let tag = self.tag(ty);
-                body.extend([I::LocalGet(count), I::I32Const(size as i32), I::I32Const(tag)]);
-                self.runtime_call(&mut body, "alloc_items");
+                body.extend([I::LocalGet(0), I::LocalGet(count)]);
+                body.extend([I::I32Const(size as i32), I::I32Const(tag)]);
+                self.runtime_call(&mut body, "grow_items");
                 body.extend([I::LocalTee(new), I::LocalGet(0), I::LocalGet(1)]);
                 body.extend(byte_size.clone());
                 body.push(I::MemoryCopy { src_mem: 0, dst_mem: 0 });

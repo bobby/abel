@@ -527,8 +527,17 @@ impl<'a> Emitter<'a> {
         (self.type_index(params, results), body)
     }
 
+    /// Whether blocks say what type they are for, which only sessions and tests ask.
+    fn keeps_tags(&self) -> bool {
+        self.session || self.options.checked
+    }
+
     fn runtime_function(&mut self, name: &str) -> u32 {
         self.uses_memory = true;
+        let name = match name {
+            "alloc" if self.keeps_tags() => "tagged_alloc",
+            _ => name,
+        };
         self.function(Key::Runtime(Runtime::named(name)))
     }
 
@@ -1148,7 +1157,8 @@ impl<'a> Emitter<'a> {
         let mut uses_table = false;
         let is_task = function.name().starts_with("fiber");
         let checked = is_task && self.options.checked;
-        source.copy(&mut Copy { emitter: self, checked }, |i| {
+        let tagged = self.keeps_tags() && function.name() != "tagged_alloc";
+        source.copy(&mut Copy { emitter: self, checked, tagged }, |i| {
             uses_table |= matches!(i, I::CallIndirect { .. });
             body.push(i);
         });
@@ -1395,12 +1405,15 @@ struct Copy<'e, 'a> {
     emitter: &'e mut Emitter<'a>,
     /// Whether to call versions that overwrite what they free.
     checked: bool,
+    /// Whether to call versions that keep the tags of what they allocate.
+    tagged: bool,
 }
 
 impl runtime::Link for Copy<'_, '_> {
     fn function(&mut self, function: Runtime) -> u32 {
         let function = match function.name() {
             "free" if self.checked => Runtime::named("checked_free"),
+            "alloc" if self.tagged => Runtime::named("tagged_alloc"),
             _ => function,
         };
         self.emitter.function(Key::Runtime(function))

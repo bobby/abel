@@ -144,6 +144,41 @@ fn traps_and_interrupts_leave_nothing_behind() {
     }
 }
 
+/// The allocator can be interrupted as well, while it joins and splits blocks.
+#[test]
+fn an_interrupted_allocator_can_be_repaired() {
+    let s = &mut session(true, None);
+    eval(
+        s,
+        "(defn block [i] (freeze (buffer (rem (* i 7919) 3000) i)))
+         (def kept (vec (map block (range 0 40))))",
+    )
+    .unwrap();
+    let mut most = 0;
+    for round in 0..60 {
+        let interrupter = s.interrupter();
+        let (done, is_done) = std::sync::mpsc::channel::<()>();
+        let thread = std::thread::spawn(move || {
+            let delay = std::time::Duration::from_micros(500 + 97 * round);
+            while is_done.recv_timeout(delay).is_err() {
+                interrupter.interrupt();
+            }
+        });
+        let work = "(loop [i 0 all kept]
+          (if (< i 0)
+            (count all)
+            (recur (wrapping-add i 1) (assoc all (rem i 40) (block (bit-and i 0xffff))))))";
+        assert_eq!(eval(s, work).unwrap_err(), "interrupted");
+        done.send(()).unwrap();
+        thread.join().unwrap();
+        s.check_memory().unwrap();
+        assert_eq!(eval(s, "(reduce + 0 (map count kept))").unwrap(), "59820 : s64");
+        most = most.max(s.memory_used());
+    }
+    // Twice 40 blocks of up to 24 KB, and what is in use for a moment.
+    assert!(most < 4 << 20, "{most}");
+}
+
 #[test]
 fn running_out_of_memory_is_reported() {
     let s = &mut session(false, None);

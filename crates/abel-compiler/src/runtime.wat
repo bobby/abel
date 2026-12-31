@@ -3,22 +3,43 @@
 ;; A block is an 8-byte header and a payload, both aligned to 8 bytes. Pointers refer
 ;; to the payload.
 ;;
-;;   block + 0   size class (8 bits), and a tag naming the type of what is stored
-;;   block + 4   reference count; 0 if the block is never freed, -1 if it is free
-;;   block + 8   payload, or the next free block of the class
+;;   block + 0   size of the block, a multiple of 8, and three flags:
+;;                 1  it is free and in a bin
+;;                 2  the block before it is free and in a bin
+;;                 4  its last word is a tag that names the type of what is stored
+;;   block + 4   reference count; 0 if the block is never freed, negative if it is free
+;;   block + 8   payload
 ;;
-;; Block sizes are powers of two and the sizes halfway between them: 16, 24, 32, 48,
-;; 64... Class 2k holds blocks of 3 * 2^(k-1) bytes, and class 2k+1 blocks of 2^(k+1).
-;; Freed blocks go on their class's list and are never split or joined.
+;; Blocks follow each other without gaps. When a small one is freed, it goes on a list of
+;; blocks with exactly its size, and is what the next allocation of this size gets. Large
+;; ones are joined with free neighbors and go in a bin. Before memory grows, all blocks on
+;; those lists are joined too, so what was freed is never lost to other sizes.
 ;;
-;; All state is in the first 272 bytes of memory, so that every module of a session
+;; There are eight bins for each power of two (and one for each size below 128), and sizes
+;; are rounded up to the smallest of a bin. Every block in the bin of a size, or a later one,
+;; therefore has enough room, and what isn't needed of it is split off. A free block in a bin
+;; also has
+;;
+;;   block + 4   the previous block of the bin divided by 8, with the highest bit set
+;;   block + 8   the next block of the bin, or 0
+;;   and as its last word its own address, for the block after it
+;;
+;; No two blocks in bins are neighbors, and none is the last one: memory that is free at the
+;; end is given back to what hasn't been handed out.
+;;
+;; A session can be interrupted at every call and loop, and then finds all blocks by their
+;; sizes. These must be right at those points, but not the bins and lists.
+;;
+;; All state is in the first 1168 bytes of memory, so that every module of a session
 ;; can share it:
 ;;
-;;   8           end of the memory handed out so far
-;;   16          the header of the empty block, whose address, 24, stands for every
-;;               empty string, array and environment that isn't allocated
-;;   4 * class   first free block of the class, or 0 (classes 7 to 61)
-;;   256         the key for hashes: two words of 8 bytes
+;;   8               end of the memory handed out so far
+;;   16              the header of the empty block, whose address, 24, stands for every
+;;                   empty string, array and environment that isn't allocated
+;;   20 + size / 2   first free block of a small size (16 to 448), or 0
+;;   256             the key for hashes: two words of 8 bytes
+;;   272             a bit for each bin that isn't empty
+;;   304 + 4 * bin   first block of the bin, or 0
 ;;
 ;; and for tasks, which are described below:
 ;;
@@ -72,72 +93,228 @@
   (table 0 funcref)
 
   (memory (export "memory") 1)
-  (data (i32.const 8) "\00\01\00\00")
+  (data (i32.const 8) "\90\04\00\00")
 
-  ;; The class of a block with room for `size` bytes.
-  (func $class (param $size i32) (result i32)
+  ;; The bin of a block.
+  (func $bin (param $size i32) (result i32)
     (local $k i32)
-    (if (i32.gt_u (local.get $size) (i32.const 0x7ffffff8)) (then (unreachable)))
-    (if (i32.lt_u (local.get $size) (i32.const 8)) (then (local.set $size (i32.const 8))))
-    (local.set $size (i32.add (local.get $size) (i32.const 8)))
     (local.set $k
-      (i32.sub (i32.const 31) (i32.clz (i32.sub (local.get $size) (i32.const 1)))))
+      (i32.sub (i32.const 25) (i32.clz (i32.or (local.get $size) (i32.const 64)))))
     (i32.add
-      (i32.shl (local.get $k) (i32.const 1))
-      (i32.gt_u
-        (local.get $size)
-        (i32.shl (i32.const 3) (i32.sub (local.get $k) (i32.const 1))))))
+      (i32.shl (local.get $k) (i32.const 3))
+      (i32.shr_u (local.get $size) (i32.add (local.get $k) (i32.const 3)))))
+
+  ;; Changes whether a bin counts as empty.
+  (func $flip (param $bin i32)
+    (local $word i32)
+    (local.set $word (i32.shl (i32.shr_u (local.get $bin) (i32.const 6)) (i32.const 3)))
+    (i64.store offset=272
+      (local.get $word)
+      (i64.xor
+        (i64.load offset=272 (local.get $word))
+        (i64.shl (i64.const 1) (i64.extend_i32_u (local.get $bin))))))
+
+  ;; Takes a block out of its bin.
+  (func $unlink (param $block i32)
+    (local $next i32) (local $before i32) (local $bin i32)
+    (local.set $next (i32.load offset=8 (local.get $block)))
+    (local.set $before (i32.load offset=4 (local.get $block)))
+    (if (local.get $next)
+      (then (i32.store offset=4 (local.get $next) (local.get $before))))
+    (local.set $before (i32.shl (local.get $before) (i32.const 3)))
+    (if (local.get $before)
+      (then (i32.store offset=8 (local.get $before) (local.get $next)))
+      (else
+        (local.set $bin (call $bin (i32.and (i32.load (local.get $block)) (i32.const -8))))
+        (i32.store offset=304
+          (i32.shl (local.get $bin) (i32.const 2))
+          (local.get $next))
+        (if (i32.eqz (local.get $next)) (then (call $flip (local.get $bin)))))))
+
+  ;; Makes a free block of the memory at an address, and puts it in its bin.
+  (func $insert (param $block i32) (param $size i32)
+    (local $bin i32) (local $next i32) (local $end i32)
+    (i32.store (local.get $block) (i32.or (local.get $size) (i32.const 1)))
+    (i32.store offset=4 (local.get $block) (i32.const 0x80000000))
+    (local.set $end (i32.add (local.get $block) (local.get $size)))
+    (i32.store (i32.sub (local.get $end) (i32.const 4)) (local.get $block))
+    (i32.store (local.get $end) (i32.or (i32.load (local.get $end)) (i32.const 2)))
+    (local.set $bin (call $bin (local.get $size)))
+    (local.set $next (i32.load offset=304 (i32.shl (local.get $bin) (i32.const 2))))
+    (i32.store offset=8 (local.get $block) (local.get $next))
+    (i32.store offset=304 (i32.shl (local.get $bin) (i32.const 2)) (local.get $block))
+    (if (local.get $next)
+      (then
+        (i32.store offset=4
+          (local.get $next)
+          (i32.or
+            (i32.shr_u (local.get $block) (i32.const 3))
+            (i32.const 0x80000000))))
+      (else (call $flip (local.get $bin)))))
+
+  ;; Joins a block that isn't needed any more with its free neighbors.
+  (func $join (param $block i32)
+    (local $size i32) (local $other i32)
+    (local.set $size (i32.load (local.get $block)))
+    (if (i32.and (local.get $size) (i32.const 2))
+      (then
+        (local.set $other (i32.load (i32.sub (local.get $block) (i32.const 4))))
+        (call $unlink (local.get $other))
+        (local.set $block (local.get $other))
+        (local.set $size (i32.add (local.get $size) (i32.load (local.get $block))))))
+    (local.set $size (i32.and (local.get $size) (i32.const -8)))
+    (local.set $other (i32.add (local.get $block) (local.get $size)))
+    (if (i32.lt_u (local.get $other) (i32.load (i32.const 8)))
+      (then
+        (if (i32.and (i32.load (local.get $other)) (i32.const 1))
+          (then
+            (call $unlink (local.get $other))
+            (local.set $size
+              (i32.add
+                (local.get $size)
+                (i32.and (i32.load (local.get $other)) (i32.const -8)))))))
+      (else (i32.store (i32.const 8) (local.get $block)) (return)))
+    (call $insert (local.get $block) (local.get $size)))
+
+  ;; Joins all small blocks that are free. Returns whether there were any.
+  (func $join_small (result i32)
+    (local $list i32) (local $block i32) (local $any i32)
+    (local.set $list (i32.const 28))
+    (loop $lists
+      (local.set $block (i32.load (local.get $list)))
+      (if (local.get $block)
+        (then
+          (i32.store (local.get $list) (i32.load offset=8 (local.get $block)))
+          (call $join (local.get $block))
+          (local.set $any (i32.const 1))
+          (br $lists)))
+      (local.set $list (i32.add (local.get $list) (i32.const 4)))
+      (br_if $lists (i32.lt_u (local.get $list) (i32.const 248))))
+    (local.get $any))
+
+  ;; Finds a block in the bins or at the end of memory.
+  (func $find (param $size i32) (result i32)
+    (local $bin i32) (local $bits i64) (local $block i32) (local $rest i32) (local $end i64)
+    (loop $again
+      (local.set $bin (call $bin (local.get $size)))
+      (loop $words
+        (local.set $bits
+          (i64.shr_u
+            (i64.load offset=272
+              (i32.shl (i32.shr_u (local.get $bin) (i32.const 6)) (i32.const 3)))
+            (i64.extend_i32_u (local.get $bin))))
+        (if (i64.eqz (local.get $bits))
+          (then
+            (local.set $bin
+              (i32.add (i32.or (local.get $bin) (i32.const 63)) (i32.const 1)))
+            (br_if $words (i32.lt_u (local.get $bin) (i32.const 256))))
+          (else
+            (local.set $block
+              (i32.load offset=304
+                (i32.shl
+                  (i32.add (local.get $bin) (i32.wrap_i64 (i64.ctz (local.get $bits))))
+                  (i32.const 2))))
+            (call $unlink (local.get $block))
+            (local.set $rest
+              (i32.sub
+                (i32.and (i32.load (local.get $block)) (i32.const -8))
+                (local.get $size)))
+            (if (i32.ge_u (local.get $rest) (i32.const 16))
+              (then
+                (call $insert
+                  (i32.add (local.get $block) (local.get $size))
+                  (local.get $rest)))
+              (else
+                (local.set $size (i32.add (local.get $size) (local.get $rest)))
+                (local.set $rest (i32.add (local.get $block) (local.get $size)))
+                (i32.store
+                  (local.get $rest)
+                  (i32.and (i32.load (local.get $rest)) (i32.const -3)))))
+            (i32.store (local.get $block) (local.get $size))
+            (return (local.get $block)))))
+      (local.set $block (i32.load (i32.const 8)))
+      (local.set $end
+        (i64.add (i64.extend_i32_u (local.get $block)) (i64.extend_i32_u (local.get $size))))
+      (if (i64.gt_u
+            (local.get $end)
+            (i64.shl (i64.extend_i32_u (memory.size)) (i64.const 16)))
+        (then
+          (br_if $again (call $join_small))
+          ;; The end itself must be a valid address.
+          (if (i64.gt_u (local.get $end) (i64.const 0xffffffff)) (then (unreachable)))
+          (if (i32.eq
+                (memory.grow
+                  (i32.sub
+                    (i32.wrap_i64
+                      (i64.shr_u
+                        (i64.add (local.get $end) (i64.const 0xffff))
+                        (i64.const 16)))
+                    (memory.size)))
+                (i32.const -1))
+            (then (unreachable))))))
+    (i32.store (i32.const 8) (i32.wrap_i64 (local.get $end)))
+    (i32.store (local.get $block) (local.get $size))
+    (local.get $block))
 
   ;; Returns a payload of at least `size` bytes with a count of one. The contents are
   ;; whatever was there before.
   (func $alloc (export "alloc") (param $size i32) (param $tag i32) (result i32)
-    (local $class i32) (local $list i32) (local $block i32) (local $end i64)
-    (local.set $class (call $class (local.get $size)))
-    (local.set $list (i32.shl (local.get $class) (i32.const 2)))
-    (local.set $block (i32.load (local.get $list)))
-    (if (local.get $block)
-      (then (i32.store (local.get $list) (i32.load offset=8 (local.get $block))))
-      (else
-        (local.set $block (i32.load (i32.const 8)))
-        (local.set $end
-          (i64.add
-            (i64.extend_i32_u (local.get $block))
-            (i64.shl
-              (select (i64.const 4) (i64.const 3)
-                (i32.and (local.get $class) (i32.const 1)))
-              (i64.extend_i32_u
-                (i32.sub (i32.shr_u (local.get $class) (i32.const 1)) (i32.const 1))))))
-        ;; The end itself must be a valid address.
-        (if (i64.gt_u (local.get $end) (i64.const 0xffffffff)) (then (unreachable)))
-        (if (i64.gt_u
-              (local.get $end)
-              (i64.shl (i64.extend_i32_u (memory.size)) (i64.const 16)))
-          (then
-            (if (i32.eq
-                  (memory.grow
-                    (i32.sub
-                      (i32.wrap_i64
-                        (i64.shr_u
-                          (i64.add (local.get $end) (i64.const 0xffff))
-                          (i64.const 16)))
-                      (memory.size)))
-                  (i32.const -1))
-              (then (unreachable)))))
-        (i32.store (i32.const 8) (i32.wrap_i64 (local.get $end)))))
-    (i32.store
-      (local.get $block)
-      (i32.or (local.get $class) (i32.shl (local.get $tag) (i32.const 8))))
+    (local $rest i32) (local $list i32) (local $block i32)
+    (if (i32.gt_u (local.get $size) (i32.const 0x7ffffff8)) (then (unreachable)))
+    (local.set $size
+      (i32.add
+        (select (local.get $size) (i32.const 8)
+          (i32.gt_u (local.get $size) (i32.const 8)))
+        (i32.const 8)))
+    ;; Round up to the smallest size of a bin.
+    (local.set $rest
+      (i32.sub
+        (i32.shl
+          (i32.const 1)
+          (i32.sub (i32.const 28) (i32.clz (i32.or (local.get $size) (i32.const 64)))))
+        (i32.const 1)))
+    (local.set $size
+      (i32.and
+        (i32.add (local.get $size) (local.get $rest))
+        (i32.xor (local.get $rest) (i32.const -1))))
+    (block $done
+      (if (i32.le_u (local.get $size) (i32.const 448))
+        (then
+          (local.set $list (i32.shr_u (local.get $size) (i32.const 1)))
+          (local.set $block (i32.load offset=20 (local.get $list)))
+          (if (local.get $block)
+            (then
+              (i32.store offset=20 (local.get $list) (i32.load offset=8 (local.get $block)))
+              (br $done)))))
+      (local.set $block (call $find (local.get $size))))
     (i32.store offset=4 (local.get $block) (i32.const 1))
     (i32.add (local.get $block) (i32.const 8)))
+
+  ;; Where memory is examined, this is used instead, and keeps the tag.
+  (func (export "tagged_alloc") (param $size i32) (param $tag i32) (result i32)
+    (local $pointer i32) (local $header i32)
+    (local.set $pointer
+      (call $alloc (i32.add (local.get $size) (i32.const 4)) (i32.const 0)))
+    (local.set $header (i32.sub (local.get $pointer) (i32.const 8)))
+    (i32.store
+      (local.get $header)
+      (i32.or (i32.load (local.get $header)) (i32.const 4)))
+    (i32.store
+      (i32.add (local.get $pointer) (call $capacity (local.get $pointer)))
+      (local.get $tag))
+    (local.get $pointer))
 
   ;; Makes a payload's block available again, whatever its count is.
   (func $free (export "free") (param $pointer i32)
     (local $block i32) (local $list i32)
     (local.set $block (i32.sub (local.get $pointer) (i32.const 8)))
-    (local.set $list (i32.shl (i32.load8_u (local.get $block)) (i32.const 2)))
     (i32.store offset=4 (local.get $block) (i32.const -1))
-    (i32.store (local.get $pointer) (i32.load (local.get $list)))
-    (i32.store (local.get $list) (local.get $block)))
+    (local.set $list (i32.and (i32.load (local.get $block)) (i32.const -8)))
+    (if (i32.gt_u (local.get $list) (i32.const 448))
+      (then (call $join (local.get $block)) (return)))
+    (local.set $list (i32.shr_u (local.get $list) (i32.const 1)))
+    (i32.store (local.get $pointer) (i32.load offset=20 (local.get $list)))
+    (i32.store offset=20 (local.get $list) (local.get $block)))
 
   ;; Allocates `count` items of `size` bytes. No bytes need no block.
   (func (export "alloc_items") (param $count i32) (param $size i32) (param $tag i32)
@@ -149,15 +326,32 @@
     (if (i64.gt_u (local.get $total) (i64.const 0x7ffffff8)) (then (unreachable)))
     (call $alloc (i32.wrap_i64 (local.get $total)) (local.get $tag)))
 
+  ;; Allocates `count` items in place of those at `old`. If nothing else uses these, then there
+  ;; will probably be more, so this leaves room for half as many again.
+  (func (export "grow_items")
+    (param $old i32) (param $count i32) (param $size i32) (param $tag i32) (result i32)
+    (local $total i64) (local $more i64)
+    (local.set $total
+      (i64.mul (i64.extend_i32_u (local.get $count)) (i64.extend_i32_u (local.get $size))))
+    (if (i64.eqz (local.get $total)) (then (return (i32.const 24))))
+    (if (i64.gt_u (local.get $total) (i64.const 0x7ffffff8)) (then (unreachable)))
+    (if (i32.eq
+          (i32.load (i32.sub (local.get $old) (i32.const 4)))
+          (i32.const 1))
+      (then
+        (local.set $more
+          (i64.add (local.get $total) (i64.shr_u (local.get $total) (i64.const 1))))
+        (if (i64.lt_u (local.get $more) (i64.const 0x7ffffff0))
+          (then (local.set $total (local.get $more))))))
+    (call $alloc (i32.wrap_i64 (local.get $total)) (local.get $tag)))
+
   ;; How many bytes a payload has room for.
   (func $capacity (export "capacity") (param $pointer i32) (result i32)
-    (local $class i32)
-    (local.set $class (i32.load8_u (i32.sub (local.get $pointer) (i32.const 8))))
+    (local $header i32)
+    (local.set $header (i32.load (i32.sub (local.get $pointer) (i32.const 8))))
     (i32.sub
-      (i32.shl
-        (select (i32.const 4) (i32.const 3) (i32.and (local.get $class) (i32.const 1)))
-        (i32.sub (i32.shr_u (local.get $class) (i32.const 1)) (i32.const 1)))
-      (i32.const 8)))
+      (i32.and (local.get $header) (i32.const -8))
+      (i32.add (i32.and (local.get $header) (i32.const 4)) (i32.const 8))))
 
   (func $retain (export "retain") (param $pointer i32)
     (local $count i32)
@@ -188,9 +382,9 @@
   ;; Checked builds use these instead. They overwrite freed memory, and trap when a
   ;; freed block is used.
   (func $check (export "check") (param $pointer i32)
-    (if (i32.eq
+    (if (i32.lt_s
           (i32.load (i32.sub (local.get $pointer) (i32.const 4)))
-          (i32.const -1))
+          (i32.const 0))
       (then (unreachable))))
 
   (func $checked_free (export "checked_free") (param $pointer i32)
@@ -506,16 +700,16 @@
   (func (export "cabi_realloc")
     (param $old i32) (param $old_size i32) (param $align i32) (param $size i32)
     (result i32)
-    (local $new i32) (local $header i32)
+    (local $new i32) (local $room i32)
     (if (i32.eqz (local.get $old))
       (then (return (call $alloc (local.get $size) (i32.const 1)))))
-    (local.set $header (i32.load (i32.sub (local.get $old) (i32.const 8))))
-    (if (i32.eq
-          (call $class (local.get $size))
-          (i32.and (local.get $header) (i32.const 0xff)))
+    ;; Keep the block unless it is too small, or much too large.
+    (local.set $room (call $capacity (local.get $old)))
+    (if (i32.and
+          (i32.le_u (local.get $size) (local.get $room))
+          (i32.ge_u (local.get $size) (i32.shr_u (local.get $room) (i32.const 1))))
       (then (return (local.get $old))))
-    (local.set $new
-      (call $alloc (local.get $size) (i32.shr_u (local.get $header) (i32.const 8))))
+    (local.set $new (call $alloc (local.get $size) (i32.const 1)))
     (memory.copy
       (local.get $new)
       (local.get $old)

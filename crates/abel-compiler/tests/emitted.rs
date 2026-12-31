@@ -101,8 +101,8 @@ fn small_programs_stay_small() {
     let literal = compile("(defn main ^s64 [] (byte-count \"text\"))");
     let strings = compile("(defn main ^string [^string a ^string b] (str a b))");
     println!("literal: {} bytes, joining strings: {} bytes", literal.size, strings.size);
-    assert!(literal.size < 400);
-    assert!(strings.size < 1000);
+    assert!(literal.size < 700);
+    assert!(strings.size < 1500);
 }
 
 /// Each type that a generic function is used with adds one function, and types that only
