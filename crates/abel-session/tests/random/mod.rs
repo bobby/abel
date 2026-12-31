@@ -52,7 +52,19 @@ pub struct Generator {
     waits: bool,
     /// Whether to start tasks.
     tasks: bool,
+    /// Whether to call the functions of `whole_program`.
+    calls: bool,
 }
+
+/// What the functions of a whole program return.
+const RETURNS: [(Ty, &str); 6] = [
+    (Ty::Text, "string"),
+    (Ty::Item, "Item"),
+    (Ty::List, "List"),
+    (Ty::Int, "s64"),
+    (Ty::Vector, "(Vec Item)"),
+    (Ty::List, "List"),
+];
 
 impl Generator {
     /// Generates the body of a function with parameters `text`, `item` and `list` that
@@ -70,11 +82,44 @@ impl Generator {
             can_return: true,
             waits,
             tasks,
+            calls: false,
         };
         // The first numbers of similar seeds are similar.
         (0..10).for_each(|_| _ = generator.below(2));
         let depth = 3 + generator.below(3);
         format!("(some {})", generator.expr(Ty::Text, depth))
+    }
+
+    /// Generates functions `help-0`, `help-1` and so on, which call each other and themselves
+    /// until their first argument is zero.
+    #[allow(dead_code, reason = "not all tests need it")]
+    pub fn whole_program(seed: u64) -> String {
+        let mut program = String::new();
+        for (index, (ty, name)) in RETURNS.iter().enumerate() {
+            let mut generator = Generator {
+                seed: 0x9e37_79b9_7f4a_7c15 ^ (seed * 8 + index as u64 + 1),
+                scope: vec![
+                    ("text".into(), Ty::Text),
+                    ("item".into(), Ty::Item),
+                    ("list".into(), Ty::List),
+                ],
+                names: 0,
+                can_return: false,
+                waits: false,
+                tasks: false,
+                calls: false,
+            };
+            (0..10).for_each(|_| _ = generator.below(2));
+            let last = generator.expr(*ty, 1);
+            generator.calls = true;
+            let depth = 2 + generator.below(3);
+            let body = generator.expr(*ty, depth);
+            program += &format!(
+                "(defn help-{index} ^{name} [^s64 n ^string text ^Item item ^List list]
+                   (if (<= n 0) {last} {body}))\n"
+            );
+        }
+        program
     }
 
     fn below(&mut self, limit: usize) -> usize {
@@ -164,6 +209,15 @@ impl Generator {
             };
         }
         let d = depth - 1;
+        if self.calls && self.below(4) == 0 {
+            let all: Vec<_> = (0..RETURNS.len()).filter(|i| RETURNS[*i].0 == ty).collect();
+            if !all.is_empty() {
+                let index = all[self.below(all.len())];
+                let [text, item, list] =
+                    [Ty::Text, Ty::Item, Ty::List].map(|ty| self.expr(ty, d.min(1)));
+                return format!("(help-{index} (dec n) {text} {item} {list})");
+            }
+        }
         if self.waits && ty == Ty::Text && self.below(3) == 0 {
             return format!("(fetch {})", self.expr(ty, d));
         }

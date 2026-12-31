@@ -2,62 +2,154 @@
 //!
 //! `infer` produces typed code for one definition at a time, without regard to memory, and
 //! that is what a definition keeps. When a module is made, this stage turns the code of
-//! everything that the module needs into what `emit` translates. Its passes run in this
-//! order for each definition, and see the code of all others as `infer` left it:
+//! everything that the module needs into what `emit` translates:
 //!
-//! 1. `own` decides which uses move a value and where values are dropped.
-//! 2. `suspend` finds out what functions that wait must save.
+//! 1. `borrow` finds out which values a function or a local only borrows. For a component, it
+//!    looks at the whole program.
+//! 2. `own` decides which uses move a value and where values are dropped.
+//! 3. `suspend` finds out what functions that wait must save.
 
+mod borrow;
 mod own;
 pub mod suspend;
 
+use self::borrow::{Borrowed, analyze};
+use self::own::{Lent, own};
 use crate::DefId;
-use crate::ir::{Code, ExprKind};
-use crate::layout::Layouts;
+use crate::ir::{Callee, Code, ExprKind};
+use crate::library::converters;
 use crate::state::{DefKind, State};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+
+/// A definition, or the expression being evaluated.
+type Owner = Option<DefId>;
 
 /// The code of a module's definitions, which is lowered when it is asked for.
 pub(crate) struct Lowering<'a> {
     state: &'a State,
     /// The expression being evaluated, if the module is for one.
     pub entry: Option<Arc<Code>>,
-    done: RefCell<HashMap<Option<DefId>, Arc<Code>>>,
+    /// Whether to borrow nothing, so that tests can compare the results.
+    naive: bool,
+    /// What the whole program borrows, unless the module is for a session.
+    program: Option<Borrowed>,
+    done: RefCell<HashMap<Owner, Lowered>>,
+}
+
+#[derive(Clone)]
+struct Lowered {
+    code: Arc<Code>,
+    /// Which parameters each of its functions borrows.
+    borrows: Arc<Vec<Vec<bool>>>,
 }
 
 impl<'a> Lowering<'a> {
-    pub fn new(state: &'a State) -> Self {
-        Self { state, entry: None, done: RefCell::default() }
+    /// Lowers code for a session, where all definitions can be replaced.
+    pub fn session(state: &'a State, naive: bool) -> Self {
+        Self { state, entry: None, naive, program: None, done: RefCell::default() }
     }
 
-    /// The code of a definition, or of the entry.
-    pub fn code(&self, owner: Option<DefId>) -> Arc<Code> {
-        if let Some(code) = self.done.borrow().get(&owner) {
-            return code.clone();
+    /// Lowers a program that is called through some of its definitions.
+    pub fn program(state: &'a State, exports: &[DefId], naive: bool) -> Self {
+        let mut this = Self::session(state, naive);
+        // The code that passes streams and futures to other components calls these.
+        let converters: Vec<_> = [true, false]
+            .into_iter()
+            .flat_map(converters)
+            .filter_map(|name| state.core_def(name))
+            .collect();
+        let instances = state.instances.iter();
+        let used = instances.filter(|((generic, _), _)| converters.contains(generic));
+        let roots: Vec<_> = exports.iter().copied().chain(used.map(|(_, id)| *id)).collect();
+        let (mut seen, mut all) = (HashSet::new(), Vec::new());
+        for id in roots.iter().flat_map(|id| state.reachable(*id)) {
+            if seen.insert(id) && !(naive || state.def(id).kind.is_none()) {
+                all.push((Some(id), this.typed(Some(id)).clone()));
+            }
         }
-        let code = self.lower(match owner {
+        let roots = roots.into_iter().map(Some).collect();
+        this.program = Some(analyze(state, &all, &roots, false));
+        this
+    }
+
+    fn typed(&self, owner: Owner) -> &Arc<Code> {
+        match owner {
             None => self.entry.as_ref().expect("the module is for an expression"),
             Some(id) => match self.state.def(id).kind.as_ref() {
                 Some(DefKind::Function { code, .. } | DefKind::Value { code, .. }) => code,
                 _ => unreachable!("other definitions have no code"),
             },
-        });
-        self.done.borrow_mut().insert(owner, code.clone());
-        code
+        }
     }
 
-    fn lower(&self, code: &Arc<Code>) -> Arc<Code> {
+    /// The code of a definition, or of the entry.
+    pub fn code(&self, owner: Owner) -> Arc<Code> {
+        self.lowered(owner).code
+    }
+
+    /// Whether a function only borrows an argument, by the index of its parameters with what
+    /// it captures.
+    pub fn borrows(&self, owner: Owner, function: usize, param: usize) -> bool {
+        self.lowered(owner).borrows[function][param]
+    }
+
+    fn lowered(&self, owner: Owner) -> Lowered {
+        if let Some(lowered) = self.done.borrow().get(&owner) {
+            return lowered.clone();
+        }
+        let lowered = self.lower(owner);
+        self.done.borrow_mut().insert(owner, lowered.clone());
+        lowered
+    }
+
+    fn lower(&self, owner: Owner) -> Lowered {
+        let code = self.typed(owner);
+        let own_borrowed;
+        let borrowed = match &self.program {
+            Some(borrowed) => borrowed,
+            None if self.naive => {
+                own_borrowed = Borrowed::default();
+                &own_borrowed
+            }
+            None => {
+                let all = [(owner, code.clone())];
+                own_borrowed = analyze(self.state, &all, &HashSet::from([owner]), true);
+                &own_borrowed
+            }
+        };
+        let borrows = (code.functions.iter().enumerate()).map(|(index, function)| {
+            let is_borrowed = |param: &_| borrowed.has((owner, index), *param);
+            function.params.iter().map(is_borrowed).collect()
+        });
+        let borrows = Arc::new(borrows.collect());
         if let [function] = &code.functions[..]
             && let ExprKind::Import(..) = function.body.kind
         {
             // It passes its parameters on, whoever owns them.
-            return code.clone();
+            return Lowered { code: code.clone(), borrows };
         }
+        let by = |callee: Callee, param: usize| {
+            let (owner, index) = match callee {
+                Callee::Local(index) => (owner, index),
+                Callee::Def(id) => (Some(id), 0),
+            };
+            // A session only knows the functions of this definition.
+            let is_known = self.program.is_some() || matches!(callee, Callee::Local(_));
+            is_known && {
+                let params = &self.typed(owner).functions[index].params;
+                borrowed.has((owner, index), params[param])
+            }
+        };
         let mut code = Code::clone(code);
-        own::own(Layouts::new(self.state), &mut code);
+        own(&mut code, |index| Lent {
+            state: self.state,
+            session: self.program.is_none(),
+            locals: borrowed.locals((owner, index)),
+            by: &by,
+        });
         suspend::plan(&mut code);
-        Arc::new(code)
+        Lowered { code: Arc::new(code), borrows }
     }
 }

@@ -79,7 +79,8 @@ pub enum ExprKind {
     Float(u64),
     String(Arc<str>),
     Local(LocalId, Use),
-    Value(DefId),
+    /// The value of a definition, which stays there.
+    Value(DefId, Use),
     Op(Op, Vec<Expr>),
     Call(Callee, Vec<Expr>),
     /// Calls a function value, which comes first.
@@ -217,7 +218,7 @@ impl Expr {
             | ExprKind::Float(_)
             | ExprKind::String(_)
             | ExprKind::Local(..)
-            | ExprKind::Value(_)
+            | ExprKind::Value(..)
             | ExprKind::Import(..)
             | ExprKind::Project(_)
             | ExprKind::Matches(..) => {}

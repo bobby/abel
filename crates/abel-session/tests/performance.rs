@@ -1,6 +1,6 @@
 //! Compares what compiled programs cost with `tests/performance/measured.txt`: their size, and
-//! the instructions, allocations and changes of reference counts that they need. All of these
-//! are the same on every computer. `cargo bench -p abel-cli` measures time.
+//! the instructions, allocations and changes of reference counts that they need, and those
+//! changes also without borrowing ("naive"). All of these are the same on every computer. `cargo bench -p abel-cli` measures time.
 //!
 //! Run with `UPDATE_EXPECTED=1` to accept what is found.
 
@@ -69,7 +69,7 @@ fn count_calls(wasm: &[u8], names: &[&str]) -> Vec<u8> {
 type Costs = (String, Vec<Val>, Vec<(&'static str, u64)>);
 
 /// Runs each exported function.
-fn costs() -> Vec<Costs> {
+fn costs(naive: bool) -> Vec<Costs> {
     const COUNTED: [&str; 3] = ["alloc", "retain", "release"];
     let compiler = compile(&std::fs::read_to_string(file("programs.abel")).unwrap());
     let state = compiler.state();
@@ -77,7 +77,8 @@ fn costs() -> Vec<Costs> {
         .filter(|(_, def)| def.export.is_some())
         .map(|(id, def)| (def.name.clone(), id))
         .collect();
-    let output = emit::module(state, &exports, Options { names: true, ..Options::default() });
+    let output =
+        emit::module(state, &exports, Options { names: true, naive, ..Options::default() });
     let engine = Engine::new(Config::new().consume_fuel(true)).unwrap();
     let mut linker = Linker::new(&engine);
     let plain = Module::new(&engine, &output.wasm).unwrap();
@@ -125,10 +126,14 @@ fn costs_stay_as_they_were() {
         ("size scalars".to_owned(), core_size("scalars.abel")),
         ("size http".to_owned(), core_size("http.abel")),
     ];
-    let results: Vec<_> = costs()
+    let results: Vec<_> = costs(false)
         .into_iter()
-        .map(|(name, result, costs)| {
+        .zip(costs(true))
+        .map(|((name, result, costs), (_, naive_result, naive))| {
+            assert_eq!(format!("{result:?}"), format!("{naive_result:?}"));
             measured.extend(costs.iter().map(|(what, n)| (format!("{name} {what}"), *n)));
+            let counts = naive.iter().filter(|(what, _)| matches!(*what, "retain" | "release"));
+            measured.extend(counts.map(|(what, n)| (format!("{name} naive {what}"), *n)));
             format!("{name} {}", result[0].unwrap_i64())
         })
         .collect();

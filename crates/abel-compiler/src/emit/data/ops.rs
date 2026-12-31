@@ -27,7 +27,13 @@ impl Emitter<'_> {
         self.expr(body, arg, false);
         let slots = body.pop(&self.flat(&arg.ty));
         body.owned_temps.extend(slots.iter().cloned());
-        let borrowed = matches!(&arg.kind, ExprKind::Project(place) if place.borrowed);
+        let borrowed = match &arg.kind {
+            ExprKind::Project(place) => place.borrowed,
+            ExprKind::Value(_, usage) => *usage == Use::Borrow,
+            // It is part of the module.
+            ExprKind::String(_) => !self.session,
+            _ => false,
+        };
         (slots, counted && !borrowed)
     }
 

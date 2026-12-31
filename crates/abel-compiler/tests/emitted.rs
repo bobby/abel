@@ -101,8 +101,37 @@ fn small_programs_stay_small() {
     let literal = compile("(defn main ^s64 [] (byte-count \"text\"))");
     let strings = compile("(defn main ^string [^string a ^string b] (str a b))");
     println!("literal: {} bytes, joining strings: {} bytes", literal.size, strings.size);
-    assert!(literal.size < 700);
-    assert!(strings.size < 1500);
+    assert!(literal.size < 100);
+    assert!(strings.size < 1450);
+}
+
+/// Functions that only look at a value, also recursive ones, don't count references.
+#[test]
+fn what_is_only_looked_at_is_not_counted() {
+    let program = |body: &str| {
+        let text = format!(
+            "(defvariant Chain (end) (link [^string text ^Chain rest]))
+             (defn links ^s64 [^Chain chain]
+               (match chain (end) 0 (link _ rest) (+ 1 (links rest))))
+             (defn longest ^s64 [^Chain chain ^s64 most]
+               (match chain (end) most
+                 (link text rest) (longest rest (max most (byte-count text)))))
+             (defn main [^Chain chain] {body})"
+        );
+        let mut compiler = Compiler::new(Box::new(NoLoader), Box::new(NoWit));
+        compiler.load_file("test", &text).unwrap_or_else(|e| panic!("{e:?}"));
+        let main = compiler.state().defs().find(|(_, def)| def.name == "main").unwrap().0;
+        let exports = [("main".to_owned(), main)];
+        [false, true].map(|naive| {
+            let options = Options { names: true, naive, ..Options::default() };
+            let wasm = emit::module(compiler.state(), &exports, options).wasm;
+            // The names say whether the function that counts is there at all.
+            wasm.windows(6).any(|window| window == b"retain")
+        })
+    };
+    assert_eq!(program("(+ (links chain) (links chain) (longest chain 0))"), [false, true]);
+    // This one needs a second owner.
+    assert_eq!(program("(tuple chain chain)"), [true, true]);
 }
 
 /// Each type that a generic function is used with adds one function, and types that only

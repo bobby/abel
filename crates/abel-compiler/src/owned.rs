@@ -601,7 +601,7 @@ impl Walk<'_, '_> {
         // What is only shown stays where it is.
         let how = if is_value { "defined as this" } else { "returned here" }.into();
         let want = match function.body.kind {
-            ExprKind::Value(_) if shows => Want::Look,
+            ExprKind::Value(..) if shows => Want::Look,
             _ => Want::Take(&how),
         };
         self.expr(&function.body, want);
@@ -796,7 +796,7 @@ impl Walk<'_, '_> {
         match &expr.kind {
             ExprKind::Local(local, _) => Some(self.path(*local, &[])),
             ExprKind::Project(place) => Some(self.path(place.local, &place.path)),
-            ExprKind::Value(id) => Some((Root::Global(*id), Vec::new())),
+            ExprKind::Value(id, _) => Some((Root::Global(*id), Vec::new())),
             _ if self.shared(expr).is_some() => Some((Root::Shared, Vec::new())),
             _ => None,
         }
@@ -908,7 +908,7 @@ impl Walk<'_, '_> {
         match &expr.kind {
             ExprKind::Local(local, _) => self.modes.get(local).cloned().unwrap_or_default(),
             ExprKind::Project(place) => self.modes_at(place),
-            ExprKind::Value(id) => self.checker.known(*id).ret.clone(),
+            ExprKind::Value(id, _) => self.checker.known(*id).ret.clone(),
             ExprKind::Closure(callee, captures) => {
                 self.checker.function_modes(&self.known(*callee), &expr.ty, captures.len())
             }
@@ -1245,7 +1245,7 @@ impl Walk<'_, '_> {
             | ExprKind::Float(_)
             | ExprKind::String(_)
             | ExprKind::Local(..)
-            | ExprKind::Value(_)
+            | ExprKind::Value(..)
             | ExprKind::Import(..) => {}
         }
     }

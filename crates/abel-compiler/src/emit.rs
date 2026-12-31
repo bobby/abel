@@ -141,6 +141,8 @@ pub struct Options {
     pub fault: Option<Fault>,
     /// Names the functions in the module, as in sessions and checked builds.
     pub names: bool,
+    /// Counts references without borrowing anything.
+    pub naive: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -203,6 +205,11 @@ pub fn hash_seed() -> Import {
     }
 }
 
+fn program<'a>(state: &'a State, exports: &[(String, DefId)], options: Options) -> Lowering<'a> {
+    let exports: Vec<_> = exports.iter().map(|(_, id)| *id).collect();
+    Lowering::program(state, &exports, options.naive)
+}
+
 /// Emits a module that exports `exports` and contains only what they use. It can import what
 /// `imports` has.
 pub fn component(
@@ -212,6 +219,7 @@ pub fn component(
     options: Options,
 ) -> Output {
     let mut emitter = Emitter::new(state, false, options);
+    emitter.lowering = program(state, exports, options);
     emitter.find_channels(exports, imports);
     emitter.find_replacements(exports);
     emitter.has_seed = imports.contains(&hash_seed());
@@ -234,6 +242,7 @@ pub fn support(options: Options) -> Vec<u8> {
 /// Emits a module that exports a macro as `MACRO`, and an allocator for its arguments.
 pub fn macro_module(state: &State, id: DefId) -> Output {
     let mut emitter = Emitter::new(state, false, Options::default());
+    emitter.lowering = Lowering::program(state, &[id], false);
     emitter.uses_realloc = true;
     emitter.direct = true;
     let function = emitter.function(Key::Def(id, 0));
@@ -244,6 +253,7 @@ pub fn macro_module(state: &State, id: DefId) -> Output {
 /// export `f` whose result must be dropped, it adds `release-f` to do that.
 pub fn module(state: &State, exports: &[(String, DefId)], options: Options) -> Output {
     let mut emitter = Emitter::new(state, false, options);
+    emitter.lowering = program(state, exports, options);
     emitter.find_replacements(exports);
     let mut all = Vec::new();
     for (name, id) in exports {
@@ -475,7 +485,7 @@ impl<'a> Emitter<'a> {
             session,
             direct: false,
             name: String::new(),
-            lowering: Lowering::new(state),
+            lowering: Lowering::session(state, options.naive),
             types: Vec::new(),
             functions: Vec::new(),
             imports: Vec::new(),
@@ -1190,9 +1200,11 @@ impl<'a> Emitter<'a> {
                 }
                 body.push_slots(&slots, &self.flat(&expr.ty));
             }
-            ExprKind::Value(id) => {
+            ExprKind::Value(id, usage) => {
                 let slots = self.global(*id);
-                self.retain(body, &slots, &expr.ty);
+                if *usage != Use::Borrow {
+                    self.retain(body, &slots, &expr.ty);
+                }
                 body.push_slots(&slots, &self.flat(&expr.ty));
             }
             ExprKind::Op(Op::Recoveries, _) => {

@@ -1,5 +1,5 @@
 //! Runs each file in `tests/corpus` in several ways: form by form in a session, and
-//! compiled as a whole to a module and, if all results are scalars, to a component.
+//! compiled as a whole to a module, with and without borrowing, and, if all results are scalars, to a component.
 //! All must give the expected results, and leave nothing behind in memory.
 //!
 //! A line that starts with `;=>` says what the form above it gives: a value with its
@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, Ordering::SeqCst};
 use wasmtime::{Engine, Instance, Linker, Module, Store, Val, component};
 
-const CHECKED: Options = Options { checked: true, fault: None, names: false };
+const CHECKED: Options = Options { checked: true, fault: None, names: false, naive: false };
 
 struct Case {
     source: String,
@@ -135,13 +135,13 @@ fn runs(case: &Case) -> bool {
 }
 
 /// Calls the cases of a program's core module, checking memory after each.
-fn module_results(cases: &[Case], compiler: &Compiler, results: &mut [String]) {
+fn module_results(cases: &[Case], compiler: &Compiler, options: Options, results: &mut [String]) {
     let state = compiler.state();
     let exports: Vec<_> = (state.defs())
         .filter(|(_, def)| def.export.is_some())
         .map(|(id, def)| (def.name.clone(), id))
         .collect();
-    let output = emit::module(state, &exports, CHECKED);
+    let output = emit::module(state, &exports, options);
     let engine = Engine::default();
     let module = Module::new(&engine, &output.wasm).unwrap();
     let mut store = Store::new(&engine, ());
@@ -339,9 +339,11 @@ fn run(cases: &[Case]) -> Vec<(&'static str, Vec<String>)> {
             return all;
         }
     };
-    let mut module = results.clone();
-    module_results(cases, &compiler, &mut module);
-    all.push(("module", module));
+    for (name, naive) in [("module", false), ("naive module", true)] {
+        let mut module = results.clone();
+        module_results(cases, &compiler, Options { naive, ..CHECKED }, &mut module);
+        all.push((name, module));
+    }
     let mut component = results;
     component_results(cases, &program, &mut component);
     all.push(("component", component));

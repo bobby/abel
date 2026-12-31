@@ -243,7 +243,7 @@ impl<'a> Engine<'a> {
             ExprKind::Float(text) => self.float(text, ty.prim(), span),
             ExprKind::String(text) => ir::ExprKind::String(text.clone()),
             ExprKind::Local(local) => ir::ExprKind::Local(*local, ir::Use::Copy),
-            ExprKind::Value(id) => ir::ExprKind::Value(*id),
+            ExprKind::Value(id) => ir::ExprKind::Value(*id, ir::Use::Copy),
             ExprKind::Function(id) => ir::ExprKind::Closure(self.callee(expr, *id), Vec::new()),
             ExprKind::LocalFunction(index) => {
                 ir::ExprKind::Closure(ir::Callee::Local(*index), self.captures(*index, span))

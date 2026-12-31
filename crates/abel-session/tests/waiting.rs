@@ -17,7 +17,7 @@ use std::time::Duration;
 
 const WIT: &str = include_str!("suspend/wait.wit");
 const APP: &str = include_str!("suspend/app.abel");
-const CHECKED: Options = Options { checked: true, fault: None, names: false };
+const CHECKED: Options = Options { checked: true, fault: None, names: false, naive: false };
 
 /// What the host's functions share with a test.
 #[derive(Default)]

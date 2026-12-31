@@ -195,7 +195,7 @@ fn resources_leave_no_memory_behind() {
 
 fn session() -> Session {
     let packages = Packages::parse(WIT, None).unwrap();
-    let options = Options { checked: true, fault: None, names: false };
+    let options = Options { checked: true, fault: None, names: false, naive: false };
     let mut session = Session::with_options(Box::new(NoLoader), packages, options).unwrap();
     session.host().add("things", &THINGS).unwrap();
     session
@@ -454,7 +454,7 @@ fn resources_of_a_program() {
 #[test]
 fn resources_of_a_program_in_a_session() {
     let packages = Packages::parse(COUNTING, Some("program")).unwrap();
-    let options = Options { checked: true, fault: None, names: false };
+    let options = Options { checked: true, fault: None, names: false, naive: false };
     let session = &mut Session::with_options(Box::new(NoLoader), packages, options).unwrap();
     session.load_file("app.abel", COUNTERS).unwrap_or_else(|e| panic!("{}", show(session, &e)));
     check_forms(

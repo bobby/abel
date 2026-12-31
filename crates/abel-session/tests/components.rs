@@ -183,7 +183,8 @@ fn imports_from_abel_take_and_return_everything() {
 }
 
 fn session() -> Session {
-    let options = abel_compiler::emit::Options { checked: true, fault: None, names: false };
+    let options =
+        abel_compiler::emit::Options { checked: true, fault: None, names: false, naive: false };
     Session::with_options(Box::new(NoLoader), packages(None), options).unwrap()
 }
 

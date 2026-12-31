@@ -24,7 +24,7 @@ const TYPES: &str = "
 ";
 
 fn session(checked: bool, fault: Option<Fault>) -> Session {
-    let options = Options { checked, fault, names: false };
+    let options = Options { checked, fault, names: false, naive: false };
     Session::with_options(Box::new(NoLoader), Packages::default(), options).unwrap()
 }
 

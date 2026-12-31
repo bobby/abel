@@ -669,25 +669,42 @@ Counts are not atomic because an instance never runs Abel code in parallel.
 
 ### 4.2 Inferred ownership
 
-Programmers write no lifetimes, and don't need to say what is borrowed. A pass over the typed
-intermediate representation:
+Programmers write no lifetimes, and don't need to say what is borrowed. Lowering:
 
 1. Decides whether each parameter is **borrowed** or **consumed**.
 2. Inserts increments and drops, with each drop straight after the last use.
-3. Removes matching pairs and turns final uses into moves.
+3. Turns final uses into moves.
 4. Adds in-place update paths, guarded by a check that the count is one.
 
-Owned values are counted at run time too: a function that borrows one holds a reference
-of its own while it runs. Calls therefore work the same way for all values, and the rules
-in section 4.3 are only a check. The count of an owned value is one whenever its owner is
-the only one that uses it, which is what lets `freeze` keep a buffer's memory.
+A function borrows a parameter if it only looks at it. Its caller keeps the value and drops
+it after the call, if that was the last use. A local that names a part of something borrowed,
+such as the rest of a list, is borrowed too, so a function that walks through a list counts
+nothing. The analysis assumes that everything is borrowed and takes that back until nothing
+changes, which also decides it for functions that call each other. Consumed are:
+
+- what is returned, stored or captured as a whole.
+- what the function could change in place if it owned it: arrays and strings that it adds to, and
+  values whose parts it uses to make a value of the same type.
+- parameters of functions that are called from outside or can wait.
+- parameters that would make a loop of tail calls use more of the stack each time, because the
+  caller would still have to drop something. Tail calls that can't lead back to the same
+  function may become ordinary calls.
+
+A component is analyzed as a whole. In a session any definition can be replaced, so only
+local functions borrow there, and definitions consume all that they are given. A function
+value consumes its arguments as well: if its function borrows them, a small wrapper drops them.
+
+The rules in section 4.3 are only a check, and owned values are counted like all others. The
+count of an owned value is one whenever its owner is the only one that uses it, which is what
+lets `freeze` keep a buffer's memory.
 
 Drop code is generated per layout. Dropping long structures must not recurse
 without a bound, so recursive layouts use a work list: blocks that are waiting to be
 freed are linked to each other.
 
-The naive form of the pass (step 2 alone) comes first and stays available as a
-compiler flag, so tests can compare it with the optimized form.
+Borrowing can be turned off with an option of the compiler, so tests can compare the results and
+the costs. For the programs in `tests/performance`, it saves 18% of all changes of reference
+counts, and up to half of them where trees are only read.
 
 ### 4.3 Owned values
 
@@ -1669,7 +1686,7 @@ On the author's Mac (M3 Pro), on 2026-12-31:
 | `abel repl` to prompt, warm | 66 ms | Yes |
 | Evaluate `(+ 1 2)` | 2.8 ms | Yes |
 | Core module for three scalar functions | 157 bytes | Yes |
-| HTTP "hello" core module | 71 KB | No |
+| HTTP "hello" core module | 66 KB | No |
 
 The first run of a new binary takes about a second, because the system checks it. In the HTTP
 "hello", streams of bytes take about 13 KB, WASI's two types of futures 12 KB and maps with

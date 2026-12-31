@@ -7,24 +7,47 @@
 //! doesn't is dropped at the start of the branch that doesn't, so exactly the locals
 //! that are still needed own a value at any point. Tail calls and early returns need
 //! nothing more.
+//!
+//! Locals that `borrow` found to be borrowed own nothing. What a call only borrows is dropped after
+//! it, if it isn't needed any more.
 
+use super::borrow::is_constant;
 use crate::LocalId;
-use crate::ir::{Code, Expr, ExprKind, LoopId, Place, Use, locals_in};
+use crate::ir::{Callee, Code, Expr, ExprKind, LoopId, Place, Use, locals_in};
 use crate::layout::Layouts;
-use std::collections::{BTreeSet, HashMap};
+use crate::state::State;
+use crate::types::Type;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 type Live = BTreeSet<LocalId>;
 
+/// What `borrow` found out, for one function.
+pub(super) struct Lent<'a> {
+    pub state: &'a State,
+    pub session: bool,
+    /// The locals that don't own their values.
+    pub locals: HashSet<LocalId>,
+    /// Whether a function borrows a parameter.
+    pub by: &'a dyn Fn(Callee, usize) -> bool,
+}
+
 struct Pass<'a> {
     layouts: Layouts<'a>,
-    code_locals: &'a mut Vec<crate::types::Type>,
+    lent: Lent<'a>,
+    code_locals: &'a mut Vec<Type>,
     /// What stays alive when each loop repeats.
     loops: HashMap<LoopId, Live>,
 }
 
-pub fn own(layouts: Layouts, code: &mut Code) {
-    for function in &mut code.functions {
-        let mut pass = Pass { layouts, code_locals: &mut code.locals, loops: HashMap::new() };
+pub fn own<'a>(code: &mut Code, lent: impl Fn(usize) -> Lent<'a>) {
+    for (index, function) in code.functions.iter_mut().enumerate() {
+        let lent = lent(index);
+        let mut pass = Pass {
+            layouts: Layouts::new(lent.state),
+            lent,
+            code_locals: &mut code.locals,
+            loops: HashMap::new(),
+        };
         pass.spill(&mut function.body);
         let mut live = Live::new();
         pass.expr(&mut function.body, &mut live);
@@ -43,8 +66,25 @@ fn drop_first(locals: Vec<LocalId>, expr: &mut Expr) {
 }
 
 fn take(expr: &mut Expr) -> Expr {
-    let unit = Expr::new(crate::types::Type::UNIT, expr.span, ExprKind::Unit);
+    let unit = Expr::new(Type::UNIT, expr.span, ExprKind::Unit);
     std::mem::replace(expr, unit)
+}
+
+/// Makes whoever gets the value of an expression only look at it.
+fn lend(expr: &mut Expr) {
+    match &mut expr.kind {
+        ExprKind::Local(_, usage) | ExprKind::Value(_, usage) => *usage = Use::Borrow,
+        ExprKind::Project(place) => place.borrowed = true,
+        ExprKind::Let(_, _, value) | ExprKind::Do(_, value) | ExprKind::Drop(_, value) => {
+            lend(value);
+        }
+        ExprKind::If(_, then, other) => {
+            lend(then);
+            lend(other);
+        }
+        ExprKind::Loop(l) => lend(&mut l.body),
+        _ => {}
+    }
 }
 
 /// Makes an expression evaluate some values first.
@@ -57,18 +97,46 @@ fn bind_all(bindings: Vec<(LocalId, Expr)>, expr: &mut Expr) {
 }
 
 impl Pass<'_> {
-    fn is_counted(&self, local: LocalId) -> bool {
-        self.layouts.is_counted(&self.code_locals[local.0 as usize])
+    /// Whether a local has a reference of its own.
+    fn is_owner(&self, local: LocalId) -> bool {
+        !self.lent.locals.contains(&local)
+            && self.layouts.is_counted(&self.code_locals[local.0 as usize])
+    }
+
+    fn new_local(&mut self, ty: &Type) -> LocalId {
+        self.code_locals.push(ty.clone());
+        LocalId(self.code_locals.len() as u32 - 1)
+    }
+
+    /// Whether an argument can be lent as it is.
+    fn has_name(&self, arg: &Expr) -> bool {
+        matches!(arg.kind, ExprKind::Local(..) | ExprKind::Project(_))
+            || is_constant(self.lent.state, arg, self.lent.session)
+    }
+
+    /// Which arguments of a call the function only borrows.
+    fn borrows(&self, callee: Callee, args: &[Expr]) -> Vec<bool> {
+        let is_lent = |(index, arg): (usize, &Expr)| {
+            self.layouts.is_counted(&arg.ty) && (self.lent.by)(callee, index)
+        };
+        args.iter().enumerate().map(is_lent).collect()
     }
 
     fn counted<'l>(&'l self, locals: &'l [LocalId]) -> impl Iterator<Item = LocalId> + 'l {
-        locals.iter().copied().filter(|l| self.is_counted(*l))
+        locals.iter().copied().filter(|l| self.is_owner(*l))
     }
 
     /// Returning early abandons what is on the stack, and so does waiting. Where an operand
     /// can do that, this gives it and those before it a local each, so that nothing is on
     /// the stack then. Returns whether the expression can.
+    ///
+    /// An argument that is lent to a function also gets a local, which keeps it until the call
+    /// is done.
     fn spill(&mut self, expr: &mut Expr) -> bool {
+        let lent = match &expr.kind {
+            ExprKind::Call(callee, args) => self.borrows(*callee, args),
+            _ => Vec::new(),
+        };
         let operands = match &mut expr.kind {
             ExprKind::Op(_, all)
             | ExprKind::Call(_, all)
@@ -111,20 +179,22 @@ impl Pass<'_> {
             _ => return false,
         };
         let returns: Vec<bool> = operands.iter_mut().map(|e| self.spill(e)).collect();
-        let Some(last) = returns.iter().rposition(|r| *r) else { return false };
+        let is_lent =
+            |index: usize| lent.get(index) == Some(&true) && !self.has_name(&operands[index]);
+        let needs_local = |index: &usize| returns[*index] || is_lent(*index);
+        let Some(last) = (0..operands.len()).rev().find(needs_local) else { return false };
         let mut bindings = Vec::new();
         for (index, operand) in operands[..=last].iter_mut().enumerate() {
             // Those before it must still be evaluated first.
             if index == last || !operand.is_settled() {
-                self.code_locals.push(operand.ty.clone());
-                let local = LocalId(self.code_locals.len() as u32 - 1);
+                let local = self.new_local(&operand.ty);
                 let read = ExprKind::Local(local, Use::Copy);
                 let read = Expr::new(operand.ty.clone(), operand.span, read);
                 bindings.push((local, std::mem::replace(operand, read)));
             }
         }
         bind_all(bindings, expr);
-        true
+        returns.contains(&true)
     }
 
     fn spill_all(&mut self, exprs: &mut [Expr]) -> bool {
@@ -138,15 +208,22 @@ impl Pass<'_> {
         }
     }
 
+    /// A local gets a value, and may only borrow it.
+    fn name(&self, local: LocalId, value: &mut Expr) {
+        if self.lent.locals.contains(&local) {
+            lend(value);
+        }
+    }
+
     fn place(&self, place: &mut Place, live: &mut Live) {
-        place.last = self.is_counted(place.local) && live.insert(place.local);
+        place.last = self.is_owner(place.local) && live.insert(place.local);
     }
 
     /// Takes the locals that are needed after `expr` and leaves those needed before it.
     fn expr(&mut self, expr: &mut Expr, live: &mut Live) {
         match &mut expr.kind {
             ExprKind::Local(local, usage) => {
-                *usage = match self.is_counted(*local) && live.insert(*local) {
+                *usage = match self.is_owner(*local) && live.insert(*local) {
                     true => Use::Move,
                     false => Use::Copy,
                 };
@@ -158,32 +235,56 @@ impl Pass<'_> {
                 let after = live.clone();
                 self.all(args, live);
                 for (index, arg) in args.iter_mut().enumerate() {
-                    match &mut arg.kind {
-                        ExprKind::Local(local, usage)
-                            if op.borrows(index) && after.contains(local) =>
-                        {
-                            *usage = Use::Borrow;
-                        }
-                        ExprKind::Project(place)
-                            if op.borrows(index) && after.contains(&place.local) =>
-                        {
-                            place.borrowed = true;
-                        }
-                        _ => {}
+                    if let ExprKind::Local(local, _) | ExprKind::Project(Place { local, .. }) =
+                        &arg.kind
+                        && op.borrows(index)
+                        && (after.contains(local) || self.lent.locals.contains(local))
+                    {
+                        lend(arg);
+                    } else if op.borrows(index)
+                        && is_constant(self.lent.state, arg, self.lent.session)
+                    {
+                        lend(arg);
                     }
                 }
             }
-            ExprKind::Call(_, args)
-            | ExprKind::CallValue(args)
+            ExprKind::Call(callee, args) => {
+                let borrows = self.borrows(*callee, args);
+                // What is lent must stay until the call is done, also if another argument
+                // is the same value.
+                let mut kept = Live::new();
+                for (arg, _) in args.iter().zip(&borrows).filter(|(_, lent)| **lent) {
+                    if let ExprKind::Local(local, _) | ExprKind::Project(Place { local, .. }) =
+                        &arg.kind
+                        && self.is_owner(*local)
+                        && live.insert(*local)
+                    {
+                        kept.insert(*local);
+                    }
+                }
+                self.all(args, live);
+                args.iter_mut().zip(borrows).filter(|(_, lent)| *lent).for_each(|(a, _)| lend(a));
+                if !kept.is_empty() {
+                    let (ty, span) = (expr.ty.clone(), expr.span);
+                    let result = self.new_local(&ty);
+                    let usage = if self.is_owner(result) { Use::Move } else { Use::Copy };
+                    let mut read = Expr::new(ty.clone(), span, ExprKind::Local(result, usage));
+                    drop_first(kept.into_iter().collect(), &mut read);
+                    let kind = ExprKind::Let(result, Box::new(take(expr)), Box::new(read));
+                    *expr = Expr::new(ty, span, kind);
+                }
+            }
+            ExprKind::CallValue(args)
             | ExprKind::Closure(_, args)
             | ExprKind::Make(_, args)
             | ExprKind::Array(args) => self.all(args, live),
             ExprKind::Let(local, value, body) => {
                 self.expr(body, live);
-                if self.is_counted(*local) && !live.remove(local) {
+                if self.is_owner(*local) && !live.remove(local) {
                     drop_first(vec![*local], body);
                 }
                 self.expr(value, live);
+                self.name(*local, value);
             }
             ExprKind::Do(first, last) => {
                 self.expr(last, live);
@@ -203,7 +304,7 @@ impl Pass<'_> {
                 let (mut used, mut bound) = (Live::new(), Live::new());
                 locals_in(&l.body, &mut used, &mut bound);
                 bound.extend(&l.params);
-                kept.extend(used.difference(&bound).filter(|l| self.is_counted(**l)));
+                kept.extend(used.difference(&bound).filter(|l| self.is_owner(**l)));
                 self.loops.insert(l.id, kept);
                 self.expr(&mut l.body, live);
                 let params: Vec<_> = self.counted(&l.params).collect();
@@ -213,11 +314,13 @@ impl Pass<'_> {
                 for (param, value) in l.params.iter().zip(&mut l.values).rev() {
                     live.remove(param);
                     self.expr(value, live);
+                    self.name(*param, value);
                 }
             }
-            ExprKind::Recur(id, _, args) => {
+            ExprKind::Recur(id, params, args) => {
                 *live = self.loops[id].clone();
                 self.all(args, live);
+                params.iter().zip(args).for_each(|(param, value)| self.name(*param, value));
             }
             ExprKind::Await(wait) => self.expr(&mut wait.call, live),
             ExprKind::Return(value) => {
@@ -230,7 +333,7 @@ impl Pass<'_> {
             | ExprKind::Int(_)
             | ExprKind::Float(_)
             | ExprKind::String(_)
-            | ExprKind::Value(_) => {}
+            | ExprKind::Value(..) => {}
             ExprKind::Drop(..) => unreachable!("this pass runs once"),
             ExprKind::Import(..) => unreachable!("imports aren't compiled from source"),
         }

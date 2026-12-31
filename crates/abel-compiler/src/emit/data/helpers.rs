@@ -777,6 +777,18 @@ impl Emitter<'_> {
                 (params, captured, function.ret.clone(), Callee::Local(index))
             }
         };
+        let (code_owner, function) = match callee {
+            Callee::Local(index) => (owner, index),
+            Callee::Def(id) => (Some(id), 0),
+        };
+        let borrows: Vec<bool> = match self.session && matches!(callee, Callee::Def(_)) {
+            true => vec![false; params.len()],
+            false => (0..captured.len() + params.len())
+                .map(|param| self.lowering.borrows(code_owner, function, param))
+                .collect(),
+        };
+        // What the function borrows of the environment must stay until it is done.
+        let keeps_env = borrows[..captured.len()].contains(&true);
         let flat: Vec<_> = params.iter().flat_map(|ty| self.flat(ty)).collect();
         let env = flat.len() as u32;
         let results = if suspends { vec![word] } else { self.flat(&ret) };
@@ -789,9 +801,9 @@ impl Emitter<'_> {
             self.check(&mut body, I::LocalGet(env));
             let (_, cases) = env_type(&captured);
             let offsets = self.layouts().offsets(&cases, 0);
-            for (ty, offset) in captured.iter().zip(&offsets[1..]) {
+            for (index, (ty, offset)) in captured.iter().zip(&offsets[1..]).enumerate() {
                 self.load(&mut body, &At::Memory(env, *offset), ty);
-                if self.layouts().is_counted(ty) {
+                if self.layouts().is_counted(ty) && !borrows[index] {
                     let types = self.flat(ty);
                     let value = body.pop(&types);
                     self.retain(&mut body, &value, ty);
@@ -799,13 +811,28 @@ impl Emitter<'_> {
                     body.free_slots(value);
                 }
             }
-            body.push(I::LocalGet(env));
-            self.call(&mut body, Key::DropEnv);
+            if !keeps_env {
+                body.push(I::LocalGet(env));
+                self.call(&mut body, Key::DropEnv);
+            }
         }
         body.push_slots(&parameters(&flat, 0), &flat);
         match suspends {
             true => self.call_waiting(&mut body, callee, env + 1, &ret),
-            false => self.call_function(&mut body, callee, true),
+            false => self.call_function(&mut body, callee, !borrows.contains(&true)),
+        }
+        // What the function borrowed is this one's.
+        let mut first = 0;
+        for (ty, is_borrowed) in params.iter().zip(&borrows[captured.len()..]) {
+            let types = self.flat(ty);
+            if *is_borrowed {
+                self.drop(&mut body, &parameters(&types, first), ty);
+            }
+            first += types.len() as u32;
+        }
+        if keeps_env {
+            body.push(I::LocalGet(env));
+            self.call(&mut body, Key::DropEnv);
         }
         (index, body)
     }
