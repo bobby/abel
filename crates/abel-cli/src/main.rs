@@ -1,11 +1,13 @@
 //! The `abel` command.
 
+mod events;
+mod listen;
 mod repl;
 mod sizes;
 mod test;
 
 use abel_compiler::{Compiler, Loader};
-use abel_session::{Error, Host, MacroHost, Program, Project, Source, wasi};
+use abel_session::{Error, Host, MacroHost, Program, Project, Source, prelude, wasi};
 use abel_syntax::{Kind, Sources, read_one};
 use abel_wit::{Component, Packages};
 use clap::{Parser, Subcommand};
@@ -25,6 +27,14 @@ struct Args {
 enum Command {
     /// Start an interactive session, loading the current project if there is one
     Repl {
+        /// Let editors connect, by default only from this computer
+        #[arg(
+            long,
+            value_name = "ADDRESS",
+            num_args = 0..=1,
+            default_missing_value = "127.0.0.1:0"
+        )]
+        listen: Option<String>,
         #[command(flatten)]
         access: Access,
     },
@@ -123,7 +133,13 @@ impl Access {
 /// An error that is ready to print.
 type Result<T> = std::result::Result<T, String>;
 
+/// The library, which `build.rs` compiled.
+static PRELUDE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/prelude"));
+
 fn main() -> ExitCode {
+    // SAFETY: The build script got it from `prelude::build`.
+    let is_usable = unsafe { prelude::provide(PRELUDE) };
+    debug_assert!(is_usable, "it has the format of this version");
     let args = Args::parse();
     // Long expressions nest deeply, so leave plenty of stack for the compiler.
     let thread = std::thread::Builder::new().stack_size(256 << 20).spawn(move || run(args.command));
@@ -140,7 +156,7 @@ fn main() -> ExitCode {
 
 fn run(command: Command) -> Result<ExitCode> {
     match command {
-        Command::Repl { access } => return repl::run(&access),
+        Command::Repl { listen, access } => return repl::run(&access, listen.as_deref()),
         Command::Test { file, filter, access } => {
             return test::run(file.as_deref(), &filter, &access);
         }
@@ -247,12 +263,12 @@ fn arguments(file: Option<&Path>, args: Vec<String>) -> Vec<String> {
 }
 
 /// Says which flags allow what was denied since the last time.
-fn hints(host: &Host) -> Vec<String> {
+fn hints(grants: &wasi::Grants) -> Vec<String> {
     let hint = |access| match access {
         wasi::Access::Http => "note: an HTTP request was denied; `--http` allows them",
         wasi::Access::Net => "note: the use of the network was denied; `--net` allows it",
     };
-    host.grants.denied.take().into_iter().map(|access| hint(access).to_owned()).collect()
+    grants.denied.take().into_iter().map(|access| hint(access).to_owned()).collect()
 }
 
 /// Runs a program and prints what a function returns.
@@ -269,7 +285,7 @@ fn start(
             0
         }),
     };
-    for hint in hints(&program.host) {
+    for hint in hints(&program.host.grants) {
         eprintln!("{hint}");
     }
     match result {
@@ -325,9 +341,10 @@ impl Built {
         let mut compiler =
             Compiler::new(Box::new(Directory(directory)), Box::new(Packages::wasi()));
         compiler.macros = Box::new(MacroHost::new().map_err(plain)?);
-        compiler
+        let unit = compiler
             .load_file(&file.display().to_string(), &text)
             .map_err(|errors| render(&compiler, errors))?;
+        warn(&compiler.sources, unit.warnings);
         Self::finish(compiler, None, file.with_extension("wasm"))
     }
 
@@ -336,11 +353,19 @@ impl Built {
         let root = project.root.clone();
         let mut compiler = project.compiler().map_err(plain)?;
         for namespace in project.namespaces().map_err(plain)? {
-            compiler.require(&namespace).map_err(|errors| render(&compiler, errors))?;
+            let unit = compiler.require(&namespace).map_err(|errors| render(&compiler, errors))?;
+            warn(&compiler.sources, unit.warnings);
         }
         let name = root.file_name().unwrap_or("program".as_ref());
         let output = root.join("target").join(name).with_added_extension("wasm");
         Self::finish(compiler, Some(project), output)
+    }
+}
+
+/// Shows what may be mistakes in code that can run.
+fn warn(sources: &Sources, warnings: Vec<abel_syntax::Diagnostic>) {
+    for warning in warnings {
+        eprintln!("{}", warning.render(sources, use_color(std::io::stderr())));
     }
 }
 

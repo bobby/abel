@@ -1,17 +1,20 @@
 use crate::{FileId, Sources, Span};
+use serde::{Deserialize, Serialize};
 use std::fmt::Write;
 
 /// Text attached to a place in the source.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Label {
     pub span: Span,
     pub text: String,
 }
 
-/// An error, with the places that explain it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// An error or a warning, with the places that explain it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Diagnostic {
     pub message: String,
+    /// Whether the program can be used anyway.
+    pub is_warning: bool,
     /// The first label is where the problem is. The others are related places.
     pub labels: Vec<Label>,
     pub notes: Vec<String>,
@@ -19,11 +22,17 @@ pub struct Diagnostic {
 
 impl Diagnostic {
     pub fn new(message: impl Into<String>) -> Self {
-        Self { message: message.into(), labels: Vec::new(), notes: Vec::new() }
+        Self { message: message.into(), is_warning: false, labels: Vec::new(), notes: Vec::new() }
     }
 
     pub fn at(span: Span, message: impl Into<String>, text: impl Into<String>) -> Self {
         Self::new(message).label(span, text)
+    }
+
+    /// Makes it a warning.
+    pub fn warning(mut self) -> Self {
+        self.is_warning = true;
+        self
     }
 
     pub fn label(mut self, span: Span, text: impl Into<String>) -> Self {
@@ -36,13 +45,14 @@ impl Diagnostic {
         self
     }
 
-    /// Formats the error with excerpts of the source.
+    /// Formats it with excerpts of the source.
     pub fn render(&self, sources: &Sources, color: bool) -> String {
         let paint = |code: &str, text: &str| match color {
             true => format!("\x1b[{code}m{text}\x1b[0m"),
             false => text.to_owned(),
         };
-        let mut out = format!("{}: {}\n", paint("1;31", "error"), self.message);
+        let (what, main) = if self.is_warning { ("warning", "1;33") } else { ("error", "1;31") };
+        let mut out = format!("{}: {}\n", paint(main, what), self.message);
         let mut files: Vec<FileId> = Vec::new();
         for label in &self.labels {
             if !files.contains(&label.span.file) {
@@ -75,7 +85,7 @@ impl Diagnostic {
                 let to = ((label.span.end - start) as usize).clamp(from, text.len());
                 let indent = text[..from].chars().count();
                 let length = text[from..to].chars().count().max(1);
-                let (mark, code) = if rank == 0 { ("^", "1;31") } else { ("-", "36") };
+                let (mark, code) = if rank == 0 { ("^", main) } else { ("-", "36") };
                 let mark = format!("{} {}", mark.repeat(length), label.text);
                 writeln!(out, "{:width$} {bar} {:indent$}{}", "", "", paint(code, mark.trim_end()))
                     .unwrap();

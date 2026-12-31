@@ -5,9 +5,11 @@ use crate::flow::{self, Done, Lost};
 use crate::heap::{self, Heap};
 use crate::host::{Host, ImportFailed, Running};
 use crate::macros::MacroHost;
+use crate::prelude;
 use crate::standard::{self, Input, Streams};
 use crate::trap::explain;
 use crate::value::{Value, bits};
+use crate::wasi::Grants;
 use abel_compiler::emit::{
     self, EVAL, FINISH, INIT, INIT_ONE, KEEP_ONE, MEMORY, Options, REALLOC, RELEASE, RESET,
     SESSION, Site, TABLE, global_name,
@@ -17,14 +19,14 @@ use abel_compiler::wit::Import;
 use abel_compiler::{Compiler, DefId, DefKind, Loader, Type, Unit, runtime};
 use abel_syntax::{Diagnostic, Form, Sources};
 use abel_wit::Packages;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use wasmtime::{
-    AsContextMut, Caller, Config, Engine, Extern, Func, FuncType, Global, GlobalType, Instance,
-    Memory, MemoryType, Module, Mutability, Ref, RefType, Store, StoreContextMut, Table, TableType,
-    Val, ValType,
+    AsContextMut, Caller, Engine, Extern, Func, FuncType, Global, GlobalType, Instance, Memory,
+    MemoryType, Module, Mutability, Ref, RefType, Store, StoreContextMut, Table, TableType, Val,
+    ValType,
 };
 use wasmtime_wasi::I32Exit;
 
@@ -66,9 +68,11 @@ pub enum Outcome {
 #[derive(Debug)]
 pub struct Evaluated {
     pub outcome: Outcome,
-    /// Functions that stopped type-checking, with the reasons.
-    pub broken: Vec<(String, Vec<Diagnostic>)>,
+    pub broken: Broken,
 }
+
+/// Functions that stopped type-checking, with the reasons.
+pub type Broken = Vec<(String, Vec<Diagnostic>)>;
 
 impl fmt::Display for Evaluated {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -102,11 +106,14 @@ pub struct Session {
     result: Option<Type>,
     /// Traps in tasks that no form waited for.
     failures: Vec<Diagnostic>,
+    warnings: Vec<Diagnostic>,
     /// The functions that stand for imports.
     imports: HashMap<Import, Func>,
     options: Options,
     /// Where each module can trap, by module number.
     sites: Vec<Vec<Site>>,
+    /// Those of the library's modules, which have the first numbers, that are there.
+    loaded: BTreeSet<u32>,
     interrupter: Interrupter,
     /// Whether the functions for the host are being loaded.
     is_starting: bool,
@@ -518,9 +525,7 @@ impl Session {
         packages: Packages,
         options: Options,
     ) -> wasmtime::Result<Self> {
-        let mut config = Config::new();
-        config.epoch_interruption(true);
-        let engine = Engine::new(&config)?;
+        let engine = Engine::new(&prelude::config())?;
         let host = Host::new(&engine);
         let wit = Box::new(packages.clone());
         let signal = Arc::new(Signal::default());
@@ -549,6 +554,11 @@ impl Session {
         let engines = vec![engine.clone(), macros.engine().clone()];
         let interrupter = Interrupter { engines, signal };
         compiler.macros = Box::new(macros);
+        let Options { checked, fault, naive, .. } = options;
+        if checked || naive || fault.is_some() {
+            // The library's modules were compiled without these.
+            compiler.forget_modules();
+        }
         Ok(Self {
             compiler,
             store,
@@ -561,9 +571,11 @@ impl Session {
             restores: HashSet::new(),
             result: None,
             failures: Vec::new(),
+            warnings: Vec::new(),
             imports: HashMap::new(),
             options,
-            sites: Vec::new(),
+            sites: vec![Vec::new(); prelude::module_count()],
+            loaded: BTreeSet::new(),
             interrupter,
             is_starting: false,
         })
@@ -589,9 +601,30 @@ impl Session {
         &mut self.store.data_mut().host
     }
 
+    /// What the components may use, and what they were denied. This doesn't stop them.
+    pub fn grants(&self) -> &Grants {
+        &self.store.data().host.grants
+    }
+
     /// Loads a file, and makes its namespace the current one.
     pub fn load_file(&mut self, name: &str, text: &str) -> Result<(), Error> {
         self.run(|compiler| compiler.load_file(name, text)).map(|_| ())
+    }
+
+    /// Loads a file that may be loaded already, defining again what changed in it. Returns the
+    /// functions that stopped type-checking, with the reasons.
+    pub fn reload_file(&mut self, name: &str, text: &str) -> Result<Broken, Error> {
+        let (unit, _) = self.run(|compiler| compiler.reload_file(name, text))?;
+        Ok(self.broken(&unit))
+    }
+
+    fn broken(&self, unit: &Unit) -> Broken {
+        let state = self.compiler.state();
+        let describe = |id: &DefId| {
+            let def = state.def(*id);
+            (def.name.clone(), def.broken.as_ref().unwrap().diagnostics.to_vec())
+        };
+        unit.broken.iter().map(describe).collect()
     }
 
     pub fn require(&mut self, namespace: &str) -> Result<(), Error> {
@@ -600,28 +633,13 @@ impl Session {
 
     pub fn eval(&mut self, form: &Form) -> Result<Evaluated, Error> {
         let (unit, value) = self.run(|compiler| compiler.eval(form))?;
+        let broken = self.broken(&unit);
         let state = self.compiler.state();
-        let broken = (unit.broken.iter())
-            .map(|id| {
-                let def = state.def(*id);
-                let diagnostics = def.broken.as_ref().unwrap().diagnostics.to_vec();
-                (def.name.clone(), diagnostics)
-            })
-            .collect();
         let outcome = match (value, unit.defined) {
             (Some(value), _) => Outcome::Value(value),
             (None, Some(id)) => {
                 let def = state.def(id);
-                let ty = match def.kind() {
-                    _ if def.is_macro() => "macro".to_owned(),
-                    DefKind::Function { .. } | DefKind::Generic { .. } | DefKind::Method { .. } => {
-                        state.show_function(id)
-                    }
-                    DefKind::Value { .. } => state.show_value(id),
-                    DefKind::Type(_) => "type".to_owned(),
-                    DefKind::Protocol { .. } => "protocol".to_owned(),
-                };
-                Outcome::Defined(def.name.clone(), ty)
+                Outcome::Defined(def.name.clone(), state.show_definition(id))
             }
             (None, None) if let Some(name) = unit.extended => {
                 Outcome::Defined(name, "implementation".to_owned())
@@ -662,6 +680,13 @@ impl Session {
             (0, count) => Err(format!("{count} resources are still there")),
             (count, _) => Err(format!("{count} ends of streams or futures are still open")),
         }
+    }
+
+    /// Lists what is in memory, by type.
+    pub fn memory(&mut self) -> Result<heap::Memory, String> {
+        let roots = self.roots();
+        let heap = Heap { state: self.compiler.state(), holders: &self.holders, tags: &self.tags };
+        heap.report(self.memory.data(&self.store), &roots, self.root())
     }
 
     /// Bytes of memory that are set aside for values, whether in use or not.
@@ -815,6 +840,16 @@ impl Session {
         None
     }
 
+    /// What may be mistakes in the definitions since the last call.
+    pub fn take_warnings(&mut self) -> Vec<Diagnostic> {
+        std::mem::take(&mut self.warnings)
+    }
+
+    /// Whether a task that no form waited for has failed since the last time.
+    pub fn has_task_failures(&self) -> bool {
+        !self.failures.is_empty()
+    }
+
     /// The traps in tasks that no form waited for, since the last time.
     pub fn take_task_failures(&mut self) -> Vec<Diagnostic> {
         std::mem::take(&mut self.failures)
@@ -836,18 +871,27 @@ impl Session {
     /// Lets tasks go on until none of them can, or until `is_enough`. Whoever sets that must
     /// call `Interrupter::wake` afterwards.
     pub fn run_tasks(&mut self, is_enough: &AtomicBool) {
+        self.run_tasks_until(is_enough, false);
+    }
+
+    /// Like `run_tasks`, but stops when a task fails too.
+    pub fn run_tasks_until_failure(&mut self, is_enough: &AtomicBool) {
+        self.run_tasks_until(is_enough, true);
+    }
+
+    fn run_tasks_until(&mut self, is_enough: &AtomicBool, until_failure: bool) {
         // Meanwhile, input is for the prompt.
         let prompt = match &self.store.data().streams.input {
             Input::Process(ready) => ready.at_prompt.clone(),
             Input::Other(_) => Arc::default(),
         };
         prompt.store(true, Ordering::SeqCst);
-        self.run_until(is_enough);
+        self.run_until(is_enough, until_failure);
         prompt.store(false, Ordering::SeqCst);
     }
 
-    fn run_until(&mut self, is_enough: &AtomicBool) {
-        loop {
+    fn run_until(&mut self, is_enough: &AtomicBool, until_failure: bool) {
+        while self.failures.is_empty() || !until_failure {
             self.listen();
             let Some(root) = self.root().filter(|_| !is_enough.load(Ordering::SeqCst)) else {
                 return;
@@ -885,7 +929,10 @@ impl Session {
             false => self.execute(&unit),
         };
         match result {
-            Ok(value) => Ok((unit, value)),
+            Ok(value) => {
+                self.warnings.extend(unit.warnings.iter().cloned());
+                Ok((unit, value))
+            }
             Err(error) => {
                 let diagnostic = self.explain(&error);
                 let undo = self.compiler.restore(saved, &unit);
@@ -909,8 +956,14 @@ impl Session {
             && unit.replaced.is_empty()
             && unit.entry.is_none()
             && unit.last.is_none()
+            && unit.modules.is_empty()
         {
             return Ok(None);
+        }
+        let sources = self.compiler.state().channel_sources();
+        self.store.data_mut().channels = sources.map(|(name, at)| (name, at.clone())).collect();
+        for index in &unit.modules {
+            self.load_module(*index)?;
         }
         let name = self.sites.len().to_string();
         let state = self.compiler.state();
@@ -920,43 +973,9 @@ impl Session {
         self.tags.extend(output.tags);
         self.holders.extend(output.holders);
         self.restores.extend(output.restores);
-        let sources = self.compiler.state().channel_sources();
-        self.store.data_mut().channels = sources.map(|(name, at)| (name, at.clone())).collect();
-        let missing = u64::from(self.compiler.slots()).saturating_sub(self.table.size(&self.store));
-        if missing > 0 {
-            // Grow geometrically, since most evaluations add a slot.
-            let extra = missing.max(self.table.size(&self.store)).max(64);
-            self.table.grow(&mut self.store, extra, Ref::Func(None))?;
-        }
+        self.grow()?;
         let module = Module::new(self.store.engine(), &output.wasm)?;
-        let mut imports: Vec<Extern> = Vec::new();
-        let mut saved = Vec::new();
-        for import in module.imports() {
-            if import.module() != SESSION {
-                let lowered = import.name().strip_prefix("[async-lower]");
-                let (suspends, name) = (lowered.is_some(), lowered.unwrap_or(import.name()));
-                let (module, name) = (import.module().to_owned(), name.to_owned());
-                let name = Import { module, name, suspends };
-                let ty = import.ty().unwrap_func().clone();
-                imports.push(self.import(name, ty)?.into());
-                continue;
-            }
-            imports.push(match import.name() {
-                TABLE => self.table.into(),
-                MEMORY => self.memory.into(),
-                name => {
-                    let ty = import.ty().unwrap_global().content().clone();
-                    let global = self.global(name, ty)?;
-                    saved.push((global, global.get(&mut self.store)));
-                    global.into()
-                }
-            });
-        }
-        self.store.set_epoch_deadline(1);
-        let instance = Instance::new(&mut self.store, &module, &imports)?;
-        for export in module.exports().filter(|e| e.name().starts_with(RESET)) {
-            self.resets.extend(instance.get_global(&mut self.store, export.name()));
-        }
+        let (instance, saved) = self.instantiate(&module)?;
         if let Err(error) = self.initialize(&instance, &output.old, &output.steps) {
             for (global, value) in saved {
                 global.set(&mut self.store, value)?;
@@ -983,6 +1002,67 @@ impl Session {
             release.call(&mut self.store, &results, &mut [])?;
         }
         Ok(Some(value))
+    }
+
+    /// Makes room in the table for the functions of all modules.
+    fn grow(&mut self) -> wasmtime::Result<()> {
+        let missing = u64::from(self.compiler.slots()).saturating_sub(self.table.size(&self.store));
+        if missing > 0 {
+            // Grow geometrically, since most evaluations add a slot.
+            let extra = missing.max(self.table.size(&self.store)).max(64);
+            self.table.grow(&mut self.store, extra, Ref::Func(None))?;
+        }
+        Ok(())
+    }
+
+    /// Loads one of the library's modules, whose functions then can be called.
+    fn load_module(&mut self, index: u32) -> wasmtime::Result<()> {
+        if self.loaded.contains(&index) {
+            return Ok(());
+        }
+        let (module, details) = prelude::library(self.store.engine(), index)?;
+        self.sites[index as usize] = details.sites;
+        self.tags.extend(details.tags);
+        self.holders.extend(details.holders);
+        self.restores.extend(details.restores);
+        self.grow()?;
+        self.instantiate(&module)?;
+        self.loaded.insert(index);
+        Ok(())
+    }
+
+    /// Puts a module's functions into the table. Returns the instance, and what the globals that
+    /// it uses hold.
+    fn instantiate(&mut self, module: &Module) -> wasmtime::Result<(Instance, Vec<(Global, Val)>)> {
+        let mut imports: Vec<Extern> = Vec::new();
+        let mut saved = Vec::new();
+        for import in module.imports() {
+            if import.module() != SESSION {
+                let lowered = import.name().strip_prefix("[async-lower]");
+                let (suspends, name) = (lowered.is_some(), lowered.unwrap_or(import.name()));
+                let (module, name) = (import.module().to_owned(), name.to_owned());
+                let name = Import { module, name, suspends };
+                let ty = import.ty().unwrap_func().clone();
+                imports.push(self.import(name, ty)?.into());
+                continue;
+            }
+            imports.push(match import.name() {
+                TABLE => self.table.into(),
+                MEMORY => self.memory.into(),
+                name => {
+                    let ty = import.ty().unwrap_global().content().clone();
+                    let global = self.global(name, ty)?;
+                    saved.push((global, global.get(&mut self.store)));
+                    global.into()
+                }
+            });
+        }
+        self.store.set_epoch_deadline(1);
+        let instance = Instance::new(&mut self.store, module, &imports)?;
+        for export in module.exports().filter(|e| e.name().starts_with(RESET)) {
+            self.resets.extend(instance.get_global(&mut self.store, export.name()));
+        }
+        Ok((instance, saved))
     }
 
     /// Computes the values that a module defines. `old` names the globals with those that
@@ -1135,7 +1215,7 @@ impl Session {
         if self.store.data().support.is_none() && !is_standard && !(is_builtin && self.is_starting)
         {
             self.is_starting = true;
-            let module = Module::new(self.store.engine(), emit::support(self.options))?;
+            let module = prelude::module(self.store.engine(), &emit::support(self.options))?;
             let mut imports: Vec<Extern> = Vec::new();
             for import in module.imports() {
                 imports.push(match (import.module(), import.name()) {

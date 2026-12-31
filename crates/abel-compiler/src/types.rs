@@ -2,11 +2,12 @@ use crate::DefId;
 use crate::modes::{Modes, write_modes};
 use crate::op::Op;
 use abel_syntax::Span;
+use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::sync::Arc;
 
 /// The scalar types, and `unit` for functions that return nothing.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum Prim {
     S8,
@@ -103,7 +104,7 @@ impl fmt::Display for Prim {
 }
 
 /// The set of scalar types that something might still have.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Mask(u16);
 
 impl Mask {
@@ -189,7 +190,7 @@ impl fmt::Display for Mask {
 
 /// A type of collection that functions such as `conj` work with. If nothing decides
 /// between several, it is the first.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum Collection {
     Vec,
@@ -213,7 +214,7 @@ impl Collection {
 }
 
 /// The types of collections that something might still have.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Collections(u8);
 
 impl Collections {
@@ -257,7 +258,7 @@ impl fmt::Display for Collections {
 }
 
 /// What is known about a variable that stands for a collection.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Items {
     pub kinds: Collections,
     /// What finds a part of it: a position, or a key of a map, or an item of a set.
@@ -268,11 +269,11 @@ pub struct Items {
 }
 
 /// A complete type.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Type {
     Prim(Prim),
     /// A constructor applied to types.
-    Con(Con, Arc<[Type]>),
+    Con(Con, #[serde(with = "crate::snapshot::shared")] Arc<[Type]>),
     /// A parameter of a generic function or type, by position.
     Var(u32),
 }
@@ -282,14 +283,14 @@ pub enum Type {
 /// A new one must follow the rules for every kind of value in section 3.9 of DESIGN.md.
 /// The matches that decide about printing, reading and comparing name every constructor,
 /// so that none is forgotten.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Con {
     /// A function. The parts are its parameters, its result, and a `Suspension`.
     Fn,
     /// Whether a function may suspend. It is only part of functions.
     Suspension(bool),
     /// A record or variant.
-    Named(Arc<Named>),
+    Named(#[serde(with = "crate::snapshot::shared")] Arc<Named>),
     Option,
     /// The parts are the types of a success and of an error.
     Result,
@@ -298,17 +299,19 @@ pub enum Con {
     String,
     /// A mutable reference.
     Atom,
+    /// A reference to an atom that doesn't keep it.
+    Weak,
 }
 
 /// How a part is written that says that a function may suspend.
 const SUSPENDS: &str = "~>";
 
 /// Identifies a record or variant type. Redefining a type gives it a new identity.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct TypeId(pub(crate) u32);
 
 /// The identity of a type, with its name for messages.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Named {
     pub id: TypeId,
     pub name: String,
@@ -349,6 +352,7 @@ impl Con {
             (Con::Array, _) => "Array",
             (Con::String, _) => "string",
             (Con::Atom, _) => "Atom",
+            (Con::Weak, _) => "Weak",
         };
         match parts {
             [] => name.to_owned(),
@@ -449,7 +453,7 @@ impl fmt::Display for Type {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Signature {
     pub params: Vec<Type>,
     pub ret: Type,
@@ -490,7 +494,7 @@ fn variable(index: u32) -> String {
 }
 
 /// The type of a function that works for several types.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Generic {
     /// What each variable in the signature can stand for.
     pub vars: Vec<Limits>,
@@ -501,14 +505,14 @@ pub struct Generic {
 }
 
 /// Identifies a protocol.
-#[derive(Debug)]
+#[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct ProtocolName {
     pub id: DefId,
     pub name: String,
 }
 
 /// A type that must implement a protocol.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Need {
     pub protocol: Arc<ProtocolName>,
     pub ty: Type,
@@ -524,7 +528,7 @@ impl PartialEq for Need {
 }
 
 /// What a type variable can stand for.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Limits {
     /// Only these types.
     pub mask: Option<Mask>,

@@ -3,6 +3,7 @@
 
 use abel_compiler::NoLoader;
 use abel_compiler::emit::{Fault, Options};
+use abel_session::heap::{Circles, Memory};
 use abel_session::{Error, Session};
 use abel_syntax::read_all;
 use abel_wit::Packages;
@@ -238,4 +239,88 @@ fn freed_memory_is_marked() {
     eval(s, "(byte-count (str \"abcdefgh\" \"ijklmnop\"))").unwrap();
     // Only the first bytes link free blocks.
     assert!(s.memory_contains(b"ijklmnop"));
+}
+
+/// Two values that refer to each other, in ways that differ in who keeps whom.
+const CIRCLES: &str = "
+(defrecord ^:cyclic Strong [^string name ^(Atom (Option Strong)) other])
+(defrecord Child [^string name ^(Weak (Vec Child)) siblings])
+(defrecord Parent [^string name ^(Atom (Vec Child)) children])
+(defn strong ^string []
+  (let [a (->Strong (str \"a\" 1) (atom (none))) b (->Strong (str \"b\" 1) (atom (some a)))]
+    (reset! (:other a) (some b))
+    (:name a)))
+(defn parent ^Parent []
+  (let [children (atom [])]
+    (swap! children (fn [all] (conj all (->Child (str \"c\" 1) (weak children)))))
+    (->Parent (str \"p\" 1) children)))
+";
+
+#[test]
+fn a_circle_leaks_unless_part_of_it_is_weak() {
+    for checked in [false, true] {
+        let s = &mut session(checked, None);
+        eval(s, CIRCLES).unwrap();
+        s.check_memory().unwrap();
+        let count = "(let [p (parent)] (match (upgrade (:siblings (nth @(:children p) 0)))
+            (some all) (str (count @all) (:name p)) (none) \"gone\"))";
+        assert_eq!(eval(s, count).unwrap(), "\"1p1\" : string");
+        s.check_memory().unwrap();
+        eval(s, "(def child (nth @(:children (parent)) 0))").unwrap();
+        s.check_memory().unwrap();
+        assert_eq!(
+            eval(s, "(upgrade (:siblings child))").unwrap(),
+            "(none) : (Option (Atom (Vec Child)))"
+        );
+        assert_eq!(eval(s, "(strong)").unwrap(), "\"a1\" : string");
+        let found = s.check_memory().unwrap_err();
+        assert_eq!(found, "2 x leaked `(Atom (Option Strong))`\n2 x leaked `string`");
+    }
+}
+
+/// What a trap leaves behind is freed without running code, and weak references know that.
+#[test]
+fn weak_references_survive_traps() {
+    let s = &mut session(true, None);
+    eval(s, "(def ^(Atom (Option (Weak string))) kept (atom (none)))").unwrap();
+    let code =
+        "(let [a (atom (str \"a\" 1))] (reset! kept (some (weak a))) (assert (= @a \"b\")) @a)";
+    eval(s, code).unwrap_err();
+    s.check_memory().unwrap();
+    let find = "(match @kept (some w) (upgrade w) (none) (none))";
+    assert_eq!(eval(s, find).unwrap(), "(none) : (Option (Atom string))");
+}
+
+#[test]
+fn memory_is_listed_by_type() {
+    let s = &mut session(false, None);
+    eval(s, TYPES).unwrap();
+    eval(s, CIRCLES).unwrap();
+    let before = s.memory().unwrap();
+    assert!(before.circles.is_empty() && before.lost.count == 0);
+    let count = |memory: &Memory, ty: &str| memory.values.get(ty).map_or(0, |usage| usage.count);
+    eval(s, "(def kept (build 5 (empty)))").unwrap();
+    let now = s.memory().unwrap();
+    assert_eq!(count(&now, "List") - count(&before, "List"), 5);
+    assert!(now.circles.is_empty());
+
+    // A circle that nothing refers to, and one that is still in use.
+    let atoms = "(Atom (Option Strong))";
+    eval(s, "(strong)").unwrap();
+    let now = s.memory().unwrap();
+    let lost = Circles { types: vec![atoms.into()], count: 1, in_use: false };
+    assert_eq!(now.circles, std::slice::from_ref(&lost));
+    // With the names.
+    assert_eq!(now.lost.count, 4);
+    eval(s, "(def ^(Atom (Option Strong)) self (atom (none)))").unwrap();
+    eval(s, "(do (reset! self (some (->Strong \"s\" self))) ())").unwrap();
+    let used = Circles { in_use: true, ..lost.clone() };
+    assert_eq!(s.memory().unwrap().circles, [lost.clone(), used]);
+    eval(s, "(do (reset! self (none)) (parent) ())").unwrap();
+    assert_eq!(s.memory().unwrap().circles, [lost]);
+
+    // Closures can be part of one without a type that shows it.
+    eval(s, "(def ^(Atom (Fn [] s64)) f (atom (fn [] 1)))").unwrap();
+    eval(s, "(do (reset! f (let [g f] (fn [] (let [h @g] (h))))) ())").unwrap();
+    assert_eq!(s.memory().unwrap().circles.len(), 2);
 }

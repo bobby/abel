@@ -40,7 +40,7 @@ impl<'a> Resolver<'a> {
             self.inner("defer", span, |this| body(this, rest, span, Some(&target)));
         let (cleanup, leaves) = self.inner("defer", form.span, |this| {
             let body = this.body(cleanup, form.span, None);
-            let body = ExprKind::Steady(Box::new(body), head.span, DEFER_IS_STEADY);
+            let body = ExprKind::Steady(Box::new(body), head.span, Steady::Defer);
             let body = this.new_expr(form.span, body);
             let unit = this.new_expr(form.span, ExprKind::Unit);
             this.new_expr(form.span, ExprKind::Do(vec![body], Box::new(unit)))
@@ -391,7 +391,7 @@ impl<'a> Resolver<'a> {
         }
         if let Builtin::Atomic = builtin {
             let body = self.body(args, form.span, target);
-            return ExprKind::Steady(Box::new(body), head.span, ATOMIC_IS_STEADY);
+            return ExprKind::Steady(Box::new(body), head.span, Steady::Atomic);
         }
         if let Builtin::Dyn = builtin {
             return self.dynamic(form, args);
@@ -852,8 +852,8 @@ impl<'a> Resolver<'a> {
         self.scope.push(("(taken)".into(), Binding::Local(taken)));
         all.push((taken, take));
         let call = self.expr(&Form::new(Kind::List(call), function.span), None);
-        let call = self
-            .new_expr(function.span, ExprKind::Steady(Box::new(call), head.span, SWAP_IS_STEADY));
+        let call =
+            self.new_expr(function.span, ExprKind::Steady(Box::new(call), head.span, Steady::Swap));
         self.scope.truncate(scope);
         let put = op(self, Op::AtomPut, Some(call));
         let put = self.new_expr(form.span, put);

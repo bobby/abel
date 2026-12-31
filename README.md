@@ -3,7 +3,8 @@
 A small, statically typed Lisp that compiles to WebAssembly components. So far it has
 records, variants, strings, vectors, maps, sets, arrays, atoms, generic functions and
 types, protocols, macros, a core library, and calls to other components through WIT.
-[DESIGN.md](DESIGN.md) describes where it is going.
+[docs/guide.md](docs/guide.md) teaches it from the start, and [DESIGN.md](DESIGN.md) describes where
+it is going.
 
 ## Use
 
@@ -180,6 +181,10 @@ copying, after which the compiler rejects any other use of it:
 
 At the REPL, tasks go on while you type, and `:repl/cancel` stops them. A `def` can hold a stream
 that later forms read.
+
+Atoms that refer to each other in a circle are never freed. The compiler warns of types that allow
+that, and `(weak atom)` makes a reference that doesn't keep its atom. `:repl/memory` lists what is
+in memory, what changed since `:repl/mark`, and circles.
 
 `def` in a file can't wait or call imports. `deflazy` can, since it computes its value when
 that is first needed:
@@ -370,6 +375,12 @@ leaves behind. `with-redefs` replaces what is imported from other components:
 
 `(assert condition "why")` stops a program that has gone wrong.
 
+## Editors
+
+There is support for Emacs and VS Code, and a tree-sitter grammar for others. With
+`abel repl --listen`, they evaluate code in a running session, show types and whether functions
+suspend, and find definitions. See [docs/editors.md](docs/editors.md).
+
 ## Development
 
 Abel needs Rust 1.99 or later. The tests also build a Rust component. Run every check
@@ -380,11 +391,16 @@ rustup target add wasm32-unknown-unknown
 ./check.sh
 ```
 
+The tests of `editors/` skip what isn't installed: Emacs, Node.js and `tree-sitter`.
+
 `tests/corpus` holds language tests, each of which runs both in a session and as a
 component. `tests/components` has an interface with every kind of type, implemented in
 Rust and in Abel. `tests/diagnostics` holds expected error messages; accept changes to them
 with `UPDATE_EXPECTED=1 cargo test -p abel-session --test diagnostics`. `tests/performance` holds
 programs and what they are known to cost; if a change makes that better or worse on purpose, accept
 it with `UPDATE_EXPECTED=1 cargo test -p abel-session --test performance`.
+
+Every example in `docs/guide.md` is run too. `UPDATE_EXPECTED=1 cargo test -p abel-cli --test guide`
+writes what they print into it.
 
 Work is tracked as git issues. List them with `git issue ls`.

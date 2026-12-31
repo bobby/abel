@@ -24,6 +24,7 @@ use crate::types::{Prim, Signature, Type};
 use crate::wit::Import;
 use crate::{DefId, LocalId, Unit};
 use abel_syntax::Span;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use wasm_encoder::{
@@ -34,7 +35,7 @@ use wasm_encoder::{
 };
 
 /// Why code emitted by the compiler traps.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Trap {
     Overflow,
     DivideByZero,
@@ -66,7 +67,7 @@ pub enum Trap {
 }
 
 /// An instruction that can trap, and the source it came from.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct Site {
     pub function: u32,
     /// The first and last instruction that the trap can be attributed to, in bytes from
@@ -120,7 +121,7 @@ pub struct Output {
 }
 
 /// What a function in the table that drops a block finds there.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Holder {
     /// The environment of a function, with what follows its first word.
     Environment(Vec<Type>),
@@ -238,6 +239,7 @@ pub fn component(
     emitter.lowering = program(state, exports, options);
     emitter.find_channels(exports, imports);
     emitter.find_replacements(exports);
+    emitter.find_weak(exports.iter().map(|(_, id)| *id));
     emitter.has_seed = imports.contains(&hash_seed());
     let mut exports: Vec<_> =
         exports.iter().flat_map(|(name, id)| emitter.export(name, *id)).collect();
@@ -259,6 +261,7 @@ pub fn support(options: Options) -> Vec<u8> {
 pub fn macro_module(state: &State, id: DefId) -> Output {
     let mut emitter = Emitter::new(state, false, Options::default());
     emitter.lowering = Lowering::program(state, &[id], false);
+    emitter.find_weak([id].into_iter());
     emitter.uses_realloc = true;
     emitter.direct = true;
     let function = emitter.function(Key::Def(id, 0));
@@ -271,6 +274,7 @@ pub fn module(state: &State, exports: &[(String, DefId)], options: Options) -> O
     let mut emitter = Emitter::new(state, false, options);
     emitter.lowering = program(state, exports, options);
     emitter.find_replacements(exports);
+    emitter.find_weak(exports.iter().map(|(_, id)| *id));
     let mut all = Vec::new();
     for (name, id) in exports {
         let key = if emitter.suspends(*id) { Key::Run(*id) } else { Key::Def(*id, 0) };
@@ -428,6 +432,8 @@ fn own_count(key: &Key) -> u32 {
 
 struct Emitter<'a> {
     state: &'a State,
+    /// Whether something can make weak references, which any code in a session can.
+    weak: bool,
     session: bool,
     /// Whether `hash_seed` can be imported.
     has_seed: bool,
@@ -509,6 +515,7 @@ impl<'a> Emitter<'a> {
         Self {
             state,
             has_seed: false,
+            weak: session,
             session,
             direct: false,
             name: String::new(),
@@ -551,7 +558,14 @@ impl<'a> Emitter<'a> {
     }
 
     fn layouts(&self) -> Layouts<'a> {
-        Layouts::new(self.state)
+        Layouts { state: self.state, weak: self.weak }
+    }
+
+    /// Finds out whether a component makes weak references. Atoms are smaller if it doesn't.
+    fn find_weak(&mut self, roots: impl Iterator<Item = DefId>) {
+        let weak = self.state.core_def("weak");
+        let mut used = roots.flat_map(|id| self.state.reachable(id));
+        self.weak = used.any(|id| Some(self.state.origin(id)) == weak);
     }
 
     fn flat(&self, ty: &Type) -> Vec<ValType> {

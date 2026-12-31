@@ -178,6 +178,7 @@ pub(super) fn parse_marked(
             Some("Result") => (Con::Result, 2),
             Some("Array") => (Con::Array, 1),
             Some("Atom") => (Con::Atom, 1),
+            Some("Weak") => (Con::Weak, 1),
             Some("Tuple") if !args.is_empty() => (Con::Tuple, args.len()),
             _ => return Err(unknown_type(form, head)),
         };

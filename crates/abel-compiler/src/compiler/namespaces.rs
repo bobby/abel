@@ -3,6 +3,18 @@
 use super::*;
 
 impl Compiler {
+    /// Makes one of Abel's namespaces that were compiled with the library visible.
+    pub(crate) fn wake(&mut self, namespace: &str) -> bool {
+        let Some(values) = self.state.wake(namespace) else { return false };
+        // Its functions are installed when something uses them.
+        for id in values {
+            if self.state.installed.insert(id) {
+                self.unit.values.push(id);
+            }
+        }
+        true
+    }
+
     pub(crate) fn require_from(&mut self, namespace: &str, span: Option<Span>) -> Result<()> {
         if let Some(start) = self.loading.iter().position(|(n, _)| n == namespace) {
             let mut diagnostic = Diagnostic::new("namespaces require each other in a cycle");
@@ -13,7 +25,7 @@ impl Compiler {
             }
             return Err(one(diagnostic));
         }
-        if self.state.has_namespace(namespace) {
+        if self.state.has_namespace(namespace) || self.wake(namespace) {
             return Ok(());
         }
         let message = |text: String| {
@@ -57,6 +69,9 @@ impl Compiler {
             self.state.bundled_files.push(file);
         }
         let forms = read_all(file, text).map_err(|e| one(e.diagnostic))?;
+        // Those that this one requires are only loaded if they are new.
+        let reloading = std::mem::take(&mut self.reloading);
+        let known = reloading.then(|| self.state.namespaces.clone());
         let (ns, forms) = match forms.first() {
             Some(first) if head(first) == Some("ns") => {
                 (self.ns_form(first, expected)?, &forms[1..])
@@ -71,6 +86,14 @@ impl Compiler {
             },
         };
         let mut diagnostics = Vec::new();
+        // If a prefix means something else now, any form can.
+        let known = known.as_ref().and_then(|known| known.get(&ns));
+        let means_the_same = known.is_some_and(|old| {
+            let new = &self.state.namespaces[&ns];
+            old.aliases.iter().all(|(name, full)| new.aliases.get(name) == Some(full))
+                && old.refers.iter().all(|(name, id)| new.refers.get(name) == Some(id))
+        });
+        let mut seen: HashSet<DefId> = HashSet::new();
         let mut ids = Vec::new();
         let mut undeclared = Vec::new();
         let mut has_broken_type = false;
@@ -129,8 +152,16 @@ impl Compiler {
             let scope = Scope { ns: &ns, expanded: *expanded };
             match head(form) {
                 Some("extend") => implementations.push((form, scope)),
-                _ if is_definition(form) => match self.declare(scope, form, false) {
-                    Ok(id) => ids.push(id),
+                _ if reloading
+                    && means_the_same
+                    && let Some(id) = self.repeated(scope, form)
+                    && seen.insert(id) => {}
+                _ if is_definition(form) => match self.declare_again(scope, form, reloading, &seen)
+                {
+                    Ok(id) => {
+                        seen.insert(id);
+                        ids.push(id);
+                    }
                     Err(errors) => {
                         diagnostics.extend(errors);
                         has_broken_type |= matches!(head(form), Some("defrecord" | "defvariant"));
@@ -157,16 +188,25 @@ impl Compiler {
         let (protocols, mut others): (Vec<_>, Vec<_>) =
             others.into_iter().partition(|id| self.state.def(*id).class == Class::Protocol);
         // Nothing that uses a broken type or protocol can be checked.
-        let mut result = self.define_types(&types).map(|_| ());
+        let mut changed = Vec::new();
+        let mut result = self.define_types(&types).map(|types| changed.extend(types));
         if result.is_ok() {
+            self.warn_of_cycles(&types);
             result = self.define_protocols(&protocols, false).map(|_| ());
+            changed.extend(protocols.iter().flat_map(|id| self.methods(*id).into_values()));
+            changed.extend(&protocols);
         }
         let mut unimplemented = Vec::new();
         if result.is_ok() && !has_broken_type {
             others.extend(self.implement_dynamics(&protocols)?);
             for (form, scope) in implementations {
-                match self.extend(scope, form, false) {
-                    Ok(extended) => others.extend(extended.methods),
+                match self.extend(scope, form, reloading) {
+                    Ok(extended) => {
+                        if extended.is_new {
+                            changed.extend(self.methods(extended.protocol).into_values());
+                        }
+                        others.extend(extended.methods);
+                    }
                     Err(diagnostic) => {
                         diagnostics.push(diagnostic);
                         let name = form.list().unwrap().get(1).and_then(Form::symbol);
@@ -174,7 +214,14 @@ impl Compiler {
                     }
                 }
             }
-            result = self.compile(&others, false).and_then(|_| {
+            result = self.compile(&others, false).and_then(|types| {
+                for id in types {
+                    // Any use of the protocol may be for its type.
+                    if let Some(Part::Implementation(protocol, _)) = self.state.def(id).part {
+                        changed.extend(self.methods(protocol).into_values());
+                    }
+                    changed.push(id);
+                }
                 let errors = self.order_values(&others);
                 if !errors.is_empty() {
                     return Err(errors);
@@ -185,7 +232,14 @@ impl Compiler {
                 let mut errors: Vec<_> =
                     values.filter_map(|id| self.check_initializer(*id)).collect();
                 errors.extend(self.check_macros(&others));
-                if errors.is_empty() { Ok(()) } else { Err(errors) }
+                if !errors.is_empty() {
+                    return Err(errors);
+                }
+                // With errors, none of this will be used.
+                match reloading && diagnostics.is_empty() {
+                    true => self.recheck_dependents(&changed, &others),
+                    false => Ok(()),
+                }
             });
         }
         if let Err(errors) = result {
@@ -206,6 +260,20 @@ impl Compiler {
         }
         sort(&mut diagnostics);
         Err(diagnostics)
+    }
+
+    /// Records a definition in a file, which can replace an older one but not one of the file.
+    fn declare_again(
+        &mut self,
+        scope: Scope,
+        form: &Form,
+        reloading: bool,
+        seen: &HashSet<DefId>,
+    ) -> Result<DefId> {
+        let name = form.list().and_then(|items| items.get(1)).and_then(Form::name);
+        let old = name.and_then(|name| self.state.namespaces[scope.ns].defs.get(name));
+        let redefine = reloading && !old.is_some_and(|old| seen.contains(old));
+        self.declare(scope, form, redefine)
     }
 
     /// Applies an `ns` form, returning the namespace's name.

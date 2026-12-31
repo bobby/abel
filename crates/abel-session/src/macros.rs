@@ -4,6 +4,7 @@
 //! and memory. The result therefore depends only on the macro and its arguments. Work is
 //! counted in instructions, not in time, so the limit is the same on every computer.
 
+use crate::prelude;
 use crate::syntax::{Known, Problem, Reader, Tree};
 use crate::trap::explain;
 use crate::value::bits;
@@ -49,9 +50,13 @@ struct Writer<'a> {
 
 impl MacroHost {
     pub fn new() -> wasmtime::Result<Self> {
+        Ok(Self { engine: Engine::new(&Self::config())?, compiled: RefCell::default() })
+    }
+
+    pub(crate) fn config() -> Config {
         let mut config = Config::new();
         config.consume_fuel(true).epoch_interruption(true).cranelift_nan_canonicalization(true);
-        Ok(Self { engine: Engine::new(&config)?, compiled: RefCell::default() })
+        config
     }
 
     /// Incrementing this engine's epoch from another thread stops a macro.
@@ -68,7 +73,7 @@ impl MacroHost {
             return Ok(compiled.clone());
         }
         let output = emit::macro_module(state, id);
-        let module = Module::new(&self.engine, &output.wasm)?;
+        let module = prelude::module(&self.engine, &output.wasm)?;
         let compiled = Rc::new(Compiled { code, output, module });
         self.compiled.borrow_mut().insert(id, compiled.clone());
         Ok(compiled)

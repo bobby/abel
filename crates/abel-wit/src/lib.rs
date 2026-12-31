@@ -30,6 +30,8 @@ struct Inner {
     exports: Vec<WitFunction>,
     /// The resources that it exports, with their interfaces.
     resources: Vec<(String, String)>,
+    /// Whether none of the packages replaces one of WASI that comes with Abel.
+    has_standard_wasi: bool,
 }
 
 struct WitFunction {
@@ -186,12 +188,21 @@ impl Packages {
                 DecodedWasm::WitPackage(..) => return Err(format!("{name} isn't a component")),
             };
         }
-        Ok(Self::new(resolve, id))
+        let others = dependencies.iter().flat_map(|(_, paths)| paths).map(PathBuf::as_path);
+        let mut own = packages.iter().map(AsRef::as_ref).chain(others).flat_map(wasi::names);
+        let has_own = own.any(|package| package.namespace == "wasi");
+        let all = Self::new(resolve, id);
+        Ok(if has_own { all } else { all.with_standard_wasi() })
     }
 
     /// Those of WASI, for programs without a project.
     pub fn wasi() -> Self {
-        Self::new(wasi::before(&[] as &[&Path]), None)
+        Self::new(wasi::before(&[] as &[&Path]), None).with_standard_wasi()
+    }
+
+    fn with_standard_wasi(mut self) -> Self {
+        Arc::get_mut(&mut self.inner).expect("nothing else has it yet").has_standard_wasi = true;
+        self
     }
 
     /// Reads a package from WIT text.
@@ -239,7 +250,8 @@ impl Packages {
         }
         let resource = |id| describe::exported_resource(&resolve, world?, id);
         let resources = resolve.types.iter().filter_map(|(id, _)| resource(id)).collect();
-        Self { inner: Arc::new(Inner { resolve, world, exports, resources }) }
+        let has_standard_wasi = false;
+        Self { inner: Arc::new(Inner { resolve, world, exports, resources, has_standard_wasi }) }
     }
 
     /// The world's name.
@@ -401,6 +413,10 @@ impl Packages {
 }
 
 impl Wit for Packages {
+    fn has_standard_wasi(&self) -> bool {
+        self.inner.has_standard_wasi
+    }
+
     fn export(
         &self,
         name: &str,

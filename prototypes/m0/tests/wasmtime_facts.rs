@@ -67,3 +67,43 @@ fn nested_sync_component_call_works_inside_event_loop() {
     );
     assert_eq!(result.unwrap().unwrap(), 42);
 }
+
+/// After a trap in one component, nothing else in its store runs either. So a session must
+/// start all of its components again.
+#[test]
+fn a_trap_ends_everything_in_a_store() {
+    let engine = Engine::default();
+    let component = |code: &str| {
+        let source = format!(
+            r#"(component
+            (core module $m (func (export "f") {code}))
+            (core instance $i (instantiate $m))
+            (func (export "f") (canon lift (core func $i "f"))))"#
+        );
+        Component::new(&engine, source).unwrap()
+    };
+    let mut store = Store::new(&engine, ());
+    let linker = Linker::new(&engine);
+    let mut function = |code: &str| {
+        let instance = linker.instantiate(&mut store, &component(code)).unwrap();
+        instance.get_func(&mut store, "f").unwrap()
+    };
+    let (good, bad) = (function(""), function("unreachable"));
+    good.call(&mut store, &[], &mut []).unwrap();
+    bad.call(&mut store, &[], &mut []).unwrap_err();
+    let error = good.call(&mut store, &[], &mut []).unwrap_err();
+    assert!(format!("{error:?}").contains("cannot enter component instance"), "{error:?}");
+}
+
+/// Not everything can be tested: a function that doesn't exist yet can't be called. So a new
+/// version is a reason to look at the list.
+#[test]
+fn the_list_of_what_is_missing_is_for_this_version() {
+    let lock = include_str!("../../../Cargo.lock");
+    let version = lock.split("name = \"wasmtime\"\nversion = \"").nth(1).unwrap();
+    let version = version.split('"').next().unwrap();
+    assert_eq!(
+        version, "52.0.1",
+        "check the table in section 8.3 of DESIGN.md against the new version, then change this"
+    );
+}

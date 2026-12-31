@@ -2,10 +2,10 @@
 
 use crate::value::number;
 use abel_compiler::emit::Holder;
-use abel_compiler::layout::Layouts;
+use abel_compiler::layout::{Layouts, Slot, weak_block};
 use abel_compiler::runtime::{self, Block};
 use abel_compiler::{Con, State, Type};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// What the block at the end of a reference holds.
 enum Contents {
@@ -15,6 +15,8 @@ enum Contents {
     Environment,
     /// The number of a resource, unless others have it now.
     Resource,
+    /// The address of an atom, which isn't kept by this.
+    Weak,
 }
 
 /// A task, as `runtime.wat` describes it.
@@ -82,6 +84,57 @@ pub fn guards(memory: &[u8], fibers: &[Fiber]) -> Vec<u32> {
     guards.map(|guard| word(guard + word(guard + 12) + 16)).collect()
 }
 
+/// What is in the block of a part of a type.
+fn boxed(ty: &Type, slot: &Slot) -> Contents {
+    match ty {
+        Type::Con(Con::Weak, _) => Contents::Weak,
+        _ => Contents::Value(slot.ty.clone()),
+    }
+}
+
+/// What can be reached from outside of the memory.
+struct References {
+    /// How many references each block has.
+    counts: HashMap<u32, u32>,
+    /// The numbers of the ends of streams and futures whose other end is elsewhere.
+    links: HashSet<u32>,
+    /// The blocks that weak references share.
+    weak: HashSet<u32>,
+    /// The blocks of resources and of ends of streams and futures.
+    handles: HashSet<u32>,
+    /// What each block refers to.
+    parts: HashMap<u32, Vec<u32>>,
+}
+
+/// How many blocks there are of some kind, and their size with their headers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Usage {
+    pub count: usize,
+    pub bytes: usize,
+}
+
+/// Values that refer to each other in circles, which always lead through atoms or something
+/// that contains one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Circles {
+    /// The types of the values in each.
+    pub types: Vec<String>,
+    pub count: usize,
+    /// Whether something else refers to them. Otherwise nothing ever frees them.
+    pub in_use: bool,
+}
+
+/// What is in a session's memory.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Memory {
+    pub values: BTreeMap<String, Usage>,
+    /// Resources, and ends of streams and futures.
+    pub handles: BTreeMap<String, Usage>,
+    pub circles: Vec<Circles>,
+    /// What only the circles that aren't in use keep, and these themselves.
+    pub lost: Usage,
+}
+
 pub struct Heap<'a> {
     pub state: &'a State,
     /// What each function that drops a block expects in it, by table index.
@@ -91,7 +144,7 @@ pub struct Heap<'a> {
 
 impl Heap<'_> {
     fn layouts(&self) -> Layouts<'_> {
-        Layouts::new(self.state)
+        Layouts { state: self.state, weak: true }
     }
 
     /// Finds the references in a flat value.
@@ -113,7 +166,7 @@ impl Heap<'_> {
             let (own, after) = rest.split_at(self.layouts().flat_slot(slot).len());
             rest = after;
             match slot.boxed {
-                true => found.push((own[0] as u32, Contents::Value(slot.ty.clone()))),
+                true => found.push((own[0] as u32, boxed(ty, slot))),
                 false => self.in_flat(&slot.ty, own, found),
             }
         }
@@ -135,7 +188,7 @@ impl Heap<'_> {
         for (slot, offset) in cases.cases[case].iter().zip(offsets) {
             if slot.boxed {
                 let address = number(memory, at + offset, 4) as u32;
-                found.push((address, Contents::Value(slot.ty.clone())));
+                found.push((address, boxed(ty, slot)));
             } else {
                 self.in_memory(memory, &slot.ty, at + offset, found);
             }
@@ -201,7 +254,8 @@ impl Heap<'_> {
         roots: &[(Type, Vec<u64>)],
         tasks: Option<u32>,
         mut open: Vec<(u32, Contents)>,
-    ) -> (HashMap<u32, u32>, HashSet<u32>) {
+        keeps_parts: bool,
+    ) -> References {
         let freed: HashSet<u32> =
             blocks.iter().filter(|b| b.is_free()).map(|b| b.address).collect();
         for (ty, bits) in roots {
@@ -210,26 +264,40 @@ impl Heap<'_> {
         if let Some(root) = tasks {
             self.in_tasks(memory, root, &mut open);
         }
-        let (mut counts, mut links) = (HashMap::new(), HashSet::new());
+        let mut counts = HashMap::new();
+        let (mut links, mut weak) = (HashSet::new(), HashSet::new());
+        let (mut handles, mut parts) = (HashSet::new(), HashMap::new());
         while let Some((address, contents)) = open.pop() {
             let count = counts.entry(address).or_insert(0);
             *count += 1;
             if *count > 1 || freed.contains(&address) {
                 continue;
             }
+            let others = open.len();
             match contents {
                 Contents::Nothing => {}
                 Contents::Resource => {
+                    handles.insert(address);
                     if number(memory, address, 4) != 0 {
                         links.insert(number(memory, address + 4, 4) as u32);
                     }
                 }
                 // An atom holds an option. This is `some`, and the other end is in a component.
-                Contents::Value(Type::Con(Con::Option, parts)) if self.state.is_link(&parts[0]) => {
+                Contents::Value(ref ty @ Type::Con(Con::Tuple, ref parts))
+                    if let [Type::Con(Con::Option, held), shared] = &parts[..]
+                        && self.state.is_link(&held[0]) =>
+                {
+                    handles.insert(address);
                     let at = address as usize;
                     if memory[at] != 0 && memory[at + 4] != 0 {
                         links.insert(number(memory, address + 8, 4) as u32);
                     }
+                    let offset = self.layouts().weak_offset(ty);
+                    let offset = offset.expect("only atoms hold such ends");
+                    self.in_memory(memory, shared, address + offset, &mut open);
+                }
+                Contents::Weak => {
+                    weak.insert(address);
                 }
                 Contents::Value(ty) => self.in_memory(memory, &ty, address, &mut open),
                 Contents::Items(ty, count) => {
@@ -254,8 +322,11 @@ impl Heap<'_> {
                     }
                 }
             }
+            if keeps_parts && open.len() > others {
+                parts.insert(address, open[others..].iter().map(|part| part.0).collect());
+            }
         }
-        (counts, links)
+        References { counts, links, weak, handles, parts }
     }
 
     /// Compares every block's count with the references to it. Returns the numbers of the
@@ -267,7 +338,8 @@ impl Heap<'_> {
         tasks: Option<u32>,
     ) -> Result<HashSet<u32>, String> {
         let blocks = runtime::blocks(memory, runtime::START)?;
-        let (expected, links) = self.references(memory, &blocks, roots, tasks, Vec::new());
+        let found = self.references(memory, &blocks, roots, tasks, Vec::new(), false);
+        let References { counts: expected, links, weak, .. } = found;
         let mut problems: BTreeMap<String, usize> = BTreeMap::new();
         for block in blocks {
             let found = expected.get(&block.address).copied().unwrap_or(0);
@@ -283,7 +355,65 @@ impl Heap<'_> {
             };
             *problems.entry(problem).or_default() += 1;
         }
+        for shared in weak {
+            let atom = number(memory, shared, 4) as u32;
+            if atom != 0 && !expected.contains_key(&atom) {
+                *problems.entry("weak references to a freed atom".into()).or_default() += 1;
+            }
+        }
         report(problems).map(|()| links)
+    }
+
+    /// Lists what is in memory.
+    pub fn report(
+        &self,
+        memory: &[u8],
+        roots: &[(Type, Vec<u64>)],
+        tasks: Option<u32>,
+    ) -> Result<Memory, String> {
+        let blocks = runtime::blocks(memory, runtime::START)?;
+        let found = self.references(memory, &blocks, roots, tasks, Vec::new(), true);
+        let used: Vec<_> = blocks.iter().filter(|b| !b.is_free() && !b.is_permanent()).collect();
+        let index: HashMap<u32, usize> =
+            used.iter().enumerate().map(|(index, block)| (block.address, index)).collect();
+        let mut all = Memory::default();
+        let mut parts = Vec::new();
+        for block in &used {
+            let name = self.name(block);
+            let is_known = found.counts.contains_key(&block.address);
+            // What nothing refers to has no known type, so take whatever looks like a reference.
+            parts.push(match is_known {
+                true => {
+                    let parts = found.parts.get(&block.address);
+                    parts.into_iter().flatten().filter_map(|at| index.get(at).copied()).collect()
+                }
+                false if name == weak_block().to_string() => Vec::new(),
+                false => (0..runtime::capacity(memory, block.address) / 4)
+                    .filter_map(|i| index.get(&(number(memory, block.address + 4 * i, 4) as u32)))
+                    .copied()
+                    .collect::<Vec<_>>(),
+            });
+            let kind = match found.handles.contains(&block.address) {
+                true => &mut all.handles,
+                false => &mut all.values,
+            };
+            let mut usages = vec![kind.entry(name).or_default()];
+            usages.extend((!is_known).then_some(&mut all.lost));
+            for usage in usages {
+                usage.count += 1;
+                usage.bytes += block.size as usize;
+            }
+        }
+        let mut circles: BTreeMap<(bool, Vec<String>), usize> = BTreeMap::new();
+        for members in crate::circles::find(&parts) {
+            let in_use = members.iter().any(|i| found.counts.contains_key(&used[*i].address));
+            let types: BTreeSet<_> = members.iter().map(|i| self.name(used[*i])).collect();
+            *circles.entry((in_use, types.into_iter().collect())).or_default() += 1;
+        }
+        let circles = circles.into_iter();
+        all.circles =
+            circles.map(|((in_use, types), count)| Circles { types, count, in_use }).collect();
+        Ok(all)
     }
 
     fn name(&self, block: &Block) -> String {
@@ -308,10 +438,16 @@ impl Heap<'_> {
             found.push((address, Contents::Nothing));
             self.in_memory(memory, ty, address + 48, &mut found);
         }
-        let (expected, links) = self.references(memory, &blocks, roots, tasks, found);
+        let found = self.references(memory, &blocks, roots, tasks, found, false);
+        let References { counts: expected, links, weak, .. } = found;
         for block in blocks.iter().filter(|block| !block.is_permanent()) {
             if let Some(count) = expected.get(&block.address) {
                 memory[block.address as usize - 4..][..4].copy_from_slice(&count.to_le_bytes());
+            }
+        }
+        for shared in weak {
+            if !expected.contains_key(&(number(memory, shared, 4) as u32)) {
+                memory[shared as usize..][..4].fill(0);
             }
         }
         runtime::rebuild(memory, &blocks, |block| {

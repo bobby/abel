@@ -1,0 +1,59 @@
+==================
+A function with types
+==================
+
+(defn f ^(Fn [s64 ^:borrow (Reader u8)] (~> r)) [^:take ^a x ^string y] x)
+
+---
+
+(source
+  (list
+    (symbol)
+    (symbol)
+    (annotated
+      (type
+        (type_list
+          (type_name)
+          (type_vector
+            (type_name)
+            (annotated_type
+              (property (keyword))
+              (type_list (type_name) (type_name))))
+          (type_list (type_name) (type_name))))
+      (vector
+        (annotated (property (keyword)) (type (type_name)) (symbol))
+        (annotated (type (type_name)) (symbol))))
+    (symbol)))
+
+==================
+Types in macros
+==================
+
+`(defn ~name ^(Vec ~of) [^~type x] ~@body)
+
+---
+
+(source
+  (syntax_quote
+    (list
+      (symbol)
+      (unquote (symbol))
+      (annotated
+        (type (type_list (type_name) (unquote (symbol))))
+        (vector (annotated (type (unquote (symbol))) (symbol))))
+      (unquote_splicing (symbol)))))
+
+==================
+Brackets that don't match
+==================
+
+(a [b)
+(c)
+
+---
+
+(source
+  (list
+    (symbol)
+    (vector (symbol) (MISSING "]")))
+  (list (symbol)))

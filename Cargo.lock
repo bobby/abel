@@ -12,7 +12,9 @@ dependencies = [
  "abel-wit",
  "clap",
  "ctrlc",
+ "getrandom 0.4.4",
  "rustyline",
+ "serde_json",
  "tempfile",
 ]
 
@@ -21,6 +23,8 @@ name = "abel-compiler"
 version = "0.1.0"
 dependencies = [
  "abel-syntax",
+ "postcard",
+ "serde",
  "wasm-encoder 0.258.0",
  "wasmparser 0.258.0",
  "wasmtime",
@@ -37,10 +41,13 @@ dependencies = [
  "futures",
  "http",
  "http-body-util",
+ "postcard",
  "rustix",
+ "serde",
  "tempfile",
  "tokio",
  "wac-graph",
+ "wasm-encoder 0.258.0",
  "wasmprinter 0.258.0",
  "wasmtime",
  "wasmtime-wasi",
@@ -53,6 +60,9 @@ dependencies = [
 [[package]]
 name = "abel-syntax"
 version = "0.1.0"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "abel-wit"

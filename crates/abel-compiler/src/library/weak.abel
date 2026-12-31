@@ -1,0 +1,13 @@
+;;; References that don't keep what they refer to
+
+(defn weak
+  "Makes a reference to an atom that doesn't keep it. Atoms that refer to each other are never
+  freed, unless one of them does so weakly."
+  ^(Weak a) [^(Atom a) atom]
+  (weak-reference atom))
+
+(defn upgrade
+  "The atom that a weak reference is for, or `none` once nothing else refers to it. A local
+  refers to an atom until its last use, which can be before the end of its scope."
+  ^(Option (Atom a)) [^(Weak a) reference]
+  (weak-target reference))

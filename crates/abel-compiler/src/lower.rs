@@ -19,10 +19,10 @@ use self::borrow::{Borrowed, analyze};
 use self::own::{Lent, own};
 use crate::DefId;
 use crate::ir::{Callee, Code, ExprKind};
-use crate::library::converters;
-use crate::state::{DefKind, State};
+
+use crate::state::{Class, DefKind, State};
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 /// A definition, or the expression being evaluated.
@@ -66,14 +66,17 @@ impl<'a> Lowering<'a> {
     pub fn program(state: &'a State, exports: &[DefId], naive: bool) -> Self {
         let mut this = Self::session(state, naive);
         // The code that passes streams and futures to other components calls these.
-        let converters: Vec<_> = [true, false]
-            .into_iter()
-            .flat_map(converters)
-            .filter_map(|name| state.core_def(name))
-            .collect();
-        let instances = state.instances.iter();
-        let used = instances.filter(|((generic, _), _)| converters.contains(generic));
-        let roots: Vec<_> = exports.iter().copied().chain(used.map(|(_, id)| *id)).collect();
+        let reachable: BTreeSet<_> = exports.iter().flat_map(|id| state.reachable(*id)).collect();
+        let imports = reachable.into_iter().filter(|id| state.import(*id).is_some());
+        let callers = exports.iter().copied().chain(imports);
+        let functions = callers.filter(|id| state.def(*id).class == Class::Function);
+        let used = functions.flat_map(|id| state.converters_of(state.signature(id)));
+        let mut roots = exports.to_vec();
+        for id in used {
+            if !roots.contains(&id) {
+                roots.push(id);
+            }
+        }
         let mut all = Vec::new();
         if !naive {
             let mut found = HashSet::new();

@@ -2,21 +2,17 @@
 //!
 //! Wasmtime applies the canonical ABI only between components. A session's modules
 //! aren't components, so this does the same for them. It works from the types of the
-//! component being called and shares no code with the compiler's own layouts, so that
-//! tests which run both ways compare the two.
+//! component being called, not from the compiler's, so that tests which run both ways compare
+//! the two. They share only the arithmetic of `abi`, which the same tests compare with
+//! Wasmtime's own when they run as components.
 
 use crate::caller;
 use crate::flow::Flow;
-use abel_compiler::layout::{Flat, align_to, join};
+use abel_compiler::layout::{Flat, abi};
 use std::sync::Arc;
 use wasmtime::component::Val;
 use wasmtime::component::types::{ComponentFunc, Type};
 use wasmtime::{Result, ValType, bail};
-
-/// More flat parameters than this are passed in memory.
-const MAX_PARAMS: usize = 16;
-/// The same for an async function.
-const MAX_ASYNC_PARAMS: usize = 4;
 
 pub struct Layout {
     size: u32,
@@ -149,42 +145,22 @@ impl Layout {
     }
 
     fn cases(shape: Shape, cases: Vec<Vec<Type>>, channels: &mut usize) -> Result<Self> {
-        let tag = match (&shape, cases.len()) {
-            (Shape::Record(_) | Shape::Tuple, _) => 0,
-            (_, 0..=0x100) => 1,
-            (_, 0x101..=0x10000) => 2,
-            _ => 4,
+        let tag = match shape {
+            Shape::Record(_) | Shape::Tuple => 0,
+            _ => abi::tag_size(cases.len()),
         };
         let cases: Vec<Vec<_>> = (cases.iter())
             .map(|fields| fields.iter().map(|ty| Self::new(ty, channels)).collect::<Result<_>>())
             .collect::<Result<_>>()?;
-        let payload_align = cases.iter().flatten().map(|f| f.align).max().unwrap_or(1);
-        let start = align_to(tag, payload_align);
-        let mut flat = if tag == 0 { Vec::new() } else { vec![Flat::I32] };
-        let tags = flat.len();
-        let (mut size, align) = (start, payload_align.max(tag));
-        let mut placed = Vec::new();
-        for fields in cases {
-            let mut all = Vec::new();
-            let (mut at, mut next) = (start, tags);
-            for field in fields {
-                at = align_to(at, field.align);
-                for ty in &field.flat {
-                    match flat.get_mut(next) {
-                        Some(joined) => *joined = join(*joined, *ty),
-                        None => flat.push(*ty),
-                    }
-                    next += 1;
-                }
-                let end = at + field.size;
-                all.push((at, field));
-                at = end;
-            }
-            size = size.max(at);
-            placed.push(all);
-        }
-        let kind = Kind::Cases(shape, tag, placed);
-        Ok(Self { size: align_to(size, align), align, flat, kind })
+        let sizes: Vec<Vec<_>> =
+            cases.iter().map(|case| case.iter().map(|f| (f.size, f.align)).collect()).collect();
+        let abi::Places { offsets, size, align } = abi::place(tag, &sizes);
+        let flat = cases.iter().map(|case| case.iter().flat_map(|f| f.flat.clone()).collect());
+        let flat = abi::flatten(tag, flat);
+        let place =
+            |(offsets, fields): (Vec<u32>, Vec<_>)| offsets.into_iter().zip(fields).collect();
+        let placed = offsets.into_iter().zip(cases).map(place).collect();
+        Ok(Self { size, align, flat, kind: Kind::Cases(shape, tag, placed) })
     }
 
     /// Reads a value from its flat parts, which are extended to 64 bits.
@@ -570,7 +546,7 @@ impl Signature {
 
     /// Reads the arguments that a session's code passed.
     pub fn lift(&self, memory: &[u8], args: &[u64]) -> Result<Vec<Val>> {
-        let max = if self.shape.is_some() { MAX_ASYNC_PARAMS } else { MAX_PARAMS };
+        let max = if self.shape.is_some() { abi::MAX_ASYNC_PARAMS } else { abi::MAX_PARAMS };
         let values = match self.params.flat.len() > max {
             true => self.params.load(memory, args[0] as u32)?,
             false => self.params.lift(memory, args)?,
@@ -608,5 +584,85 @@ pub fn core_value(ty: &ValType, bits: u64) -> wasmtime::Val {
         ValType::F32 => wasmtime::Val::F32(bits as u32),
         ValType::F64 => wasmtime::Val::F64(bits),
         _ => unreachable!("Abel uses no other core types"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wit_parser::abi::{FlatTypes, WasmType};
+    use wit_parser::{Resolve, SizeAlign};
+
+    /// Numbers that look random, and are the same each time.
+    struct Random(u64);
+
+    impl Random {
+        fn below(&mut self, limit: u64) -> u64 {
+            self.0 = self.0.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(0x1405_7b7e_f767_814f);
+            (self.0 >> 33) % limit
+        }
+    }
+
+    /// Writes a type in WIT, and returns its layout according to `abi`.
+    fn random(random: &mut Random, depth: u32) -> (String, (u32, u32), Vec<Flat>) {
+        const SCALARS: [(&str, u32, Flat); 9] = [
+            ("bool", 1, Flat::I32),
+            ("s8", 1, Flat::I32),
+            ("u16", 2, Flat::I32),
+            ("char", 4, Flat::I32),
+            ("u32", 4, Flat::I32),
+            ("s64", 8, Flat::I64),
+            ("f32", 4, Flat::F32),
+            ("f64", 8, Flat::F64),
+            ("string", 0, Flat::I32),
+        ];
+        let kind = if depth == 0 { 0 } else { random.below(5) };
+        if kind < 2 {
+            let (name, size, flat) = SCALARS[random.below(9) as usize];
+            return match size {
+                0 => (name.into(), (8, 4), vec![flat; 2]),
+                _ => (name.into(), (size, size), vec![flat]),
+            };
+        }
+        let count = [1 + random.below(5), 1, 2][kind as usize - 2];
+        let parts: Vec<_> = (0..count).map(|_| self::random(random, depth - 1)).collect();
+        let text = parts.iter().map(|part| part.0.as_str()).collect::<Vec<_>>().join(", ");
+        let (sizes, flat): (Vec<_>, Vec<_>) =
+            parts.into_iter().map(|part| (part.1, part.2)).unzip();
+        let (name, sizes, flat) = match kind {
+            2 => ("tuple", vec![sizes], vec![flat.concat()]),
+            3 => ("option", vec![vec![], sizes], vec![vec![], flat.concat()]),
+            _ => ("result", sizes.into_iter().map(|size| vec![size]).collect(), flat),
+        };
+        let tag = if kind == 2 { 0 } else { abi::tag_size(2) };
+        let places = abi::place(tag, &sizes);
+        (format!("{name}<{text}>"), (places.size, places.align), abi::flatten(tag, flat))
+    }
+
+    /// `wit-parser` has an implementation of its own.
+    #[test]
+    fn places_are_those_of_the_canonical_abi() {
+        let numbers = &mut Random(7);
+        let all: Vec<_> = (0..2000).map(|_| random(numbers, 4)).collect();
+        let types = all.iter().enumerate();
+        let types: String =
+            types.map(|(i, (text, ..))| format!("  type t{i} = {text};\n")).collect();
+        let mut resolve = Resolve::default();
+        let source = format!("package a:b;\ninterface c {{\n{types}}}");
+        let package = resolve.push_source("a.wit", &source).unwrap();
+        let mut sizes = SizeAlign::default();
+        sizes.fill(&resolve);
+        let interface = resolve.packages[package].interfaces["c"];
+        for (i, (text, size, flat)) in all.iter().enumerate() {
+            let ty = &wit_parser::Type::Id(resolve.interfaces[interface].types[&format!("t{i}")]);
+            let found = (sizes.size(ty).size_wasm32(), sizes.align(ty).align_wasm32());
+            assert_eq!((size.0 as usize, size.1 as usize), found, "{text}");
+            let mut storage = vec![WasmType::I32; 1000];
+            let mut parts = FlatTypes::new(&mut storage);
+            assert!(resolve.push_flat(ty, &mut parts), "{text}");
+            let found: Vec<_> = parts.to_vec().iter().map(caller::core_type).collect();
+            assert_eq!(*flat, found, "{text}");
+        }
+        assert_eq!([0x100, 0x101, 0x10000, 0x10001].map(abi::tag_size), [1, 2, 2, 4]);
     }
 }

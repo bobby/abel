@@ -1,0 +1,259 @@
+//! What editors get from `abel repl --listen`.
+
+use serde_json::{Value, json};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
+use std::path::Path;
+use std::time::Duration;
+
+mod session;
+use session::Session;
+
+trait Connect {
+    fn details(&self) -> (String, String);
+    fn connect(&self) -> Client;
+}
+
+impl Connect for Session {
+    fn details(&self) -> (String, String) {
+        let text = std::fs::read_to_string(self.directory.path().join(".abel-repl")).unwrap();
+        let details: Value = serde_json::from_str(&text).unwrap();
+        let part = |name: &str| details[name].as_str().unwrap().to_owned();
+        (part("address"), part("token"))
+    }
+
+    fn connect(&self) -> Client {
+        let (address, token) = self.details();
+        let mut client = Client::new(&address);
+        let welcome = client.ask(json!({"op": "hello", "token": token}));
+        assert_eq!(welcome.last().unwrap()["protocol"], 1);
+        client
+    }
+}
+
+struct Client {
+    lines: BufReader<TcpStream>,
+    count: u64,
+}
+
+impl Client {
+    fn new(address: &str) -> Self {
+        let stream = TcpStream::connect(address).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+        Self { lines: BufReader::new(stream), count: 0 }
+    }
+
+    fn send(&mut self, mut request: Value) -> u64 {
+        self.count += 1;
+        request["id"] = self.count.into();
+        writeln!(self.lines.get_mut(), "{request}").unwrap();
+        self.count
+    }
+
+    /// The messages for a request, without its number.
+    fn receive(&mut self, id: u64) -> Vec<Value> {
+        let mut all = Vec::new();
+        loop {
+            let mut line = String::new();
+            assert_ne!(self.lines.read_line(&mut line).unwrap(), 0, "the connection was closed");
+            let mut message: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(message.as_object_mut().unwrap().remove("id"), Some(id.into()));
+            let is_last = message.get("done").is_some();
+            all.push(message);
+            if is_last {
+                return all;
+            }
+        }
+    }
+
+    fn ask(&mut self, request: Value) -> Vec<Value> {
+        let id = self.send(request);
+        self.receive(id)
+    }
+
+    fn eval(&mut self, text: &str) -> Vec<Value> {
+        let mut all = self.ask(json!({"op": "eval", "text": text}));
+        let last = all.pop().unwrap();
+        assert_eq!(last["ok"], true, "{all:?}");
+        all
+    }
+}
+
+const SHOP: &[(&str, &str)] = &[
+    ("abel.edn", "{}"),
+    (
+        "src/shop.abel",
+        "(ns shop (:require [abel.time :as t]))\n\n(defn double \"Twice as many.\" [n] (* 2 n))\n\n(defn slow ^(~> s64) [n] (t/sleep (t/ms 1)) n)",
+    ),
+];
+
+#[test]
+fn code_is_evaluated() {
+    let session = Session::new(SHOP, &[]);
+    let mut client = session.connect();
+    assert_eq!(client.eval("(+ 1 2)"), [json!({"value": "3", "type": "s64"})]);
+    let defined = {
+        client.eval("(ns user (:require [abel.time :as t]))");
+        client.eval("(defn f [^s64 n] (println \"é\" n) (t/sleep (t/ms 1)) (inc n)) (f 4)")
+    };
+    assert_eq!(
+        defined,
+        [
+            json!({"defined": "f", "type": "(Fn [s64] (~> s64))", "suspends": "may"}),
+            json!({"out": "é 4\n"}),
+            json!({"value": "5", "type": "s64"}),
+        ]
+    );
+
+    // Each client has its own namespace, and can name another for one request.
+    let request = json!({"op": "eval", "text": "(double 4)", "namespace": "shop"});
+    assert_eq!(client.ask(request)[0]["value"], "8");
+    assert_eq!(client.eval("(ns shop)"), [json!({"namespace": "shop"})]);
+    assert_eq!(client.eval("(double 5)")[0]["value"], "10");
+    let mut other = session.connect();
+    assert_eq!(other.eval("(f 1)")[1]["value"], "2");
+
+    // Errors have places in the file that the code is from.
+    let text = "(double \"a\")";
+    let at = json!({"op": "eval", "text": text, "file": "src/shop.abel", "line": 9, "column": 3});
+    let answer = client.ask(at);
+    assert_eq!(answer.last().unwrap()["ok"], false);
+    let found = &answer[0]["diagnostic"];
+    assert_eq!((&found["severity"], &found["places"][0]["line"]), (&json!("error"), &json!(9)));
+    assert_eq!(found["places"][0]["column"], 11);
+    assert!(found["rendered"].as_str().unwrap().contains("src/shop.abel:9:11"));
+    let trap = client.ask(json!({"op": "eval", "text": "1 (assert (= 1 2)) 3"}));
+    assert_eq!(trap[0]["value"], "1");
+    assert_eq!(trap[1]["diagnostic"]["message"], "the assertion failed");
+    assert_eq!(trap.len(), 3);
+}
+
+#[test]
+fn names_are_described_and_completed() {
+    let session = Session::new(SHOP, &[]);
+    let mut client = session.connect();
+    client.eval("(ns user (:require [shop :as s]))");
+    let mut describe = |name: &str| {
+        let mut all = client.ask(json!({"op": "describe", "name": name}));
+        all[0]["found"].take()
+    };
+    let double = describe("s/double");
+    assert_eq!(double["type"], "(Fn [a] a), where a is a number");
+    assert_eq!(double["suspends"], "never");
+    assert_eq!(double["docs"], "Twice as many.");
+    let place = &double["place"];
+    assert!(place["file"].as_str().unwrap().ends_with("src/shop.abel"), "{place}");
+    assert_eq!((&place["line"], &place["column"]), (&json!(3), &json!(7)));
+    assert_eq!(describe("s/slow")["suspends"], "may");
+    assert_eq!(describe("map")["suspends"], "depends");
+    assert_eq!(describe("map")["place"]["file"], "abel/core.abel");
+    assert_eq!(describe("let")["kind"], "special form");
+    assert_eq!(describe("nonsense"), Value::Null);
+
+    let library = client.ask(json!({"op": "source", "file": "abel/core.abel"}));
+    assert!(library[0]["text"].as_str().unwrap().contains("(defn map"));
+    let denied = client.ask(json!({"op": "source", "file": "/etc/hosts"}));
+    assert!(denied[0]["problem"].as_str().unwrap().contains("isn't a file of Abel's library"));
+
+    let mut names = |prefix: &str| -> Vec<String> {
+        let all = client.ask(json!({"op": "complete", "prefix": prefix}));
+        let all = all[0]["all"].as_array().unwrap().clone();
+        all.iter().map(|one| one["text"].as_str().unwrap().to_owned()).collect()
+    };
+    assert_eq!(names("s/"), ["s/double", "s/slow"]);
+    assert!(names("defr").contains(&"defrecord".to_owned()));
+
+    // Types are found without running anything.
+    let ty = client.ask(json!({"op": "type", "text": "(do (println 1) [(s/double 2)])"}));
+    assert_eq!(ty, [json!({"done": true, "type": "(Vec s64)"})]);
+    let ty = client.ask(json!({"op": "type", "text": "(def unknown 1)"}));
+    assert_eq!(ty[0]["type"], "s64");
+    assert_eq!(client.ask(json!({"op": "describe", "name": "unknown"})), [json!({"done": true})]);
+}
+
+#[test]
+fn files_are_loaded_again() {
+    let session = Session::new(SHOP, &[]);
+    let mut client = session.connect();
+    let changed = "(ns shop)\n(defn quadruple [n] (double (double n)))\n(defn double [n] (* 2 n))";
+    let answer = client.ask(json!({"op": "load", "file": "src/shop.abel", "text": changed}));
+    assert_eq!(answer, [json!({"done": true, "ok": true, "namespace": "shop"})]);
+    assert_eq!(client.eval("(quadruple 2)")[0]["value"], "8");
+    let answer = client
+        .ask(json!({"op": "load", "file": "src/shop.abel", "text": "(ns shop) (defn a [] b)"}));
+    assert_eq!(answer[1]["ok"], false);
+    assert_eq!(client.eval("(quadruple 3)")[0]["value"], "12");
+}
+
+#[test]
+fn evaluations_can_be_interrupted() {
+    let session = Session::new(&[], &[]);
+    let (mut client, mut other) = (session.connect(), session.connect());
+    let id = client.send(json!({"op": "eval", "text": "(println \"on\") (loop [] (recur))"}));
+    let mut line = String::new();
+    client.lines.read_line(&mut line).unwrap();
+    assert!(line.contains("on\\n"), "{line}");
+    // Another client's requests wait for it, and don't stop it.
+    other.send(json!({"op": "interrupt"}));
+    let waiting = other.send(json!({"op": "eval", "text": "(+ 1 1)"}));
+    std::thread::sleep(Duration::from_millis(200));
+    client.send(json!({"op": "interrupt"}));
+    let answer = client.receive(id);
+    assert_eq!(answer.last().unwrap()["ok"], false, "{answer:?}");
+    assert_eq!(other.receive(waiting)[0]["value"], "2");
+
+    // Tasks go on between requests.
+    client.eval("(ns user (:require [abel.time :as t]))");
+    client.eval("(def n (atom 0)) (spawn (dotimes [i 5] (t/sleep (t/ms 1)) (swap! n inc)))");
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(client.eval("@n")[0]["value"], "5");
+    client.eval("(spawn (t/sleep (t/ms 1)) (assert false))");
+    let mut line = String::new();
+    client.lines.read_line(&mut line).unwrap();
+    let message: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(message["diagnostic"]["message"], "the assertion failed");
+    assert_eq!(message.get("id"), None);
+}
+
+/// Only those who can read the file can use the session.
+#[test]
+fn strangers_are_refused() {
+    let session = Session::new(&[], &[]);
+    let (address, token) = session.details();
+    #[cfg(unix)]
+    {
+        let path = Path::new(session.directory.path()).join(".abel-repl");
+        let permissions = std::fs::metadata(path).unwrap().permissions();
+        assert_eq!(std::os::unix::fs::PermissionsExt::mode(&permissions) & 0o777, 0o600);
+    }
+    let answer = |request: &str| {
+        let mut stream = TcpStream::connect(&address).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+        stream.write_all(request.as_bytes()).unwrap();
+        let mut answer = String::new();
+        // Closing a connection with unread input can be an error for the other side.
+        let _ = stream.read_to_string(&mut answer);
+        answer
+    };
+    let eval = json!({"id": 1, "op": "eval", "text": "(+ 1 2)"});
+    assert!(answer(&format!("{eval}\n")).contains("the first request must be `hello`"));
+    let hello = json!({"op": "hello", "token": "0".repeat(token.len())});
+    assert!(answer(&format!("{hello}\n{eval}\n")).contains("the first request must be `hello`"));
+    // A browser on a page of somebody else sends this.
+    let hello = json!({"op": "hello", "token": token});
+    let page = format!("POST / HTTP/1.1\r\nHost: {address}\r\n\r\n{hello}\n{eval}\n");
+    assert_eq!(answer(&page), "");
+    assert_eq!(session.connect().eval("(+ 1 2)")[0]["value"], "3");
+}
+
+#[test]
+fn a_new_namespace_starts_with_its_form() {
+    let session = Session::new(&[], &[]);
+    let mut client = session.connect();
+    let request = |text: &str| json!({"op": "eval", "text": text, "namespace": "shop"});
+    let problem = client.ask(request("1")).pop().unwrap()["problem"].clone();
+    assert_eq!(problem, "the namespace `shop` isn't loaded; load its file first");
+    let last = client.ask(request("; Prices.\n(ns shop) (def price 3)")).pop().unwrap();
+    assert_eq!((&last["ok"], &last["namespace"]), (&json!(true), &json!("shop")));
+    assert_eq!(client.ask(request("price"))[0]["value"], "3");
+}

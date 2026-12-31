@@ -637,6 +637,7 @@ kind of value isn't finished until it follows all of them.
 | Records, flags, variants, `Option`, `Result`, tuples | Source | If their parts do | If their parts do |
 | `Vec`, `Map`, `Set`, `Array` | Source | If their parts do | If their parts do |
 | Atoms | `(atom 1)` | No, it would be another one | By identity |
+| Weak references | `#<weak>` | No | By the atom's identity |
 | Tasks | `#<task>` | No | By identity |
 | Ends of streams and futures | `#<reader>`, `#<writer>`, `#<future>`, `#<promise>` | No | By identity |
 | Buffers | `#<buffer>` | No | By identity |
@@ -646,8 +647,7 @@ kind of value isn't finished until it follows all of them.
 | `Dyn` | Their protocol, such as `#<dyn Show>` | No | No |
 
 Atoms are the one exception to rule 2: their text is source, but makes another atom.
-Kinds of values that are planned, such as weak references, get a row here when they
-are designed.
+Kinds of values that are planned get a row here when they are designed.
 
 To keep these rules, the compiler's decisions about them name every type constructor and have
 no default, so adding one doesn't compile until each is made. Tests in
@@ -813,6 +813,28 @@ Strict immutable data can't form cycles; atoms can. A cycle leaks. The compiler
 warns when an atom's type could reach itself, including through a function type,
 and `Weak` references break cycles. REPL and test sessions can report live
 allocations by type.
+
+`(weak atom)` is a `(Weak a)`, and `(upgrade reference)` gives the atom, or `none` once it is
+gone. As values are dropped after their last use, an atom that only a local refers to is gone
+after that local's last use, which can be before the end of its scope. Only atoms can be
+referred to weakly, because nothing else can be part of a cycle or has an identity.
+
+An atom and its weak references share a counted block that holds the atom's address. The atom
+makes it when the first weak reference is needed and clears it when it is freed. After a trap,
+the repair of the heap does that. This takes two words in each atom, which a component only
+has if something in it calls `weak`. In sessions they are always there, because later
+definitions can ask for them.
+
+The warning is given at the type through which the atom leads back to itself. It isn't given
+if a `Weak` is on the way. `(defrecord ^:cyclic Node …)` turns it off for that type. Closures can
+form cycles that no type shows, so those are left to the reports of live memory. Warnings
+never stop a build, and only definitions of the program itself get them.
+
+`:repl/memory` lists what is in a session's memory by type, with resources and the ends of
+streams apart, and what changed since `:repl/mark`. It also finds values that refer to each
+other in circles, whether something still uses them or nothing does. It follows references
+from the session's definitions and tasks, as leak checks do. What these don't reach has no
+known type, so there any word that is a block's address counts as a reference.
 
 ### 4.6 Layout
 
@@ -1500,9 +1522,9 @@ start from those Suss has proven together: Wasmtime 52.0.1 and the 0.258 `wasm-t
 crates, with WASI 0.3.0, the version of the WIT packages in Wasmtime 52.
 
 The runtime itself (allocator, counts, task scheduler) is small. The standard library
-is written in Abel, in the namespaces `abel.core` and `abel.syntax`. A process checks it
-once, in about 20 ms, and every session and build starts from the result. Its
-functions are compiled when something first uses them.
+is written in Abel, in the namespaces `abel.core` and `abel.syntax`. It is checked when Abel
+is built, with the namespaces that must be required, and `abel` starts from the result
+(section 8.1). Those namespaces stay hidden until something requires them.
 
 ## 8. REPL
 
@@ -1518,11 +1540,27 @@ A session has **two Wasmtime stores**: one for session code, and one for compone
 containing components after any trap or interrupt, so with one store, an overflow at
 the prompt would end the session.
 
-The standard library and the bridge's components for WASI ship with the binary as
-native code for a baseline processor, so startup involves no compilation. Generic
-functions can only be shipped compiled for common types. The typed form of the others is
-loaded when it is needed and compiled for the types in use. If Wasmtime rejects that code, the
-session compiles the embedded Wasm instead.
+The build script of `abel` compiles the library with the compiler itself and embeds three
+things, so that starting involves no compilation:
+
+- **The state of the compiler** after it has checked the library, with the typed form of all
+  functions. It has 1.6 MB and is read in about 5 ms, while checking the library takes 45 ms and
+  the namespaces that must be required up to 60 ms each.
+- **Native code** for a baseline processor: a module for each namespace, those of the library's
+  macros, and the bridge's components for the functions of WASI that the library uses. A session
+  loads each when something first uses it. Its code calls the library through the table, as it
+  calls everything.
+- **The WebAssembly of all that**, by which native code is found. If there is none, or Wasmtime
+  rejects it because of its version or the processor, the WebAssembly is compiled instead.
+
+A session calls copies of generic functions for the types that it uses them with. For the most
+common types these come compiled: vectors, maps, sets and tasks of numbers, strings and keywords,
+and what is often done with them. `library/common.abel` lists these uses, which were chosen by
+counting the copies that the programs in `tests/corpus` need. Copies for other types are compiled
+when a form first needs them, which takes a few milliseconds.
+
+Nothing depends on what is embedded. A program that uses the compiler as a library, such as most
+tests, compiles Abel's library when it starts.
 
 ### 8.2 Redefinition
 
@@ -1578,6 +1616,27 @@ These components depend only on layouts, so they are simple to generate. Compili
 (hundreds of milliseconds for all of WASI), so those for WASI are precompiled and
 those for other interfaces are generated on first use and cached.
 
+Their code is made with `wasm-encoder`, as the compiler's is. The bridge finds out on its own
+what a WIT type consists of, and shares only the arithmetic of the canonical ABI with the
+compiler: sizes of tags, places of fields, and how cases share flat values. That hides no
+mistake, because built components meet Wasmtime's implementation, and a test compares random
+types with `wit-parser`'s.
+
+Each of these parts can go once Wasmtime has what it stands in for. This is how things are in
+version 52, and a test fails when the version changes, so that somebody looks again:
+
+| Missing in Wasmtime | What it would make unnecessary | State |
+|---|---|---|
+| Calling a host function without a component | Forwarders | `get_func` doesn't return one that a component exports again |
+| Cancelling a call that the host has started | Callers | Only by dropping the store. Planned as issue 11833 |
+| Reading and writing streams of any type | Stream components | `StreamAny` can be passed on and closed. To read one, its type must be known when the host is compiled |
+| Going on after a trap in a component | Starting all components again | A trap still ends everything in its store |
+
+The first three are independent of each other. None of them would replace the bridge itself:
+session code is made of core modules, so something has to translate its values. That would
+end only if Wasmtime could lower a component's function for a core module of the host's choice.
+For now nothing can be removed.
+
 The session alternates between two phases: running session code, and running the
 component store's event loop until a suspended task can continue. Results are written
 to session memory only when their event is delivered. Session code uses the same state
@@ -1626,8 +1685,32 @@ can disagree with the real one, so every test runs through both (section 11).
   that can't be changed. If something is denied, `abel` names the flag that allows it. For
   files, the error itself does. An environment variable that isn't granted is one that isn't
   set, which nobody is told.
-- `abel repl --listen` for editor connections is planned. It will use a small protocol
-  of its own, not nREPL, so that it can carry types and suspension information.
+
+### 8.5 Editors
+
+`abel repl --listen` lets editors evaluate code in the session of the prompt, and ask it for
+types, definitions and completions. `docs/editors.md` describes the protocol.
+
+- The protocol is Abel's own: JSON objects, one per line. nREPL was rejected. Its clients expect
+  Clojure's answers and evaluate Clojure code to find out more, so few would work, and it has
+  no place for types, suspension or errors with several places. Any language can read lines of
+  JSON.
+- Only programs on the same computer can connect, unless another address is given. They need a
+  token from a file that only the user can read, because other users of the computer and web
+  pages in a browser can reach a local port too.
+- Requests and the prompt take turns, because a session does one thing at a time. An editor can
+  interrupt only what it started.
+- What a program writes goes to the editor that evaluates it. Tasks that go on afterwards write
+  to the prompt.
+- An edited file can be loaded again. Only what changed is evaluated, together with what depends
+  on it, so that atoms keep their values. Two definitions are the same if they read the same,
+  wherever they are in the file. If the file has an error, the session stays as it was.
+- A file's removed definitions stay, because forms at the prompt might use them.
+
+Types are only written after `^`, but there they look like code. A grammar for Clojure can't tell
+them apart, so Abel has its own for tree-sitter, in which they are different nodes. Changing the
+syntax to suit existing grammars was rejected: it already is Clojure's, which their structural
+editing handles, and only the highlighting would gain.
 
 ## 9. Command line
 
@@ -1709,8 +1792,9 @@ On the author's Mac (M3 Pro), on 2026-12-31:
 
 | Measure | Result | Goal met |
 |---|---|---|
-| `abel repl` to prompt, warm | 66 ms | Yes |
-| Evaluate `(+ 1 2)` | 2.8 ms | Yes |
+| `abel repl` to prompt, warm | 15 ms | Yes |
+| Evaluate `(+ 1 2)` | 0.5 ms | Yes |
+| First use of `map` on a new record type | 7 ms | Yes |
 | Core module for three scalar functions | 145 bytes | Yes |
 | HTTP "hello" core module | 49.9 KB | Yes |
 
@@ -1796,6 +1880,8 @@ checks need no import and work in any code.
 - **Async.** Tests cover cancellation at each suspension point, early return from
   `par`, and work that continues after an export returns.
 - **Diagnostics.** Error messages have expected-output tests.
+- **The guide.** All examples in `docs/guide.md` are run, and what it says they print must be
+  what they print.
 
 ## 12. Risks
 

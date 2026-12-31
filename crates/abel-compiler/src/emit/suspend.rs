@@ -20,6 +20,7 @@ use super::data::{At, Slots, parameters};
 use super::wit::{Convert, export_module, tuple};
 use super::{Body, Emitter, Fault, Key, Trap};
 use crate::ir::{Await, Callee, Expr, ExprKind, Function};
+use crate::layout::abi::{MAX_ASYNC_PARAMS, MAX_PARAMS};
 use crate::layout::align_to;
 use crate::lower::suspend::{first_point, points};
 use crate::op::Op;
@@ -30,11 +31,6 @@ use crate::wit::Import;
 use crate::{DefId, LocalId};
 use std::sync::Arc;
 use wasm_encoder::{BlockType, Instruction as I, MemArg, ValType};
-
-/// More flat parameters than this are passed in memory to an async import.
-const MAX_IMPORT_PARAMS: usize = 4;
-/// The same for an async export's parameters, and for its result.
-const MAX_FLAT: usize = 16;
 
 // The first words of a frame. What follows is room for the result of the call that the
 // function makes, and then what it saves.
@@ -630,7 +626,7 @@ impl Emitter<'_> {
         let leaf = body.new_local(WORD);
         let status = body.new_local(WORD);
         let mut params = self.flat(&args);
-        let has_many = params.len() > MAX_IMPORT_PARAMS;
+        let has_many = params.len() > MAX_ASYNC_PARAMS;
         let gives = self.state.has_handle(&args);
         let takes = self.state.has_handle(&function.ret);
         let in_memory = has_many || gives;
@@ -749,7 +745,7 @@ impl Emitter<'_> {
     pub(super) fn async_export(&mut self, name: &str, id: DefId) -> Vec<(String, u32)> {
         let signature = self.state.signature(id);
         self.uses_realloc |= signature.params.iter().any(|ty| self.layouts().is_counted(ty))
-            || self.flat_params(signature).len() > MAX_FLAT;
+            || self.flat_params(signature).len() > MAX_PARAMS;
         self.lifted.insert(id, name.to_owned());
         vec![
             (name.to_owned(), self.function(Key::Start(id))),
@@ -825,7 +821,7 @@ impl Emitter<'_> {
     pub(super) fn start(&mut self, id: DefId) -> (u32, Body) {
         let signature = self.state.signature(id);
         let flat = self.flat_params(signature);
-        let has_many = flat.len() > MAX_FLAT;
+        let has_many = flat.len() > MAX_PARAMS;
         let params = if has_many { vec![WORD] } else { flat.clone() };
         let (index, mut body) = self.new_function(params, vec![WORD]);
         body.owner = Some(id);
@@ -863,7 +859,7 @@ impl Emitter<'_> {
         if gives {
             self.convert(&mut body, (0, FIBER_FRAME + RESULT), ret, Convert::Give);
         }
-        if flat.len() > MAX_FLAT {
+        if flat.len() > MAX_PARAMS {
             flat = vec![WORD];
             let offset = (FIBER_FRAME + RESULT) as i32;
             body.extend([I::LocalGet(0), I::I32Const(offset), I::I32Add]);

@@ -20,7 +20,8 @@ use crate::matching;
 use crate::modes::{Declared, Modes};
 use crate::op::{Maker, Op, Scheme};
 use crate::resolve::{
-    Annotation, Body, Expr, ExprKind, Pattern, PatternKind, arity_error, count, unknown_field,
+    Annotation, Body, Expr, ExprKind, Pattern, PatternKind, Steady, arity_error, count,
+    unknown_field,
 };
 use crate::state::{DefKind, Field, State, TypeKind};
 use crate::types::{
@@ -29,6 +30,7 @@ use crate::types::{
 };
 use crate::{DefId, LocalId};
 use abel_syntax::{Diagnostic, Span};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
@@ -108,6 +110,7 @@ enum Clash {
 }
 
 /// A definition to infer.
+#[derive(Serialize, Deserialize)]
 pub struct Input {
     pub id: Option<DefId>,
     pub name: String,
@@ -211,7 +214,7 @@ struct Engine<'a> {
     requests: Vec<Request>,
     bounds: Vec<Bound>,
     /// What needs the calls being inferred to finish without suspending.
-    steady: Option<(Span, &'static str)>,
+    steady: Option<(Span, Steady)>,
     /// Types that must implement protocols.
     needs: Vec<(Ty, Arc<ProtocolName>, Chain)>,
     /// Whether a missing implementation is reported here. Otherwise that is done once

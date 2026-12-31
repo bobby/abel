@@ -1,0 +1,27 @@
+(ns shop.core "Prices.")
+ ; <- keyword
+;   ^ module
+;             ^ string
+
+(defrecord ^:cyclic Item [^string name ^(Vec (Option s64)) prices])
+ ; <- keyword
+;           ^ attribute
+;                   ^ type.definition
+;                          ^ type
+;                                        ^ type
+;                                                    ^ type
+
+(defn total ^(~> s64) [items] (let [a \( b 0x10] (+ a :b #_ (c d))))
+ ; <- keyword
+;     ^ function
+;             ^ keyword
+;                ^ type
+;                              ^ keyword
+;                                     ^ character
+;                                          ^ number
+;                                                     ^ string.special.symbol
+;                                                        ^ comment
+
+(def ^s64 limit true)
+;         ^ constant
+;               ^ boolean

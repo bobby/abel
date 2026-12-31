@@ -9,10 +9,11 @@ use crate::resolve::suspending_result;
 use crate::state::State;
 use crate::types::{Con, Type};
 use abel_syntax::{Diagnostic, Form, Kind, Span};
+use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 /// What is written before a parameter.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Mark {
     /// The function only borrows it.
     Borrow,
@@ -34,7 +35,7 @@ impl Mark {
 }
 
 /// What a parameter or another local was declared with.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Declared {
     pub mark: Option<(Mark, Span)>,
     /// What its type says about functions in it, if it has an annotation.
@@ -50,7 +51,7 @@ impl Declared {
 }
 
 /// What the functions in a value of some type borrow.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub enum Modes {
     /// All of them take over their arguments.
     #[default]
@@ -61,7 +62,7 @@ pub enum Modes {
 }
 
 /// A parameter of a function value.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Param {
     pub borrows: bool,
     pub modes: Modes,

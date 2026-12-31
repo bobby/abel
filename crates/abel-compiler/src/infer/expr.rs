@@ -634,11 +634,13 @@ impl<'a> Engine<'a> {
             Scheme::Array(inner) => (Con::Array, inner),
             Scheme::Option(inner) => (Con::Option, inner),
             Scheme::Atom(inner) => (Con::Atom, inner),
+            Scheme::Weak(inner) => (Con::Weak, inner),
         };
         let inner = self.instantiate(inner, var, name, head);
         let text = match con {
             Con::Array => format!("`{name}` needs an array"),
             Con::Atom => format!("`{name}` needs an atom"),
+            Con::Weak => format!("`{name}` needs a weak reference"),
             _ => format!("`{name}` returns an `Option`"),
         };
         self.new_type(Shape::Con(con, vec![inner]), Some(Reason { span: head, text }))

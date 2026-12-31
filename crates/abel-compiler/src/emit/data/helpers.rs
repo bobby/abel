@@ -24,7 +24,7 @@ impl Emitter<'_> {
         let Equality { as_keys, tail } = how;
         match ty {
             Type::Prim(Prim::Unit) => body.push(I::I32Const(1)),
-            Type::Con(Con::Atom, _) => {
+            Type::Con(Con::Atom | Con::Weak, _) => {
                 self.load(body, a, ty);
                 self.load(body, b, ty);
                 body.push(I::I32Eq);
@@ -85,7 +85,7 @@ impl Emitter<'_> {
                 }
                 self.runtime_function("mix")
             }
-            Type::Con(Con::Atom, _) => {
+            Type::Con(Con::Atom | Con::Weak, _) => {
                 body.push(I::I64ExtendI32U);
                 self.runtime_function("mix")
             }
@@ -676,6 +676,14 @@ impl Emitter<'_> {
         body.push(I::LocalGet(0));
         self.counted_call(body, "release");
         body.extend([I::I32Eqz, I::If(BlockType::Empty), I::Return, I::End]);
+        if let Key::DropBox(ty) = key
+            && let Some(offset) = self.layouts().weak_offset(ty)
+        {
+            // From now on, weak references find nothing.
+            body.extend([I::LocalGet(0), I::I32Load8U(mem(offset, 0)), I::If(BlockType::Empty)]);
+            body.extend([I::LocalGet(0), load_word(offset + 4), I::I32Const(0), store_word(0)]);
+            body.push(I::End);
+        }
         let (pending, busy) = self.drain(key);
         let link = |offset_of: I<'static>| [offset_of, I::I32Const(4), I::I32Sub];
         body.extend([I::GlobalGet(busy), I::If(BlockType::Empty)]);

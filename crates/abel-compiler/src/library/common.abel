@@ -1,0 +1,55 @@
+; What programs do most often with the types that they use most often. Nobody calls these: a
+; session needs copies of generic functions for the types that it uses them with, and those that
+; are made here come with Abel, compiled. The types are those of the copies that most files in
+; `tests/corpus` need.
+(ns abel.common)
+
+(defn ^:private common-vec [x]
+  (let [v (conj [x] x)
+        w (assoc (into v v) 0 x)]
+    (doseq [y v] (pr-str y))
+    (pr-str (tuple v (nth w 0) (get w 1) (first w) (last w) (pop w) (= v w) (empty? w)
+                   (count w) (concat v w) (vec (array x)) (into-array v) (contains? v 0)))))
+
+(defn ^:private common-order [x]
+  (let [v [x x]]
+    (pr-str (tuple (sort v) (distinct v) (reverse v) (set v) (frequencies v) (index-of v x)))))
+
+(defn ^:private common-map [k v]
+  (let [m (assoc {k v} k v)
+        entries (vec m)]
+    (doseq [entry m] (pr-str entry))
+    (pr-str (tuple m (get m k) (get m k v) (contains? m k) (count m) (dissoc m k) (keys m) (vals m)
+                   (= m m) (into {} entries) (merge m m) (empty? m)
+                   (reduce (fn [n entry] (+ n 1)) 0 m)))))
+
+(defn ^:private common-set [x]
+  (let [s (conj #{x} x)]
+    (pr-str (tuple s (contains? s x) (disj s x) (count s) (= s s) (vec s)))))
+
+(defn ^:private common-task [x]
+  (let [a (spawn x)]
+    (tuple (join a) (match (try-join (spawn x)) (some y) y (none) x))))
+
+(defn ^:private common-numbers [^(Vec s64) v]
+  (pr-str (tuple (map inc v) (map + v v) (map (fn [x] (str x)) v) (filter even? v) (reduce + 0 v) (reduce + v)
+                 (reduce + 0 (map inc v)) (reduce + 0 (filter even? v)) (some? (first v))
+                 (every? even? v) (any? even? v) (take 2 v) (drop 2 v) (range 3)
+                 (into [] (map inc) v))))
+
+(defn ^:private common-text [^(Vec string) v]
+  (pr-str (tuple (map (fn [x] (str x)) v) (map byte-count v) (filter (fn [x] (= x "")) v)
+                 (reduce str "" v) (sort-by byte-count v) (zipmap v (map byte-count v))
+                 (group-by byte-count v))))
+
+(defn ^:private common []
+  (common-vec 1) (common-vec "a") (common-vec true) (common-vec 1.5) (common-vec \a)
+  (common-vec :a) (common-vec [1]) (common-vec ["a"])
+  (common-order 1) (common-order "a")
+  (common-map "a" 1) (common-map "a" "a") (common-map :a 1) (common-map :a "a")
+  (common-map 1 1) (common-map 1 "a") (common-map :a true) (common-map "a" [1])
+  (common-map "a" ["a"])
+  (common-set 1) (common-set "a") (common-set :a)
+  (common-task 1) (common-task "a") (common-task ())
+  (common-numbers [1]) (common-text ["a"])
+  ())

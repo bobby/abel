@@ -25,6 +25,8 @@ wasmtime-wasi = "=52.0.1"
 wasmtime-wasi-http = "=52.0.1"
 wac-graph = "=0.12.1"
 futures = "0.3"
+postcard = { version = "1.2", default-features = false, features = ["alloc"] }
+serde = { version = "1.0", features = ["derive", "rc"] }
 tokio = { version = "1.53", features = ["rt", "sync", "time"] }
 
 [workspace.lints.rust]
@@ -41,3 +43,13 @@ debug = "line-tables-only"
 [profile.dev.package."*"]
 debug = 0
 opt-level = 2
+
+# The build script of `abel-cli` compiles Abel's library with the compiler itself. With the same
+# settings, that and what it depends on are built only once.
+[profile.dev.build-override]
+opt-level = 0
+debug = "line-tables-only"
+
+[profile.release.build-override]
+opt-level = 3
+codegen-units = 16

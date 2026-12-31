@@ -1,0 +1,21 @@
+;; These compile, with warnings.
+
+(defrecord Person [^string name ^(Atom (Option Person)) friend])
+
+;; Through another type, and in a case.
+(defvariant Shape
+  (group [^(Vec Item) items])
+  (none-yet))
+(defrecord Item [^s64 id ^(Vec (Atom Shape)) in])
+
+;; What it applies has the atom.
+(defrecord Cell [^(Atom a) content])
+(defrecord Linked [^s64 id ^(Cell (Option Linked)) next])
+
+;; Through a function.
+(defrecord Button [^(Atom (Fn [Button] unit)) on-press])
+
+;; None of these are reported.
+(defrecord ^:cyclic Known [^(Atom (Option Known)) other])
+(defrecord Member [^(Weak (Option Member)) leader])
+(defrecord Counter [^(Atom s64) n ^(Option Counter) next])

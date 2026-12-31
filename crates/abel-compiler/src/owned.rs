@@ -23,6 +23,7 @@ use crate::state::{Def, DefKind, State, TypeKind};
 use crate::types::{Con, Type};
 use crate::{DefId, LocalId};
 use abel_syntax::{Diagnostic, Kind, Span};
+use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -57,7 +58,8 @@ impl State {
     fn holds_owned(&self, ty: &Type, seen: &mut HashSet<Type>) -> bool {
         let Type::Con(con, parts) = ty else { return false };
         match con {
-            Con::Fn | Con::String | Con::Suspension(_) => false,
+            // Nobody owns something through a weak reference.
+            Con::Fn | Con::String | Con::Weak | Con::Suspension(_) => false,
             Con::Named(_) if self.is_shared(ty) => false,
             Con::Named(named) => {
                 self.type_def(named.id).is_owned
@@ -151,7 +153,7 @@ impl State {
 }
 
 /// What a function does with owned values.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Ownership {
     /// Which arguments it takes over, if any.
     pub takes: Vec<bool>,

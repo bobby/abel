@@ -62,6 +62,8 @@ pub struct Unit {
     pub extended: Option<String>,
     /// Functions with new code.
     pub functions: Vec<DefId>,
+    /// The modules that were compiled with the library whose functions it uses for the first time.
+    pub modules: BTreeSet<u32>,
     /// Values to initialize.
     pub values: Vec<DefId>,
     /// An expression to evaluate, as a function with no parameters.
@@ -72,6 +74,8 @@ pub struct Unit {
     pub last: Option<DefId>,
     /// Functions that no longer type-check.
     pub broken: Vec<DefId>,
+    /// What may be a mistake in the definitions.
+    pub warnings: Vec<Diagnostic>,
     /// Globals whose values were replaced, with the types of those values.
     pub replaced: Vec<(u32, Type)>,
 }
@@ -86,10 +90,10 @@ pub struct Compiler {
     pub sources: Sources,
     pub(crate) state: State,
     /// The namespace that evaluated forms belong to.
-    namespace: String,
+    pub(crate) namespace: String,
     /// Whether `*1` names the value of the last expression.
     pub keep_last: bool,
-    loader: Box<dyn Loader>,
+    pub(crate) loader: Box<dyn Loader>,
     pub(crate) wit: Box<dyn Wit>,
     pub(crate) unit: Unit,
     /// Namespaces being loaded, with where each was required.
@@ -101,6 +105,8 @@ pub struct Compiler {
     unfinished: Vec<DefId>,
     /// Code whose owned values haven't been checked.
     unchecked: BTreeSet<DefId>,
+    /// Whether definitions in a file can replace those that are there.
+    reloading: bool,
     /// Whether everything that uses what changed is being compiled again.
     rechecking: bool,
     /// The types that names stood for before the current change.
@@ -110,6 +116,11 @@ pub struct Compiler {
     /// Where the current change uses macros.
     pub(crate) expansions: Vec<Expansion>,
     pub(crate) expansion_count: Cell<u32>,
+    /// The interfaces that are being defined, and those that each needs.
+    pub(crate) describing: Vec<String>,
+    /// Which of the modules that `Precompiled` has contain a function.
+    pub(crate) homes: BTreeMap<DefId, u32>,
+    pub(crate) needs: BTreeMap<String, BTreeSet<String>>,
     /// Definitions that use something that changed, until they are compiled again.
     pub(crate) stale: BTreeSet<DefId>,
 }
@@ -136,14 +147,28 @@ type Exported = (Option<String>, Vec<bool>);
 
 impl Compiler {
     pub fn new(loader: Box<dyn Loader>, wit: Box<dyn Wit>) -> Self {
-        let Library { sources, mut state, slots, globals, order } = Library::compiled();
+        Self::with_library(Library::compiled(), loader, wit)
+    }
+
+    pub(crate) fn with_library(
+        library: Library,
+        loader: Box<dyn Loader>,
+        wit: Box<dyn Wit>,
+    ) -> Self {
+        let Library { sources, mut state, slots, globals, order, homes } = library;
         state.namespaces.insert("user".into(), Namespace::default());
+        if !wit.has_standard_wasi() {
+            // What was compiled with the library is for other interfaces.
+            state.asleep.clear();
+            state.channels.clear();
+        }
         Self {
             sources,
             state,
             slots,
             globals,
             order,
+            homes,
             namespace: "user".into(),
             loader,
             wit,
@@ -170,12 +195,16 @@ impl Compiler {
             order: 0,
             unfinished: Vec::new(),
             unchecked: BTreeSet::new(),
+            reloading: false,
             rechecking: false,
             previous: HashMap::new(),
             macros: Box::new(NoMacros),
             expansions: Vec::new(),
             expansion_count: Cell::new(0),
             stale: BTreeSet::new(),
+            describing: Vec::new(),
+            homes: BTreeMap::new(),
+            needs: BTreeMap::new(),
         }
     }
 
@@ -208,6 +237,11 @@ impl Compiler {
         self.slots
     }
 
+    /// Compiles everything that a session uses instead of loading the modules of `Precompiled`.
+    pub fn forget_modules(&mut self) {
+        self.homes.clear();
+    }
+
     /// Allocates slots for a module's own functions.
     pub fn reserve_slots(&mut self, count: u32) {
         self.slots += count;
@@ -224,11 +258,10 @@ impl Compiler {
         let saved = self.save();
         self.unit = Unit::default();
         self.loading.clear();
-        let current = |(id, def): (DefId, &Def)| match def.kind {
-            Some(DefKind::Type(ty)) => Some((id, ty)),
-            _ => None,
-        };
-        self.previous = self.state.defs().filter_map(current).collect();
+        self.describing.clear();
+        let types = (0..self.state.types.len() as u32).map(TypeId);
+        let current = types.filter(|id| self.state.is_current(*id));
+        self.previous = current.map(|id| (self.state.type_def(id).def, id)).collect();
         self.unfinished.clear();
         self.unchecked.clear();
         self.expansions.clear();
@@ -252,6 +285,18 @@ impl Compiler {
     pub fn load_file(&mut self, name: &str, text: &str) -> Result<Unit> {
         self.change(|c| {
             c.namespace = c.load(name, text, None)?;
+            Ok(())
+        })
+    }
+
+    /// Loads a file again after it was edited, or for the first time. Only what changed is
+    /// defined again, so other values keep their state. What is no longer in the file stays.
+    pub fn reload_file(&mut self, name: &str, text: &str) -> Result<Unit> {
+        self.change(|c| {
+            c.reloading = true;
+            let result = c.load(name, text, None);
+            c.reloading = false;
+            c.namespace = result?;
             Ok(())
         })
     }
@@ -360,10 +405,11 @@ impl Compiler {
                 let id = c.declare(scope, form, true)?;
                 c.unit.defined = Some(id);
                 let changed = match c.state.def(id).class {
-                    Class::Type => match c.define_types(&[id])?[..] {
-                        [] => Vec::new(),
-                        _ => vec![id],
-                    },
+                    Class::Type => {
+                        let changed = c.define_types(&[id])?;
+                        c.warn_of_cycles(&[id]);
+                        changed
+                    }
                     _ => c.compile(&[id], false)?,
                 };
                 let errors = c.check_macros(&[id]);
@@ -421,7 +467,8 @@ impl Compiler {
         self.state.last = Some(id);
         self.unit.last = Some(id);
         let Some(old) = old else { return };
-        let is_used = self.state.defs().any(|(_, def)| {
+        // What came with Abel can't.
+        let is_used = self.state.defs[self.state.compiled as usize..].iter().any(|def| {
             def.deps.contains(&old)
                 && match &def.kind {
                     // Its own code is done, but functions that it made may not be.
@@ -437,6 +484,29 @@ impl Compiler {
             self.unit.replaced.push((*global, ty.clone()));
             self.state.def_mut(old).is_released = true;
         }
+    }
+
+    /// The definition that a form in a file repeats without a change. It is taken to be at the
+    /// new place.
+    fn repeated(&mut self, scope: Scope, form: &Form) -> Option<DefId> {
+        let name = form.list()?.get(1)?.name()?;
+        let id = *self.state.namespaces.get(scope.ns)?.defs.get(name)?;
+        let form = match head(form) {
+            Some("defmacro") => macro_function(form).ok()?.0,
+            _ => form.clone(),
+        };
+        let span = def_syntax(&form).ok()?.span;
+        let def = self.state.def(id);
+        let is_same = def.part.is_none()
+            && def.broken.is_none()
+            && def.kind.is_some()
+            && def.expanded == scope.expanded
+            && *def.form == form;
+        is_same.then(|| {
+            let def = self.state.def_mut(id);
+            (def.span, def.form) = (span, Arc::new(form));
+            id
+        })
     }
 
     /// Records a definition so that others can refer to it before it is compiled.

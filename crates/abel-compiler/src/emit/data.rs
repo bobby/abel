@@ -178,6 +178,12 @@ impl Emitter<'_> {
 
     /// A number that names a type in the header of its blocks.
     pub(super) fn tag(&mut self, ty: &Type) -> i32 {
+        if self.layouts().weak_offset(ty).is_some()
+            && let Type::Con(_, parts) = ty
+            && let Type::Con(_, held) = &parts[0]
+        {
+            return self.tag_named(Type::new(Con::Atom, held.iter().cloned()).to_string());
+        }
         self.tag_named(ty.to_string())
     }
 
@@ -632,6 +638,14 @@ impl Emitter<'_> {
         }
     }
 
+    /// Moves a value into a block. That of an atom has no weak references yet.
+    pub(super) fn push_box(&mut self, body: &mut Body, ty: &Type) {
+        if self.layouts().weak_offset(ty).is_some() {
+            body.extend([I::I32Const(0), I::I32Const(0)]);
+        }
+        self.call(body, Key::Box(ty.clone()));
+    }
+
     /// Constructs a case of a type from its fields.
     pub(super) fn make(&mut self, body: &mut Body, ty: &Type, case: usize, args: &[Expr]) {
         let cases = self.layouts().cases(ty).unwrap();
@@ -644,7 +658,7 @@ impl Emitter<'_> {
         for (slot, arg) in cases.cases[case].iter().zip(args) {
             self.expr(body, arg, false);
             if slot.boxed {
-                self.call(body, Key::Box(slot.ty.clone()));
+                self.push_box(body, &slot.ty);
             }
             let flat = self.layouts().flat_slot(slot);
             let (own, rest) = wanted.split_at(flat.len());

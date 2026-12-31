@@ -23,11 +23,12 @@ use crate::resolve::{
 use crate::state::{Class, Def, DefKind, Dynamic, Field, Scope, State, TypeDef, TypeKind};
 use crate::types::{Con, Generic, Limits, Mask, Need, Prim, ProtocolName, Signature, Type, TypeId};
 use abel_syntax::{Diagnostic, Form, Kind, Span, Symbol};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 /// What a hidden definition or a method is for.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) enum Part {
     /// A protocol's method.
     Method(DefId),
@@ -38,7 +39,7 @@ pub(crate) enum Part {
 }
 
 /// A type without its arguments. Each has at most one implementation of a protocol.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub(crate) enum Head {
     Prim(Prim),
     /// A record or variant, by name, so that redefining it keeps its implementations.
@@ -47,7 +48,7 @@ pub(crate) enum Head {
     Other(Con),
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Implementation {
     pub namespace: String,
     pub span: Span,
@@ -77,7 +78,8 @@ impl State {
             }
             Type::Con(Con::Tuple, parts) => Head::Tuple(parts.len()),
             Type::Con(
-                con @ (Con::Option | Con::Result | Con::Array | Con::String | Con::Atom),
+                con
+                @ (Con::Option | Con::Result | Con::Array | Con::String | Con::Atom | Con::Weak),
                 _,
             ) => Head::Other(con.clone()),
             Type::Var(_) | Type::Con(..) => return None,

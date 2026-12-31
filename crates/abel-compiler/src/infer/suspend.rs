@@ -10,7 +10,7 @@
 use super::{Engine, Node, Reason, Shape, Ty};
 use crate::DefId;
 use crate::ir::{Await, Expr, ExprKind};
-use crate::resolve::{ATOMIC_IS_STEADY, DEFER_IS_STEADY};
+use crate::resolve::Steady;
 use crate::types::{Con, Generic, Type};
 use abel_syntax::{Diagnostic, Span};
 
@@ -77,9 +77,12 @@ impl<'a> Engine<'a> {
         let user = self.types[caller.0].suspensions[caller.1];
         let name = name.to_owned();
         if let Some((head, why)) = self.steady {
-            let user = self.known_suspension(false, head, why.to_owned());
-            let form = [(ATOMIC_IS_STEADY, "atomic"), (DEFER_IS_STEADY, "defer")];
-            let form = form.into_iter().find(|(text, _)| *text == why).map(|(_, form)| form);
+            let user = self.known_suspension(false, head, why.reason().to_owned());
+            let form = match why {
+                Steady::Swap => None,
+                Steady::Atomic => Some("atomic"),
+                Steady::Defer => Some("defer"),
+            };
             self.bounds.push(Bound { user, used, caller: None, target, name, span, form });
             // The caller doesn't suspend because of this.
             return;

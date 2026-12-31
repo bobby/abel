@@ -7,14 +7,12 @@ use super::data::{At, Slots, parameters};
 use super::{Body, Emitter, Key};
 use crate::DefId;
 use crate::ir::Callee;
+use crate::layout::abi::MAX_PARAMS;
 use crate::lower::suspend::LIFT;
 use crate::op::Op;
 use crate::types::{Con, Signature, Type};
 use crate::wit::Import;
 use wasm_encoder::{BlockType, Instruction as I, ValType};
-
-/// More flat parameters than this are passed in memory.
-const MAX_PARAMS: usize = 16;
 
 /// The streams, futures and resources in a value are numbers for other components, but blocks here.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -233,10 +231,11 @@ impl Emitter<'_> {
             }
             Convert::Take | Convert::Borrow => {
                 self.convert(body, (0, 0), resource, how);
-                let held = Type::new(Con::Option, [resource.clone()]);
-                let new = self.function(Key::Box(held));
+                let atom = Type::new(Con::Atom, [resource.clone()]);
+                let held = self.layouts().cases(&atom).unwrap().cases[0][0].ty.clone();
                 body.extend([I::LocalGet(0), I::I32Const(1), I::LocalGet(0), load(0)]);
-                body.extend([I::Call(new), super::suspend::store(0)]);
+                self.push_box(body, &held);
+                body.push(super::suspend::store(0));
             }
             Convert::Give | Convert::Lend | Convert::Given => {
                 body.extend([I::LocalGet(0), load(0), I::LocalSet(atom)]);
