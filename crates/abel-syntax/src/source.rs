@@ -81,12 +81,17 @@ impl Sources {
         (start, rest.lines().next().unwrap_or(""))
     }
 
+    /// The line and column of a byte offset, counting lines and characters from one.
+    pub fn position(&self, file: FileId, offset: u32) -> (usize, usize) {
+        let line = self.line_of(file, offset);
+        let (start, text) = self.line(file, line);
+        let before = (offset - start) as usize;
+        (line + 1, text.get(..before).unwrap_or(text).chars().count() + 1)
+    }
+
     /// `file:line:column`, counting from one.
     pub fn location(&self, span: Span) -> String {
-        let line = self.line_of(span.file, span.start);
-        let (start, text) = self.line(span.file, line);
-        let before = (span.start - start) as usize;
-        let column = text.get(..before).unwrap_or(text).chars().count() + 1;
-        format!("{}:{}:{column}", self.name(span.file), line + 1)
+        let (line, column) = self.position(span.file, span.start);
+        format!("{}:{line}:{column}", self.name(span.file))
     }
 }

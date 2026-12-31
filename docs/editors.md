@@ -1,0 +1,159 @@
+# Editors
+
+`editors/` has what editors need for Abel:
+
+| Directory | For | Has |
+|---|---|---|
+| `editors/emacs` | Emacs 29 or later | highlighting, indentation, lists, and a client for sessions |
+| `editors/vscode` | VS Code | the same |
+| `editors/tree-sitter-abel` | Neovim, Helix, Zed and others | a grammar, with queries for highlighting, folding and definitions |
+
+## Emacs
+
+```elisp
+(add-to-list 'load-path "/path/to/abel/editors/emacs")
+(require 'abel-mode)
+```
+
+Emacs' commands for lists, such as `C-M-f` and `C-M-u`, and packages such as Paredit work in
+`abel-mode`. `M-x abel-start` starts a session for the project, and `M-x abel-connect` uses one that
+already runs. `C-x C-e` then evaluates the form before point, `C-c C-k` loads the file, `C-c C-t`
+shows a type, and `M-.` goes to a definition. The start of `abel-mode.el` lists all keys.
+
+## VS Code
+
+The extension isn't in the marketplace. This makes a package of it and installs that:
+
+```sh
+cd editors/vscode
+npx @vscode/vsce package --skip-license --out /tmp/abel.vsix
+code --install-extension /tmp/abel.vsix
+```
+
+“Abel: Start a Session” starts one in a terminal. `ctrl+enter` evaluates the form before the cursor,
+`alt+enter` the definition around it, and `ctrl+alt+enter` loads the file. Expanding the selection
+selects forms, and `ctrl+alt+.` and `ctrl+alt+,` move the end of a list past the next or last form.
+
+## Neovim, Helix and others
+
+These need the grammar in `editors/tree-sitter-abel`. Its parser is included, so that a C compiler
+is all that is needed. For Neovim:
+
+```sh
+cd editors/tree-sitter-abel
+mkdir -p ~/.config/nvim/parser ~/.config/nvim/queries/abel
+cc -shared -fPIC -O2 -I src -o ~/.config/nvim/parser/abel.so src/parser.c
+cp queries/*.scm ~/.config/nvim/queries/abel/
+```
+
+```lua
+vim.filetype.add({ extension = { abel = "abel" } })
+vim.api.nvim_create_autocmd("FileType", {
+  pattern = "abel",
+  callback = function()
+    vim.treesitter.start()
+    vim.bo.commentstring = "; %s"
+    vim.bo.lisp = true
+  end,
+})
+```
+
+For Helix, in `languages.toml`:
+
+```toml
+[[language]]
+name = "abel"
+scope = "source.abel"
+file-types = ["abel"]
+comment-token = ";"
+indent = { tab-width = 2, unit = "  " }
+
+[[grammar]]
+name = "abel"
+source = { path = "/path/to/abel/editors/tree-sitter-abel" }
+```
+
+Then run `hx --grammar build`, and copy the queries to `runtime/queries/abel`.
+
+Clojure's grammars can't take the place of this one. They read `^s64 x` as metadata of any kind,
+so they can't tell types from code. In this grammar `type` and `property` are different nodes, and
+what is in a type is a `type_name` or `type_list`.
+
+## The protocol
+
+`abel repl --listen` lets editors use the session of a prompt. It listens on a free port of
+`127.0.0.1`, or on the address that follows, such as `--listen 127.0.0.1:7000`.
+
+Whoever can send requests can run any code with the user's rights. So the session writes a file
+`.abel-repl` that only the user can read, in the directory of the project's `abel.edn` or else in the
+current one, and removes it at the end:
+
+```json
+{"address": "127.0.0.1:53647", "token": "8f1c…"}
+```
+
+Don't add it to version control. A connection must start with the token. One that starts with
+anything but JSON is closed, so web pages can't use a session through a browser. Nothing is
+encrypted: to use a session on another computer, forward the port with SSH.
+
+Each message is a JSON object on a line of its own, in UTF-8. A request has an `op` and an `id`
+that the client chooses. Everything that answers it has the same `id`, and the last answer has
+`"done": true`. If a request can't be done at all, that one has a `problem`. Requests of all
+clients and the prompt are done one after the other. Clients must ignore fields that they don't
+know. `protocol` changes when they can't go on as before.
+
+```json
+→ {"id": 1, "op": "hello", "token": "8f1c…"}
+← {"id": 1, "done": true, "abel": "0.1.0", "protocol": 1}
+→ {"id": 2, "op": "eval", "text": "(defn twice [^s64 n] (* n 2)) (twice 21)"}
+← {"id": 2, "defined": "twice", "type": "(Fn [s64] s64)", "suspends": "never"}
+← {"id": 2, "value": "42", "type": "s64"}
+← {"id": 2, "done": true, "ok": true, "namespace": "user"}
+```
+
+| `op` | Fields | Purpose |
+|---|---|---|
+| `hello` | `token` | Must be first |
+| `eval` | `text`, and maybe `file`, `line`, `column` | Evaluates forms, until one fails |
+| `load` | `file`, `text` | Loads a file, also again |
+| `type` | `text`, and maybe `file`, `line`, `column` | The `type` of an expression, which isn't evaluated |
+| `describe` | `name` | What a name is, as `found` |
+| `complete` | `prefix` | The names that start so, as `all`; each has a `text` to insert |
+| `source` | `file` | The `text` of a file of Abel's library |
+| `memory` | | What is in memory: `values`, `handles`, `circles` and what is `lost` |
+| `cancel` | | Cancels the session's tasks |
+| `interrupt` | | Stops what this client is evaluating. It isn't answered |
+
+All of them can have a `namespace`. Without it, a client stays in the one it was in, which starts as
+the prompt's and which `ns` and `load` change. The namespace must be loaded, unless the code
+starts with its `ns`.
+
+`line` and `column` say where the text starts in its file, so that errors have the right places.
+Both start at 1, and columns count characters.
+
+While something is evaluated, these come before the last answer:
+
+| Fields | Meaning |
+|---|---|
+| `value`, `type` | An expression's value, as the prompt shows it |
+| `defined`, `type`, `suspends` | A definition |
+| `namespace` | `ns` was evaluated |
+| `out` or `err` | The program wrote this |
+| `diagnostic` | An error or a warning |
+| `broken` | A definition that a change has broken. Diagnostics say why |
+
+`suspends` is `never`, `may`, or `depends` if it is up to the functions that are passed. It is only
+there for functions.
+
+A `diagnostic` has a `severity`, which is `error` or `warning`, a `message`, `notes`, the text that
+the prompt would show as `rendered`, and `places`, with the most important one first. A place has
+`file`, `line`, `column`, `end-line`, `end-column`, and a `text` if there is something to say about
+it. If a task fails that no request waits for, all clients get its diagnostic, without an `id`.
+
+What `describe` finds has a `name`, `namespace` and `kind`, and if they are known a `type`,
+`suspends`, `docs` and `place`. The library's files, such as `abel/core.abel`, aren't on disk;
+`source` returns them.
+
+`load` replaces what is different from the last time. What stayed the same isn't evaluated again,
+so atoms keep their values. What was removed from the file stays until the session ends. If there
+is any error, nothing changes.

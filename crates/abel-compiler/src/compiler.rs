@@ -90,7 +90,7 @@ pub struct Compiler {
     pub sources: Sources,
     pub(crate) state: State,
     /// The namespace that evaluated forms belong to.
-    namespace: String,
+    pub(crate) namespace: String,
     /// Whether `*1` names the value of the last expression.
     pub keep_last: bool,
     pub(crate) loader: Box<dyn Loader>,
@@ -105,6 +105,8 @@ pub struct Compiler {
     unfinished: Vec<DefId>,
     /// Code whose owned values haven't been checked.
     unchecked: BTreeSet<DefId>,
+    /// Whether definitions in a file can replace those that are there.
+    reloading: bool,
     /// Whether everything that uses what changed is being compiled again.
     rechecking: bool,
     /// The types that names stood for before the current change.
@@ -193,6 +195,7 @@ impl Compiler {
             order: 0,
             unfinished: Vec::new(),
             unchecked: BTreeSet::new(),
+            reloading: false,
             rechecking: false,
             previous: HashMap::new(),
             macros: Box::new(NoMacros),
@@ -282,6 +285,18 @@ impl Compiler {
     pub fn load_file(&mut self, name: &str, text: &str) -> Result<Unit> {
         self.change(|c| {
             c.namespace = c.load(name, text, None)?;
+            Ok(())
+        })
+    }
+
+    /// Loads a file again after it was edited, or for the first time. Only what changed is
+    /// defined again, so other values keep their state. What is no longer in the file stays.
+    pub fn reload_file(&mut self, name: &str, text: &str) -> Result<Unit> {
+        self.change(|c| {
+            c.reloading = true;
+            let result = c.load(name, text, None);
+            c.reloading = false;
+            c.namespace = result?;
             Ok(())
         })
     }
@@ -469,6 +484,29 @@ impl Compiler {
             self.unit.replaced.push((*global, ty.clone()));
             self.state.def_mut(old).is_released = true;
         }
+    }
+
+    /// The definition that a form in a file repeats without a change. It is taken to be at the
+    /// new place.
+    fn repeated(&mut self, scope: Scope, form: &Form) -> Option<DefId> {
+        let name = form.list()?.get(1)?.name()?;
+        let id = *self.state.namespaces.get(scope.ns)?.defs.get(name)?;
+        let form = match head(form) {
+            Some("defmacro") => macro_function(form).ok()?.0,
+            _ => form.clone(),
+        };
+        let span = def_syntax(&form).ok()?.span;
+        let def = self.state.def(id);
+        let is_same = def.part.is_none()
+            && def.broken.is_none()
+            && def.kind.is_some()
+            && def.expanded == scope.expanded
+            && *def.form == form;
+        is_same.then(|| {
+            let def = self.state.def_mut(id);
+            (def.span, def.form) = (span, Arc::new(form));
+            id
+        })
     }
 
     /// Records a definition so that others can refer to it before it is compiled.

@@ -1,5 +1,7 @@
 //! The `abel` command.
 
+mod events;
+mod listen;
 mod repl;
 mod sizes;
 mod test;
@@ -25,6 +27,14 @@ struct Args {
 enum Command {
     /// Start an interactive session, loading the current project if there is one
     Repl {
+        /// Let editors connect, by default only from this computer
+        #[arg(
+            long,
+            value_name = "ADDRESS",
+            num_args = 0..=1,
+            default_missing_value = "127.0.0.1:0"
+        )]
+        listen: Option<String>,
         #[command(flatten)]
         access: Access,
     },
@@ -146,7 +156,7 @@ fn main() -> ExitCode {
 
 fn run(command: Command) -> Result<ExitCode> {
     match command {
-        Command::Repl { access } => return repl::run(&access),
+        Command::Repl { listen, access } => return repl::run(&access, listen.as_deref()),
         Command::Test { file, filter, access } => {
             return test::run(file.as_deref(), &filter, &access);
         }

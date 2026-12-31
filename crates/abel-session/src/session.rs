@@ -67,9 +67,11 @@ pub enum Outcome {
 #[derive(Debug)]
 pub struct Evaluated {
     pub outcome: Outcome,
-    /// Functions that stopped type-checking, with the reasons.
-    pub broken: Vec<(String, Vec<Diagnostic>)>,
+    pub broken: Broken,
 }
+
+/// Functions that stopped type-checking, with the reasons.
+pub type Broken = Vec<(String, Vec<Diagnostic>)>;
 
 impl fmt::Display for Evaluated {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -603,34 +605,35 @@ impl Session {
         self.run(|compiler| compiler.load_file(name, text)).map(|_| ())
     }
 
+    /// Loads a file that may be loaded already, defining again what changed in it. Returns the
+    /// functions that stopped type-checking, with the reasons.
+    pub fn reload_file(&mut self, name: &str, text: &str) -> Result<Broken, Error> {
+        let (unit, _) = self.run(|compiler| compiler.reload_file(name, text))?;
+        Ok(self.broken(&unit))
+    }
+
+    fn broken(&self, unit: &Unit) -> Broken {
+        let state = self.compiler.state();
+        let describe = |id: &DefId| {
+            let def = state.def(*id);
+            (def.name.clone(), def.broken.as_ref().unwrap().diagnostics.to_vec())
+        };
+        unit.broken.iter().map(describe).collect()
+    }
+
     pub fn require(&mut self, namespace: &str) -> Result<(), Error> {
         self.run(|compiler| compiler.require(namespace)).map(|_| ())
     }
 
     pub fn eval(&mut self, form: &Form) -> Result<Evaluated, Error> {
         let (unit, value) = self.run(|compiler| compiler.eval(form))?;
+        let broken = self.broken(&unit);
         let state = self.compiler.state();
-        let broken = (unit.broken.iter())
-            .map(|id| {
-                let def = state.def(*id);
-                let diagnostics = def.broken.as_ref().unwrap().diagnostics.to_vec();
-                (def.name.clone(), diagnostics)
-            })
-            .collect();
         let outcome = match (value, unit.defined) {
             (Some(value), _) => Outcome::Value(value),
             (None, Some(id)) => {
                 let def = state.def(id);
-                let ty = match def.kind() {
-                    _ if def.is_macro() => "macro".to_owned(),
-                    DefKind::Function { .. } | DefKind::Generic { .. } | DefKind::Method { .. } => {
-                        state.show_function(id)
-                    }
-                    DefKind::Value { .. } => state.show_value(id),
-                    DefKind::Type(_) => "type".to_owned(),
-                    DefKind::Protocol { .. } => "protocol".to_owned(),
-                };
-                Outcome::Defined(def.name.clone(), ty)
+                Outcome::Defined(def.name.clone(), state.show_definition(id))
             }
             (None, None) if let Some(name) = unit.extended => {
                 Outcome::Defined(name, "implementation".to_owned())
@@ -836,6 +839,11 @@ impl Session {
         std::mem::take(&mut self.warnings)
     }
 
+    /// Whether a task that no form waited for has failed since the last time.
+    pub fn has_task_failures(&self) -> bool {
+        !self.failures.is_empty()
+    }
+
     /// The traps in tasks that no form waited for, since the last time.
     pub fn take_task_failures(&mut self) -> Vec<Diagnostic> {
         std::mem::take(&mut self.failures)
@@ -857,18 +865,27 @@ impl Session {
     /// Lets tasks go on until none of them can, or until `is_enough`. Whoever sets that must
     /// call `Interrupter::wake` afterwards.
     pub fn run_tasks(&mut self, is_enough: &AtomicBool) {
+        self.run_tasks_until(is_enough, false);
+    }
+
+    /// Like `run_tasks`, but stops when a task fails too.
+    pub fn run_tasks_until_failure(&mut self, is_enough: &AtomicBool) {
+        self.run_tasks_until(is_enough, true);
+    }
+
+    fn run_tasks_until(&mut self, is_enough: &AtomicBool, until_failure: bool) {
         // Meanwhile, input is for the prompt.
         let prompt = match &self.store.data().streams.input {
             Input::Process(ready) => ready.at_prompt.clone(),
             Input::Other(_) => Arc::default(),
         };
         prompt.store(true, Ordering::SeqCst);
-        self.run_until(is_enough);
+        self.run_until(is_enough, until_failure);
         prompt.store(false, Ordering::SeqCst);
     }
 
-    fn run_until(&mut self, is_enough: &AtomicBool) {
-        loop {
+    fn run_until(&mut self, is_enough: &AtomicBool, until_failure: bool) {
+        while self.failures.is_empty() || !until_failure {
             self.listen();
             let Some(root) = self.root().filter(|_| !is_enough.load(Ordering::SeqCst)) else {
                 return;

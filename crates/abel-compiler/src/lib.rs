@@ -8,6 +8,7 @@
 
 mod compiler;
 mod derive;
+mod describe;
 pub mod emit;
 mod expand;
 mod export;
@@ -31,6 +32,7 @@ mod types;
 pub mod wit;
 
 pub use compiler::{Compiler, Loader, NoLoader, Saved, Unit};
+pub use describe::{Description, Suspends};
 pub use expand::{Failure, Macros, NoMacros};
 pub use library::{Precompiled, provide};
 pub use lower::suspend;

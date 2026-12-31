@@ -555,6 +555,13 @@ impl State {
         (span.file.index() as usize) < FILES.len() || self.bundled_files.contains(&span.file)
     }
 
+    /// The text of one of the library's files.
+    pub fn library_source(&self, sources: &Sources, name: &str) -> Option<Arc<str>> {
+        let own = (0..FILES.len() as u32).filter_map(|file| Some(sources.span(file, 0, 0)?.file));
+        let mut all = own.chain(self.bundled_files.iter().copied());
+        all.find(|file| sources.name(*file) == name).map(|file| sources.text(file))
+    }
+
     /// The generic function that a version for some types was made from, or the same.
     pub(crate) fn origin(&self, id: DefId) -> DefId {
         self.def(id).instance.as_ref().map_or(id, |instance| instance.generic)

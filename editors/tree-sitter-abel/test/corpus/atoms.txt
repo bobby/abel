@@ -1,0 +1,32 @@
+==================
+Characters, names and numbers
+==================
+
+\( \space \, \u0041 - -> -a -1 +1.5e3 ##-Inf x' name# / a/b ~> true truth :k :a/b "a\n\u0041"
+
+---
+
+(source
+  (character) (character) (character) (character)
+  (symbol) (symbol) (symbol)
+  (number) (number) (number)
+  (symbol) (symbol) (symbol) (symbol) (symbol)
+  (boolean)
+  (symbol)
+  (keyword) (keyword)
+  (string (escape) (escape)))
+
+==================
+What isn't read
+==================
+
+(a #_(b c) #_ #_ d e, f) ; g
+@x '(1)
+
+---
+
+(source
+  (list (symbol) (discard (list (symbol) (symbol))) (discard (discard (symbol)) (symbol)) (symbol))
+  (comment)
+  (deref (symbol))
+  (quote (list (number))))

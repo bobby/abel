@@ -374,6 +374,12 @@ leaves behind. `with-redefs` replaces what is imported from other components:
 
 `(assert condition "why")` stops a program that has gone wrong.
 
+## Editors
+
+There is support for Emacs and VS Code, and a tree-sitter grammar for others. With
+`abel repl --listen`, they evaluate code in a running session, show types and whether functions
+suspend, and find definitions. See [docs/editors.md](docs/editors.md).
+
 ## Development
 
 Abel needs Rust 1.99 or later. The tests also build a Rust component. Run every check
@@ -383,6 +389,8 @@ with:
 rustup target add wasm32-unknown-unknown
 ./check.sh
 ```
+
+The tests of `editors/` skip what isn't installed: Emacs, Node.js and `tree-sitter`.
 
 `tests/corpus` holds language tests, each of which runs both in a session and as a
 component. `tests/components` has an interface with every kind of type, implemented in

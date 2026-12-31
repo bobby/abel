@@ -1,10 +1,12 @@
 //! The interactive session.
 
+use crate::events::{Bell, Event, Events};
+use crate::listen::Server;
 use crate::{Access, Result, hints, plain, use_color, warn};
 use abel_compiler::NoLoader;
 use abel_session::heap::{Memory, Usage};
 use abel_session::{Evaluated, Project, Session};
-use abel_syntax::{Kind, Sources, read_all, read_one};
+use abel_syntax::{Diagnostic, Kind, Sources, read_all, read_one};
 use abel_wit::Packages;
 use rustyline::error::ReadlineError;
 use rustyline::history::DefaultHistory;
@@ -15,7 +17,8 @@ use std::fmt::Write;
 use std::io::{IsTerminal, Read};
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
+use std::sync::mpsc::{Receiver, Sender, channel};
 
 const HELP: &str = "\
 Type an expression or a definition to evaluate it.
@@ -65,23 +68,37 @@ fn open_session(color: bool) -> Result<Session> {
     Ok(session)
 }
 
-pub fn run(access: &Access) -> Result<ExitCode> {
+/// Starts a session. With `listen`, editors can connect to that address.
+pub fn run(access: &Access, listen: Option<&str>) -> Result<ExitCode> {
     let interactive = std::io::stdin().is_terminal();
     let color = use_color(std::io::stdout());
     let mut session = open_session(color)?;
     access.grant(session.host())?;
     session.compiler.keep_last = true;
+    let events = Events::new(session.interrupter());
+    let mut server = match listen {
+        Some(address) => {
+            let current = std::env::current_dir().map_err(plain)?;
+            let directory = Project::find(&current).unwrap_or(current);
+            Some(Server::new(address, &directory, &events, session.interrupter())?)
+        }
+        None => None,
+    };
     let interrupter = session.interrupter();
+    let remover = server.as_ref().map(Server::remover);
+    let leave = move || remover.iter().for_each(|remove| remove());
+    let leave_at_signal = leave.clone();
     // While a line is being edited, the terminal doesn't send this signal.
     ctrlc::set_handler(move || {
         if interactive {
             interrupter.interrupt();
         } else {
+            leave_at_signal();
             std::process::exit(130);
         }
     })
     .map_err(plain)?;
-    if !interactive {
+    if !interactive && server.is_none() {
         let mut text = String::new();
         std::io::stdin().read_to_string(&mut text).map_err(plain)?;
         let mut ok = evaluate(&mut session, "stdin", &text, color, &mut None) != Some(false);
@@ -92,30 +109,102 @@ pub fn run(access: &Access) -> Result<ExitCode> {
         return Ok(if ok { ExitCode::SUCCESS } else { ExitCode::FAILURE });
     }
 
-    let mut mark = None;
     println!("Abel {}. Type :repl/help for help.", env!("CARGO_PKG_VERSION"));
-    let mut editor = Editor::<Unfinished, DefaultHistory>::new().map_err(plain)?;
+    if let Some(server) = &server {
+        let (address, file) = (server.address, server.file.display());
+        println!("Editors can connect to {address}, as {file} tells them.");
+        if !address.ip().is_loopback() {
+            println!("Other computers can too. Nothing that they send or receive is encrypted.");
+        }
+    }
+    let result = match interactive {
+        true => std::thread::scope(|scope| {
+            // This ends once nothing asks for another line.
+            let (ask, prompts) = channel();
+            let bell = events.bell();
+            let lines = scope.spawn(move || read_lines(&prompts, &bell));
+            let result = serve(&mut session, &events, server.as_mut(), Some(ask), color);
+            lines.join().unwrap();
+            result
+        }),
+        false => serve(&mut session, &events, server.as_mut(), None, color),
+    };
+    leave();
+    result.map(|()| ExitCode::SUCCESS)
+}
+
+/// Does what the user and editors ask for, until the user leaves. `ask` starts reading a line
+/// at the terminal, if there is one.
+fn serve(
+    session: &mut Session,
+    events: &Events,
+    mut server: Option<&mut Server>,
+    ask: Option<Sender<String>>,
+    color: bool,
+) -> Result<()> {
+    let (mut mark, mut is_reading) = (None, false);
+    // Failures that the user hasn't seen, because that would disturb what they type.
+    let mut unseen = Vec::new();
+    loop {
+        for failure in failures(session) {
+            unseen.push(failure.render(&session.compiler.sources, color));
+            if let Some(server) = &server {
+                server.tell(&session.compiler.sources, &failure);
+            }
+        }
+        if !is_reading {
+            unseen.drain(..).for_each(|failure| println!("{failure}"));
+        }
+        if let Some(ask) = ask.as_ref().filter(|_| !is_reading) {
+            is_reading = ask.send(format!("{}=> ", session.compiler.namespace())).is_ok();
+        }
+        match (events.next(session), &mut server) {
+            (Event::Line(line), _) => {
+                is_reading = false;
+                match line {
+                    Ok(text) => {
+                        if evaluate(session, "repl", &text, color, &mut mark).is_none() {
+                            return Ok(());
+                        }
+                    }
+                    Err(ReadlineError::Interrupted) => {}
+                    Err(ReadlineError::Eof) => return Ok(()),
+                    Err(error) => return Err(plain(error)),
+                }
+            }
+            (Event::Connected(client, stream), Some(server)) => {
+                server.connected(client, stream, session.compiler.namespace());
+            }
+            (Event::Request(client, request), Some(server)) => {
+                server.handle(session, client, &request);
+            }
+            (Event::Gone(client), Some(server)) => server.gone(client),
+            (Event::Failure, _) => {}
+            _ => unreachable!("only a server has clients"),
+        }
+    }
+}
+
+/// Reads a line for each prompt.
+fn read_lines(prompts: &Receiver<String>, bell: &Bell) {
+    let mut editor = match Editor::<Unfinished, DefaultHistory>::new() {
+        Ok(editor) => editor,
+        Err(error) => return bell.ring(Event::Line(Err(error))),
+    };
     editor.set_helper(Some(Unfinished));
     let history = history_file();
     if let Some(path) = &history {
         // There is none on the first run.
         let _ = editor.load_history(path);
     }
-    loop {
-        let prompt = format!("{}=> ", session.compiler.namespace());
-        show_failures(&mut session, color);
-        match read_line(&mut session, &mut editor, &prompt) {
-            Ok(text) if text.trim().is_empty() => {}
-            Ok(text) => {
-                let _ = editor.add_history_entry(&text);
-                if evaluate(&mut session, "repl", &text, color, &mut mark).is_none() {
-                    break;
-                }
-            }
-            Err(ReadlineError::Interrupted) => {}
-            Err(ReadlineError::Eof) => break,
-            Err(error) => return Err(plain(error)),
+    for prompt in prompts {
+        let line = editor.readline(&prompt);
+        if let Ok(text) = &line
+            && !text.trim().is_empty()
+        {
+            let _ = editor.add_history_entry(text);
         }
+        bell.ring(Event::Line(line));
     }
     if let Some(path) = history {
         let saved =
@@ -124,35 +213,18 @@ pub fn run(access: &Access) -> Result<ExitCode> {
             eprintln!("{}", plain(format!("can't save history: {e}")));
         }
     }
-    Ok(ExitCode::SUCCESS)
 }
 
-/// Reads a line, while tasks go on.
-fn read_line(
-    session: &mut Session,
-    editor: &mut Editor<Unfinished, DefaultHistory>,
-    prompt: &str,
-) -> rustyline::Result<String> {
-    if !session.has_tasks() {
-        return editor.readline(prompt);
-    }
-    let (is_read, interrupter) = (AtomicBool::new(false), session.interrupter());
-    std::thread::scope(|scope| {
-        let line = scope.spawn(|| {
-            let line = editor.readline(prompt);
-            is_read.store(true, Ordering::SeqCst);
-            interrupter.wake();
-            line
-        });
-        session.run_tasks(&is_read);
-        line.join().unwrap()
-    })
+/// The problems that no form reports.
+fn failures(session: &mut Session) -> Vec<Diagnostic> {
+    let mut failures = session.take_failures();
+    failures.extend(session.take_task_failures());
+    failures
 }
 
 /// Shows the problems that no form reports. Returns whether there are any.
 fn show_failures(session: &mut Session, color: bool) -> bool {
-    let mut failures = session.take_failures();
-    failures.extend(session.take_task_failures());
+    let failures = failures(session);
     for failure in &failures {
         println!("{}", failure.render(&session.compiler.sources, color));
     }

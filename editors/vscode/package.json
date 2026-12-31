@@ -1,0 +1,71 @@
+{
+  "name": "abel",
+  "displayName": "Abel",
+  "description": "Edit Abel, a small Lisp for WebAssembly components, and use a running session",
+  "version": "0.1.0",
+  "publisher": "abel",
+  "private": true,
+  "repository": { "type": "git", "url": "https://github.com/bobby/abel" },
+  "engines": { "vscode": "^1.90.0" },
+  "categories": ["Programming Languages"],
+  "main": "./extension.js",
+  "activationEvents": [],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": "limited",
+      "description": "Sessions run the project's code, so they need a trusted folder."
+    }
+  },
+  "contributes": {
+    "languages": [
+      {
+        "id": "abel",
+        "aliases": ["Abel"],
+        "extensions": [".abel"],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      { "language": "abel", "scopeName": "source.abel", "path": "./syntaxes/abel.tmLanguage.json" }
+    ],
+    "configuration": {
+      "title": "Abel",
+      "properties": {
+        "abel.program": {
+          "type": "string",
+          "default": "abel",
+          "scope": "machine",
+          "description": "The command that starts Abel."
+        }
+      }
+    },
+    "configurationDefaults": {
+      "[abel]": {
+        "editor.formatOnType": true,
+        "editor.autoIndent": "none",
+        "editor.tabSize": 2,
+        "editor.insertSpaces": true,
+        "editor.wordBasedSuggestions": "off"
+      }
+    },
+    "commands": [
+      { "command": "abel.connect", "title": "Connect to the Session of This Project", "category": "Abel" },
+      { "command": "abel.start", "title": "Start a Session", "category": "Abel" },
+      { "command": "abel.evalForm", "title": "Evaluate the Form Before the Cursor", "category": "Abel" },
+      { "command": "abel.evalTop", "title": "Evaluate the Definition at the Cursor", "category": "Abel" },
+      { "command": "abel.load", "title": "Load This File Again", "category": "Abel" },
+      { "command": "abel.type", "title": "Show the Type of the Form Before the Cursor", "category": "Abel" },
+      { "command": "abel.interrupt", "title": "Interrupt", "category": "Abel" },
+      { "command": "abel.slurp", "title": "Take the Next Form Into This One", "category": "Abel" },
+      { "command": "abel.barf", "title": "Put the Last Form Out of This One", "category": "Abel" }
+    ],
+    "keybindings": [
+      { "command": "abel.evalForm", "key": "ctrl+enter", "when": "editorTextFocus && editorLangId == abel" },
+      { "command": "abel.evalTop", "key": "alt+enter", "when": "editorTextFocus && editorLangId == abel" },
+      { "command": "abel.load", "key": "ctrl+alt+enter", "when": "editorTextFocus && editorLangId == abel" },
+      { "command": "abel.type", "key": "ctrl+alt+t", "when": "editorTextFocus && editorLangId == abel" },
+      { "command": "abel.slurp", "key": "ctrl+alt+.", "when": "editorTextFocus && editorLangId == abel" },
+      { "command": "abel.barf", "key": "ctrl+alt+,", "when": "editorTextFocus && editorLangId == abel" }
+    ]
+  }
+}

@@ -129,3 +129,97 @@ fn sessions_agree_with_new_ones() {
     println!("{compared} results compared, {unfit} times the definitions didn't fit");
     assert!(compared > 300 && unfit > 100);
 }
+
+/// Loading an edited file again has the same effect as loading it in a new session.
+#[test]
+fn files_can_be_loaded_again() {
+    let mut random = Random(0x1234_5678_9abc_def1);
+    let mut compared = 0;
+    for _ in 0..40 {
+        let mut current: Vec<&str> = DEFINITIONS.iter().map(|versions| versions[0]).collect();
+        let mut old = session();
+        old.load_file("first", &current.join("\n")).unwrap();
+        let mut history = Vec::new();
+        for _ in 0..12 {
+            for _ in 0..1 + random.below(3) {
+                let index = random.below(DEFINITIONS.len());
+                let version = random.below(2 * DEFINITIONS[index].len());
+                current[index] = DEFINITIONS[index].get(version).unwrap_or(&DEFINITIONS[index][0]);
+            }
+            // The order in a file doesn't matter.
+            let start = random.below(current.len());
+            let file = [&current[start..], &current[..start]].concat().join("\n");
+            history.push(file.clone());
+            let result = old.reload_file("again", &file);
+            old.check_memory().unwrap();
+            let mut new = session();
+            if new.load_file("current", &file).is_err() {
+                continue;
+            }
+            let broken = result.unwrap_or_else(|error| {
+                let error = error.render(&old.compiler.sources, false);
+                panic!("{error}after\n{}", history.join("\n\n"))
+            });
+            assert!(broken.is_empty(), "{broken:?} after\n{}", history.join("\n\n"));
+            for call in ["(a)", "(b)", "(c)", "(d)"] {
+                let expected = eval(&mut new, call);
+                assert_eq!(
+                    eval(&mut old, call),
+                    expected,
+                    "{call} after\n{}",
+                    history.join("\n\n")
+                );
+                compared += 1;
+            }
+        }
+    }
+    println!("{compared} results compared");
+    assert!(compared > 300);
+}
+
+#[test]
+fn what_didnt_change_keeps_its_state() {
+    let s = &mut session();
+    let first = "(ns shop)
+(defrecord Item [^string name])
+(def kept (atom [(->Item \"a\")]))
+(def other (atom 1))
+(defmacro twice [form] (ok `(do ~form ~form)))
+(defn add [name] (swap! kept conj (->Item name)))";
+    s.load_file("shop", first).unwrap();
+    eval(s, "(add \"b\")").unwrap();
+    eval(s, "(reset! other 5)").unwrap();
+    let second = "(ns shop)
+
+(def other (atom 2))
+(defrecord Item [^string name])
+(def kept (atom [(->Item \"a\")]))
+(defn size [] (count @kept))
+(defmacro twice [form] (ok `(do ~form ~form)))
+(defn add [name] (swap! kept (fn [all] (conj all (->Item name) (->Item name)))))";
+    assert!(s.reload_file("shop", second).unwrap().is_empty());
+    eval(s, "(add \"c\")").unwrap();
+    assert_eq!(eval(s, "(size)").unwrap(), "4 : s64");
+    assert_eq!(eval(s, "@other").unwrap(), "2 : s64");
+    let sources = &s.compiler.sources;
+    let place = |name: &str| {
+        let found = s.compiler.state().describe("shop", &abel_syntax::Symbol::plain(name));
+        sources.location(found.unwrap().span.unwrap())
+    };
+    assert_eq!(place("kept"), "shop:5:6");
+    assert_eq!(place("add"), "shop:8:7");
+
+    // A file that breaks its own functions changes nothing, unless they didn't change.
+    let error = s.reload_file("shop", &second.replace("(count @kept)", "(count kept)"));
+    assert!(error.is_err());
+    assert_eq!(eval(s, "(size)").unwrap(), "4 : s64");
+    let twice = format!("{second}\n(def kept 1)");
+    assert!(s.reload_file("shop", &twice).is_err());
+
+    // Nor does one that fails while it is evaluated.
+    let failing = second.replace("(atom 2)", "(atom 3)") + "\n(def late (nth [1] 7))";
+    assert!(s.reload_file("shop", &failing).is_err());
+    assert_eq!(eval(s, "@other").unwrap(), "2 : s64");
+    assert_eq!(eval(s, "(size)").unwrap(), "4 : s64");
+    assert!(eval(s, "late").is_none());
+}

@@ -1,0 +1,172 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Abel",
+  "scopeName": "source.abel",
+  "patterns": [
+    {
+      "include": "#code"
+    }
+  ],
+  "repository": {
+    "code": {
+      "patterns": [
+        {
+          "include": "#comment"
+        },
+        {
+          "include": "#discard"
+        },
+        {
+          "include": "#string"
+        },
+        {
+          "include": "#character"
+        },
+        {
+          "include": "#property"
+        },
+        {
+          "include": "#type"
+        },
+        {
+          "include": "#definition"
+        },
+        {
+          "include": "#form"
+        },
+        {
+          "include": "#number"
+        },
+        {
+          "include": "#constant"
+        },
+        {
+          "include": "#keyword"
+        },
+        {
+          "include": "#name"
+        }
+      ]
+    },
+    "comment": {
+      "name": "comment.line.semicolon.abel",
+      "match": ";.*$"
+    },
+    "discard": {
+      "name": "keyword.operator.discard.abel",
+      "match": "#_"
+    },
+    "string": {
+      "name": "string.quoted.double.abel",
+      "begin": "\"",
+      "end": "\"",
+      "patterns": [
+        {
+          "name": "constant.character.escape.abel",
+          "match": "\\\\(?:u[0-9a-fA-F]{4}|.)"
+        }
+      ]
+    },
+    "character": {
+      "name": "constant.character.abel",
+      "match": "\\\\(?:[^\\s,()\\[\\]{}\";@^`~\\\\]+|.)"
+    },
+    "property": {
+      "name": "storage.modifier.abel",
+      "match": "\\^:[^\\s,()\\[\\]{}\";@^`~\\\\]+"
+    },
+    "type": {
+      "patterns": [
+        {
+          "name": "entity.name.type.abel",
+          "begin": "\\^\\(",
+          "end": "\\)",
+          "patterns": [
+            {
+              "include": "#type-inner"
+            }
+          ]
+        },
+        {
+          "name": "entity.name.type.abel",
+          "match": "\\^[^\\s,()\\[\\]{}\";@^`~\\\\]+"
+        }
+      ]
+    },
+    "type-inner": {
+      "patterns": [
+        {
+          "include": "#comment"
+        },
+        {
+          "include": "#property"
+        },
+        {
+          "include": "#unquote"
+        },
+        {
+          "begin": "\\(",
+          "end": "\\)",
+          "patterns": [
+            {
+              "include": "#type-inner"
+            }
+          ]
+        },
+        {
+          "begin": "\\[",
+          "end": "\\]",
+          "patterns": [
+            {
+              "include": "#type-inner"
+            }
+          ]
+        }
+      ]
+    },
+    "unquote": {
+      "name": "keyword.operator.abel",
+      "match": "~@?(?!>)"
+    },
+    "definition": {
+      "match": "(?<=\\()(defprotocol|defvariant|defrecord|defmacro|deflazy|deftest|defn|def|ns)(?![^\\s,()\\[\\]{}\";@^`~\\\\])((?:\\s+\\^(?:[^\\s,()\\[\\]{}\";@^`~\\\\]+|\\([^)]*\\)+))*)\\s+([^\\s,()\\[\\]{}\";@^`~\\\\]+)",
+      "captures": {
+        "1": {
+          "name": "keyword.control.abel"
+        },
+        "2": {
+          "patterns": [
+            {
+              "include": "#property"
+            },
+            {
+              "include": "#type"
+            }
+          ]
+        },
+        "3": {
+          "name": "entity.name.function.abel"
+        }
+      }
+    },
+    "form": {
+      "name": "keyword.control.abel",
+      "match": "(?<=\\()(?:defprotocol|with\\-redefs|defvariant|with\\-scope|defrecord|defmacro|when\\-let|when\\-not|deflazy|deftest|comment|cond\\->>|dotimes|some\\->>|testing|assert|atomic|cond\\->|extend|if\\-let|if\\-not|select|some\\->|condp|defer|doseq|match|quote|recur|spawn|while|defn|as\\->|case|cond|doto|loop|when|def|\\->>|and|dyn|for|let|par|ns|\\->|do|fn|if|is|or|\\?)(?![^\\s,()\\[\\]{}\";@^`~\\\\])"
+    },
+    "number": {
+      "name": "constant.numeric.abel",
+      "match": "(?<![^\\s,()\\[\\]{}\";@^`~\\\\])[+-]?[0-9][^\\s,()\\[\\]{}\";@^`~\\\\]*|##(?:-?Inf|NaN)"
+    },
+    "constant": {
+      "name": "constant.language.abel",
+      "match": "(?<![^\\s,()\\[\\]{}\";@^`~\\\\])(?:true|false)(?![^\\s,()\\[\\]{}\";@^`~\\\\])"
+    },
+    "keyword": {
+      "name": "constant.other.keyword.abel",
+      "match": "(?<![^\\s,()\\[\\]{}\";@^`~\\\\]):[^\\s,()\\[\\]{}\";@^`~\\\\]+"
+    },
+    "name": {
+      "match": "[^\\s,()\\[\\]{}\";@^`~\\\\]+"
+    }
+  }
+}

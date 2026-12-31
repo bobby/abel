@@ -1664,8 +1664,32 @@ can disagree with the real one, so every test runs through both (section 11).
   that can't be changed. If something is denied, `abel` names the flag that allows it. For
   files, the error itself does. An environment variable that isn't granted is one that isn't
   set, which nobody is told.
-- `abel repl --listen` for editor connections is planned. It will use a small protocol
-  of its own, not nREPL, so that it can carry types and suspension information.
+
+### 8.5 Editors
+
+`abel repl --listen` lets editors evaluate code in the session of the prompt, and ask it for
+types, definitions and completions. `docs/editors.md` describes the protocol.
+
+- The protocol is Abel's own: JSON objects, one per line. nREPL was rejected. Its clients expect
+  Clojure's answers and evaluate Clojure code to find out more, so few would work, and it has
+  no place for types, suspension or errors with several places. Any language can read lines of
+  JSON.
+- Only programs on the same computer can connect, unless another address is given. They need a
+  token from a file that only the user can read, because other users of the computer and web
+  pages in a browser can reach a local port too.
+- Requests and the prompt take turns, because a session does one thing at a time. An editor can
+  interrupt only what it started.
+- What a program writes goes to the editor that evaluates it. Tasks that go on afterwards write
+  to the prompt.
+- An edited file can be loaded again. Only what changed is evaluated, together with what depends
+  on it, so that atoms keep their values. Two definitions are the same if they read the same,
+  wherever they are in the file. If the file has an error, the session stays as it was.
+- A file's removed definitions stay, because forms at the prompt might use them.
+
+Types are only written after `^`, but there they look like code. A grammar for Clojure can't tell
+them apart, so Abel has its own for tree-sitter, in which they are different nodes. Changing the
+syntax to suit existing grammars was rejected: it already is Clojure's, which their structural
+editing handles, and only the highlighting would gain.
 
 ## 9. Command line
 

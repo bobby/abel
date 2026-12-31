@@ -12,7 +12,9 @@ dependencies = [
  "abel-wit",
  "clap",
  "ctrlc",
+ "getrandom 0.4.4",
  "rustyline",
+ "serde_json",
  "tempfile",
 ]
 
