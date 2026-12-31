@@ -23,6 +23,8 @@ pub(super) enum Convert {
     Give,
     /// From one.
     Take,
+    /// From one that has lent it for a call.
+    Borrow,
     /// Leaves nothing where the numbers are that others have now, so that the rest of the value
     /// can be dropped.
     Forget,
@@ -80,6 +82,10 @@ impl Emitter<'_> {
             self.convert_resource(&mut body, ty, how);
             return (index, body);
         }
+        if let Some((interface, name)) = self.state.exported_resource(ty).cloned() {
+            self.convert_exported(&mut body, (&interface, &name), ty, how);
+            return (index, body);
+        }
         if let Some(resource) = self.state.shared_resource(ty) {
             self.convert_shared(&mut body, (ty, resource), how);
             return (index, body);
@@ -98,7 +104,9 @@ impl Emitter<'_> {
         body.push(I::LocalGet(0));
         match how {
             Convert::Forget => body.push(I::I32Const(super::data::EMPTY)),
-            Convert::Lend | Convert::Given => unreachable!("a stream isn't lent"),
+            Convert::Lend | Convert::Given | Convert::Borrow => {
+                unreachable!("a stream isn't lent")
+            }
             Convert::Give | Convert::Take => {
                 let name = if how == Convert::Give { give } else { take };
                 let generic = self.state.core_def(name).expect("the library has it");
@@ -117,7 +125,7 @@ impl Emitter<'_> {
         body.push(I::LocalGet(0));
         match how {
             Convert::Forget => body.push(I::I32Const(super::data::EMPTY)),
-            Convert::Take => {
+            Convert::Take | Convert::Borrow => {
                 let tag = self.tag(ty);
                 body.extend([I::I32Const(8), I::I32Const(tag)]);
                 self.runtime_call(body, "alloc");
@@ -151,6 +159,66 @@ impl Emitter<'_> {
         body.push(super::suspend::store(0));
     }
 
+    /// A resource of the program is a pointer to what shares it. The canonical ABI keeps that for
+    /// each number, with a reference of its own. Whoever borrows one gets the pointer.
+    fn convert_exported(
+        &mut self,
+        body: &mut Body,
+        (interface, name): (&str, &str),
+        ty: &Type,
+        how: Convert,
+    ) {
+        let builtin = |this: &mut Self, body: &mut Body, what: &str, has_result: bool| {
+            let results = if has_result { vec![ValType::I32] } else { Vec::new() };
+            let index = this.type_index(vec![ValType::I32], results);
+            let (module, name) = (format!("[export]{interface}"), format!("[{what}]{name}"));
+            let function = this.imported_function(&Import { module, name, suspends: false }, index);
+            body.push(I::Call(function));
+        };
+        let load = super::suspend::load(0);
+        match how {
+            Convert::Forget => {
+                body.extend([I::LocalGet(0), I::I32Const(super::data::EMPTY)]);
+                body.push(super::suspend::store(0));
+            }
+            Convert::Give => {
+                body.extend([I::LocalGet(0), I::LocalGet(0), load]);
+                builtin(self, body, "resource-new", true);
+                body.push(super::suspend::store(0));
+            }
+            Convert::Borrow => {
+                let pointer = body.new_local(ValType::I32);
+                body.extend([I::LocalGet(0), load, I::LocalSet(pointer)]);
+                self.retain(body, &[(I::LocalGet(pointer), ValType::I32)], ty);
+            }
+            Convert::Take => {
+                let [number, pointer] = [(); 2].map(|()| body.new_local(ValType::I32));
+                body.extend([I::LocalGet(0), load, I::LocalTee(number)]);
+                builtin(self, body, "resource-rep", true);
+                body.push(I::LocalSet(pointer));
+                self.retain(body, &[(I::LocalGet(pointer), ValType::I32)], ty);
+                body.extend([I::LocalGet(0), I::LocalGet(pointer), super::suspend::store(0)]);
+                body.push(I::LocalGet(number));
+                builtin(self, body, "resource-drop", false);
+            }
+            Convert::Lend | Convert::Given => {
+                unreachable!("no other component has a function for it")
+            }
+        }
+    }
+
+    /// What drops the values that other components have as resources.
+    pub(super) fn destructors(&mut self) -> Vec<(String, u32)> {
+        let all: Vec<_> =
+            self.state.exported_types().map(|(id, names)| (id, names.clone())).collect();
+        let destructor = |(id, (interface, name)): (_, (String, String))| {
+            let ty = self.state.type_of_def(self.state.type_def(id).def);
+            let shared = Type::new(self.state.core_con("Shared"), [ty]);
+            (format!("{interface}#[dtor]{name}"), self.function(Key::DropAll(vec![shared])))
+        };
+        all.into_iter().map(destructor).collect()
+    }
+
     /// What shares a resource refers to an atom. Once that resource is given away, nothing that
     /// shares it can use it.
     fn convert_shared(&mut self, body: &mut Body, (ty, resource): (&Type, &Type), how: Convert) {
@@ -163,7 +231,7 @@ impl Emitter<'_> {
                 body.extend([I::LocalGet(0), I::I32Const(super::data::EMPTY)]);
                 body.push(super::suspend::store(0));
             }
-            Convert::Take => {
+            Convert::Take | Convert::Borrow => {
                 self.convert(body, (0, 0), resource, how);
                 let held = Type::new(Con::Option, [resource.clone()]);
                 let new = self.function(Key::Box(held));
@@ -258,6 +326,27 @@ impl Emitter<'_> {
         self.free_area(body, area);
     }
 
+    /// The same for the parameters of an export, some of which are only lent.
+    pub(super) fn take_params(&mut self, body: &mut Body, id: DefId) {
+        let all = tuple(self.state.signature(id));
+        if !self.state.has_handle(&all) {
+            return;
+        }
+        let slots = body.pop(&self.flat(&all));
+        let area = self.area(body, &all);
+        self.store(body, (area, 0), &slots, &all);
+        let borrows = self.state.def(id).borrows.clone();
+        let cases = self.layouts().cases(&all).expect("it is a tuple");
+        let offsets = self.layouts().offsets(&cases, 0);
+        for (index, (slot, at)) in cases.cases[0].iter().zip(offsets).enumerate() {
+            let is_lent = borrows.get(index).is_some_and(|is_lent| *is_lent);
+            let how = if is_lent { Convert::Borrow } else { Convert::Take };
+            self.convert(body, (area, at), &slot.ty, how);
+        }
+        self.load(body, &At::Memory(area, 0), &all);
+        self.free_area(body, area);
+    }
+
     pub(super) fn flat_params(&self, signature: &Signature) -> Vec<ValType> {
         signature.params.iter().flat_map(|ty| self.flat(ty)).collect()
     }
@@ -318,7 +407,7 @@ impl Emitter<'_> {
         } else {
             body.push_slots(&parameters(&params, 0), &params);
         }
-        self.take_popped(&mut body, &tuple(signature));
+        self.take_params(&mut body, id);
         let function = self.function(Key::Def(id, 0));
         body.push(I::Call(function));
         let gives = self.state.has_handle(&signature.ret);

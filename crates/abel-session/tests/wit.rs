@@ -114,7 +114,7 @@ fn mismatched_exports() {
         ("(defn ^:export add [a] a)", "has 2 parameters, but this function has 1"),
         ("(defn ^:export add [a b] true)", "expected `s64`, found `bool`"),
         ("(defn ^:export add [^u8 a b] a)", "expected `s64`, found `u8`"),
-        ("(def ^:export add 1)", "only functions can be exported"),
+        ("(def ^:export add 1)", "only functions and types can be exported"),
         ("(defn ^{:export 5} add [a b] a)", "`:export` needs a string"),
         (
             "(defn ^{:export \"demo:math/nope#add\"} add [a b] a)",

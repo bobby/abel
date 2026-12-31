@@ -2021,7 +2021,9 @@ impl<'a> Engine<'a> {
                 };
                 let mut ids = (0..self.state.types.len() as u32).map(crate::TypeId);
                 let example = ids.find(|id| {
-                    self.state.is_current(*id) && has_field(&self.state.type_def(*id).kind)
+                    let ty = self.state.type_def(*id);
+                    let is_private = self.state.def(ty.def).is_private;
+                    self.state.is_current(*id) && !is_private && has_field(&ty.kind)
                 });
                 let diagnostic =
                     Diagnostic::at(record_span, "can't infer which record this is", "");

@@ -1059,7 +1059,7 @@ What Abel can't pass between components yet is reported when it is used:
   shared. A tuple can be used instead.
 - Lists with resources in streams or futures
 - `error-context`, `map`, and lists of a fixed length
-- Resources that a world exports
+- Resources that the program itself exports, in records, variants, streams or futures
 
 An interface's types are the same Abel types wherever the interface is used, and values
 cross the boundary in place: lists and strings that arrive are used where they are.
@@ -1101,8 +1101,33 @@ A program that names no world gets one from its exports and their inferred types
 Records and variants are included under kebab-case names, and a case that holds several
 values holds a tuple in WIT.
 
-A resource exported by Abel is a type that implements the resource's methods. The
-component's handle owns its value.
+A resource that a world exports is an ordinary record or variant with `^:export`. Its functions
+have the names that they would have if they were imported:
+
+```clojure
+(defrecord ^:export Counter [^(Atom s64) value])     ; resource counter
+
+(defn ^:export ->counter [start] (->Counter (atom start)))        ; constructor(start: s64)
+(defn ^:export counter.get [self] @(:value self))                 ; get: func() -> s64
+(defn ^:export counter.wait [self other]                          ; wait: async func(...)
+  (swap! (:value self) + (await other)))
+(defn ^:export counter.merge [a b]                                ; merge: static func(...)
+  (->counter (+ (counter.get a) (counter.get b))))
+```
+
+- In Abel, a counter is a value like any other. It can be shared, stored and compared, and a session
+  or a test calls these functions directly. Only state needs an atom.
+- For other components, a handle holds one reference to the value. When they drop it, that
+  reference is released, and the value goes away unless the program still has it. A value that is
+  given out twice has two handles. A method borrows the value for its call, so it can suspend.
+- The type can't have type variables or a single owner, because a handle and the program can have
+  the same value. A field can hold something with one owner as a `Shared`.
+- `^{:export "interface#counter"}` chooses the interface, as for functions.
+- Only a named world can have such resources: WIT needs an interface for them, and nothing in a
+  program says which one.
+
+The compiler makes a second function for each export that has such a type. In it, the
+type is a `Shared`, which is always one pointer; that is what the canonical ABI keeps for a handle.
 
 ### 6.3 Output
 

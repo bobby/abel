@@ -228,6 +228,7 @@ impl State {
         if self.channel(ty).is_some()
             || self.resource(ty).is_some()
             || self.shared_resource(ty).is_some()
+            || self.exported_resource(ty).is_some()
         {
             return true;
         }
@@ -244,6 +245,13 @@ impl State {
     pub fn shared_resource<'t>(&self, ty: &'t Type) -> Option<&'t Type> {
         let Type::Con(_, parts) = ty else { return None };
         parts.first().filter(|part| self.is_shared(ty) && self.resource(part).is_some())
+    }
+
+    /// The interface and name of a resource of the program. Exported functions have it shared.
+    pub(crate) fn exported_resource(&self, ty: &Type) -> Option<&(String, String)> {
+        let Type::Con(_, parts) = ty else { return None };
+        let shared = parts.first().filter(|_| self.is_shared(ty))?;
+        self.type_def(shared.named()?.id).exported.as_deref()
     }
 
     /// The type of an item of a list or stream without what makes resources in it shared.

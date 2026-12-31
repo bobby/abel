@@ -819,7 +819,7 @@ impl Emitter<'_> {
         } else {
             body.push_slots(&parameters(&flat, 0), &flat);
         }
-        self.take_popped(&mut body, &tuple(signature));
+        self.take_params(&mut body, id);
         if self.suspends(id) {
             body.push(I::LocalGet(base));
             self.enter(&mut body, Call::Function(&Callee::Def(id)), false);

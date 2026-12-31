@@ -16,6 +16,9 @@ use std::collections::BTreeSet;
 use std::ops::Range;
 use std::sync::Arc;
 
+/// The start of the message about a resource that no type is exported as.
+pub(crate) const UNIMPLEMENTED: &str = "nothing implements the resource";
+
 /// A type in a WIT package.
 #[derive(Clone, Debug, PartialEq)]
 pub enum WitType {
@@ -31,6 +34,8 @@ pub enum WitType {
     Future(Box<WitType>),
     /// Something with an owner in a list or stream, where Abel shares it.
     Shared(Box<WitType>),
+    /// A resource that the program itself exports, by its interface and name.
+    Exported(String, String),
     /// A record, variant, enum or type of flags, by the full name of its interface and its own name.
     Named(String, String),
 }
@@ -49,6 +54,8 @@ pub struct WitSignature {
 pub struct ExportType {
     /// The name that `wit-component` expects the core function to have.
     pub core_name: String,
+    /// The full name, which finds only this function.
+    pub path: String,
     pub signature: WitSignature,
     /// Names the WIT function in messages.
     pub description: String,
@@ -120,6 +127,10 @@ pub trait Wit {
         arity: usize,
     ) -> Result<Option<ExportType>, Diagnostic>;
 
+    /// Matches an `^:export` mark of a type with a resource of an interface that the program
+    /// exports. Returns the full name of the interface and that of the resource.
+    fn export_type(&self, name: &str, export: &Export) -> Result<(String, String), Diagnostic>;
+
     /// Describes an interface. Its version can be left out if there is only one. The
     /// error has no source position yet.
     fn interface(&self, name: &str) -> Result<Interface, Diagnostic>;
@@ -131,6 +142,11 @@ pub struct NoWit;
 impl Wit for NoWit {
     fn export(&self, _: &str, _: &Export, _: usize) -> Result<Option<ExportType>, Diagnostic> {
         Ok(None)
+    }
+
+    fn export_type(&self, _: &str, export: &Export) -> Result<(String, String), Diagnostic> {
+        Err(Diagnostic::at(export.span, "exporting a type needs a WIT world", "")
+            .note("name the project's world in `abel.edn`"))
     }
 
     fn interface(&self, name: &str) -> Result<Interface, Diagnostic> {
@@ -307,6 +323,7 @@ impl Compiler {
                 params: 0,
                 is_owned: resource.is_some(),
                 resource,
+                exported: None,
                 is_flags,
                 kind,
             }));
@@ -427,6 +444,20 @@ impl Compiler {
             }
             WitType::Shared(owned) => {
                 Type::new(self.state.core_con("Shared"), [self.wit_type(owned, span)?])
+            }
+            WitType::Exported(interface, name) => {
+                let found = self
+                    .state
+                    .exported_types()
+                    .find(|(_, exported)| exported.0 == *interface && exported.1 == *name);
+                match found {
+                    Some((id, _)) => self.state.type_of_def(self.state.type_def(id).def),
+                    None => {
+                        let message = format!("{UNIMPLEMENTED} `{name}`");
+                        return Err(one(Diagnostic::at(span, message, "this function needs it")
+                            .note("mark a record or variant with `^:export`")));
+                    }
+                }
             }
             WitType::Named(interface, name) => {
                 let interface = self.require_interface(interface, span)?;

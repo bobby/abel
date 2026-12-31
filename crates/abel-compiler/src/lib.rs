@@ -10,6 +10,7 @@ mod compiler;
 mod derive;
 pub mod emit;
 mod expand;
+mod export;
 mod infer;
 pub mod ir;
 pub mod layout;

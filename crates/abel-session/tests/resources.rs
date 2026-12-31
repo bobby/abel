@@ -18,23 +18,34 @@ const WIT: &str = include_str!("../../../tests/components/things/wit/things.wit"
 const APP: &str = include_str!("resources/app.abel");
 const LENDER: &str = include_str!("resources/lender.abel");
 
-static THINGS: LazyLock<Vec<u8>> = LazyLock::new(|| {
+const COUNTING: &str = include_str!("../../../tests/components/counting/wit/counting.wit");
+const COUNTERS: &str = include_str!("resources/counters.abel");
+
+static THINGS: LazyLock<Vec<u8>> = LazyLock::new(|| rust("things"));
+
+/// Builds one of the components in Rust.
+fn rust(name: &str) -> Vec<u8> {
     let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/components");
     let target = directory.join("../../target/components");
     let status = Command::new(env!("CARGO"))
         .args(["build", "--quiet", "--release", "--locked", "--target", "wasm32-unknown-unknown"])
-        .current_dir(directory.join("things"))
+        .current_dir(directory.join(name))
         .env("CARGO_TARGET_DIR", &target)
         .env_remove("RUSTFLAGS")
         .status()
         .unwrap();
     assert!(status.success(), "try `rustup target add wasm32-unknown-unknown`");
-    let module = std::fs::read(target.join("wasm32-unknown-unknown/release/things.wasm")).unwrap();
+    let module = target.join(format!("wasm32-unknown-unknown/release/{name}.wasm"));
+    let module = std::fs::read(module).unwrap();
     ComponentEncoder::default().validate(true).module(&module).unwrap().encode().unwrap()
-});
+}
 
 fn build(world: &str, text: &str) -> Result<Vec<u8>, String> {
-    let packages = Packages::parse(WIT, Some(world)).unwrap();
+    build_with(WIT, world, text)
+}
+
+fn build_with(wit: &str, world: &str, text: &str) -> Result<Vec<u8>, String> {
+    let packages = Packages::parse(wit, Some(world)).unwrap();
     let mut compiler = Compiler::new(Box::new(NoLoader), Box::new(packages.clone()));
     compiler.macros = Box::new(MacroHost::new().unwrap());
     let built = compiler.load_file("app.abel", text).and_then(|_| packages.build(&compiler));
@@ -383,6 +394,142 @@ fn exports_with_resources() {
         let error = build("lender", &text).unwrap_err();
         assert!(error.contains(reason) && error.contains("only lends it"), "{error}");
     }
+}
+
+const COUNTED: [&str; 11] = [
+    "6",
+    "2 1",
+    "6 6",
+    "12 not a number: x",
+    "3 2",
+    "7",
+    "8 [4, 3, 2, 1] 0",
+    "2 1",
+    "8 0",
+    "Some(9) true",
+    "5 3",
+];
+
+/// A component in Rust makes, uses and drops resources of a program in Abel.
+#[test]
+fn resources_of_a_program() {
+    let engine = Engine::default();
+    let mut host = Host::new(&engine);
+    let program = build_with(COUNTING, "program", COUNTERS).unwrap_or_else(|e| panic!("{e}"));
+    host.add("program", &program).unwrap();
+    let component = host.join(&rust("counting")).unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+    runtime.block_on(async {
+        let mut failures = Vec::new();
+        for (number, expected) in (0..).zip(COUNTED) {
+            let mut store = Store::new(&engine, Growth::default());
+            store.limiter(|growth| growth);
+            let instance =
+                Linker::new(&engine).instantiate_async(&mut store, &component).await.unwrap();
+            let run = instance.get_typed_func::<(u32,), (String,)>(&mut store, "run").unwrap();
+            let mut before = 0;
+            for turn in 0..8000 {
+                if turn == 300 {
+                    before = store.data().0;
+                }
+                let call = store.run_concurrent(async |a| run.call_concurrent(a, (number,)).await);
+                match tokio::time::timeout(Duration::from_secs(20), call).await {
+                    Ok(Ok(Ok((found,)))) if found == expected => {}
+                    found => {
+                        failures.push(format!("{number}, {turn}: {found:?}, not {expected:?}"));
+                        break;
+                    }
+                }
+            }
+            if store.data().0 > before {
+                failures.push(format!("{number}: values were left behind"));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    });
+}
+
+/// In a session, they are ordinary values.
+#[test]
+fn resources_of_a_program_in_a_session() {
+    let packages = Packages::parse(COUNTING, Some("program")).unwrap();
+    let options = Options { checked: true, fault: None };
+    let session = &mut Session::with_options(Box::new(NoLoader), packages, options).unwrap();
+    session.load_file("app.abel", COUNTERS).unwrap_or_else(|e| panic!("{}", show(session, &e)));
+    check_forms(
+        session,
+        &[
+            ("(def a (->counter 1))", Ok("a : Counter")),
+            ("(counter.add a 2)", Ok("() : unit")),
+            ("(counter.get a)", Ok("3 : s64")),
+            ("(def b (counter.merge a (->counter 1)))", Ok("b : Counter")),
+            (
+                "(match (swap (tuple a b)) (tuple b a) (tuple (counter.get b) (counter.get a)))",
+                Ok("(tuple 4 3) : (Tuple s64 s64)"),
+            ),
+            ("(map counter.get (reverse-all (array a b)))", Ok("[4 3] : (Vec s64)")),
+            (
+                "(defn ^:export counter.get [self] (* 2 @(:value self)))",
+                Ok("counter.get : (Fn [Counter] s64)"),
+            ),
+            ("(counter.get a)", Ok("6 : s64")),
+            ("(defn ^:export counter.get [self] 1.5)", Err("s64")),
+            ("(defn ^:export counter.nothing [self] 1)", Err("doesn't export")),
+        ],
+    );
+}
+
+#[test]
+fn mistakes_with_exported_resources() {
+    const WRONG: &str = "package demo:wrong;
+        interface a {
+          resource thing { get: func() -> u32; }
+          record holder { thing: thing }
+          hold: func(holder: holder);
+          all: func(things: stream<thing>);
+        }
+        interface b { resource thing; }
+        interface c { resource one { get: func() -> u32; } }
+        world w { export a; export b; export c; }
+        world none { export f: func(); }";
+    let one = "(defrecord ^:export One [^u32 n]) (defn ^:export one.get [one] (:n one))";
+    let failures: Vec<_> = [
+        (
+            "w",
+            "(defrecord ^:export Thing [])",
+            "several exported interfaces have a resource `thing`",
+        ),
+        ("w", "(defrecord ^:export Other [])", "doesn't export a resource `other`"),
+        ("none", "(defrecord ^:export Other [])", "it exports no resources"),
+        ("w", "(defn ^:export one.get [one] 1)", "nothing implements the resource `one`"),
+        ("w", "(defrecord ^:export One [^a n])", "a type with variables can't be exported"),
+        ("w", "(defrecord ^:export One [^(Future u8) n])", "because it has one owner"),
+        (
+            "w",
+            "(defrecord ^:export One []) (defrecord ^{:export \"demo:wrong/c#one\"} Two [])",
+            "`one` is exported twice",
+        ),
+        ("w", "(def ^:export one 1)", "only functions and types can be exported"),
+        ("w", "(defn ^:export hold [holder] ())", "records and variants with exported resources"),
+        ("w", "(defn ^:export all [things] ())", "streams and futures of exported resources"),
+        ("w", one, "nothing implements the resource `demo:wrong/a#thing`"),
+        (
+            "w",
+            "(defrecord ^:export One [^u32 n]) (defn ^:export one.get [one] (:m one))",
+            "has no field `:m`",
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(world, text, expected)| {
+        let found = build_with(WRONG, world, &format!("(ns app)\n{text}"));
+        let is_right = found.as_ref().is_err_and(|error| error.contains(expected));
+        (!is_right).then(|| format!("{text}: {:?}", found.map(|_| "it was built")))
+    })
+    .collect();
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    let unmarked = COUNTERS.replace("(defrecord ^:export", "(defrecord");
+    let error = build_with(COUNTING, "program", &unmarked).unwrap_err();
+    assert_eq!(error.matches("error:").count(), 1, "{error}");
 }
 
 /// When a component fails, all of them start again, and what they gave is gone.

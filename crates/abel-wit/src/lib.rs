@@ -7,7 +7,7 @@ mod wasi;
 use abel_compiler::emit::{self, Site};
 use abel_compiler::suspend::LIFT;
 use abel_compiler::wit::{ExportType, Import, Interface, Wit, WitSignature};
-use abel_compiler::{Compiler, DefId, Export, State};
+use abel_compiler::{Class, Compiler, DefId, Export, State};
 use abel_syntax::Diagnostic;
 use std::path::Path;
 use std::sync::Arc;
@@ -27,6 +27,8 @@ struct Inner {
     resolve: Resolve,
     world: Option<WorldId>,
     exports: Vec<WitFunction>,
+    /// The resources that it exports, with their interfaces.
+    resources: Vec<(String, String)>,
 }
 
 struct WitFunction {
@@ -143,7 +145,7 @@ impl Packages {
             let core_name = function.core_export_name(interface.as_deref(), Mangling::Legacy);
             let prefix = if function.kind.is_async() { LIFT } else { "" };
             exports.push(WitFunction {
-                name: function.name.clone(),
+                name: describe::own_name(function),
                 core_name: format!("{prefix}{core_name}"),
                 signature: describe::map_export(&resolve, world, function),
                 interface,
@@ -164,7 +166,9 @@ impl Packages {
                 WorldItem::Type { .. } => {}
             }
         }
-        Self { inner: Arc::new(Inner { resolve, world, exports }) }
+        let resource = |id| describe::exported_resource(&resolve, world?, id);
+        let resources = resolve.types.iter().filter_map(|(id, _)| resource(id)).collect();
+        Self { inner: Arc::new(Inner { resolve, world, exports, resources }) }
     }
 
     /// The world's name.
@@ -199,6 +203,9 @@ impl Packages {
         let mut diagnostics = Vec::new();
         for (id, def) in state.defs() {
             let Some(export) = &def.export else { continue };
+            if state.is_wrapped(id) || def.class == Class::Type {
+                continue;
+            }
             // An inferred world has the functions' own names.
             let name = def.export_name.clone().unwrap_or_else(|| {
                 let prefix = if state.signature(id).suspends() { LIFT } else { "" };
@@ -213,6 +220,18 @@ impl Packages {
                 continue;
             }
             exports.push((name, id));
+        }
+        for (interface, name) in &self.inner.resources {
+            let mut all = state.exported_types().map(|(_, names)| names);
+            if !all.any(|names| (&names.0, &names.1) == (interface, name)) {
+                let world = self.name();
+                let message = format!(
+                    "nothing implements the resource `{interface}#{name}` of the world `{world}`"
+                );
+                diagnostics.push(
+                    Diagnostic::new(message).note("mark a record or variant with `^:export`"),
+                );
+            }
         }
         for function in &self.inner.exports {
             if exports.iter().any(|(name, _)| *name == function.core_name) {
@@ -364,6 +383,7 @@ impl Wit for Packages {
                 }
                 Ok(Some(ExportType {
                     core_name: function.core_name.clone(),
+                    path: function.path(),
                     signature,
                     description,
                 }))
@@ -385,6 +405,48 @@ impl Wit for Packages {
             }
         }
     }
+
+    fn export_type(&self, name: &str, export: &Export) -> Result<(String, String), Diagnostic> {
+        let fail = |message: String| Diagnostic::at(export.span, message, "");
+        if self.inner.world.is_none() {
+            return Err(fail("exporting a type needs a WIT world".into())
+                .note("name the project's world in `abel.edn`"));
+        }
+        let own = program::wit_name(name).unwrap_or_default();
+        let wanted = export.path.as_deref().unwrap_or(&own);
+        let is_wanted = |(interface, name): &&(String, String)| match wanted.split_once('#') {
+            Some((from, wanted)) => {
+                name == wanted && (from == interface || from == describe::unversioned(interface))
+            }
+            None => name == wanted,
+        };
+        let list = |all: &mut dyn Iterator<Item = &(String, String)>| {
+            all.map(|(interface, name)| format!("`{interface}#{name}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let found: Vec<_> = self.inner.resources.iter().filter(is_wanted).collect();
+        match found[..] {
+            [found] => Ok(found.clone()),
+            [] => {
+                let world = self.name();
+                let message = format!("the world `{world}` doesn't export a resource `{wanted}`");
+                let all = list(&mut self.inner.resources.iter());
+                Err(fail(message).note(match all.is_empty() {
+                    true => "it exports no resources; other types need no mark".to_owned(),
+                    false => format!("it exports {all}"),
+                }))
+            }
+            _ => {
+                let message = format!("several exported interfaces have a resource `{wanted}`");
+                Err(fail(message).note(format!(
+                    "choose one with `^{{:export \"...\"}}`: {}",
+                    list(&mut found.into_iter())
+                )))
+            }
+        }
+    }
+
     fn interface(&self, name: &str) -> Result<Interface, Diagnostic> {
         describe::interface(self.resolve(), name)
     }

@@ -212,7 +212,9 @@ pub fn component(
     emitter.find_channels(exports, imports);
     emitter.find_replacements(exports);
     emitter.has_seed = imports.contains(&hash_seed());
-    let exports = exports.iter().flat_map(|(name, id)| emitter.export(name, *id)).collect();
+    let mut exports: Vec<_> =
+        exports.iter().flat_map(|(name, id)| emitter.export(name, *id)).collect();
+    exports.extend(emitter.destructors());
     emitter.finish(exports, &[], &[])
 }
 

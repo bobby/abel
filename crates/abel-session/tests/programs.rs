@@ -7,6 +7,7 @@ use abel_syntax::read_all;
 use abel_wit::Packages;
 use std::io::{Cursor, Write};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -30,22 +31,29 @@ struct Stream {
     pace: Pace,
     bytes: Arc<Mutex<Vec<u8>>>,
     pause: Option<Pin<Box<tokio::time::Sleep>>>,
+    is_held: Arc<AtomicBool>,
 }
 
 #[derive(Clone)]
-struct Standard(Pace, Arc<Mutex<Vec<u8>>>);
+struct Standard {
+    pace: Pace,
+    bytes: Arc<Mutex<Vec<u8>>>,
+    /// Whether a steady stream waits until this changes.
+    is_held: Arc<AtomicBool>,
+}
 
 impl Standard {
     fn new(pace: Pace, bytes: &str) -> Self {
-        Self(pace, Arc::new(Mutex::new(bytes.into())))
+        Self { pace, bytes: Arc::new(Mutex::new(bytes.into())), is_held: Arc::default() }
     }
 
     fn text(&self) -> String {
-        String::from_utf8(self.1.lock().unwrap().clone()).unwrap()
+        String::from_utf8(self.bytes.lock().unwrap().clone()).unwrap()
     }
 
     fn stream(&self) -> Stream {
-        Stream { pace: self.0, bytes: self.1.clone(), pause: None }
+        let (bytes, is_held) = (self.bytes.clone(), self.is_held.clone());
+        Stream { pace: self.pace, bytes, pause: None, is_held }
     }
 }
 
@@ -61,6 +69,9 @@ impl Stream {
                 let pause = self.pause.get_or_insert_with(new);
                 std::task::ready!(pause.as_mut().poll(cx));
                 self.pause = None;
+                if self.is_held.load(SeqCst) {
+                    return self.poll(cx);
+                }
                 Poll::Ready(if self.pace == Pace::Slow { 3 } else { 1000 })
             }
         }
@@ -273,11 +284,13 @@ fn exports_that_cannot_wait() {
     let instance = host.instantiate(&mut store, &component).unwrap();
     let find = |store: &mut _, name: &str| instance.get_func(store, name).unwrap();
     let talk = find(&mut store, "talk");
+    app.output.is_held.store(true, SeqCst);
     // The host has the first. There is room for the next two, but not for the others.
     for n in 1..=5 {
         let args = [Val::S64(n)];
         host.runtime.block_on(async { talk.call_async(&mut store, &args, &mut []).await }).unwrap();
     }
+    app.output.is_held.store(false, SeqCst);
     let little = find(&mut store, "little");
     host.runtime.block_on(async { little.call_async(&mut store, &[], &mut []).await }).unwrap();
     let later = find(&mut store, "later");

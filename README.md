@@ -314,7 +314,16 @@ last use. `share` lets several others use it:
   (map (fn [h] (accepts-all? @h)) both))
 ```
 
-`abel run` and the REPL have all of WASI, but no directories or sockets yet.
+A program can also implement a resource. With a WIT world that exports one, `^:export` marks the
+type and its functions, which have the same names as those of an imported resource:
+
+```clojure
+(defrecord ^:export Counter [^(Atom s64) value])
+(defn ^:export ->counter [start] (->Counter (atom start)))
+(defn ^:export counter.get [self] @(:value self))
+```
+
+`abel run` and the REPL have all of WASI. Directories, the network and HTTP requests need a flag.
 
 Tests are written as with `clojure.test`, and a project's are in its `test` directory.
 `abel test` runs them, shows what each failed check compared, and reports memory that a test

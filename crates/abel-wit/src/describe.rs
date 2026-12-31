@@ -5,8 +5,8 @@ use abel_compiler::wit::{Import, Interface, Item, ItemKind, WitSignature, WitTyp
 use abel_syntax::Diagnostic;
 use std::fmt::Write;
 use wit_parser::{
-    Docs, Function, FunctionKind, Handle, InterfaceId, Resolve, Type, TypeDefKind, TypeId,
-    TypeOwner, WorldId, WorldItem,
+    Docs, Function, Handle, InterfaceId, Resolve, Type, TypeDefKind, TypeId, TypeOwner, WorldId,
+    WorldItem,
 };
 
 /// The module that a world's own functions are imported from.
@@ -220,28 +220,80 @@ pub fn map_function(resolve: &Resolve, function: &Function) -> Result<WitSignatu
     })
 }
 
-/// The same for a function that a world exports. Abel can't implement resources yet.
+/// The same for a function that a world exports, where resources can be the program's own.
 pub fn map_export(
     resolve: &Resolve,
     world: WorldId,
     function: &Function,
 ) -> Result<WitSignature, String> {
-    let exports = &resolve.worlds[world].exports;
-    let is_exported = |id: TypeId| {
-        let ty = &resolve.types[id];
-        let is_same = |item: &WorldItem| match (item, ty.owner) {
-            (WorldItem::Interface { id, .. }, TypeOwner::Interface(owner)) => *id == owner,
-            _ => false,
+    let is_exported = |id: TypeId| exported_resource(resolve, world, id).is_some();
+    for ty in function.params.iter().map(|p| &p.ty).chain(&function.result) {
+        let has_named = |id: TypeId| {
+            let kind = &resolve.types[id].kind;
+            matches!(kind, TypeDefKind::Record(_) | TypeDefKind::Variant(_))
+                && has(resolve, &Type::Id(id), &is_exported)
         };
-        matches!(ty.kind, TypeDefKind::Resource) && exports.values().any(is_same)
-    };
-    let is_freestanding =
-        matches!(function.kind, FunctionKind::Freestanding | FunctionKind::AsyncFreestanding);
-    let mut types = function.params.iter().map(|p| &p.ty).chain(&function.result);
-    if !is_freestanding || types.any(|ty| has(resolve, ty, &is_exported)) {
-        return Err(unsupported("exported resources"));
+        if has(resolve, ty, &has_named) {
+            return Err(unsupported("records and variants with exported resources"));
+        }
+        let is_channel = |id: TypeId| {
+            matches!(resolve.types[id].kind, TypeDefKind::Stream(_) | TypeDefKind::Future(_))
+                && has(resolve, &Type::Id(id), &is_exported)
+        };
+        if has(resolve, ty, &is_channel) {
+            return Err(unsupported("streams and futures of exported resources"));
+        }
     }
-    map_function(resolve, function)
+    let mut signature = map_function(resolve, function)?;
+    let all: Vec<_> = (resolve.types.iter())
+        .filter_map(|(id, _)| exported_resource(resolve, world, id))
+        .collect();
+    for ty in signature.params.iter_mut().chain([&mut signature.ret]) {
+        mark_exported(ty, &all);
+    }
+    Ok(signature)
+}
+
+/// The interface and name of a resource that a world exports.
+pub fn exported_resource(
+    resolve: &Resolve,
+    world: WorldId,
+    id: TypeId,
+) -> Option<(String, String)> {
+    let ty = &resolve.types[id];
+    let (TypeDefKind::Resource, TypeOwner::Interface(owner)) = (&ty.kind, ty.owner) else {
+        return None;
+    };
+    let is_exported =
+        |item: &WorldItem| matches!(item, WorldItem::Interface { id, .. } if *id == owner);
+    let mut exports = resolve.worlds[world].exports.values();
+    exports.any(is_exported).then_some(())?;
+    Some((resolve.id_of(owner)?, ty.name.clone()?))
+}
+
+/// Tells the resources that the program exports from those that it imports. Nothing shares
+/// these, because their handles do that themselves.
+fn mark_exported(ty: &mut WitType, all: &[(String, String)]) {
+    match ty {
+        WitType::Named(interface, name)
+            if all.iter().any(|known| (&known.0, &known.1) == (&*interface, &*name)) =>
+        {
+            *ty = WitType::Exported(std::mem::take(interface), std::mem::take(name));
+        }
+        WitType::Shared(inner) => {
+            mark_exported(inner, all);
+            if matches!(**inner, WitType::Exported(..)) {
+                *ty = std::mem::replace(&mut **inner, WitType::String);
+            }
+        }
+        WitType::List(inner)
+        | WitType::Option(inner)
+        | WitType::Stream(inner)
+        | WitType::Future(inner) => mark_exported(inner, all),
+        WitType::Result(ok, err) => [ok, err].into_iter().for_each(|ty| mark_exported(ty, all)),
+        WitType::Tuple(parts) => parts.iter_mut().for_each(|ty| mark_exported(ty, all)),
+        WitType::Prim(_) | WitType::String | WitType::Named(..) | WitType::Exported(..) => {}
+    }
 }
 
 /// Writes a type as WIT does.
@@ -422,7 +474,7 @@ impl Writer<'_> {
 }
 
 /// The name of a function in Abel. Those of a resource have its name too.
-fn own_name(function: &Function) -> String {
+pub fn own_name(function: &Function) -> String {
     match function.name.strip_prefix('[').and_then(|name| name.split_once(']')) {
         Some(("constructor", name)) => format!("->{name}"),
         Some((_, name)) => name.to_owned(),

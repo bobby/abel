@@ -1,7 +1,7 @@
 //! Describes a program that names no world: its exports with their inferred types, and
 //! everything it imports.
 
-use abel_compiler::{Compiler, Con, DefId, Prim, State, Type, TypeKind};
+use abel_compiler::{Class, Compiler, Con, DefId, Prim, State, Type, TypeKind};
 use abel_syntax::Diagnostic;
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write;
@@ -19,7 +19,7 @@ struct Types<'a> {
 }
 
 /// Turns a name such as `LineItem` into one that WIT allows.
-fn wit_name(name: &str) -> Result<String, String> {
+pub(crate) fn wit_name(name: &str) -> Result<String, String> {
     let mut out = String::new();
     let mut previous = '-';
     for c in name.chars() {
@@ -188,6 +188,9 @@ pub fn describe(resolve: &Resolve, compiler: &Compiler) -> Result<String, Vec<Di
     let mut interfaces = BTreeSet::new();
     for (id, def) in state.defs() {
         let Some(export) = &def.export else { continue };
+        if state.is_wrapped(id) || def.class == Class::Type {
+            continue;
+        }
         let name = export.path.as_deref().unwrap_or(&def.name);
         let core_name = def.export_name.as_deref().map(crate::plain);
         if let Some((interface, _)) = core_name.and_then(|name| name.split_once('#')) {

@@ -18,10 +18,10 @@ use crate::state::{
     TypeKind,
 };
 use crate::types::{Con, Generic, Limits, Prim, Type, TypeId};
-use crate::wit::{NoWit, Wit};
+use crate::wit::{NoWit, UNIMPLEMENTED, Wit};
 use abel_syntax::{Diagnostic, Form, Kind, Sources, Span, Symbol, read_all};
 use std::cell::Cell;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 pub(crate) type Result<T> = std::result::Result<T, Vec<Diagnostic>>;
@@ -436,11 +436,13 @@ fn def_syntax(form: &Form) -> std::result::Result<DefSyntax<'_>, Diagnostic> {
         (Content::Protocol(_), _, Some(ty)) => {
             Err(Diagnostic::at(ty.span, "a protocol has no type", ""))
         }
-        (
-            Content::Value(..) | Content::Lazy(..) | Content::Type(_) | Content::Protocol(_),
-            Some(export),
-            _,
-        ) => Err(Diagnostic::at(export.span, "only functions can be exported", "")),
+        (Content::Value(..) | Content::Lazy(..) | Content::Protocol(_), Some(export), _) => {
+            let message = "only functions and types can be exported";
+            Err(Diagnostic::at(export.span, message, ""))
+        }
+        (Content::Type(syntax), Some(export), _) if !syntax.variables().is_empty() => {
+            Err(Diagnostic::at(export.span, "a type with variables can't be exported", ""))
+        }
         _ => {
             let params = match &content {
                 Content::Type(syntax) => syntax.variables(),
@@ -812,6 +814,7 @@ impl Compiler {
         let mut diagnostics = Vec::new();
         let mut ids = Vec::new();
         let mut undeclared = Vec::new();
+        let mut has_broken_type = false;
         let mut implementations = Vec::new();
         let is_macro = |form: &&Form| head(form) == Some("defmacro");
         let own_macros: Vec<_> =
@@ -854,6 +857,12 @@ impl Compiler {
                 }
             }
         }
+        for index in 0..expanded_forms.len() {
+            // What is wrong with an export is reported when it is compiled.
+            if let Some(wrapper) = self.wrapper(&expanded_forms[index].0) {
+                expanded_forms.push((wrapper, true));
+            }
+        }
         for (form, expanded) in &expanded_forms {
             let scope = Scope { ns: &ns, expanded: *expanded };
             match head(form) {
@@ -862,6 +871,7 @@ impl Compiler {
                     Ok(id) => ids.push(id),
                     Err(errors) => {
                         diagnostics.extend(errors);
+                        has_broken_type |= matches!(head(form), Some("defrecord" | "defvariant"));
                         undeclared.extend(form.list().unwrap().get(1).and_then(Form::name));
                         undeclared.extend(method_names(form));
                     }
@@ -890,7 +900,7 @@ impl Compiler {
             result = self.define_protocols(&protocols).map(|_| ());
         }
         let mut unimplemented = Vec::new();
-        if result.is_ok() {
+        if result.is_ok() && !has_broken_type {
             for (form, scope) in implementations {
                 match self.extend(scope, form, false) {
                     Ok(extended) => others.extend(extended.methods),
@@ -1142,7 +1152,12 @@ impl Compiler {
             None => self.state.defs.push(def.into()),
         }
         if let Content::Type(content) = &syntax.content {
-            self.declare_type(id, content, syntax.params.len()).map_err(one)?;
+            let declared = self.declare_type(id, content, syntax.params.len());
+            if let Err(diagnostic) = declared {
+                // Nothing can use it.
+                self.state.namespaces.get_mut(ns).unwrap().defs.remove(syntax.name);
+                return Err(one(diagnostic));
+            }
         }
         if let Content::Protocol(methods) = &syntax.content {
             self.declare_methods(id, methods).map_err(one)?;
@@ -1236,9 +1251,30 @@ impl Compiler {
         if let Some(DefKind::Value { ty, global, .. }) = &self.state.def(id).kind {
             self.unit.replaced.push((*global, ty.clone()));
         }
+        let mut exported = None;
+        if let Some(export) = self.state.def(id).export.clone() {
+            let names = self.wit.export_type(&name, &export)?;
+            let mut others = self.state.exported_types();
+            if let Some((other, _)) =
+                others.find(|(ty, found)| **found == names && self.state.type_def(*ty).def != id)
+            {
+                let first = self.state.def(self.state.type_def(other).def).span;
+                let message = format!("`{}` is exported twice", names.1);
+                return Err(Diagnostic::at(export.span, message, "").label(first, "first here"));
+            }
+            exported = Some(names.into());
+        }
         let type_id = TypeId(self.state.types.len() as u32);
-        let new =
-            TypeDef { name, def: id, params, is_owned, resource: None, is_flags: false, kind };
+        let new = TypeDef {
+            name,
+            def: id,
+            params,
+            is_owned,
+            resource: None,
+            exported,
+            is_flags: false,
+            kind,
+        };
         self.state.types.push(Arc::new(new));
         self.state.def_mut(id).kind = Some(DefKind::Type(type_id));
         Ok(())
@@ -1265,6 +1301,17 @@ impl Compiler {
                 diagnostics.push(
                     Diagnostic::at(span, message, "")
                         .note("inside its definition, apply it to its own parameters"),
+                );
+                continue;
+            }
+            if let Some(export) = &self.state.def(*id).export
+                && self.state.is_owned(&ty)
+            {
+                let message = format!("`{ty}` can't be exported, because it has one owner");
+                diagnostics.push(
+                    Diagnostic::at(export.span, message, "")
+                        .note("other components share its values with this one")
+                        .note("a field can hold a stream or another resource as a `Shared`"),
                 );
                 continue;
             }
@@ -1354,12 +1401,14 @@ impl Compiler {
         let Some(DefKind::Type(type_id)) = def.kind else { unreachable!() };
         let name = def.name.clone();
         let (params, is_owned) = (params.len(), has_mark(&def.form, OWNED));
+        let exported = self.state.type_def(type_id).exported.clone();
         self.state.types[type_id.0 as usize] = Arc::new(TypeDef {
             name,
             def: id,
             params,
             is_owned,
             resource: None,
+            exported,
             is_flags: false,
             kind,
         });
@@ -1420,12 +1469,14 @@ impl Compiler {
                 }
             }
             let name = self.state.def(id).name.clone();
+            let exported = self.state.type_def(new_id).exported.clone();
             self.state.types[old_id.0 as usize] = Arc::new(TypeDef {
                 name,
                 def: id,
                 params,
                 is_owned,
                 resource: None,
+                exported,
                 is_flags: false,
                 kind,
             });
@@ -1438,6 +1489,20 @@ impl Compiler {
     /// Whether a name stood for a type until the current change.
     fn was_current(&self, id: DefId, ty: TypeId) -> bool {
         self.previous.get(&id) == Some(&ty)
+    }
+
+    /// The function that is exported in place of one whose types have resources of the program.
+    fn wrapper(&self, form: &Form) -> Option<Form> {
+        is_definition(form).then_some(())?;
+        let syntax = def_syntax(form).ok()?;
+        let (Some(export), Content::Function(function)) = (&syntax.export, &syntax.content) else {
+            return None;
+        };
+        let Kind::Vector(params) = &function.params.kind else { return None };
+        let found = self.wit.export(syntax.name, export, params.len()).ok()??;
+        found.signature.has_exported().then(|| {
+            crate::export::wrapper(syntax.name, &found.path, &found.signature, export.span)
+        })
     }
 
     /// Resolves a definition's names, returning what `infer` needs.
@@ -1467,9 +1532,15 @@ impl Compiler {
             && let Some(found) =
                 self.wit.export(&name, &export, def.param_spans.len()).map_err(one)?
         {
-            let signature = self.wit_signature(&found.signature, export.span)?;
+            let is_wrapped = found.signature.has_exported() && !crate::export::is_wrapper(&name);
+            let types = match is_wrapped {
+                true => found.signature.clone(),
+                false => found.signature.shared(),
+            };
+            let signature = self.wit_signature(&types, export.span)?;
             expected = Some((signature, found.description));
-            exported = (Some(found.core_name), found.signature.borrows);
+            exported = ((!is_wrapped).then_some(found.core_name), found.signature.borrows);
+            self.state.def_mut(id).is_wrapped = is_wrapped;
         }
         let implementation = None;
         Ok((Input { id: Some(id), name, body, expected, concrete, implementation }, exported))
@@ -1490,6 +1561,7 @@ impl Compiler {
         let mut diagnostics = Vec::new();
         let mut inputs = HashMap::new();
         let mut failed: BTreeSet<DefId> = BTreeSet::new();
+        let mut reported = HashSet::new();
         for id in ids {
             match self.resolve(*id) {
                 Ok((mut input, (core_name, borrows))) => {
@@ -1504,7 +1576,11 @@ impl Compiler {
                     failed.insert(*id);
                     match recheck {
                         true => self.mark_broken(&[*id], errors),
-                        false => diagnostics.extend(errors),
+                        // One mistake is enough for all functions that use a resource.
+                        false => diagnostics.extend(errors.into_iter().filter(|error| {
+                            !error.message.starts_with(UNIMPLEMENTED)
+                                || reported.insert(error.message.clone())
+                        })),
                     }
                 }
             }
