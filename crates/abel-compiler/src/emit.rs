@@ -11,10 +11,12 @@ mod data;
 mod scalar;
 mod share;
 mod suspend;
+mod tidy;
 mod wit;
 
 use crate::ir::{Callee, Code, Expr, ExprKind, LoopId, Use};
 use crate::layout::Layouts;
+use crate::lower::Lowering;
 use crate::op::{Op, Unable};
 use crate::runtime::{self, Runtime};
 use crate::state::{DefKind, State};
@@ -76,9 +78,24 @@ pub struct Site {
     pub trap: Trap,
 }
 
+/// A function of a module, to explain the module's size.
+#[derive(Clone, Debug)]
+pub struct Part {
+    /// The namespace that its code comes from, or `None` if the compiler made it.
+    pub namespace: Option<String>,
+    /// The definition that it is part of, or what it does.
+    pub origin: String,
+    /// Its name, with its types if they say which version of a function it is.
+    pub name: String,
+    /// Bytes of its code.
+    pub size: usize,
+}
+
 #[derive(Debug, Default)]
 pub struct Output {
     pub wasm: Vec<u8>,
+    /// The module's functions, unless it is for a session.
+    pub parts: Vec<Part>,
     pub sites: Vec<Site>,
     /// Where a component's memory starts to be used for blocks.
     pub heap_start: u32,
@@ -138,6 +155,10 @@ pub struct Options {
     pub checked: bool,
     /// A mistake to make, which the checks must find.
     pub fault: Option<Fault>,
+    /// Names the functions in the module, as in sessions and checked builds.
+    pub names: bool,
+    /// Leaves out what only saves work: borrowing, taking parts and copies for known functions.
+    pub naive: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -200,6 +221,11 @@ pub fn hash_seed() -> Import {
     }
 }
 
+fn program<'a>(state: &'a State, exports: &[(String, DefId)], options: Options) -> Lowering<'a> {
+    let exports: Vec<_> = exports.iter().map(|(_, id)| *id).collect();
+    Lowering::program(state, &exports, options.naive)
+}
+
 /// Emits a module that exports `exports` and contains only what they use. It can import what
 /// `imports` has.
 pub fn component(
@@ -209,6 +235,7 @@ pub fn component(
     options: Options,
 ) -> Output {
     let mut emitter = Emitter::new(state, false, options);
+    emitter.lowering = program(state, exports, options);
     emitter.find_channels(exports, imports);
     emitter.find_replacements(exports);
     emitter.has_seed = imports.contains(&hash_seed());
@@ -231,6 +258,7 @@ pub fn support(options: Options) -> Vec<u8> {
 /// Emits a module that exports a macro as `MACRO`, and an allocator for its arguments.
 pub fn macro_module(state: &State, id: DefId) -> Output {
     let mut emitter = Emitter::new(state, false, Options::default());
+    emitter.lowering = Lowering::program(state, &[id], false);
     emitter.uses_realloc = true;
     emitter.direct = true;
     let function = emitter.function(Key::Def(id, 0));
@@ -241,6 +269,7 @@ pub fn macro_module(state: &State, id: DefId) -> Output {
 /// export `f` whose result must be dropped, it adds `release-f` to do that.
 pub fn module(state: &State, exports: &[(String, DefId)], options: Options) -> Output {
     let mut emitter = Emitter::new(state, false, options);
+    emitter.lowering = program(state, exports, options);
     emitter.find_replacements(exports);
     let mut all = Vec::new();
     for (name, id) in exports {
@@ -275,7 +304,7 @@ pub fn session(state: &State, unit: &Unit, name: &str, free_slot: u32, options: 
     }
     let mut exports = Vec::new();
     if let Some((ty, code)) = &unit.entry {
-        emitter.entry = Some(code.clone());
+        emitter.lowering.entry = Some(code.clone());
         if code.functions[0].suspends {
             exports.push((EVAL.to_owned(), emitter.function(Key::StartOne(None))));
             exports.push((FINISH.to_owned(), emitter.function(Key::FinishOne(None))));
@@ -326,6 +355,8 @@ enum Key {
     Box(Type),
     /// Gives up a reference to a block that holds a value.
     DropBox(Type),
+    /// Takes the value out of a box, which is freed if nothing else refers to it.
+    OpenBox(Type),
     /// Gives up a reference to a function's environment.
     DropEnv,
     /// Frees an environment with these types of values.
@@ -404,7 +435,7 @@ struct Emitter<'a> {
     /// are compiled this way, since nothing can wait while code is being compiled.
     direct: bool,
     name: String,
-    entry: Option<Arc<Code>>,
+    lowering: Lowering<'a>,
     types: Vec<(Vec<ValType>, Vec<ValType>)>,
     functions: Vec<Key>,
     /// Imported functions with their types.
@@ -448,6 +479,10 @@ struct Emitter<'a> {
 struct Body {
     /// Definition the code came from, or `None` for the entry.
     owner: Option<DefId>,
+    /// Whether it came from the library.
+    is_library: bool,
+    /// Whether its locals are put in order at the end, so that each can be used for one thing.
+    is_tidied: bool,
     /// Set for a function that may suspend.
     waiting: Option<suspend::Waiting>,
     params: u32,
@@ -465,6 +500,11 @@ struct Body {
 }
 
 impl<'a> Emitter<'a> {
+    /// Whether functions are made shorter at the end. That takes time that a session doesn't have.
+    fn tidies(&self) -> bool {
+        !self.session && !self.options.naive
+    }
+
     fn new(state: &'a State, session: bool, options: Options) -> Self {
         Self {
             state,
@@ -472,7 +512,7 @@ impl<'a> Emitter<'a> {
             session,
             direct: false,
             name: String::new(),
-            entry: None,
+            lowering: Lowering::session(state, options.naive),
             types: Vec::new(),
             functions: Vec::new(),
             imports: Vec::new(),
@@ -520,13 +560,22 @@ impl<'a> Emitter<'a> {
 
     /// Starts a function, returning its type as well.
     fn new_function(&mut self, params: Vec<ValType>, results: Vec<ValType>) -> (u32, Body) {
-        let mut body = Body::new(None);
+        let mut body = Body::new(None, self.tidies());
         body.params = params.len() as u32;
         (self.type_index(params, results), body)
     }
 
+    /// Whether blocks say what type they are for, which only sessions and tests ask.
+    fn keeps_tags(&self) -> bool {
+        self.session || self.options.checked
+    }
+
     fn runtime_function(&mut self, name: &str) -> u32 {
         self.uses_memory = true;
+        let name = match name {
+            "alloc" if self.keeps_tags() => "tagged_alloc",
+            _ => name,
+        };
         self.function(Key::Runtime(Runtime::named(name)))
     }
 
@@ -608,24 +657,10 @@ impl<'a> Emitter<'a> {
         flat.into_iter().zip(first..).map(|(ty, i)| (I::GlobalGet(i), ty)).collect()
     }
 
-    fn code(&self, id: DefId) -> &'a Arc<Code> {
-        match self.state.def(id).kind.as_ref().unwrap() {
-            DefKind::Function { code, .. } | DefKind::Value { code, .. } => code,
-            _ => unreachable!("other definitions have no code"),
-        }
-    }
-
-    /// The code of a definition, or of the entry.
-    fn owner_code(&self, owner: Option<DefId>) -> Arc<Code> {
-        match owner {
-            Some(id) => self.code(id).clone(),
-            None => self.entry.clone().unwrap(),
-        }
-    }
-
     /// The initial values of a component's globals that need no code to initialize.
     fn constant(&mut self, id: DefId) -> Option<Vec<ConstExpr>> {
-        let body = &self.code(id).functions[0].body;
+        let code = self.lowering.code(Some(id));
+        let body = &code.functions[0].body;
         if let ExprKind::String(text) = &body.kind {
             self.uses_memory = true;
             let address = match text.is_empty() {
@@ -797,6 +832,11 @@ impl<'a> Emitter<'a> {
         mut exports: Vec<(String, u32)>,
         slots: &[(u32, u32)],
     ) -> Output {
+        if self.tidies() {
+            for (ty, body) in &mut bodies {
+                body.tidy(&self.types[*ty as usize].0);
+            }
+        }
         if !self.session && !self.options.checked {
             bodies = self.share(bodies, &mut exports);
         }
@@ -880,10 +920,15 @@ impl<'a> Emitter<'a> {
         let mut functions = FunctionSection::new();
         let mut code = CodeSection::new();
         let mut sites = Vec::new();
+        let mut parts = Vec::new();
         for (index, (ty, body)) in bodies.into_iter().enumerate() {
             functions.function(ty);
             let index = function_index(index as u32);
-            code.function(&body.encode(index, &mut sites, global_index, function_index));
+            let function = body.encode(index, &mut sites, global_index, function_index);
+            if !self.session {
+                parts.push(function.byte_len());
+            }
+            code.function(&function);
         }
         module.section(&functions);
         if !self.session && self.uses_table {
@@ -920,13 +965,11 @@ impl<'a> Emitter<'a> {
         let all_slots: Vec<_> = slots.iter().copied().chain(own_slots).collect();
         if !all_slots.is_empty() {
             let mut elements = ElementSection::new();
-            for (slot, function) in &all_slots {
-                let offset = ConstExpr::i32_const(*slot as i32);
-                elements.active(
-                    None,
-                    &offset,
-                    Elements::Functions((&[function_index(*function)][..]).into()),
-                );
+            // Slots that follow each other are filled together.
+            for slots in all_slots.chunk_by(|a, b| a.0 + 1 == b.0) {
+                let offset = ConstExpr::i32_const(slots[0].0 as i32);
+                let functions: Vec<_> = slots.iter().map(|(_, f)| function_index(*f)).collect();
+                elements.active(None, &offset, Elements::Functions(functions.into()));
             }
             module.section(&elements);
         }
@@ -944,7 +987,7 @@ impl<'a> Emitter<'a> {
         if self.uses_memory && !self.session {
             module.section(&runtime::data(&self.data));
         }
-        if self.session || self.options.checked {
+        if self.session || self.options.checked || self.options.names {
             let mut names = NameMap::new();
             for (index, (import, _)) in self.imports.iter().enumerate() {
                 names.append(index as u32, &format!("{}#{}", import.module, import.name));
@@ -974,7 +1017,7 @@ impl<'a> Emitter<'a> {
                     Holder::Finally
                 }
                 Key::Wrapper(owner, Some(index), _)
-                    if self.owner_code(*owner).functions[*index].name.ends_with(RESTORE) =>
+                    if self.lowering.code(*owner).functions[*index].name.ends_with(RESTORE) =>
                 {
                     restores.push(slot);
                     continue;
@@ -983,10 +1026,13 @@ impl<'a> Emitter<'a> {
             };
             holders.push((slot, holder));
         }
+        let parts = self.functions.iter().zip(parts);
+        let parts = parts.map(|(key, size)| self.describe(key, size)).collect();
         let heap_start = runtime::heap_start(self.data.len() as u32);
         let hashes = self.hashes();
         Output {
             hashes,
+            parts,
             wasm,
             sites,
             heap_start,
@@ -1003,20 +1049,71 @@ impl<'a> Emitter<'a> {
         }
     }
 
+    /// Says where a function comes from.
+    fn describe(&self, key: &Key, size: usize) -> Part {
+        let name = self.function_name(key);
+        let made = |what: &str| (None, what.to_owned());
+        let (namespace, origin) = match key {
+            Key::Def(id, _)
+            | Key::Broken(id)
+            | Key::InitOne(id)
+            | Key::StartOne(Some(id))
+            | Key::FinishOne(Some(id))
+            | Key::Resume(Some(id), _)
+            | Key::Cancel(Some(id), _) => {
+                let def = self.state.def(self.state.origin(*id));
+                (Some(def.namespace.clone()), def.name.clone())
+            }
+            Key::Export(_)
+            | Key::Start(_)
+            | Key::Done(_)
+            | Key::Run(_)
+            | Key::DropArgs(..)
+            | Key::DropLent(..)
+            | Key::TakeResult(_)
+            | Key::Convert(..)
+            | Key::DropResult(_)
+            | Key::PostReturn(_) => made("calls between components"),
+            Key::Wrapper(..) | Key::DropEnv | Key::DropCaptures(_) | Key::DropGuard(_) => {
+                made("function values")
+            }
+            Key::Runtime(_) => made("runtime"),
+            Key::Equal(..) | Key::EqualEntries(..) | Key::Hash(_) => made("comparing and hashing"),
+            Key::RetainItems(_) | Key::Conj(_) | Key::Append(_) | Key::Unique(_) => made("arrays"),
+            Key::Load(_)
+            | Key::Store(_)
+            | Key::Retain(_)
+            | Key::Drop(_)
+            | Key::Release(_)
+            | Key::Box(_)
+            | Key::DropBox(_)
+            | Key::OpenBox(_)
+            | Key::DropArray(_)
+            | Key::DropResource(_)
+            | Key::DropAll(_) => made("moving and dropping values"),
+            _ => made("other"),
+        };
+        Part { namespace, origin, name, size }
+    }
+
     fn function_name(&self, key: &Key) -> String {
         let code = |code: &Code, i: usize| code.functions[i].name.clone();
         let helper = |what: &str, ty: &Type| format!("{what} {ty}");
         match key {
             Key::Def(id, i) => {
-                format!("{}/{}", self.state.def(*id).namespace, code(self.code(*id), *i))
+                format!(
+                    "{}/{}",
+                    self.state.def(*id).namespace,
+                    code(&self.lowering.code(Some(*id)), *i)
+                )
             }
             Key::Broken(id) => self.state.def(*id).name.clone(),
-            Key::Entry(i) => code(self.entry.as_ref().unwrap(), *i),
+            Key::Entry(i) => code(&self.lowering.code(None), *i),
             Key::Init | Key::DropAll(_) => "init".into(),
             Key::InitOne(id) => self.state.def(*id).name.clone(),
             Key::StartOne(owner) | Key::FinishOne(owner) => match owner {
                 Some(id) => self.state.def(*id).name.clone(),
-                None => code(self.entry.as_ref().unwrap(), 0),
+                None => code(&self.lowering.code(None), 0),
             },
             Key::MulOverflows { .. } => "mul-overflows".into(),
             Key::Runtime(function) => function.name().into(),
@@ -1026,6 +1123,7 @@ impl<'a> Emitter<'a> {
             Key::Drop(ty) | Key::Release(ty) | Key::DropArray(ty) => helper("drop", ty),
             Key::Box(ty) => helper("box", ty),
             Key::DropBox(ty) => helper("drop-box", ty),
+            Key::OpenBox(ty) => helper("open-box", ty),
             Key::DropEnv | Key::DropCaptures(_) => "drop-function".into(),
             Key::DropGuard(_) => "on-drop".into(),
             Key::RetainItems(ty) => helper("retain-items", ty),
@@ -1037,12 +1135,12 @@ impl<'a> Emitter<'a> {
             Key::Hash(ty) => helper("hash", ty),
             Key::Wrapper(owner, local, _) => match (owner, local) {
                 (Some(id), None) => self.state.def(*id).name.clone(),
-                (owner, local) => code(&self.owner_code(*owner), local.unwrap()),
+                (owner, local) => code(&self.lowering.code(*owner), local.unwrap()),
             },
             Key::Export(id) => format!("export {}", self.state.def(*id).name),
             Key::Start(id) | Key::Done(id) | Key::Run(id) => self.state.def(*id).name.clone(),
-            Key::Resume(id, i) => format!("resume {}", code(&self.owner_code(*id), *i)),
-            Key::Cancel(id, i) => format!("cancel {}", code(&self.owner_code(*id), *i)),
+            Key::Resume(id, i) => format!("resume {}", code(&self.lowering.code(*id), *i)),
+            Key::Cancel(id, i) => format!("cancel {}", code(&self.lowering.code(*id), *i)),
             Key::DropArgs(ty, _) | Key::DropLent(ty, _) => helper("drop-args", ty),
             Key::DropResource(ty) => helper("drop", ty),
             Key::DropResult(ty) => helper("drop-result", ty),
@@ -1083,7 +1181,7 @@ impl<'a> Emitter<'a> {
             Key::Init => unreachable!("built by `finish`"),
             helper => return self.helper(&helper),
         };
-        let code = self.owner_code(owner);
+        let code = self.lowering.code(owner);
         if let Some(id) = owner
             && self.direct
             && self.state.is_async_import(id)
@@ -1112,6 +1210,7 @@ impl<'a> Emitter<'a> {
         }
         let (ty, mut body) = self.new_function(params, results);
         body.owner = owner;
+        body.is_library = function.is_library || owner.is_some_and(|id| self.is_library(id));
         for (local, slots, ty) in names {
             body.names.insert(local, slots);
             body.types.insert(local, ty);
@@ -1140,13 +1239,14 @@ impl<'a> Emitter<'a> {
     fn runtime(&mut self, function: Runtime) -> (u32, Body) {
         let source = function.source();
         let ty = self.type_index(source.params.clone(), source.results.clone());
-        let mut body = Body::new(None);
+        let mut body = Body::new(None, self.tidies());
         body.params = source.params.len() as u32;
         body.locals = source.locals.clone();
         let mut uses_table = false;
         let is_task = function.name().starts_with("fiber");
         let checked = is_task && self.options.checked;
-        source.copy(&mut Copy { emitter: self, checked }, |i| {
+        let tagged = self.keeps_tags() && function.name() != "tagged_alloc";
+        source.copy(&mut Copy { emitter: self, checked, tagged }, |i| {
             uses_table |= matches!(i, I::CallIndirect { .. });
             body.push(i);
         });
@@ -1187,9 +1287,11 @@ impl<'a> Emitter<'a> {
                 }
                 body.push_slots(&slots, &self.flat(&expr.ty));
             }
-            ExprKind::Value(id) => {
+            ExprKind::Value(id, usage) => {
                 let slots = self.global(*id);
-                self.retain(body, &slots, &expr.ty);
+                if *usage != Use::Borrow {
+                    self.retain(body, &slots, &expr.ty);
+                }
                 body.push_slots(&slots, &self.flat(&expr.ty));
             }
             ExprKind::Op(Op::Recoveries, _) => {
@@ -1282,7 +1384,7 @@ impl<'a> Emitter<'a> {
                 body.push(I::Br(body.depth - body.loops[id]));
             }
             ExprKind::Import(import, borrows) => {
-                let code = self.owner_code(body.owner);
+                let code = self.lowering.code(body.owner);
                 let params: Vec<_> = (code.functions[0].params.iter())
                     .map(|local| (body.names[local].clone(), body.types[local].clone()))
                     .collect();
@@ -1330,8 +1432,11 @@ impl<'a> Emitter<'a> {
     /// Moves the value on the stack to a local.
     fn bind(&mut self, body: &mut Body, local: LocalId, ty: &Type) {
         let flat = self.flat(ty);
-        let slots: data::Slots =
-            flat.iter().map(|ty| (I::LocalGet(body.new_local(*ty)), *ty)).collect();
+        // A function that waits has locals for what it saves from the start.
+        let slots: data::Slots = match body.names.get(&local) {
+            Some(slots) => slots.clone(),
+            None => flat.iter().map(|ty| (I::LocalGet(body.new_local(*ty)), *ty)).collect(),
+        };
         for (get, _) in slots.iter().rev() {
             let I::LocalGet(index) = get else { unreachable!() };
             body.push(I::LocalSet(*index));
@@ -1348,8 +1453,15 @@ impl<'a> Emitter<'a> {
 
     /// Whether a call leads from the user's code to the library.
     fn enters_library(&self, body: &Body, callee: Callee) -> bool {
-        let is_library = |id| self.state.is_library(self.state.origin(id));
-        matches!(callee, Callee::Def(id) if is_library(id)) && !body.owner.is_some_and(is_library)
+        !body.is_library
+            && match callee {
+                Callee::Def(id) => self.is_library(id),
+                Callee::Local(index) => self.lowering.code(body.owner).functions[index].is_library,
+            }
+    }
+
+    fn is_library(&self, id: DefId) -> bool {
+        self.state.is_library(self.state.origin(id))
     }
 
     /// The function that code in a body refers to.
@@ -1393,12 +1505,15 @@ struct Copy<'e, 'a> {
     emitter: &'e mut Emitter<'a>,
     /// Whether to call versions that overwrite what they free.
     checked: bool,
+    /// Whether to call versions that keep the tags of what they allocate.
+    tagged: bool,
 }
 
 impl runtime::Link for Copy<'_, '_> {
     fn function(&mut self, function: Runtime) -> u32 {
         let function = match function.name() {
             "free" if self.checked => Runtime::named("checked_free"),
+            "alloc" if self.tagged => Runtime::named("tagged_alloc"),
             _ => function,
         };
         self.emitter.function(Key::Runtime(function))
@@ -1439,9 +1554,11 @@ fn constant(expr: &Expr) -> Option<ConstExpr> {
 }
 
 impl Body {
-    fn new(owner: Option<DefId>) -> Self {
+    fn new(owner: Option<DefId>, is_tidied: bool) -> Self {
         Self {
             owner,
+            is_tidied,
+            is_library: false,
             waiting: None,
             params: 0,
             locals: Vec::new(),
@@ -1485,8 +1602,8 @@ impl Body {
     /// A local for use within one operation.
     fn temp(&mut self, ty: ValType) -> u32 {
         match self.free.iter().position(|(t, _)| *t == ty) {
-            Some(i) => self.free.swap_remove(i).1,
-            None => self.new_local(ty),
+            Some(i) if !self.is_tidied => self.free.swap_remove(i).1,
+            _ => self.new_local(ty),
         }
     }
 

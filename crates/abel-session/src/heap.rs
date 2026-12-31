@@ -70,7 +70,7 @@ pub fn watched(memory: &[u8]) -> Vec<(u32, u32)> {
     if table == 0 {
         return Vec::new();
     }
-    let count = runtime::capacity(memory[table as usize - 8].into()) / 4 - 1;
+    let count = runtime::capacity(memory, table) / 4 - 1;
     let entries = (0..count).map(|id| (word(table + 4 + 4 * id), id));
     entries.filter(|(event, _)| event & 1 == 1).map(|(event, id)| (word(event - 1), id)).collect()
 }
@@ -309,24 +309,14 @@ impl Heap<'_> {
             self.in_memory(memory, ty, address + 48, &mut found);
         }
         let (expected, links) = self.references(memory, &blocks, roots, tasks, found);
-        let mut write = |at: u32, word: u32| {
-            memory[at as usize..][..4].copy_from_slice(&word.to_le_bytes());
-        };
-        let mut lists = [0; 64];
-        for block in blocks.iter().rev().filter(|b| !b.is_permanent()) {
-            let header = block.address - 8;
-            match expected.get(&block.address) {
-                Some(count) => write(header + 4, *count),
-                None => {
-                    write(header + 4, u32::MAX);
-                    write(block.address, lists[block.class as usize]);
-                    lists[block.class as usize] = header;
-                }
+        for block in blocks.iter().filter(|block| !block.is_permanent()) {
+            if let Some(count) = expected.get(&block.address) {
+                memory[block.address as usize - 4..][..4].copy_from_slice(&count.to_le_bytes());
             }
         }
-        for class in runtime::CLASSES {
-            write(4 * class, lists[class as usize]);
-        }
+        runtime::rebuild(memory, &blocks, |block| {
+            !block.is_permanent() && !expected.contains_key(&block.address)
+        });
         links
     }
 }

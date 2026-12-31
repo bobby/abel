@@ -1,5 +1,5 @@
 //! Runs each file in `tests/corpus` in several ways: form by form in a session, and
-//! compiled as a whole to a module and, if all results are scalars, to a component.
+//! compiled as a whole to a module, with and without borrowing, and, if all results are scalars, to a component.
 //! All must give the expected results, and leave nothing behind in memory.
 //!
 //! A line that starts with `;=>` says what the form above it gives: a value with its
@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, Ordering::SeqCst};
 use wasmtime::{Engine, Instance, Linker, Module, Store, Val, component};
 
-const CHECKED: Options = Options { checked: true, fault: None };
+const CHECKED: Options = Options { checked: true, fault: None, names: false, naive: false };
 
 struct Case {
     source: String,
@@ -135,13 +135,13 @@ fn runs(case: &Case) -> bool {
 }
 
 /// Calls the cases of a program's core module, checking memory after each.
-fn module_results(cases: &[Case], compiler: &Compiler, results: &mut [String]) {
+fn module_results(cases: &[Case], compiler: &Compiler, options: Options, results: &mut [String]) {
     let state = compiler.state();
     let exports: Vec<_> = (state.defs())
         .filter(|(_, def)| def.export.is_some())
         .map(|(id, def)| (def.name.clone(), id))
         .collect();
-    let output = emit::module(state, &exports, CHECKED);
+    let output = emit::module(state, &exports, options);
     let engine = Engine::default();
     let module = Module::new(&engine, &output.wasm).unwrap();
     let mut store = Store::new(&engine, ());
@@ -339,9 +339,11 @@ fn run(cases: &[Case]) -> Vec<(&'static str, Vec<String>)> {
             return all;
         }
     };
-    let mut module = results.clone();
-    module_results(cases, &compiler, &mut module);
-    all.push(("module", module));
+    for (name, naive) in [("module", false), ("naive module", true)] {
+        let mut module = results.clone();
+        module_results(cases, &compiler, Options { naive, ..CHECKED }, &mut module);
+        all.push((name, module));
+    }
     let mut component = results;
     component_results(cases, &program, &mut component);
     all.push(("component", component));
@@ -384,6 +386,34 @@ fn corpus() {
         threads.into_iter().map(|thread| thread.join().unwrap()).collect()
     });
     assert!(report.is_empty(), "\n{report}");
+}
+
+/// Components have copies of the library's functions, and their code in place of calls. What goes
+/// wrong there is still the fault of the program's own code.
+#[test]
+fn failures_in_copies_are_explained() {
+    let cases = [
+        ("(reduce (fn [a b] (+ a b)) items)", "(reduce (fn [a b] (+ a b)) items)"),
+        ("(count (map (fn [i] (nth items i)) [0]))", "(nth items i)"),
+        ("(transduce (comp (map (fn [i] (nth items i))) (filter even?)) + 0 [1])", "(nth items i)"),
+        ("(count (filter (comp even? (fn [x] (quot x 0))) [1]))", "(quot x 0)"),
+        ("(count (map (partial-nth items) [0]))", "(nth items i)"),
+    ];
+    for (body, blamed) in cases {
+        let text = format!(
+            "(defn partial-nth [^(Vec s64) items] (fn [i] (nth items i)))
+             (defn ^:export run ^s64 [] (let [^(Vec s64) items []] {body}))"
+        );
+        let compiler = compile(&text).unwrap_or_else(|e| panic!("{}", describe(&e)));
+        let component = Packages::default().build(&compiler).unwrap();
+        let running = Program::new(&component.bytes).unwrap();
+        let source = Some((compiler.state(), &compiler.sources, &component.sites[..]));
+        let Err(Error::Trap(diagnostic)) = running.invoke("run", &[], source) else {
+            panic!("{body} works")
+        };
+        let span = diagnostic.labels.first().unwrap_or_else(|| panic!("{diagnostic:?}")).span;
+        assert_eq!(&text[span.start as usize..span.end as usize], blamed, "{body}");
+    }
 }
 
 #[test]

@@ -366,7 +366,8 @@ fn components_pass_generated_types() {
 #[test]
 fn a_session_passes_generated_types() {
     let engine = Engine::default();
-    let options = abel_compiler::emit::Options { checked: true, fault: None };
+    let options =
+        abel_compiler::emit::Options { checked: true, fault: None, names: false, naive: false };
     let packages = Packages::parse(&wit(), None).unwrap();
     let mut session = Session::with_options(Box::new(NoLoader), packages, options).unwrap();
     session.host().add("rust", &RUST).unwrap();

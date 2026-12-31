@@ -4,7 +4,7 @@ mod describe;
 mod program;
 mod wasi;
 
-use abel_compiler::emit::{self, Site};
+use abel_compiler::emit::{self, Part, Site};
 use abel_compiler::suspend::LIFT;
 use abel_compiler::wit::{ExportType, Import, Interface, Wit, WitSignature};
 use abel_compiler::{Class, Compiler, DefId, Export, State};
@@ -70,6 +70,8 @@ pub struct Component {
     pub bytes: Vec<u8>,
     /// Size of the core module inside.
     pub core_size: usize,
+    /// The core module's functions.
+    pub parts: Vec<Part>,
     /// Where the core module's code can trap.
     pub sites: Vec<Site>,
     /// Whether anyone can find keys that make its maps slow, because its world doesn't import
@@ -365,7 +367,7 @@ impl Packages {
         let bytes = encoded
             .map_err(|e| vec![Diagnostic::new(format!("can't encode the component: {e:?}"))])?;
         let known_hashes = output.hashes && !output.imports.contains(&seed);
-        Ok(Component { bytes, core_size, sites: output.sites, known_hashes })
+        Ok(Component { bytes, core_size, parts: output.parts, sites: output.sites, known_hashes })
     }
 
     fn missing_import(&self, state: &State, import: &Import) -> Diagnostic {

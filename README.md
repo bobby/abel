@@ -17,6 +17,7 @@ types, protocols, macros, a core library, and calls to other components through 
 cargo install --path crates/abel-cli
 abel run fact.abel --invoke 'fact(20)'   # 2432902008176640000
 abel build fact.abel                     # writes the component fact.wasm
+abel build fact.abel --sizes             # also shows what makes it large
 abel check fact.abel                     # only reports errors
 abel test fact.abel                      # runs the tests in it
 abel repl                                # evaluates forms as you type them
@@ -382,6 +383,8 @@ rustup target add wasm32-unknown-unknown
 `tests/corpus` holds language tests, each of which runs both in a session and as a
 component. `tests/components` has an interface with every kind of type, implemented in
 Rust and in Abel. `tests/diagnostics` holds expected error messages; accept changes to them
-with `UPDATE_EXPECTED=1 cargo test -p abel-session --test diagnostics`.
+with `UPDATE_EXPECTED=1 cargo test -p abel-session --test diagnostics`. `tests/performance` holds
+programs and what they are known to cost; if a change makes that better or worse on purpose, accept
+it with `UPDATE_EXPECTED=1 cargo test -p abel-session --test performance`.
 
 Work is tracked as git issues. List them with `git issue ls`.

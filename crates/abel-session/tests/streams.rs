@@ -182,7 +182,7 @@ fn streams_of_streams_arent_supported() {
 /// A session with the component that `SOURCE` makes.
 fn session() -> Session {
     let packages = Packages::parse(WIT, None).unwrap();
-    let options = Options { checked: true, fault: None };
+    let options = Options { checked: true, fault: None, names: false, naive: false };
     let mut session = Session::with_options(Box::new(NoLoader), packages, options).unwrap();
     session.host().add("source", &build("provider", SOURCE).unwrap()).unwrap();
     session.load_file("app.abel", APP).unwrap_or_else(|e| panic!("{}", show(&session, &e)));
@@ -408,7 +408,7 @@ world app { import pipes; }";
     use wasmtime::component::{FutureReader, StreamReader};
     type Outcome = std::result::Result<(), String>;
     let packages = Packages::parse(HOST, None).unwrap();
-    let options = Options { checked: true, fault: None };
+    let options = Options { checked: true, fault: None, names: false, naive: false };
     let mut session = Session::with_options(Box::new(NoLoader), packages, options).unwrap();
     let written = Arc::new(Mutex::new(Vec::new()));
     let known = written.clone();

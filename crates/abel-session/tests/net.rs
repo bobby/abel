@@ -171,7 +171,8 @@ const NEVER: &str = "
 ";
 
 fn session(net: bool) -> impl FnMut(&str) -> String {
-    let options = abel_compiler::emit::Options { checked: true, fault: None };
+    let options =
+        abel_compiler::emit::Options { checked: true, fault: None, names: false, naive: false };
     let mut session = Session::with_options(Box::new(NoLoader), Packages::wasi(), options).unwrap();
     session.host().grants.net = net;
     let mut eval = move |text: &str| {

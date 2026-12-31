@@ -1,0 +1,59 @@
+; Components compile functions for the known functions that they are given. That must not change
+; what they do.
+(defn twice [^(Fn [s64] s64) f ^s64 x] (f (f x)))
+(twice inc 1)
+;=> 3 : s64
+(twice (comp inc (comp (fn [x] (* x 2)) dec)) 5)
+;=> 17 : s64
+
+; Values of a loop refer to those before them.
+(defn sums [^(Fn [s64] s64) f]
+  (loop [a (f 1) b (f a) i 0] (if (= i 3) (tuple a b) (recur (f a) (+ a b) (inc i)))))
+(sums (fn [x] (* x 3)))
+;=> (tuple 81 48) : (Tuple s64 s64)
+
+; Functions are made in a loop, and capture what changes in it.
+(loop [i 0 all []]
+  (if (= i 3)
+    all
+    (let [add (fn [x] (+ x i))]
+      (recur (inc i) (conj all (twice add 10))))))
+;=> [10 12 14] : (Vec s64)
+
+; The function goes on to be a value.
+(let [all (map (fn [n] (fn [x] (+ x n))) [1 2 3]) add (fn [x] (+ x 100))]
+  (tuple (twice (nth all 1) 0) (twice add 0) ((nth (conj all add) 3) 1)))
+;=> (tuple 4 200 101) : (Tuple s64 s64 s64)
+
+; Arguments and functions are evaluated once, in order.
+(let [log (atom []) note (fn [x] (do (swap! log conj x) x))]
+  (tuple (twice (do (note 1) (fn [x] (+ x (note 2)))) (note 3)) (deref log)))
+;=> (tuple 7 [1 3 2 2]) : (Tuple s64 (Vec s64))
+
+; A function that calls itself with the function it was given, or another.
+(defn repeat-with ^s64 [^(Fn [s64] s64) f ^s64 n ^s64 x]
+  (if (= n 0) x (repeat-with (if (even? n) f dec) (- n 1) (f x))))
+(repeat-with (fn [x] (* x 2)) 4 5)
+;=> 18 : s64
+(defn deeper ^s64 [^(Fn [s64] s64) f ^s64 n]
+  (if (= n 0) (f 0) (deeper (fn [x] (f (+ x n))) (- n 1))))
+(deeper (fn [x] (* x 10)) 100)
+;=> 50500 : s64
+(defn again ^s64 [^(Fn [s64] s64) f ^s64 n] (if (< n 100) (recur f (f n)) n))
+(again (fn [x] (* x 7)) 1)
+;=> 343 : s64
+
+; Leaving a function early leaves only that function.
+(defn positive [^s64 x] (if (> x 0) (some x) (none)))
+(defn checked ^(Option s64) [^s64 x] (some (inc (? (positive x)))))
+(defn apply-to [f x] (f x))
+(tuple (apply-to checked 1) (apply-to checked -1))
+;=> (tuple (some 2) (none)) : (Tuple (Option s64) (Option s64))
+
+; Transducers with state start again for each reduction.
+(let [xf (comp (take 2) (map inc))]
+  (tuple (transduce xf + 0 [1 2 3]) (transduce xf + 0 [4 5 6])))
+;=> (tuple 5 11) : (Tuple s64 s64)
+
+(transduce (comp (map inc) (filter even?)) (fn [all x] (nth [all x] 5)) 0 [1 2 3])
+;=> trap: the index is out of range

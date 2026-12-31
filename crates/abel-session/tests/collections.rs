@@ -26,7 +26,7 @@ impl Random {
 }
 
 fn session() -> Session {
-    let options = Options { checked: true, fault: None };
+    let options = Options { checked: true, fault: None, names: false, naive: false };
     Session::with_options(Box::new(NoLoader), Packages::default(), options).unwrap()
 }
 

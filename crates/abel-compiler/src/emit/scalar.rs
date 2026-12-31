@@ -327,22 +327,15 @@ impl Emitter<'_> {
             }
             return;
         };
-        let sign_of = |x: (u32, u32), y: (u32, u32)| {
-            [
-                I::LocalGet(x.0),
-                I::LocalGet(x.1),
-                I::I64Xor,
-                I::LocalGet(y.0),
-                I::LocalGet(y.1),
-                I::I64Xor,
-                I::I64And,
-                I::I64Const(0),
-                I::I64LtS,
-            ]
-        };
         match (op, ty.is_signed()) {
-            (Op::Add, true) => body.extend(sign_of((a, r), (b, r))),
-            (Op::Sub, true) => body.extend(sign_of((a, b), (a, r))),
+            // The result must be less than the first operand exactly when the second is negative,
+            // or positive when it is subtracted.
+            (Op::Add | Op::Sub, true) => {
+                body.extend([I::LocalGet(r), I::LocalGet(a), I::I64LtS]);
+                body.extend([I::LocalGet(b), I::I64Const(0)]);
+                body.push(if op == Op::Add { I::I64LtS } else { I::I64GtS });
+                body.push(I::I32Ne);
+            }
             (Op::Add, false) => body.extend([I::LocalGet(r), I::LocalGet(a), I::I64LtU]),
             (Op::Sub, false) => body.extend([I::LocalGet(a), I::LocalGet(b), I::I64LtU]),
             (_, signed) => {

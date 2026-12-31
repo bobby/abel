@@ -22,7 +22,7 @@ impl Function {
     pub(crate) fn uses(&self, all: &mut Vec<DefId>) {
         fn visit(expr: &Expr, all: &mut Vec<DefId>) {
             match expr.kind {
-                ExprKind::Value(id)
+                ExprKind::Value(id, _)
                 | ExprKind::Call(Callee::Def(id), _)
                 | ExprKind::Closure(Callee::Def(id), _)
                     if !all.contains(&id) =>

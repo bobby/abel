@@ -435,7 +435,7 @@ fn run(
     Ok(Run { texts, calls, waits, left, cancelled })
 }
 
-const CHECKED: Options = Options { checked: true, fault: None };
+const CHECKED: Options = Options { checked: true, fault: None, names: false, naive: false };
 
 /// Runs an export with every order of events and each way that it can end, returning how
 /// many there are. It must give the expected result, and leave nothing behind.
@@ -618,7 +618,10 @@ fn a_call_can_be_an_operand() -> Result<()> {
 /// A compiler that forgets what the frame holds is caught.
 #[test]
 fn leaks_are_found() -> Result<()> {
-    let app = Compiled::new(APP, Options { checked: true, fault: Some(Fault::Leak) });
+    let app = Compiled::new(
+        APP,
+        Options { checked: true, fault: Some(Fault::Leak), names: false, naive: false },
+    );
     let run = run(&app, "greet", &[&["bob"]], None, &[Plan::CancelStarted])?;
     // The name and the greeting.
     assert_eq!(run.left, 2);
@@ -744,7 +747,7 @@ fn source(
 /// the outcome and how many blocks are left.
 fn race(fault: Option<Fault>, ms: u32) -> Result<(u32, usize)> {
     let engine = Engine::default();
-    let app = module(APP, Options { checked: true, fault });
+    let app = module(APP, Options { checked: true, fault, names: false, naive: false });
     let component = Component::new(&engine, composed(&app.wasm))?;
     let linker = source(&engine, |_| 20)?;
     // Time is simulated, so that each cancellation comes at a known point.
@@ -804,7 +807,7 @@ fn real_components() -> Result<()> {
 #[test]
 fn overlapping_calls() -> Result<()> {
     let engine = Engine::default();
-    let app = module(APP, Options { checked: true, fault: None });
+    let app = module(APP, Options { checked: true, fault: None, names: false, naive: false });
     let component = Component::new(&engine, composed(&app.wasm))?;
     let run = |seed: u32| {
         // Another order of events for each seed.
@@ -881,7 +884,11 @@ fn overlapping_calls_share_state() -> Result<()> {
   (let [all @present]
     (reset! present (filter (fn [other] (not= other name)) all))
     (reduce (fn [out other] (str out other " ")) "" all)))"#;
-    let mut app = module_for("room", text, Options { checked: true, fault: None });
+    let mut app = module_for(
+        "room",
+        text,
+        Options { checked: true, fault: None, names: false, naive: false },
+    );
     let component = Component::new(&engine, encode(&mut app.wasm, "room"))?;
     let linker = source(&engine, |key| key.parse().unwrap())?;
     let runtime =
@@ -908,11 +915,19 @@ fn overlapping_calls_share_state() -> Result<()> {
 /// that wait themselves.
 #[test]
 fn programs_wait_for_imports() -> Result<()> {
-    let app = encode_bytes(&mut module(APP, Options { checked: true, fault: None }).wasm, "plain");
+    let app = encode_bytes(
+        &mut module(APP, Options { checked: true, fault: None, names: false, naive: false }).wasm,
+        "plain",
+    );
     let relay = r#"(ns relay (:require ["demo:wait/jobs" :as jobs]))
 (defn ^:export twice [name] (str (jobs/greet name) "; " (jobs/greet (str name "2"))))"#;
     let relay = encode_bytes(
-        &mut module_for("relay", relay, Options { checked: true, fault: None }).wasm,
+        &mut module_for(
+            "relay",
+            relay,
+            Options { checked: true, fault: None, names: false, naive: false },
+        )
+        .wasm,
         "relay",
     );
     let mut program = Program::new(&relay)?;
@@ -952,7 +967,12 @@ fn atomic_adds_no_code() {
     (str found n name)))"#;
     let module = |name: &str| {
         let text = text.replace("BODY", name);
-        module_for("room", &text, Options { checked: false, fault: None }).wasm
+        module_for(
+            "room",
+            &text,
+            Options { checked: false, fault: None, names: false, naive: false },
+        )
+        .wasm
     };
     assert!(module("atomic") == module("do"));
 }

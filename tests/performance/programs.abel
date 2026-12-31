@@ -1,0 +1,92 @@
+; What `crates/abel-session/tests/performance.rs` measures. Each function returns a number, so
+; that wrong results are noticed too.
+(ns performance (:require [abel.string :as string]))
+
+; Numbers and calls.
+
+(defn fib [n] (if (< n 2) n (+ (fib (- n 1)) (fib (- n 2)))))
+
+(defn ^:export calls [] (fib 20))
+
+; Sequences.
+
+(def ^:private numbers (vec (range 0 10000)))
+
+(defn ^:export reduce-once []
+  (reduce (fn [total x] (let [y (inc x)] (if (even? y) (+ total y) total))) 0 numbers))
+
+(defn ^:export pipeline []
+  (transduce (comp (map inc) (filter even?)) + 0 numbers))
+
+(defn ^:export eager []
+  (reduce + 0 (filter even? (map inc numbers))))
+
+; Persistent collections.
+
+(defn ^:export vector-updates []
+  (let [v (reduce conj [] (range 0 2000))]
+    (reduce + 0 (reduce (fn [v i] (update-or v i 0 inc)) v (range 0 2000)))))
+
+(defn ^:export map-updates []
+  (let [m (reduce (fn [m i] (assoc m i (* i i))) {} (range 0 2000))
+        m (reduce (fn [m i] (update-or m i 0 inc)) m (range 0 2000))]
+    (reduce (fn [total i] (+ total (get m i 0))) 0 (range 0 2000))))
+
+; The old versions stay in use, so nothing can be changed in place.
+(defn ^:export shared-versions []
+  (let [v (vec (range 0 100))
+        all (map (fn [i] (assoc v i 0)) (range 0 100))]
+    (reduce (fn [total v] (+ total (reduce + 0 v))) 0 all)))
+
+(defn ^:export atoms []
+  (let [a (atom [])]
+    (loop [i 0]
+      (when (< i 2000)
+        (swap! a conj i)
+        (recur (inc i))))
+    (count @a)))
+
+(defn ^:export sorted []
+  (first-or (sort (map (fn [i] (rem (* i 7919) 1000)) (range 0 1000)))))
+
+(defn first-or [^(Vec s64) v] (match (first v) (some x) x (none) 0))
+
+; Records and variants.
+
+(defrecord Particle [^string name ^f64 x ^f64 y ^s64 steps])
+
+(defn move [^Particle p]
+  (-> p (assoc :x (+ (:x p) 1.0)) (assoc :y (- (:y p) 1.0)) (assoc :steps (inc (:steps p)))))
+
+(defn ^:export records []
+  (loop [p (->Particle (str "a" 1) 0.0 0.0 0) i 0]
+    (if (< i 5000) (recur (move p) (inc i)) (+ (:steps p) (if (= (:name p) "a1") 2 0)))))
+
+(defvariant Tree (leaf) (node [^Tree left ^s64 value ^Tree right]))
+
+(defn insert [^Tree t ^s64 x]
+  (match t
+    (leaf) (node (leaf) x (leaf))
+    (node l v r) (cond (< x v) (node (insert l x) v r)
+                       (> x v) (node l v (insert r x))
+                       :else (node l v r))))
+
+(defn has? [^Tree t ^s64 x]
+  (match t
+    (leaf) false
+    (node l v r) (cond (< x v) (has? l x) (> x v) (has? r x) :else true)))
+
+(defn sum [^Tree t]
+  (match t (leaf) 0 (node l v r) (+ (sum l) (+ v (sum r)))))
+
+(defn ^:export trees []
+  (let [t (reduce (fn [t i] (insert t (rem (* i 7919) 1009))) (leaf) (range 0 1000))
+        found (count (filter (fn [i] (has? t i)) (range 0 1000)))]
+    (+ found (sum t))))
+
+; Text.
+
+(defn ^:export words []
+  (let [text (string/join " " (map (fn [i] (str "word" (rem i 50))) (range 0 1000)))
+        counts (frequencies (string/split text " "))]
+    (+ (count counts) (get counts "word7" 0))))

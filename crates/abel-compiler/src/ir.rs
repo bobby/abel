@@ -1,7 +1,7 @@
 //! Typed code: every expression has a concrete type and every name is resolved.
 //!
-//! `infer` produces it without regard to memory, and `own` then decides which uses move
-//! a value and where values are dropped.
+//! `infer` produces it without regard to memory. `lower` then decides which uses move a value
+//! and where values are dropped, among other things.
 
 use crate::modes::{Declared, Modes};
 use crate::op::Op;
@@ -9,7 +9,7 @@ use crate::types::Type;
 use crate::wit::Import;
 use crate::{DefId, LocalId};
 use abel_syntax::Span;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 /// The code of one definition. The first function is the definition itself (or a
@@ -45,6 +45,8 @@ pub struct Function {
     pub ret_modes: Option<Modes>,
     /// Whether it is compiled so that it can wait. See `suspend`.
     pub suspends: bool,
+    /// Whether it is a copy of a function of the library, which others may have in their code.
+    pub is_library: bool,
     pub body: Expr,
 }
 
@@ -79,7 +81,8 @@ pub enum ExprKind {
     Float(u64),
     String(Arc<str>),
     Local(LocalId, Use),
-    Value(DefId),
+    /// The value of a definition, which stays there.
+    Value(DefId, Use),
     Op(Op, Vec<Expr>),
     Call(Callee, Vec<Expr>),
     /// Calls a function value, which comes first.
@@ -143,6 +146,16 @@ pub struct Place {
     pub last: bool,
     /// Whether the part is only looked at while the local keeps it.
     pub borrowed: bool,
+    /// Whether the part leaves the local, whose last use comes soon after.
+    pub taken: bool,
+    /// At the last use, the paths of the parts that were taken before.
+    pub gone: Vec<Vec<(usize, usize)>>,
+}
+
+impl Place {
+    pub fn new(local: LocalId, path: Vec<(usize, usize)>) -> Self {
+        Self { local, path, last: false, borrowed: false, taken: false, gone: Vec::new() }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -217,10 +230,72 @@ impl Expr {
             | ExprKind::Float(_)
             | ExprKind::String(_)
             | ExprKind::Local(..)
-            | ExprKind::Value(_)
+            | ExprKind::Value(..)
             | ExprKind::Import(..)
             | ExprKind::Project(_)
             | ExprKind::Matches(..) => {}
         }
     }
+
+    /// The same as `parts`, to change them.
+    pub fn parts_mut(&mut self, visit: &mut dyn FnMut(&mut Expr)) {
+        match &mut self.kind {
+            ExprKind::Op(_, all)
+            | ExprKind::Call(_, all)
+            | ExprKind::CallValue(all)
+            | ExprKind::Closure(_, all)
+            | ExprKind::Make(_, all)
+            | ExprKind::Array(all)
+            | ExprKind::Recur(_, _, all) => all.iter_mut().for_each(visit),
+            ExprKind::Let(_, value, body) => {
+                visit(value);
+                visit(body);
+            }
+            ExprKind::Do(first, last) => {
+                first.iter_mut().for_each(&mut *visit);
+                visit(last);
+            }
+            ExprKind::If(condition, then, other) => {
+                visit(condition);
+                visit(then);
+                visit(other);
+            }
+            ExprKind::Loop(l) => {
+                l.values.iter_mut().for_each(&mut *visit);
+                visit(&mut l.body);
+            }
+            ExprKind::Await(wait) => visit(&mut wait.call),
+            ExprKind::Return(value) | ExprKind::Drop(_, value) => visit(value),
+            ExprKind::Unit
+            | ExprKind::Bool(_)
+            | ExprKind::Char(_)
+            | ExprKind::Int(_)
+            | ExprKind::Float(_)
+            | ExprKind::String(_)
+            | ExprKind::Local(..)
+            | ExprKind::Value(..)
+            | ExprKind::Import(..)
+            | ExprKind::Project(_)
+            | ExprKind::Matches(..) => {}
+        }
+    }
+}
+
+/// Finds the locals that an expression reads and those it binds.
+pub(crate) fn locals_in(expr: &Expr, used: &mut BTreeSet<LocalId>, bound: &mut BTreeSet<LocalId>) {
+    match &expr.kind {
+        ExprKind::Drop(locals, _) => used.extend(locals),
+        ExprKind::Local(local, _) => {
+            used.insert(*local);
+        }
+        ExprKind::Project(place) | ExprKind::Matches(place, _) => {
+            used.insert(place.local);
+        }
+        ExprKind::Let(local, ..) => {
+            bound.insert(*local);
+        }
+        ExprKind::Loop(l) => bound.extend(&l.params),
+        _ => {}
+    }
+    expr.parts(&mut |part| locals_in(part, used, bound));
 }

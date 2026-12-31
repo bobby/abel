@@ -135,7 +135,8 @@ fn before(case: &str, root: &TempDir) {
 #[test]
 fn a_session_uses_files() {
     let (root, given) = directories();
-    let options = abel_compiler::emit::Options { checked: true, fault: None };
+    let options =
+        abel_compiler::emit::Options { checked: true, fault: None, names: false, naive: false };
     let mut session = Session::with_options(Box::new(NoLoader), Packages::wasi(), options).unwrap();
     session.host().grants.dirs = given;
     let mut eval = |text: &str| {

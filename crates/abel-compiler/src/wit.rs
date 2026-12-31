@@ -389,6 +389,7 @@ impl Compiler {
             ret: ty.clone(),
             ret_modes: None,
             suspends: false,
+            is_library: false,
             body: Expr::new(ty.clone(), span, ExprKind::Make(0, Vec::new())),
         };
         let code = Arc::new(Code::of(none, Vec::new()));
@@ -604,6 +605,7 @@ fn import_code(import: Import, borrows: Vec<bool>, signature: &Signature, span: 
         ret: ret.clone(),
         ret_modes: None,
         suspends: import.suspends,
+        is_library: false,
         body: Expr::new(ret, span, ExprKind::Import(Arc::new(import), borrows.into())),
     };
     Code::of(function, signature.params.clone())

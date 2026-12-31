@@ -413,11 +413,10 @@ reduction. Pipelines of those make no collections in between, and stop early:
 ```
 
 A step returns a `Step`, which is `(continue result)` or `(reduced result)`. There is no
-step at the end as in Clojure, so `partition-all` is only eager. Transducers are functions
-that are called through function values: on a million integers, the first example took
-103 ms, the same with eager functions 116 ms, and one `reduce` with everything in its
-function 12 ms. What they save is memory and, with `take` and the like, work. The compiler
-could later copy a function for the functions it is given, and so make one loop of them.
+step at the end as in Clojure, so `partition-all` is only eager. In a component, the compiler
+copies functions for the functions that they are given (section 7), so the first example becomes
+one loop: on a million integers, it takes 1.5 ms, as does one `reduce` with everything in its
+function. In a session, each step is called through a function value.
 A transducer in a `def` has no type yet; a function that returns it works.
 
 Function parameters have no annotations in the library, so all of these functions accept
@@ -669,25 +668,51 @@ Counts are not atomic because an instance never runs Abel code in parallel.
 
 ### 4.2 Inferred ownership
 
-Programmers write no lifetimes, and don't need to say what is borrowed. A pass over the typed
-intermediate representation:
+Programmers write no lifetimes, and don't need to say what is borrowed. Lowering:
 
 1. Decides whether each parameter is **borrowed** or **consumed**.
 2. Inserts increments and drops, with each drop straight after the last use.
-3. Removes matching pairs and turns final uses into moves.
+3. Turns final uses into moves.
 4. Adds in-place update paths, guarded by a check that the count is one.
 
-Owned values are counted at run time too: a function that borrows one holds a reference
-of its own while it runs. Calls therefore work the same way for all values, and the rules
-in section 4.3 are only a check. The count of an owned value is one whenever its owner is
-the only one that uses it, which is what lets `freeze` keep a buffer's memory.
+A function borrows a parameter if it only looks at it. Its caller keeps the value and drops
+it after the call, if that was the last use. A local that names a part of something borrowed,
+such as the rest of a list, is borrowed too, so a function that walks through a list counts
+nothing. The analysis assumes that everything is borrowed and takes that back until nothing
+changes, which also decides it for functions that call each other. Consumed are:
+
+- what is returned, stored or captured as a whole.
+- what the function could change in place if it owned it: arrays and strings that it adds to, and
+  values whose parts it uses to make a value of the same type.
+- parameters of functions that are called from outside or can wait.
+- parameters that would make a loop of tail calls use more of the stack each time, because the
+  caller would still have to drop something. Tail calls that can't lead back to the same
+  function may become ordinary calls.
+
+A value that is taken apart at its last use gives its parts away, so nothing is counted for
+`(match tree (node left x right) (node (insert left y) x right))` as long as nobody else has the
+tree. Its parts that live in a block of their own are read from there, and if nothing else refers
+to the block, it is freed. The next block of the same size gets that memory, which costs a few
+instructions more than writing to the block directly, but works no matter which code comes between.
+Records are not in blocks at all, so `assoc` only changes locals. Arrays, and with them vectors,
+maps and sets, check the count of each block that an update leads to, and write to it if it is
+one. `swap!` takes the value out of the atom while its function runs, so that this works there too.
+
+A component is analyzed as a whole. In a session any definition can be replaced, so only
+local functions borrow there, and definitions consume all that they are given. A function
+value consumes its arguments as well: if its function borrows them, a small wrapper drops them.
+
+The rules in section 4.3 are only a check, and owned values are counted like all others. The
+count of an owned value is one whenever its owner is the only one that uses it, which is what
+lets `freeze` keep a buffer's memory.
 
 Drop code is generated per layout. Dropping long structures must not recurse
 without a bound, so recursive layouts use a work list: blocks that are waiting to be
 freed are linked to each other.
 
-The naive form of the pass (step 2 alone) comes first and stays available as a
-compiler flag, so tests can compare it with the optimized form.
+Borrowing and taking parts can be turned off with an option of the compiler, so tests can compare
+the results and the costs. For the programs in `tests/performance`, they save half of all changes
+of reference counts, and 96% of the increments where trees are read and rebuilt.
 
 ### 4.3 Owned values
 
@@ -791,9 +816,10 @@ allocations by type.
 
 ### 4.6 Layout
 
-- Counted objects have a header of two words before the payload: the size class with a
-  number for the type, and the count. Pointers refer to the payload. A count of zero
-  marks a literal, which is never freed.
+- Counted objects have a header of two words before the payload: the size of the block with
+  three flags, and the count. Pointers refer to the payload. A count of zero marks a literal,
+  which is never freed. In sessions and checked builds a block also ends with a number for its
+  type, so that leaks can be named.
 - In locals and between functions, a value is the list of core values into which the
   canonical ABI would flatten it.
 - A field whose type contains the record or variant itself is a pointer to a counted
@@ -807,10 +833,16 @@ allocations by type.
 - A closure is a function-table index and a counted environment, which starts with the
   index of its drop function. A local function that is only called needs neither: what
   it captures is passed as arguments, so a recursive one doesn't refer to itself.
-- The allocator uses size classes with free lists: powers of two and the sizes halfway
-  between, so at most a third of a block is unused. It is written in WAT, and the
-  compiler copies only the functions a module needs. Its state is in the first 256
-  bytes of memory, which lets every module of a session use its own copy.
+- The allocator keeps freed blocks of up to 448 bytes on a list for each size, which makes most
+  allocations a few instructions. It joins larger ones with their free neighbors at once, and
+  finds and splits them with eight bins for each power of two, so at most a ninth of a block is
+  unused. Before memory grows, all small free blocks are joined too. Memory that a program
+  freed is therefore available for every size, and a service that runs for a long time needs
+  no more than at its busiest moment, except for gaps between blocks that are still in use.
+- An array or string that grows in place gets room for half as much again.
+- The allocator is written in WAT, and the compiler copies only the functions a module needs,
+  about 1 KB. Its state is in the first 1168 bytes of memory, which lets every module of a
+  session use its own copy.
 
 ## 5. Asynchronous execution
 
@@ -1029,7 +1061,9 @@ drops what each has saved.
 What to save needs no analysis of its own. Once ownership is decided, the locals that the
 rest of a function mentions are exactly those that still have a value. A call that may
 suspend counts as an early return for this: what comes before it in the same expression
-gets a local first, so that nothing is on the stack.
+gets a local first, so that nothing is on the stack. All places in a function share the code
+that saves and loads locals. That moves some that a place doesn't need, but the code for each
+place would be long: a stream alone consists of ten values.
 
 A function value is called in one of the two ways, according to its type. A function that
 can't suspend, used where one may, gets a small wrapper.
@@ -1412,19 +1446,40 @@ Interceptors, as in Pedestal, and routing can be libraries on either level.
 
 ```text
 source → reader → macro expansion → name resolution → type and suspension inference
-  → typed IR → specialization → ownership → suspension lowering → Wasm → component
+  → typed IR → specialization → lowering (known functions → borrowing → ownership
+  → suspension) → Wasm → component
 ```
 
 - **Typed IR** has a concrete type for every expression. A generic function is kept as
   resolved source with its inferred type. Specializing it infers it again and fills in
-  the type variables, so later stages never see one.
+  the type variables, so later stages never see one. Inferring again is cheap: about 25 µs for
+  each copy, and 5 ms of the 140 ms that it takes to build the HTTP "hello" with its 182
+  copies. Keeping typed code with type variables in it would save less than that.
 - **Specialization** creates a copy for each combination of types. Only reachable code is
   specialized, which also removes dead code. A copy that needs ever larger types is an
   error. In a finished component, functions with the same code become one, also if they call
   each other. Most of those are copies for types with the same layout. Functions that can
   fail in different places stay separate, so that failures can be explained.
-- **Ownership** runs before suspension lowering, so saved frames have known owners.
+- **Known functions** are followed from where they are made to where they are called, in components
+  only. Calls of them are direct, a function that is given some is copied for them, and small code
+  takes the place of a call, as does that of any size if there is only one call. Code usually gets
+  smaller, because the copies replace the functions that they are made from, and function values
+  with what they capture disappear. Copies stop when those for one definition, or for the whole
+  program, reach a limit, and calls go through function values from there on. Functions that wait
+  aren't copied. Failures in copies of the library's code are still explained with the
+  program's own.
+- **Lowering** starts from typed IR that knows nothing about memory, which is what a definition
+  keeps. It happens when a module is made, for what that module needs, so its passes can
+  look at the whole program. Ownership runs before suspension lowering, so saved frames have
+  known owners.
 - **Tail calls** use Wasm tail calls. `loop`/`recur` becomes a Wasm loop.
+- **Wasm locals** are cheap to ask for: the code generator gives each value, and each step of an
+  operation, locals of its own. In components, a last pass over each function removes copies and
+  values that nothing reads, and lets locals share a number if they are never needed at the same
+  time. As a value can consist of many locals, this matters: without it the HTTP "hello" is about
+  a quarter larger. Sessions skip it, because compiling must be fast there.
+- **Order.** Functions that are called from most places get the smallest numbers, which makes
+  those calls shorter.
 
 Every stage keeps source spans. Diagnostics are part of the product: errors about
 types, ownership or suspension must name the user's expression and explain the cause,
@@ -1580,7 +1635,7 @@ can disagree with the real one, so every test runs through both (section 11).
 |---|---|
 | `abel repl` | Start a session, loading the project if there is one |
 | `abel run <file or component>` | Build if needed, then run the function marked `^:main`, with the arguments after `--`. `--invoke 'add(1, 2)'` calls another function |
-| `abel build` | Produce a component |
+| `abel build` | Produce a component. `--sizes` shows which namespaces and definitions its code comes from |
 | `abel check` | Type-check only |
 | `abel test` | Run the tests of a project or file in a session. `--filter` chooses them by name |
 
@@ -1637,28 +1692,46 @@ If several components have the same interface, the first one is used, and those 
 itself come before those of its dependencies. There are no version numbers for projects, and
 nothing is downloaded: a package registry is out of scope.
 
-## 10. Performance targets
+## 10. Performance
 
-These are goals. The prototypes suggest that the first two are realistic: starting
-from a 4 MB precompiled library and running one form took 9–18 ms for the whole
-process, without a type checker. The first run of a new binary took about 0.5 s.
+### 10.1 Goals
 
-| Measure | Target |
+| Measure | Goal |
 |---|---|
 | `abel repl` to prompt, warm | Under 100 ms |
 | Evaluate a small form | Under 20 ms |
 | Core module for a scalar-only component | Under 2 KB, with no allocator |
 | HTTP "hello" core module | Under 50 KB |
 
-For context, on the author's Mac on 2026-12-29, `suss -e '(+ 1 2)'` took about 5 s
-warm and 33 s on its first run. The installed Wasmtime CLI ran an empty core module
-in about 17 ms. CI should track all four measures from the first milestone that
-produces them.
+### 10.2 Measured
 
-On 2026-12-30, the core module of an HTTP "hello" that uses `abel.http` had 69 KB of code, and the
-component 80 KB, or 24 KB with gzip. The target is not met. Streams of bytes take about 13 KB
-of it, WASI's two types of futures 12 KB and maps with strings as keys 6 KB; the rest is
-spread over many functions.
+On the author's Mac (M3 Pro), on 2026-12-31:
+
+| Measure | Result | Goal met |
+|---|---|---|
+| `abel repl` to prompt, warm | 66 ms | Yes |
+| Evaluate `(+ 1 2)` | 2.8 ms | Yes |
+| Core module for three scalar functions | 145 bytes | Yes |
+| HTTP "hello" core module | 49.9 KB | Yes |
+
+The first run of a new binary takes about a second, because the system checks it. In the HTTP
+"hello", `abel build --sizes` attributes 9.4 KB to the two functions of the library that let the
+host read streams and futures, 7 KB to moving and dropping values, 4.4 KB to `serve` and 4 KB to
+the runtime. Types, imports and other parts that aren't code take 5 KB.
+
+For context, on the same computer `suss -e '(+ 1 2)'` took about 5 s warm and 33 s on its first
+run, and the installed Wasmtime CLI ran an empty core module in about 17 ms.
+
+### 10.3 Checks
+
+- **What is the same on every computer** is compared with recorded values by an ordinary test:
+  the sizes, and for the programs in `tests/performance` the instructions, allocations and
+  changes of reference counts that they need. A difference of more than 3% fails, also if it is
+  an improvement, so that the recorded values stay close. `UPDATE_EXPECTED=1` accepts it, and the
+  change of `measured.txt` shows what a commit costs or gains.
+- **Time** is compared only with the goals, by `cargo bench -p abel-cli`. It takes the fastest of
+  many runs, and more of them if a goal is missed, because other programs can only make it
+  slower.
 
 ## 11. Testing
 

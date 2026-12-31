@@ -1,0 +1,48 @@
+; Functions borrow what they only look at. Callers keep it and drop it afterwards, except in
+; loops of tail calls, which must not need more of the stack each time.
+(defvariant Chain (end) (link [^string text ^Chain rest]))
+
+(defn links ^s64 [^Chain chain]
+  (match chain (end) 0 (link _ rest) (+ 1 (links rest))))
+(links (link (str "a" "b") (link (str "c" "d") (end))))
+;=> 2 : s64
+
+; A caller that goes on using what it lent.
+(let [chain (link (str "a" "b") (end))]
+  (tuple (links chain) chain (links chain)))
+;=> (tuple 1 (link "ab" (end)) 1) : (Tuple s64 Chain s64)
+
+; The same value is lent and given away in one call.
+(defn both [^Chain looked ^Chain kept] (tuple (links looked) kept))
+(let [chain (link (str "a" "b") (end))] (both chain chain))
+;=> (tuple 1 (link "ab" (end))) : (Tuple s64 Chain)
+
+; Part of a value is lent while the function gives the rest away.
+(defn part [^Chain chain]
+  (match chain (end) (tuple 0 chain) (link _ rest) (tuple (links rest) chain)))
+(part (link (str "a" "b") (link "c" (end))))
+;=> (tuple 1 (link "ab" (link "c" (end)))) : (Tuple s64 Chain)
+
+; A borrowed part goes into a new value.
+(defn second-text ^string [^Chain chain]
+  (match chain (link _ (link text _)) text _ ""))
+(let [text (second-text (link "x" (link (str "y" "z") (end))))] (array text text))
+;=> (array "yz" "yz") : (Array string)
+
+; Loops of tail calls with a new value each time.
+(defn count-down ^s64 [^s64 n ^string text]
+  (if (= n 0) (byte-count text) (count-down (dec n) (str "n" "m"))))
+(count-down 200000 (str "a" "b"))
+;=> 2 : s64
+
+(defn through ^s64 [^(Fn [s64 string] s64) f ^s64 n]
+  (f n (str "a" "b")))
+(defn bounce ^s64 [^s64 n ^string text]
+  (if (= n 0) (byte-count text) (through bounce (dec n))))
+(bounce 200000 (str "a" "b" "c"))
+;=> 2 : s64
+
+; A closure that captures what it only looks at.
+(let [text (str "a" "bc") f (fn [^s64 n] (+ n (byte-count text)))]
+  (tuple (f 1) (f 2) text))
+;=> (tuple 4 5 "abc") : (Tuple s64 s64 string)

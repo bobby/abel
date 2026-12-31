@@ -93,6 +93,28 @@ fn a_source_file() {
 }
 
 #[test]
+fn what_makes_a_component_large() {
+    let project = Project::empty();
+    project.write(
+        "main.abel",
+        "(ns main)
+         (defn twice [text] (str text text))
+         (defn ^:export greet [^string name] (twice (str \"Hello \" name)))",
+    );
+    let text = stdout(project.abel(&["build", "main.abel", "--sizes"]));
+    let sizes: Vec<usize> = (text.lines().skip_while(|line| !line.contains("bytes  ")).skip(1))
+        .take_while(|line| !line.is_empty())
+        .map(|line| line.split_whitespace().next().unwrap().parse().unwrap())
+        .collect();
+    let total = text.split("of which ").nth(1).unwrap().split(' ').next().unwrap();
+    assert_eq!(sizes.iter().sum::<usize>(), total.parse().unwrap(), "{text}");
+    for part in ["the compiler", "main/greet (", "runtime ("] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+    assert!(!stdout(project.abel(&["build", "main.abel"])).contains("runtime"));
+}
+
+#[test]
 fn a_file_finds_its_neighbors() {
     let project = Project::empty();
     project.write(

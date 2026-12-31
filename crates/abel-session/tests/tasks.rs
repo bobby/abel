@@ -585,7 +585,7 @@ fn compile_for(world: &str, text: &str) -> Compiled {
     let import =
         |name: &str| Import { module: "demo:wait/flows".into(), name: name.into(), suspends: true };
     let imports = ["feed", "drain", "later", "reply"].map(import);
-    let options = Options { checked: true, fault: None };
+    let options = Options { checked: true, fault: None, names: false, naive: false };
     let output = emit::component(state, &exports.collect::<Vec<_>>(), &imports, options);
     let engine = Engine::default();
     let module = Module::new(&engine, output.wasm).unwrap();

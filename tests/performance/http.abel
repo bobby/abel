@@ -1,0 +1,6 @@
+(ns hello (:require [abel.http :as http]))
+
+(defn ^:http-handler app [^http/Request request]
+  (match (:uri request)
+    "/" (-> (http/response "Hello") (http/content-type "text/plain"))
+    _   (http/not-found "No such page")))
