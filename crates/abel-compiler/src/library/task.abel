@@ -21,7 +21,7 @@
 (defn ^:private ^:trusted end-task ^unit [^(Atom (TaskState a)) state ^(TaskState a) end]
   (match (deref state)
     (task-running _ waiting) (do (reset! state end) (wake-all waiting))
-    _ ()))
+    _ unit))
 
 (defn ^:private without ^(Array u32) [^(Array u32) all ^u32 number]
   (loop [i 0]
@@ -63,8 +63,8 @@
               (fn []
                 (match (deref state)
                   (task-running number waiting)
-                    (do (reset! state (task-running number (without waiting me))) ())
-                  _ ())))
+                    (do (reset! state (task-running number (without waiting me))) unit)
+                  _ unit)))
             (recur))))))
 
 (defn join
@@ -80,7 +80,7 @@
   ^(~> unit) [^(Task a) task]
   (match (deref (:state task))
     (task-running number _) (task-stop number)
-    _ ()))
+    _ unit))
 
 ;;; Lazy values
 
@@ -107,7 +107,7 @@
         end (fn [^(LazyState a) to]
               (match (deref state)
                 (lazy-running _ waiting) (do (reset! state to) (wake-all waiting))
-                _ ()))]
+                _ unit))]
     (loop []
       (match (deref state)
         (lazy-done value) value
@@ -122,8 +122,8 @@
                   (fn []
                     (match (deref state)
                       (lazy-running number waiting)
-                        (do (reset! state (lazy-running number (without waiting me))) ())
-                      _ ())))
+                        (do (reset! state (lazy-running number (without waiting me))) unit)
+                      _ unit)))
                 (recur))
             :else (do (reset! state (lazy-new)) (recur)))
         (lazy-new)
@@ -160,7 +160,7 @@
           (fn [] (let [value (body)] (reset! ended true) value))
           (fn []
             ;; In a session, a trap ends only the task.
-            (when (not @ended) (reset! (:failed group) true) ())
+            (when (not @ended) (reset! (:failed group) true) unit)
             (par-end group)))))))
 
 ;; The same for one that `?` can leave.
@@ -170,21 +170,21 @@
     (fn []
       (let [result (body)]
         (match result
-          (err _) (do (reset! (:failed group) true) ())
-          _ ())
+          (err _) (do (reset! (:failed group) true) unit)
+          _ unit)
         result))))
 
 ;; Waits until all are done, or one has failed.
 (defn ^:private par-wait ^(~> unit) [^ParGroup group]
   (when (and (> @(:left group) 0) (not @(:failed group)))
     (reset! (:waiting group) (task-current))
-    (finally (fn [] (task-wait)) (fn [] (reset! (:waiting group) 0) ()))
+    (finally (fn [] (task-wait)) (fn [] (reset! (:waiting group) 0) unit))
     (recur group)))
 
 (defn ^:private ^:trusted par-check ^unit [^(Task a) task]
   (match (deref (:state task))
     (task-cancelled) (fail-cancelled)
-    _ ()))
+    _ unit))
 
 (defn ^:private ^:trusted par-failed? ^bool [^(Task (Result a b)) task]
   (match (deref (:state task))

@@ -41,7 +41,7 @@ const MATH: &str = "
 (defn ^:export half [n] (quot n 2))
 (defn ^:export is-big [x] (> x 100))
 (defn ^{:export \"next\"} following [c] (char (+ (u32 c) 1)))
-(defn ^:export ignore [x] ())
+(defn ^:export ignore [x] unit)
 ";
 
 fn build(world: &str, text: &str) -> Result<(Compiler, abel_wit::Component), String> {
@@ -158,10 +158,10 @@ fn ambiguous_names_need_an_interface() {
 
 #[test]
 fn unsupported_types_say_so() {
-    let text = error("hard", "(defn ^:export text [s] ())");
+    let text = error("hard", "(defn ^:export text [s] unit)");
     assert!(!text.contains("can't export `text`"), "{text}");
     let mode = error("hard", "(defn ^:export mode [m] (assert (:a m)))");
     assert!(!mode.contains("can't export `mode`"), "{mode}");
-    let context = error("hard", "(defn ^:export error [e] ())");
+    let context = error("hard", "(defn ^:export error [e] unit)");
     assert!(context.contains("`error-context` values aren't supported yet"), "{context}");
 }

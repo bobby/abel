@@ -466,7 +466,7 @@
 (defn ^:private check-count
   ^(Result unit ReadError) [^Syntax form ^(Array Syntax) args ^s64 count]
   (if (= (array-count args) count)
-    (ok ())
+    (ok unit)
     (err (form-error form (str "expected " (pr-str count)
                                (if (= count 1) " argument, found " " arguments, found ")
                                (pr-str (array-count args)))))))
@@ -492,7 +492,7 @@
 (defn ^:private check-flags ^(Result unit ReadError) [^(Array Syntax) forms ^(Array string) flags]
   (loop [i 0]
     (if (= i (array-count forms))
-      (ok ())
+      (ok unit)
       (let [form (array-nth forms i)]
         (match (flag-name form)
           (none) (err (wrong-form form "a flag"))
@@ -502,10 +502,8 @@
 
 (defn ^:private read-unit ^(Result unit ReadError) [^Syntax form]
   (match (:kind form)
-    (abel.syntax/list items) (if (= (array-count items) 0)
-                               (ok ())
-                               (err (wrong-form form "`()`")))
-    _ (err (wrong-form form "`()`"))))
+    (abel.syntax/symbol (none) "unit") (ok unit)
+    _ (err (wrong-form form "`unit`"))))
 
 (defn ^:private read-bool ^(Result bool ReadError) [^Syntax form]
   (match (:kind form)
@@ -827,7 +825,7 @@
 
 (defn ^:private skip-char ^unit [^TextReader reader]
   (swap! (:at reader) + 1)
-  ())
+  unit)
 
 (defn ^:private error-from
   "Blames the text from `start` to where the reader is."
@@ -864,20 +862,20 @@
   ^unit [^TextReader reader]
   (match (peek reader)
     (some c) (if (ends-token c)
-               ()
+               unit
                (do (skip-char reader)
                    (recur reader)))
-    (none) ()))
+    (none) unit))
 
 (defn ^:private text-from ^string [^TextReader reader ^s64 start]
   (chars->string (array-slice (:text reader) start (deref (:at reader)))))
 
 (defn ^:private skip-line ^unit [^TextReader reader]
   (match (peek reader)
-    (some \newline) ()
+    (some \newline) unit
     (some _) (do (skip-char reader)
                  (recur reader))
-    (none) ()))
+    (none) unit))
 
 (defn ^:private read-name
   "The namespace and name that a text means, if it can be a symbol."

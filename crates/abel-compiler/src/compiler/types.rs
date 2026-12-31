@@ -43,7 +43,7 @@ impl Compiler {
                 for form in *forms {
                     let (name, span) = (head(form).unwrap(), form.list().unwrap()[0].span);
                     if SPECIAL.contains(&name) {
-                        return Err(Diagnostic::at(span, format!("`{name}` is reserved"), ""));
+                        return Err(reserved(name, span));
                     }
                     if let Some(first) = cases.iter().find(|c| c.name == name) {
                         let message = format!("duplicate case `{name}`");

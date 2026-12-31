@@ -92,7 +92,7 @@ fn eval(session: &mut Session, text: &str) -> Option<String> {
     let form = read_all(file, text).unwrap().remove(0);
     let result = session.eval(&form).ok();
     session.check_memory().unwrap();
-    result.map(|evaluated| evaluated.to_string())
+    result.map(|evaluated| evaluated.typed())
 }
 
 #[test]

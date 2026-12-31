@@ -94,7 +94,7 @@
     (abel--match-type (1 font-lock-type-face t t) (2 font-lock-preprocessor-face t t))
     (,(concat "\\(?:^\\|[^^[:word:]]\\)\\(:" abel--name "\\)") 1 font-lock-constant-face)
     (,(concat "\\\\\\(?:" abel--name "\\|.\\)") 0 font-lock-string-face)
-    ("\\_<\\(?:true\\|false\\)\\_>" 0 font-lock-constant-face)
+    ("\\_<\\(?:true\\|false\\|unit\\)\\_>" 0 font-lock-constant-face)
     ("\\_<[+-]?[0-9][^][ \t\n(){}]*" 0 font-lock-constant-face))
   "What is highlighted in Abel, besides strings and comments.")
 
@@ -269,8 +269,8 @@ If the session is busy, give up soon."
       (abel--append (concat (alist-get 'rendered .diagnostic) "\n"))
       (display-buffer (abel--output)))
      ((or .out .err) (abel--append (or .out .err)) (display-buffer (abel--output)))
-     (.value (message "%s : %s" .value .type))
-     (.defined (message "%s : %s%s" .defined .type (abel--suspends .suspends)))
+     (.value (message "%s" .value))
+     (.defined (message "; %s : %s%s" .defined .type (abel--suspends .suspends)))
      (.broken (abel--append (format "This breaks `%s'.\n" .broken)))
      (.problem (message "%s" .problem)))))
 

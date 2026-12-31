@@ -42,19 +42,19 @@
   ;; A trap inside `swap!` would leave nothing to go on with.
   (let [index (check-index index (array-count @(:items buffer)))]
     (swap! (:items buffer) array-assoc index value)
-    ()))
+    unit))
 
 (defn ^:trusted conj!
   "Adds an item at the end of a buffer."
   ^unit [^(Buffer a) buffer value]
   (swap! (:items buffer) array-conj value)
-  ())
+  unit)
 
 (defn ^:trusted append!
   "Adds the items of an array at the end of a buffer."
   ^unit [^(Buffer a) buffer ^(Array a) items]
   (swap! (:items buffer) array-concat items)
-  ())
+  unit)
 
 (defn ^:trusted truncate!
   "Removes the items of a buffer from a position on. It keeps their room for others."

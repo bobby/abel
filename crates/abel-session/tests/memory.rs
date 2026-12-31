@@ -34,7 +34,7 @@ fn eval(session: &mut Session, text: &str) -> Result<String, String> {
     let mut last = String::new();
     for form in read_all(file, text).unwrap() {
         last = match session.eval(&form) {
-            Ok(evaluated) => evaluated.to_string(),
+            Ok(evaluated) => evaluated.typed(),
             Err(Error::Trap(diagnostic)) => return Err(diagnostic.message),
             Err(error) => panic!("{}", error.render(&session.compiler.sources, false)),
         };
@@ -313,14 +313,14 @@ fn memory_is_listed_by_type() {
     // With the names.
     assert_eq!(now.lost.count, 4);
     eval(s, "(def ^(Atom (Option Strong)) self (atom (none)))").unwrap();
-    eval(s, "(do (reset! self (some (->Strong \"s\" self))) ())").unwrap();
+    eval(s, "(do (reset! self (some (->Strong \"s\" self))) unit)").unwrap();
     let used = Circles { in_use: true, ..lost.clone() };
     assert_eq!(s.memory().unwrap().circles, [lost.clone(), used]);
-    eval(s, "(do (reset! self (none)) (parent) ())").unwrap();
+    eval(s, "(do (reset! self (none)) (parent) unit)").unwrap();
     assert_eq!(s.memory().unwrap().circles, [lost]);
 
     // Closures can be part of one without a type that shows it.
     eval(s, "(def ^(Atom (Fn [] s64)) f (atom (fn [] 1)))").unwrap();
-    eval(s, "(do (reset! f (let [g f] (fn [] (let [h @g] (h))))) ())").unwrap();
+    eval(s, "(do (reset! f (let [g f] (fn [] (let [h @g] (h))))) unit)").unwrap();
     assert_eq!(s.memory().unwrap().circles.len(), 2);
 }

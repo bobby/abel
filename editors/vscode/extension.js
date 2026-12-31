@@ -177,9 +177,9 @@ function show(message) {
     output.append(message.out ?? message.err);
     output.show(true);
   } else if (message.value !== undefined) {
-    line(`${message.value} : ${message.type}`);
+    line(message.value);
   } else if (message.defined) {
-    line(`${message.defined} : ${message.type}${suspends(message)}`);
+    line(`; ${message.defined} : ${message.type}${suspends(message)}`);
   } else if (message.broken) {
     output.appendLine(`This breaks \`${message.broken}\`.`);
   }

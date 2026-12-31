@@ -21,7 +21,7 @@
 (let [a (atom 0)] (when-not false (swap! a inc) (swap! a inc)) (when-not true (reset! a 9)) (deref a))
 ;=> 2 : s64
 (comment (undefined 1) x)
-;=> () : unit
+;=> unit : unit
 (let [i (atom 0)] (while (< (deref i) 5) (swap! i inc)) (deref i))
 ;=> 5 : s64
 (let [sum (atom 0)] (dotimes [i 5] (swap! sum + i)) (dotimes [i (u8 2)] (swap! sum + i)) (deref sum))

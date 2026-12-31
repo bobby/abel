@@ -28,7 +28,7 @@
 (defn hold ^(~> unit) [^(Promise string) promise]
   (match (stream)
     (tuple ^(Writer unit) writer reader)
-      (do (read! reader) (close! writer) (deliver promise "x") ())))
+      (do (read! reader) (close! writer) (deliver promise "x") unit)))
 
 (defn ^:export never []
   (match (promise)
@@ -63,7 +63,7 @@
     (some items)
       (when (write! to (into (array) (map (fn [i] (s/->item (:id i) (str (:name i) "!"))) items)))
         (recur from to))
-    (none) ()))
+    (none) unit))
 
 (defn ^:export upper [items]
   (match (stream)
@@ -74,7 +74,7 @@
 (defn ^:export greet [name] (str "Hello " (await name)))
 
 (defn write-ticks ^(~> unit) [^(Writer unit) writer ^u32 n]
-  (when (> n 0) (write! writer (array ())) (recur writer (dec n))))
+  (when (> n 0) (write! writer (array unit)) (recur writer (dec n))))
 
 (defn ^:export ticks [n]
   (match (stream)

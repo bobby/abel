@@ -76,7 +76,7 @@ fn write(value: &Val) -> String {
     };
     let unit = |name: &str, value: &Option<Box<Val>>| match value {
         Some(_) => payload(name, value),
-        None => format!("({name} ())"),
+        None => format!("({name} unit)"),
     };
     let all =
         |values: &[Val]| -> String { values.iter().map(|v| format!(" {}", write(v))).collect() };
@@ -194,7 +194,7 @@ fn eval(session: &mut Session, text: &str) -> Result<String, String> {
     for form in read_all(file, text).unwrap() {
         let result = session.eval(&form);
         session.check_memory().unwrap_or_else(|problems| panic!("{form}: {problems}"));
-        last = result.map_err(|e| e.render(&session.compiler.sources, false))?.to_string();
+        last = result.map_err(|e| e.render(&session.compiler.sources, false))?.typed();
     }
     Ok(last)
 }
@@ -213,10 +213,10 @@ fn session_returns_everything(session: &mut Session) {
             let shown: String = args.iter().map(|value| format!(" {}", write(value))).collect();
             let result = eval(session, &format!("(echo/{name}{shown})"))
                 .unwrap_or_else(|e| panic!("{name}{shown}: {e}"));
-            let expected = expected(&args).map_or("()".into(), |value| write(&value));
+            let expected = expected(&args).map_or("unit".into(), |value| write(&value));
             let (value, _) = result.rsplit_once(" : ").unwrap();
             // Printing may leave out some of a long value.
-            if value.contains(" more") {
+            if value.contains("#<") {
                 let equal = eval(session, &format!("(= (echo/{name}{shown}) {expected})"));
                 assert_eq!(equal.unwrap(), "true : bool", "{name}");
             } else {
@@ -413,7 +413,7 @@ package demo:lib@2.0.0 {
     for (code, message) in [
         ("(i/set (i/->mode :fast :slow))", "`mode` has no field `:slow`"),
         ("(i/set (i/->mode true))", "expected the name of a flag"),
-        ("(match (i/->mode) (i/->mode :fast) ())", "flags can't be matched"),
+        ("(match (i/->mode) (i/->mode :fast) unit)", "flags can't be matched"),
         ("(match (i/->mode) {:fast fast} (assert fast))", "flags can't be matched"),
     ] {
         let error = program("demo:lib/items@2.0.0", &format!("(do {code} \"\")")).unwrap_err();
@@ -594,7 +594,7 @@ fn replaced_imports_take_and_return_everything() {
     for (name, ty) in functions(&Engine::default(), &RUST, ECHO) {
         let names: Vec<_> = (0..ty.params().len()).map(|i| format!("p{i}")).collect();
         let result = match &names[..] {
-            [] => "()".to_owned(),
+            [] => "unit".to_owned(),
             [one] => one.clone(),
             all => format!("(tuple {})", all.join(" ")),
         };
@@ -605,7 +605,7 @@ fn replaced_imports_take_and_return_everything() {
             let args: Vec<_> = ty.params().map(|(_, ty)| generator.value(&ty)).collect();
             let args: String = args.iter().map(|value| format!(" {}", write(value))).collect();
             let expected = match ty.params().len() {
-                0 => "()".to_owned(),
+                0 => "unit".to_owned(),
                 1 => args.clone(),
                 _ => format!("(tuple {args})"),
             };

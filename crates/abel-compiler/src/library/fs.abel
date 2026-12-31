@@ -192,7 +192,7 @@
             result (wasi/descriptor.create-directory-at @(:directory place) part)]
         (cond
           (< end size) (recur end)
-          (directory? path) (ok ())
+          (directory? path) (ok unit)
           :else (about path result))))))
 
 (defn delete

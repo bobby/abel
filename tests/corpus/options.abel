@@ -56,9 +56,9 @@
 (if-let [(tuple a b) (some (tuple 1 2))] (+ a b) 0)
 ;=> 3 : s64
 (when-let [x (some "text")] (str x))
-;=> () : unit
+;=> unit : unit
 (when true (+ 1 2) (str "a"))
-;=> () : unit
+;=> unit : unit
 
 (array (checked-add 1 2) (checked-add 9223372036854775807 1))
 ;=> (array (some 3) (none)) : (Array (Option s64))

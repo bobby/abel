@@ -599,7 +599,8 @@ impl<'a> Engine<'a> {
     ) -> ir::Pattern {
         let mut fields: Vec<(usize, &Pattern)> = Vec::new();
         let case = match &pattern.kind {
-            PatternKind::Any => return ir::Pattern::Any,
+            // There is only one value of that type.
+            PatternKind::Any | PatternKind::Unit => return ir::Pattern::Any,
             PatternKind::Bind(name) => {
                 let value = match path.is_empty() {
                     true => self.read(local, pattern.span),

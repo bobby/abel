@@ -375,7 +375,7 @@
   (if (set-contains s item) (some item) (none)))
 
 (defn ^:private set-conj ^(Set a) [^(Set a) s ^a item]
-  (match s {:items items} (->Set (map-assoc items item ()))))
+  (match s {:items items} (->Set (map-assoc items item unit))))
 
 (defn disj
   "The set without an item."
@@ -1123,7 +1123,7 @@
   "Fails if a form is left over."
   ^(Result unit MacroError) [^(Array Syntax) forms ^string message]
   (if (even? (count forms))
-    (ok ())
+    (ok unit)
     (err (abel.syntax/error (nth forms (dec (count forms))) message))))
 
 (defn ^:private vector-items
@@ -1274,7 +1274,7 @@
   [bindings & body]
   (let [all `all#
         inner (? (traverse bindings all `(do ~@body ~all)))]
-    (ok `(let [~all ()] ~inner))))
+    (ok `(let [~all unit] ~inner))))
 
 (defmacro for
   "A vector of the values of its body for each item of a collection. The bindings are those

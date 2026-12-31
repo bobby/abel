@@ -16,7 +16,7 @@ fn eval(session: &mut Session, text: &str) -> Result<String, String> {
     let mut last = String::new();
     for form in read_all(file, text).unwrap() {
         last = match session.eval(&form) {
-            Ok(evaluated) => evaluated.to_string(),
+            Ok(evaluated) => evaluated.typed(),
             Err(Error::Trap(diagnostic)) => return Err(diagnostic.message),
             Err(error) => {
                 panic!("{}\n{text}", error.render(&session.compiler.sources, false))

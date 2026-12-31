@@ -11,8 +11,8 @@ const REQUIRE: &str = "
 
 (defn echo ^(~> unit) [^net/Connection c]
   (match (net/receive c)
-    (ok (some all)) (match (net/send c all) (ok _) (recur c) (err _) ())
-    _ ()))
+    (ok (some all)) (match (net/send c all) (ok _) (recur c) (err _) unit)
+    _ unit))
 
 (defn everything ^(~> string) [^net/Connection c ^(Array u8) all]
   (match (net/receive c)
@@ -65,7 +65,7 @@ const CASES: &[(&str, &str)] = &[
     ),
     // What was sent just before a connection ends arrives.
     (
-        "(with-server (fn [c] (net/send c \"bye\") ()) (fn [port] (talk port \"\")))",
+        "(with-server (fn [c] (net/send c \"bye\") unit) (fn [port] (talk port \"\")))",
         "bye",
     ),
     // A server that is cancelled closes its connections and stops listening.
@@ -86,11 +86,11 @@ const CASES: &[(&str, &str)] = &[
     (
         "(let [log (atom \"\")]
            (with-server
-             (fn [c] (loop [] (match (net/receive c) (ok (some _)) (recur) other (do (swap! log str other) ()))))
+             (fn [c] (loop [] (match (net/receive c) (ok (some _)) (recur) other (do (swap! log str other) unit))))
              (fn [port]
                (let [client (spawn (match (net/connect \"127.0.0.1\" port)
-                                     (ok c) (do (net/send c \"x\") (await-nothing) (net/finish c) ())
-                                     (err _) ()))]
+                                     (ok c) (do (net/send c \"x\") (await-nothing) (net/finish c) unit)
+                                     (err _) unit))]
                  (time/sleep (time/ms 50))
                  (cancel client)
                  (try-join client)
@@ -116,7 +116,7 @@ const CASES: &[(&str, &str)] = &[
                      (str text same host sent finished (net/finish c) (net/receive c) (net/send c \"!\") (join client)))
                  (none) \"none\"))
            (err reason) (str reason))",
-        "hi youtrue(tuple 127 0 0 1)(ok ())(ok ())(ok ())(ok (none))(err (connection-broken))there",
+        "hi youtrue(tuple 127 0 0 1)(ok unit)(ok unit)(ok unit)(ok (none))(err (connection-broken))there",
     ),
     // UDP
     (
@@ -137,7 +137,7 @@ const CASES: &[(&str, &str)] = &[
                      (err reason) (str reason)))
                (err reason) (str reason))
            (err reason) (str reason))",
-        "(ok ())(ok ())(some \"hello!\")true",
+        "(ok unit)(ok unit)(some \"hello!\")true",
     ),
     // Waiting for a message can be cancelled.
     (
@@ -180,7 +180,7 @@ fn session(net: bool) -> impl FnMut(&str) -> String {
         let mut last = String::new();
         for form in read_all(file, text).unwrap() {
             last = match session.eval(&form) {
-                Ok(found) => found.to_string(),
+                Ok(found) => found.typed(),
                 Err(error) => error.render(&session.compiler.sources, false),
             };
             session.check_memory().unwrap_or_else(|e| panic!("{text}: {e}"));
@@ -213,9 +213,9 @@ fn a_session_uses_sockets() {
     );
     eval("(def port (match (net/local-address server) (ok a) (net/port a) (err _) 0))");
     eval("(def client (nth (match (net/connect \"127.0.0.1\" port) (ok c) [c] (err _) []) 0))");
-    assert_eq!(eval("(net/send client \"hi\")"), "(ok ()) : (Result unit error-code)");
+    assert_eq!(eval("(net/send client \"hi\")"), "(ok unit) : (Result unit error-code)");
     eval("(def there (match (net/accept server) (some c) c (none) client))");
-    assert_eq!(eval("(net/finish client)"), "(ok ()) : (Result unit error-code)");
+    assert_eq!(eval("(net/finish client)"), "(ok unit) : (Result unit error-code)");
     assert_eq!(eval("(everything there (array))"), "\"hi\" : string");
 }
 

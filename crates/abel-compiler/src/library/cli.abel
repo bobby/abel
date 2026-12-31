@@ -1,7 +1,7 @@
 (ns abel.cli
   "What command-line programs need, besides `println` and `read-line`. A program starts with
   the function that is marked `^:main`. It can have a parameter for the arguments, an
-  `(Array string)`, and it returns `()` or a `Result`. An `err` is printed to standard error,
+  `(Array string)`, and it returns `unit` or a `Result`. An `err` is printed to standard error,
   and makes the exit status 1."
   (:require ["wasi:cli/environment@0.3.0" :as environment]
             ["wasi:cli/exit@0.3.0" :as wasi]))
@@ -12,13 +12,13 @@
     "What the program ends with, after telling the user what went wrong."))
 
 (extend MainResult unit
-  (finish [result] (flush) (ok ())))
+  (finish [result] (flush) (ok unit)))
 
 (extend MainResult (Result a b)
   (finish [result]
     (match result
-      (ok _) (do (flush) (ok ()))
-      (err error) (do (eprintln error) (flush) (err ())))))
+      (ok _) (do (flush) (ok unit))
+      (err error) (do (eprintln error) (flush) (err unit)))))
 
 (defn arguments
   "The arguments of the program, without its own name."

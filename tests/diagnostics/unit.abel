@@ -1,0 +1,7 @@
+(ns unit-value)
+
+(defn old-value [] ())
+(defn old-pattern [x] (match x () 1))
+(defn called [] (unit))
+(defn parameter [unit] 1)
+(defn local [] (let [unit 1] 2))

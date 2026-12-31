@@ -62,6 +62,8 @@ pub enum Outcome {
     Value(Value),
     /// A definition's name and type.
     Defined(String, String),
+    /// The type that `(type form)` asks for.
+    Type(String),
     Namespace(String),
 }
 
@@ -74,12 +76,28 @@ pub struct Evaluated {
 /// Functions that stopped type-checking, with the reasons.
 pub type Broken = Vec<(String, Vec<Diagnostic>)>;
 
+impl Evaluated {
+    /// What was evaluated with its type, which `Display` leaves out for a value.
+    pub fn typed(&self) -> String {
+        match &self.outcome {
+            Outcome::Value(value) => format!("{value} : {}", value.shown_type()),
+            Outcome::Defined(name, ty) => format!("{name} : {ty}"),
+            Outcome::Type(ty) => ty.clone(),
+            Outcome::Namespace(name) => format!("in {name}"),
+        }
+    }
+}
+
+/// Writes what the prompt shows, which can be read again: what isn't a value is a comment.
 impl fmt::Display for Evaluated {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.outcome {
-            Outcome::Value(value) => write!(f, "{value} : {}", value.shown_type()),
-            Outcome::Defined(name, ty) => write!(f, "{name} : {ty}"),
-            Outcome::Namespace(name) => write!(f, "in {name}"),
+            Outcome::Value(value) => write!(f, "{value}"),
+            Outcome::Type(ty) => match ty.split_once(", where ") {
+                Some((ty, limits)) => write!(f, "{ty} ; where {limits}"),
+                None => f.write_str(ty),
+            },
+            Outcome::Defined(..) | Outcome::Namespace(_) => write!(f, "; {}", self.typed()),
         }
     }
 }
@@ -638,6 +656,22 @@ impl Session {
     }
 
     pub fn eval(&mut self, form: &Form) -> Result<Evaluated, Error> {
+        if let Some(asked) = self.asks_for_type(form) {
+            let state = self.compiler.state();
+            // As a value, a function that works with many types would have only one of them.
+            let function = asked
+                .symbol()
+                .and_then(|name| state.describe(self.compiler.namespace(), name))
+                .filter(|found| matches!(found.kind, "function" | "method"));
+            let ty = match function {
+                Some(found) => found.ty,
+                None => self.compiler.type_of(asked).map_err(Error::Compile)?,
+            };
+            let ty = ty.ok_or_else(|| {
+                Error::Compile(vec![Diagnostic::at(asked.span, "this has no type", "")])
+            })?;
+            return Ok(Evaluated { outcome: Outcome::Type(ty), broken: Vec::new() });
+        }
         let (unit, value) = self.run(|compiler| compiler.eval(form))?;
         let broken = self.broken(&unit);
         let state = self.compiler.state();
@@ -653,6 +687,14 @@ impl Session {
             (None, None) => Outcome::Namespace(self.compiler.namespace().to_owned()),
         };
         Ok(Evaluated { outcome, broken })
+    }
+
+    /// The form in `(type form)`, unless the namespace has something else with that name.
+    fn asks_for_type<'f>(&self, form: &'f Form) -> Option<&'f Form> {
+        let [head, asked] = form.list()? else { return None };
+        let symbol = head.symbol().filter(|_| head.name() == Some("type"))?;
+        let own = self.compiler.state().describe(self.compiler.namespace(), symbol);
+        own.is_none().then_some(asked)
     }
 
     /// The values of all definitions, in their flat form.

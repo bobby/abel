@@ -31,7 +31,7 @@ A program starts with the function that is marked `^:main`. It works wherever WA
 (defn ^:main greet [args]
   (println "Hello" (nth args 0) "- what do you want?")
   (match (read-line)
-    (some line) (do (println "Here you are:" line) (ok ()))
+    (some line) (do (println "Here you are:" line) (ok unit))
     (none) (err "nothing at all?")))        ; goes to standard error, with exit status 1
 ```
 
@@ -112,7 +112,7 @@ Any value can be written as text and read again. The expected type decides what 
 (let [^(Result (Vec u8) ReadError) v (read-string "[1 2]")] v)       ;=> (ok [1 2])
 ```
 
-At the REPL, `*1` is the last value.
+At the REPL, `*1` is the last value, and `(type *1)` shows its type.
 
 Whether a function may suspend is inferred too, starting from async functions in WIT. The
 result type `^(~> s64)` says that it may, and `^s64` promises that it doesn't. A
@@ -267,7 +267,7 @@ says so.
 (defn ^:main start []
   (? (fs/append "notes/today" "Water the plants\n"))
   (println (? (fs/slurp "notes/today")))
-  (ok ()))
+  (ok unit))
 ```
 
 ```sh
@@ -284,11 +284,11 @@ of clients at the same time:
 (defn echo [^net/Connection client]
   (match (net/receive client)
     (ok (some bytes)) (do (net/send client bytes) (recur client))
-    _ ()))
+    _ unit))
 
 (defn ^:main start []
   (net/serve (? (net/listen "127.0.0.1" 7000)) echo)
-  (ok ()))
+  (ok unit))
 ```
 
 `abel.http` follows Ring. A handler is a function from a request to a response:

@@ -9,7 +9,8 @@ mod cases;
 
 use abel_compiler::emit::{self, Options};
 use abel_compiler::{Compiler, NoLoader, State, Type, TypeKind, runtime};
-use abel_session::{Error, MacroHost, Program, Session, Value, explain, heap};
+use abel_session::{Error, Evaluated, MacroHost, Outcome, Program, Session, Value, explain, heap};
+use abel_syntax::Sources;
 use abel_wit::Packages;
 use cases::{Case, describe, is_definition, parse, read};
 use std::path::Path;
@@ -27,7 +28,10 @@ fn session_results(cases: &[Case]) -> Vec<String> {
             let form = read(&mut session.compiler.sources, &case.source);
             let result = match session.eval(&form) {
                 Ok(_) if is_definition(case) => "defined".to_owned(),
-                Ok(evaluated) => evaluated.to_string(),
+                Ok(evaluated) => {
+                    check_readable(&evaluated);
+                    evaluated.typed()
+                }
                 Err(error) => describe(&error),
             };
             match session.check_memory() {
@@ -36,6 +40,18 @@ fn session_results(cases: &[Case]) -> Vec<String> {
             }
         })
         .collect()
+}
+
+/// What the prompt shows for a value is one form. If it has something that can't be read, the
+/// reader says so.
+fn check_readable(evaluated: &Evaluated) {
+    let shown = evaluated.to_string();
+    let read = abel_syntax::read_all(Sources::default().add("shown", &*shown), &shown);
+    match (&evaluated.outcome, read) {
+        (Outcome::Value(_), Ok(forms)) => assert_eq!(forms.len(), 1, "{shown}"),
+        (Outcome::Value(_), Err(_)) => assert!(shown.contains("#<"), "{shown}"),
+        (_, forms) => assert!(forms.unwrap().is_empty(), "{shown}"),
+    }
 }
 
 fn compile(text: &str) -> Result<Compiler, Error> {
@@ -197,7 +213,7 @@ fn component_results(cases: &[Case], program: &str, results: &mut [String]) {
         }
         let ret = &state.signature(id).ret;
         results[i] = match running.invoke(&name, &[], source) {
-            Ok(None) => "() : unit".to_owned(),
+            Ok(None) => "unit : unit".to_owned(),
             Ok(Some(value)) => format!("{} : {ret}", show(state, ret, Some(&value))),
             Err(error) => describe(&error),
         };
@@ -211,7 +227,7 @@ fn show(state: &State, ty: &Type, value: Option<&component::Val>) -> String {
     let call = |name: &str, args: Vec<String>| {
         format!("({name}{})", args.iter().map(|arg| format!(" {arg}")).collect::<String>())
     };
-    let Some(value) = value else { return "()".to_owned() };
+    let Some(value) = value else { return "unit".to_owned() };
     let val = match value {
         V::Bool(v) => Val::I32((*v).into()),
         V::Char(v) => Val::I32(*v as i32),

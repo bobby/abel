@@ -17,9 +17,9 @@ third
 (def yes (< a b))
 (if yes \y \n)
 ;=> \y : char
-(def nothing ())
+(def nothing unit)
 nothing
-;=> () : unit
+;=> unit : unit
 (def loop-value (loop [i 1] (if (> i 100) i (recur (* i 2)))))
 loop-value
 ;=> 128 : s64

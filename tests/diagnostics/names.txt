@@ -8,7 +8,7 @@ error: Abel has no `nil`
  --> names.abel:6:19
 6 | (defn nil-user [] nil)
   |                   ^^^
-  = a function with nothing to return ends with `()`
+  = a function with nothing to return ends with `unit`
 
 error: `total` needs 1 argument, found 2
  --> names.abel:7:22

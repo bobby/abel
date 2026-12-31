@@ -25,3 +25,6 @@
 (def ^s64 limit true)
 ;         ^ constant
 ;               ^ boolean
+
+(ok unit)
+;   ^ constant.builtin

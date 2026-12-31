@@ -122,7 +122,7 @@ impl Test {
     fn eval(&mut self, text: &str) -> Result<String, String> {
         let file = self.session.compiler.sources.add("test", text);
         let form = &read_all(file, text).unwrap()[0];
-        let result = self.session.eval(form).map(|value| value.to_string());
+        let result = self.session.eval(form).map(|value| value.typed());
         self.session.check_memory().unwrap_or_else(|e| panic!("{text}: {e}"));
         assert_eq!(self.shared.active.load(SeqCst), 0, "{text}");
         result.map_err(|e| e.render(&self.session.compiler.sources, false))
@@ -176,7 +176,7 @@ fn expressions_wait() {
     let mut test = Test::new();
     for (text, expected) in [
         ("(source/fetch \"a\")", "\"A\" : string"),
-        ("(source/pause 1)", "() : unit"),
+        ("(source/pause 1)", "unit : unit"),
         ("(do (source/pause 1) 5)", "5 : s64"),
         (
             "(let [a (str \"x\" 1) b (source/fetch a)] [a b (source/fetch b)])",
@@ -553,7 +553,7 @@ fn a_second_interrupt_gives_up() {
 fn eval_with_tasks(test: &mut Test, text: &str) -> Result<String, String> {
     let file = test.session.compiler.sources.add("test", text);
     let form = &read_all(file, text).unwrap()[0];
-    let result = test.session.eval(form).map(|value| value.to_string());
+    let result = test.session.eval(form).map(|value| value.typed());
     test.session.check_memory().unwrap_or_else(|e| panic!("{text}: {e}"));
     result.map_err(|e| e.render(&test.session.compiler.sources, false))
 }
@@ -616,13 +616,13 @@ fn tasks_go_on_between_forms() {
     assert_eq!(run(test, "@done"), "[\"A1\"] : (Vec string)");
     assert!(!test.session.has_tasks());
     // While nothing is evaluated
-    run(test, "(def v (spawn (do (jobs/quick \"b\") (swap! done conj \"idle\") ())))");
+    run(test, "(def v (spawn (do (jobs/quick \"b\") (swap! done conj \"idle\") unit)))");
     gate.add_permits(1);
     test.session.run_tasks(&ENOUGH);
     assert!(!test.session.has_tasks());
     assert_eq!(run(test, "@done"), "[\"A1\" \"idle\"] : (Vec string)");
     // Cancelling all
-    run(test, "(def w (spawn (do (jobs/quick (str 1)) (swap! done conj \"never\") ())))");
+    run(test, "(def w (spawn (do (jobs/quick (str 1)) (swap! done conj \"never\") unit)))");
     run(test, "(def x (spawn (join w)))");
     test.session.cancel_tasks();
     assert!(!test.session.has_tasks());
@@ -886,8 +886,8 @@ fn deferred_cleanup() {
 fn tests_leave_no_tasks() {
     let mut test = Test::with_app(
         "(ns app (:require [abel.test :refer [deftest is]] [\"demo:wait/source\" :as source]))
-         (deftest leaves-one (spawn (do (source/pause 1) (is (= 1 2)) ())) (is (= 1 1)))
-         (deftest fails-later (let [t (spawn (do (source/pause 1) (is (= 1 3)) ()))] (join t)))",
+         (deftest leaves-one (spawn (do (source/pause 1) (is (= 1 2)) unit)) (is (= 1 1)))
+         (deftest fails-later (let [t (spawn (do (source/pause 1) (is (= 1 3)) unit))] (join t)))",
     );
     let tests = test.session.tests();
     let failed: Vec<_> = tests.iter().map(|(id, _)| test.session.run_test(*id).len()).collect();
@@ -920,7 +920,7 @@ const FLOWS: &str =
 (defn ^:export later [text]
   (match (promise)
     (tuple promise future)
-      (do (spawn (source/pause 1) (deliver promise text) ()) future)))
+      (do (spawn (source/pause 1) (deliver promise text) unit) future)))
 
 (defn ^:export reply [text] (let [text (await text)] (source/pause 1) text))";
 

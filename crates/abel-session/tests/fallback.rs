@@ -27,12 +27,12 @@ fn rejected_code_is_compiled() {
     let mut session = Session::new(Box::new(NoLoader), Packages::wasi()).unwrap();
     let mut eval = |text: &str| {
         let form = read(&mut session.compiler.sources, text);
-        session.eval(&form).unwrap().to_string()
+        session.eval(&form).unwrap().typed()
     };
     assert_eq!(eval("(-> [1 2] (conj 3) count)"), "3 : s64");
-    assert_eq!(eval("(println \"a\")"), "() : unit");
+    assert_eq!(eval("(println \"a\")"), "unit : unit");
     eval("(ns a (:require [abel.time :as t]))");
-    assert_eq!(eval("(t/sleep (t/ms 1))"), "() : unit");
+    assert_eq!(eval("(t/sleep (t/ms 1))"), "unit : unit");
     let counts = prelude::counts();
     assert_eq!(counts.loaded, 0);
     assert!(counts.compiled >= 4, "{counts:?}");

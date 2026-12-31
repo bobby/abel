@@ -20,13 +20,13 @@
   []
   (reset! failures [])
   (reset! contexts [])
-  ())
+  unit)
 
 (defn fail
   "Records a failure."
   [^u32 file ^u32 start ^u32 end ^(Vec string) message ^(Vec Shown) shown]
   (swap! failures conj (->Failure file start end (deref contexts) message shown))
-  ())
+  unit)
 
 (defn enter
   "Adds what the checks that follow are about. Returns how much there was before."
@@ -39,13 +39,13 @@
   "Goes back to what there was before `enter`."
   [^s64 depth]
   (swap! contexts slice 0 depth)
-  ())
+  unit)
 
 (defmacro deftest
   "Defines a test, a function without parameters: `(deftest name body...)`."
   [name & body]
   (let [mark (abel.syntax/make (abel.syntax/keyword (none) "test"))]
-    (ok `(defn ~(abel.syntax/add-meta name (array mark)) [] ~@body ()))))
+    (ok `(defn ~(abel.syntax/add-meta name (array mark)) [] ~@body unit))))
 
 (defmacro testing
   "Evaluates its body, and shows a string with the checks in it that fail."

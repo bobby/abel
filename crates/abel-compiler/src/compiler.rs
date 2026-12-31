@@ -19,7 +19,7 @@ use crate::owned::{Checker, OWNED, has_mark};
 use crate::protocol::{Extended, Part, check_methods, method_names};
 use crate::resolve::{
     FnSyntax, Resolver, SPECIAL, Vars, annotation_form, fn_syntax, is_type_variable, parse_part,
-    qualified_name, type_variables,
+    qualified_name, reserved, type_variables,
 };
 use crate::state::{
     Broken, Case, Class, Def, DefKind, Export, Field, Instance, Namespace, Scope, State, TypeDef,

@@ -40,7 +40,7 @@ fn eval(session: &mut Session, text: &str) -> String {
     let mut last = String::new();
     for form in read_all(file, text).unwrap_or_else(|e| panic!("{}", e.diagnostic.message)) {
         last = match session.eval(&form) {
-            Ok(evaluated) => evaluated.to_string(),
+            Ok(evaluated) => evaluated.typed(),
             Err(error) => panic!("{}\n{text}", error.render(&session.compiler.sources, false)),
         };
     }
@@ -468,7 +468,7 @@ fn random_value(random: &mut Random, ty: &str, depth: usize) -> String {
             (*random.pick(&["\"\"", "\"a b\"", "\"\\\"\\\\\\n\\t\\r\"", "\"é\\u0085\\u007F😀\""]))
                 .into()
         }
-        "unit" => "()".into(),
+        "unit" => "unit".into(),
         "Keyword" => {
             (*random.pick(&[":a", ":b-c", ":x/y", "(keyword \"a b\")", "(keyword \"\")"])).into()
         }
@@ -509,7 +509,7 @@ fn values_survive_printing_and_reading() {
                     let ty = random_type(random, 3);
                     let value = random_value(random, &ty, 0);
                     let shown = eval(s, &format!("(let [^{ty} v {value}] v)"));
-                    if shown.contains("... ") {
+                    if shown.contains("#<") {
                         continue;
                     }
                     let code = format!(
@@ -569,7 +569,7 @@ fn the_last_value_has_a_name() {
         let file = s.compiler.sources.add("test", text);
         let form = read_all(file, text).unwrap().remove(0);
         let result = match s.eval(&form) {
-            Ok(evaluated) => evaluated.to_string(),
+            Ok(evaluated) => evaluated.typed(),
             Err(error) => error.render(&s.compiler.sources, false),
         };
         s.check_memory().unwrap_or_else(|e| panic!("{text}: {e}"));
@@ -596,8 +596,8 @@ fn the_last_value_has_a_name() {
         typed(s, "(*1 5)"),
         "(tuple 5 (tuple 3 4 \"newer\")) : (Tuple s64 (Tuple s64 s64 string))"
     );
-    assert_eq!(typed(s, "()"), "() : unit");
-    assert_eq!(typed(s, "*1"), "() : unit");
+    assert_eq!(typed(s, "unit"), "unit : unit");
+    assert_eq!(typed(s, "*1"), "unit : unit");
     // What is no longer named is freed.
     typed(s, "(range 100000)");
     let used = s.memory_used();

@@ -18,7 +18,7 @@
   (show t))
 
 (defn in-a-branch [^Token t early]
-  (when early (shut t) ())
+  (when early (shut t) unit)
   (show t))
 
 (defn while-borrowed [^Token t]
@@ -77,7 +77,7 @@
 
 ; Streams and futures
 (defn reads-twice ^(~> unit) [^(Reader s64) reader]
-  (par [a (read! reader) b (read! reader)] ()))
+  (par [a (read! reader) b (read! reader)] unit))
 (defn delivers-twice [^(Promise s64) promise]
   (deliver promise 1)
   (deliver promise 2))
@@ -86,7 +86,7 @@
   (write! writer (array 1)))
 (defn collects ^(~> unit) [^(Reader (Future s64)) reader]
   (read! reader)
-  ())
+  unit)
 
 ; Shared values
 (defn gives-shared [^(Shared Token) s] (close @s))

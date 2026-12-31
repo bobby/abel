@@ -3,8 +3,8 @@
 'x
 ;=> 'x : Syntax
 
-'(a "b\n" \c 1 -2 1.50 18446744073709551615 :k :a/b [x y] {:a 1} #{2} () true ##Inf)
-;=> '(a "b\n" \c 1 -2 1.50 18446744073709551615 :k :a/b [x y] {:a 1} #{2} () true ##Inf) : Syntax
+'(a "b\n" \c 1 -2 1.50 18446744073709551615 :k :a/b [x y] {:a 1} #{2} unit true ##Inf)
+;=> '(a "b\n" \c 1 -2 1.50 18446744073709551615 :k :a/b [x y] {:a 1} #{2} unit true ##Inf) : Syntax
 
 '(f 'x `(~y ~@z))
 ;=> '(f (quote x) (syntax-quote ((unquote y) (unquote-splicing z)))) : Syntax

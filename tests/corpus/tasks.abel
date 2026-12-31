@@ -10,7 +10,7 @@
 
 ; A task runs at once until it waits, here for another one.
 (let [log (atom [])
-      say (fn [text] (swap! log conj text) ())
+      say (fn [text] (swap! log conj text) unit)
       other (atom (none))]
   (let [a (spawn (say "a") 1)
         b (spawn (say "b") (+ (join a) 1))]

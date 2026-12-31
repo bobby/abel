@@ -17,7 +17,7 @@ use crate::library::CORE;
 use crate::modes::{Declared, Mark, Modes, mark, no_mark};
 use crate::op::Op;
 use crate::resolve::{
-    Body, Resolver, SPECIAL, annotation_form, fn_syntax, parse_type, suspending_result,
+    Body, Resolver, SPECIAL, annotation_form, fn_syntax, parse_type, reserved, suspending_result,
     type_variables,
 };
 use crate::state::{Class, Def, DefKind, Dynamic, Field, Scope, State, TypeDef, TypeKind};
@@ -533,10 +533,12 @@ impl Compiler {
         let Kind::Vector(forms) = &params.kind else { unreachable!() };
         let (mut types, mut declared) = (Vec::new(), Vec::new());
         for (index, form) in forms.iter().enumerate() {
-            let Some(name) = form.name().filter(|name| !SPECIAL.contains(name) && *name != "&")
-            else {
+            let Some(name) = form.name().filter(|name| *name != "&") else {
                 return Err(Diagnostic::at(form.span, "expected a parameter's name", ""));
             };
+            if SPECIAL.contains(&name) {
+                return Err(reserved(name, form.span));
+            }
             let mark = mark(form)?.filter(|(mark, _)| *mark != Mark::TakeOwned);
             let modes = annotation_form(form)?.map(Modes::read).unwrap_or_default();
             declared.push(Declared { mark, modes: Some(modes) });

@@ -218,7 +218,7 @@ fn tasks_print_without_mixing() {
           (with-scope
             (spawn (say \"x\" 9))
             (spawn (say \"y\" 9))
-            ())
+            unit)
           (println \"after\")
           (flush))";
     for pace in [Pace::Quick, Pace::Slow] {
@@ -316,7 +316,7 @@ fn input_is_read_by_lines() {
               (str (+ (count (join a)) (+ (count (join b)) (count (join c))))))))
         ;; A cancelled read loses nothing.
         (defn ^:export cancelled ^(~> string) []
-          (with-scope (spawn (read-line)) ())
+          (with-scope (spawn (read-line)) unit)
           (pr-str (lines [])))
         ;; Others go on while one waits.
         (defn ^:export patient ^(~> string) []
@@ -382,7 +382,7 @@ fn main_functions() {
 #[test]
 fn mistakes() {
     let errors = [
-        ("(defn ^:main start [a b] ())", "marks a function with at most one parameter"),
+        ("(defn ^:main start [a b] unit)", "marks a function with at most one parameter"),
         ("(def ^:main start 1)", "marks a function with at most one parameter"),
         ("(defn ^:main a [])\n(defn ^:main b [])", "can only have one `^:main`"),
         ("(defn ^:main start [] 5)", "`s64` doesn't implement `MainResult`"),
@@ -391,7 +391,7 @@ fn mistakes() {
         ("(defmacro m [a] (println \"a\") (ok a))", "the macro `m` can't print"),
         ("(defn f [] (atomic (read-line)))", "suspend"),
         ("(defn ^:export f ^string [] (or-else (read-line) \"\"))", "suspend"),
-        ("(defn ^{:export \"wasi:cli/run#walk\"} f [] ())", "has no function `walk`"),
+        ("(defn ^{:export \"wasi:cli/run#walk\"} f [] unit)", "has no function `walk`"),
     ];
     for (text, expected) in errors {
         let found = compile(text).err().unwrap_or_default();
@@ -434,7 +434,7 @@ fn sessions_print_and_read() {
         let mut last = String::new();
         for form in read_all(file, text).unwrap() {
             last = match session.eval(&form) {
-                Ok(found) => found.to_string(),
+                Ok(found) => found.typed(),
                 Err(e) => e.render(&session.compiler.sources, false),
             };
             session.check_memory().unwrap_or_else(|e| panic!("{text}: {e}"));
@@ -443,8 +443,8 @@ fn sessions_print_and_read() {
         (String::from_utf8(printed).unwrap(), last)
     };
     let both = |printed: &str, value: &str| (printed.to_owned(), value.to_owned());
-    assert_eq!(eval("(println \"a\" 1)"), both("a 1\n", "() : unit"));
-    assert_eq!(eval("(println \"a\") (flush) (prn \"b\")"), both("a\n\"b\"\n", "() : unit"));
+    assert_eq!(eval("(println \"a\" 1)"), both("a 1\n", "unit : unit"));
+    assert_eq!(eval("(println \"a\") (flush) (prn \"b\")"), both("a\n\"b\"\n", "unit : unit"));
     assert_eq!(eval("(map println [1 2])").0, "1\n2\n");
     assert_eq!(eval("(atomic (println 1) 2)"), both("1\n", "2 : s64"));
     assert_eq!(eval("(read-line)"), both("", "(some \"one\") : (Option string)"));
@@ -464,7 +464,7 @@ fn sessions_print_and_read() {
         eval("(ns user (:require [abel.cli :as cli]))\n(cli/env \"A\")").1,
         "(some \"b\") : (Option string)"
     );
-    assert_eq!(eval("(cli/finish ())").1, "(ok ()) : (Result unit unit)");
+    assert_eq!(eval("(cli/finish unit)").1, "(ok unit) : (Result unit unit)");
     let ended = eval("(cli/exit 3)").1;
     assert!(ended.contains("the program asked to end with status 3"), "{ended}");
     assert_eq!(eval("(eprintln \"e\") 1"), both("", "1 : s64"));

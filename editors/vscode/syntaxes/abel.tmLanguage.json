@@ -159,7 +159,7 @@
     },
     "constant": {
       "name": "constant.language.abel",
-      "match": "(?<![^\\s,()\\[\\]{}\";@^`~\\\\])(?:true|false)(?![^\\s,()\\[\\]{}\";@^`~\\\\])"
+      "match": "(?<![^\\s,()\\[\\]{}\";@^`~\\\\])(?:true|false|unit)(?![^\\s,()\\[\\]{}\";@^`~\\\\])"
     },
     "keyword": {
       "name": "constant.other.keyword.abel",

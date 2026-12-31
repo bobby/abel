@@ -358,7 +358,7 @@ A map is a tree that the hashes of its keys lead through, five bits at a time (a
 trie). A node holds an array of entries and one of children, with a bit for each, and a
 child has at least two entries below it. Equal maps therefore have trees of the same shape,
 so `=` compares nodes, and only looks for entries in any order where whole hashes collide.
-A set is a map from its items to `()`, which takes no memory. `dissoc`, `disj`, `keys`,
+A set is a map from its items to `unit`, which takes no memory. `dissoc`, `disj`, `keys`,
 `vals`, `vec`, `set` and `into-array` complete the operations above. The order of entries
 follows from the hashes and means nothing.
 
@@ -456,6 +456,10 @@ read: a function would be code, and an atom would be a new one. A type with one 
 
 A keyword whose name can't follow a colon is written as `(keyword "a b")`, and can be read.
 
+The value of the type `unit` is written `unit`. That is a literal like `true`, so nothing else can
+have the name except a field. `()` isn't a value: it would look like an empty list, which Abel
+doesn't have. As a form it is one, which macros can use.
+
 A `Syntax` is written with a quote before it, and can be read from any form. The reader is
 the same as the compiler's, which tests ensure. Like that, it allows 200 levels of nesting,
 because each uses some stack, so a longer linked list can be written but not read.
@@ -541,7 +545,7 @@ They also carry metadata, so macros can read, keep and add types and `^:export`.
 
 ```clojure
 (defmacro unless [condition & body]
-  (ok `(if ~condition () (do ~@body ()))))
+  (ok `(if ~condition unit (do ~@body unit))))
 
 (defmacro def-getter [name type field]
   (match (:kind field)
@@ -1396,7 +1400,7 @@ The names are those of `clojure.core` and `babashka.fs`:
 (defn echo [^net/Connection client]
   (match (net/receive client)
     (ok (some bytes)) (do (net/send client bytes) (recur client))
-    _ ()))
+    _ unit))
 
 (net/serve (? (net/listen "127.0.0.1" 7000)) echo)
 ```
@@ -1443,7 +1447,7 @@ It follows Ring. A handler is a function from a request to a response, both of t
 - Headers are a map from names in lower case to a `Vec` of values, so one can occur more than
   once.
 - `Body` is a variant: nothing, text, bytes or a stream. The protocol `Content` decides what
-  can become one: strings, `(Array u8)`, `(Reader u8)`, which streams, `()`, and any type that
+  can become one: strings, `(Array u8)`, `(Reader u8)`, which streams, `unit`, and any type that
   implements it. Text and bytes set `content-length`. A body that came in can be passed on
   without reading it.
 - `body-string` and `body-bytes` wait for a whole body, and `body-reader` takes it as a
@@ -1653,7 +1657,17 @@ can disagree with the real one, so every test runs through both (section 11).
 
 ### 8.4 Behavior
 
-- Results print with their type and, for functions, whether they suspend.
+- **What is printed can be read.** A value prints as source for it, with nothing after it. What
+  isn't a value is a comment: `; add : (Fn [a a] a), where a is a number` for a definition, and
+  `; in shop` for a namespace. Where there is no source, as for `#<function>`, and where parts of a
+  large value are left out, as in `[0 1 #<98 more>]`, the reader rejects the text. So it is never
+  taken for another value.
+- **`(type form)`** shows the type of a form without evaluating it, and for functions whether they
+  suspend. It is a part of the prompt and not a function, because types don't exist when a program
+  runs. `*1` stays what it was. A definition with the name `type` takes its place.
+- Types aren't printed with values, because the reader would take `3 : s64` for three forms. A text
+  can stand for values of several types, but whoever needs to know can ask. Definitions show them,
+  since inference can find something other than what was meant.
 - `*1` is the value of the last expression. It is kept until the next one, or as long as a
   function that was defined with it.
 - **`?` works at the prompt** outside of a function too. A failure ends the form and is shown, and
@@ -1895,7 +1909,7 @@ checks need no import and work in any code.
 | Bridge and component behavior drift apart | Run the whole corpus through both |
 | Specialization makes components large | Share identical layouts; track size in CI |
 | Compiled values don't survive suspension or cancellation correctly | Compile one small case at the start of M3 |
-| Automatic conversion hides a rounded or widened number | Only 64-bit integers round; narrowing is always written; the REPL shows types |
+| Automatic conversion hides a rounded or widened number | Only 64-bit integers round; narrowing is always written; `(type form)` shows the result |
 | Hidden suspension causes surprising races | `atomic`, types that show suspension, tooling |
 | Inference errors are hard to understand | Annotated boundaries, nominal types, tested diagnostics |
 | Cycles leak in long-lived services | Compiler warning, `Weak`, live-allocation reports |

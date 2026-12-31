@@ -500,6 +500,7 @@ impl<'a> Engine<'a> {
                 let local = self.types[self.current].locals[local.0 as usize];
                 return self.unify(ty, local, span);
             }
+            PatternKind::Unit => self.scalar(Prim::Unit, span, "this is `unit`"),
             PatternKind::Bool(_) => self.scalar(Prim::Bool, span, "this is a boolean"),
             PatternKind::Char(_) => self.scalar(Prim::Char, span, "this is a character"),
             PatternKind::Int(value) => {

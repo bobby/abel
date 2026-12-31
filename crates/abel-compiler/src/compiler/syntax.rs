@@ -254,8 +254,7 @@ pub(crate) fn def_name(form: &Form) -> std::result::Result<&str, Diagnostic> {
         return Err(qualified_name(form, diagnostic));
     };
     if SPECIAL.contains(&name) {
-        let message = format!("`{name}` is reserved");
-        return Err(Diagnostic::at(form.span, message, "choose another name"));
+        return Err(reserved(name, form.span));
     }
     Ok(name)
 }

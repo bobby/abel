@@ -44,7 +44,7 @@
 (do 1 true \c)
 ;=> \c : char
 (let [] )
-;=> () : unit
+;=> unit : unit
 
 (and true (< 1 2))
 ;=> true : bool
@@ -85,9 +85,9 @@
 
 (defn unknown [x] x)
 (defn forever [] (forever))
-(defn unit-of ^unit [^s64 x] ())
+(defn unit-of ^unit [^s64 x] unit)
 (unit-of 1)
-;=> () : unit
+;=> unit : unit
 (let [x (unit-of 1)] (do x 5))
 ;=> 5 : s64
 (defn typed ^s64 [^bool x] (if x 1 2))
@@ -112,7 +112,7 @@ nope
 (assert (= 1 2))
 ;=> trap: the assertion failed
 (assert (= 1 1))
-;=> () : unit
+;=> unit : unit
 (assert 1)
 ;=> error: expected `bool`, found a number
 (assert true (str "a"))

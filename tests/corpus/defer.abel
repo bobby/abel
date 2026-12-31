@@ -1,6 +1,6 @@
 ; Cleanup when a function ends
 (def ^(Atom (Vec string)) log (atom []))
-(defn note! [text] (swap! log conj text) ())
+(defn note! [text] (swap! log conj text) unit)
 (defn take! [] (let [all @log] (reset! log []) all))
 
 (defn simple [x] (note! "start") (defer (note! "end")) (note! "body") (* x 2))

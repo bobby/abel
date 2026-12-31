@@ -152,7 +152,7 @@ impl Ty {
     fn write(&self, value: &Val) -> String {
         let payload = |ty: &Option<Box<Ty>>, value: &Option<Box<Val>>| match (ty, value) {
             (Some(ty), Some(value)) => ty.write(value),
-            _ => "()".into(),
+            _ => "unit".into(),
         };
         match (self, value) {
             (Ty::Plain(..), _) => plain(value),
@@ -378,7 +378,7 @@ fn a_session_passes_generated_types() {
             let result = session.eval(&form);
             session.check_memory().unwrap_or_else(|e| panic!("{text}: {e}"));
             let show = |e: Error| panic!("{text}: {}", e.render(&session.compiler.sources, false));
-            last = result.unwrap_or_else(show).to_string();
+            last = result.unwrap_or_else(show).typed();
         }
         last
     };
@@ -403,7 +403,7 @@ fn a_session_passes_generated_types() {
             let found = eval(&format!("(def x (g/same{index}{args})) x"));
             let (value, _) = found.rsplit_once(" : ").unwrap();
             // Printing may leave out some of a long value.
-            if value.contains(" more") {
+            if value.contains("#<") {
                 assert_eq!(eval(&format!("(= x {expected})")), "true : bool", "same{index}");
             } else {
                 assert_eq!(value, expected, "same{index}");

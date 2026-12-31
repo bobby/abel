@@ -104,7 +104,7 @@
   [^(Shared (Future (Result unit wasi/error-code))) end]
   (match (try-await (abel.core/unshare-future end))
     (some result) result
-    (none) (ok ())))
+    (none) (ok unit)))
 
 (defn receive
   "Waits for the next bytes of a connection. It is `(ok (none))` once the other side has
@@ -121,7 +121,7 @@
   "Sends a string or bytes, and waits until the system has taken them."
   ^(~> (Result unit wasi/error-code)) [^Connection connection content]
   (if (write! @(:writer connection) (as-bytes content))
-    (ok ())
+    (ok unit)
     (do
       (? (ending (:sent connection)))
       (err (wasi/connection-broken)))))
@@ -158,9 +158,9 @@
   (match (accept server)
     (some connection)
       (do
-        (spawn (do (handler connection) (finish connection) ()))
+        (spawn (do (handler connection) (finish connection) unit))
         (recur server handler))
-    (none) ()))
+    (none) unit))
 
 (defn serve
   "Calls a function with each connection, in a task of its own. When the function returns, what

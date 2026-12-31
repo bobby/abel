@@ -2,16 +2,16 @@
 (defprotocol Shape
   "Something with a size."
   (area ^f64 [shape])
-  (scaled ^string [shape ^f64 by ^string unit]))
+  (scaled ^string [shape ^f64 by ^string suffix]))
 (defrecord Square [^f64 side])
 (defrecord Circle [^f64 radius ^string name])
 (extend Shape Square
   (area [s] (* (:side s) (:side s)))
-  (scaled [s by unit] (str (* by (:side s)) unit)))
+  (scaled [s by suffix] (str (* by (:side s)) suffix)))
 (extend Shape Circle
   (area [c] (* 3.0 (* (:radius c) (:radius c))))
-  (scaled [c by unit] (str (:name c) " " (* by (:radius c)) unit)))
-(extend Shape s64 (area [n] 0.0) (scaled [n by unit] (str n unit)))
+  (scaled [c by suffix] (str (:name c) " " (* by (:radius c)) suffix)))
+(extend Shape s64 (area [n] 0.0) (scaled [n by suffix] (str n suffix)))
 
 (def shapes [(dyn Shape (->Square 2.0)) (dyn Shape (->Circle 1.0 (str "ci" "rcle"))) (dyn Shape 7)])
 (map area shapes)

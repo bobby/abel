@@ -18,7 +18,7 @@ fn both(definitions: &str, cases: &[&str]) -> [Vec<String>; 2] {
             let found = session.eval(&form);
             last = found
                 .unwrap_or_else(|e| panic!("{}", e.render(&session.compiler.sources, false)))
-                .to_string();
+                .typed();
             session.check_memory().unwrap_or_else(|e| panic!("{text}: {e}"));
         }
         last
@@ -133,7 +133,7 @@ fn clocks() {
             "(let [start (time/mark)]
                (with-scope
                  (let [all (map (fn [_] (spawn (time/sleep (time/ms 200)))) (range 20))]
-                   (reduce (fn [_ task] (join task)) () all)))
+                   (reduce (fn [_ task] (join task)) unit all)))
                (str (< (:nanoseconds (time/since start)) (:nanoseconds (time/ms 2000)))))",
         ],
     );

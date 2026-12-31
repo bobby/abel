@@ -17,7 +17,7 @@
 (defn wait-shared ^(~> string) [^(Shared t/item) a ^(Shared t/item) b]
   (t/item.wait @a @b))
 
-(defn await-nothing ^(~> unit) [] (match (promise) (tuple p f) (let [^unit u (await f)] (deliver p ()) u)))
+(defn await-nothing ^(~> unit) [] (match (promise) (tuple p f) (let [^unit u (await f)] (deliver p unit) u)))
 
 (defn cat ^string [texts] (reduce (fn [^string a ^string b] (str a b)) "" texts))
 (defn names-of [items] (map (fn [item] (name-of item)) items))
@@ -113,7 +113,7 @@
          (t/hold true)
          (let [first (spawn (t/many-later "x" a (t/->labelled "l" b) 1))
                second (spawn (t/many-later "y" c (t/->labelled "m" d) 2))]
-           (select [_ (await-nothing)] () :default ())
+           (select [_ (await-nothing)] unit :default unit)
            (cancel first)
            (t/hold false)
            (str (match (try-join first) (some text) text (none) "none")
@@ -123,16 +123,16 @@
            (do
              (t/hold true)
              (let [call (spawn (t/receive future))]
-               (select [_ (await-nothing)] () :default ())
+               (select [_ (await-nothing)] unit :default unit)
                (cancel call)
                (t/hold false)
-               (match (try-join call) (some _) () (none) ())
+               (match (try-join call) (some _) unit (none) unit)
                (deliver promise (ok (some (t/->item "back"))))
                "back")))
     33 (let [a (t/->item "a")]
          (t/hold true)
          (let [call (spawn (t/consume a))]
-           (select [_ (await-nothing)] () :default ())
+           (select [_ (await-nothing)] unit :default unit)
            (cancel call)
            (t/hold false)
            (str (match (try-join call) (some text) text (none) "none") (t/count))))

@@ -30,7 +30,7 @@
     (t/deep (ok (none))) (t/deep (ok (none)))
     (t/deep (err text)) (t/deep (err text))))
 
-(defn ^:export nothing [] ())
+(defn ^:export nothing [] unit)
 (defn ^:export same-text [value] (str (subs value 0 0) value))
 (defn ^:export same-small [value] value)
 (defn ^:export same-letter [value] value)

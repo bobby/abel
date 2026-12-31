@@ -5,8 +5,8 @@
 (defvariant Shape (dot) (circle [^Item item ^f32 radius]) (group [^(Array Shape) shapes]))
 (pr-str (group (array (dot) (circle (->Item "a\"b" (some 0.5)) 2.0) (group (array)))))
 ;=> "(group (array (dot) (circle (->Item \"a\\\"b\" (some 0.5)) 2.0) (group (array))))" : string
-(array (pr-str [1 -2]) (pr-str {:a "x" :b "y"}) (pr-str #{\a}) (pr-str (tuple () true (u8 7))))
-;=> (array "[1 -2]" "{:b \"y\", :a \"x\"}" "#{\\a}" "(tuple () true 7)") : (Array string)
+(array (pr-str [1 -2]) (pr-str {:a "x" :b "y"}) (pr-str #{\a}) (pr-str (tuple unit true (u8 7))))
+;=> (array "[1 -2]" "{:b \"y\", :a \"x\"}" "#{\\a}" "(tuple unit true 7)") : (Array string)
 (array (pr-str (atom [1])) (pr-str inc) (pr-str '(f ^s64 x :k)))
 ;=> (array "(atom [1])" "#<function>" "'(f ^s64 x :k)") : (Array string)
 (array (pr-str 0.1) (pr-str (f32 0.1)) (pr-str 1e16) (pr-str 0.00001) (pr-str (/ 0.0 0.0)) (pr-str (/ -1.0 0.0)))

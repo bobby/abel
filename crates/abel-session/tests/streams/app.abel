@@ -69,7 +69,7 @@
          (tuple writer reader)
            (let [sum (spawn (s/sum-all reader))]
              (write! writer (array 1 2))
-             (select [_ (write! writer (array 4))] () :default ())
+             (select [_ (write! writer (array 4))] unit :default unit)
              (close! writer)
              (str (<= (join sum) 7))))
     ; Many at once

@@ -148,16 +148,16 @@ fn streams_in_inferred_worlds() {
           (match (stream)
             (tuple writer reader)
               (do (spawn (write! writer (array (->Item 1 \"a\")))) (ok reader))))
-        (defn ^:export beats ^(~> unit) [^(Reader unit) beats] (read! beats) ())";
+        (defn ^:export beats ^(~> unit) [^(Reader unit) beats] (read! beats) unit)";
     let component = build(text).unwrap_or_else(|e| panic!("{e}"));
     let text = wasmprinter::print_bytes(component.bytes).unwrap();
     for part in ["(stream u8)", "(stream)", "(future string)"] {
         assert!(text.contains(part), "no {part}");
     }
     for (text, reason) in [
-        ("(defn ^:export f [^(Writer u8) w] ())", "the end that writes can't be passed"),
-        ("(defn ^:export f [^(Promise u8) p] ())", "the end that writes can't be passed"),
-        ("(defn ^:export f [^(Buffer u8) b] ())", "use `freeze` and pass the `Array`"),
+        ("(defn ^:export f [^(Writer u8) w] unit)", "the end that writes can't be passed"),
+        ("(defn ^:export f [^(Promise u8) p] unit)", "the end that writes can't be passed"),
+        ("(defn ^:export f [^(Buffer u8) b] unit)", "use `freeze` and pass the `Array`"),
     ] {
         let error = build(&format!("(ns app) {text}")).err().expect(text);
         assert!(error.contains(reason), "{error}");
@@ -198,7 +198,7 @@ fn eval(session: &mut Session, text: &str) -> std::result::Result<String, String
     let mut last = String::new();
     for form in read_all(file, text).unwrap() {
         match session.eval(&form) {
-            Ok(found) => last = found.to_string(),
+            Ok(found) => last = found.typed(),
             Err(error) => return Err(show(session, &error)),
         }
         session.check_memory().unwrap_or_else(|e| panic!("{text}: {e}"));
@@ -438,7 +438,7 @@ world app { import pipes; }";
             ),
             (
                 "(match in (tuple data done) (tuple (read! data) (read! data) (await done)))",
-                Ok("(tuple (some (array 104 101 108 108 111)) (none) (ok ())) : \
+                Ok("(tuple (some (array 104 101 108 108 111)) (none) (ok unit)) : \
                     (Tuple (Option (Array u8)) (Option (Array u8)) (Result unit string))"),
             ),
             (

@@ -1,0 +1,11 @@
+error: `unit` is reserved
+ --> reserved.abel:3:6
+3 | (def unit 1)
+  |      ^^^^ choose another name
+  = it is the value of the type `unit`
+
+error: `unit` is reserved
+ --> reserved.abel:6:33
+6 |   (scaled ^string [self ^string unit]))
+  |                                 ^^^^ choose another name
+  = it is the value of the type `unit`
