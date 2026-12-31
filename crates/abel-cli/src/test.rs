@@ -1,16 +1,18 @@
 //! Runs tests.
 
-use crate::{Directory, Result, open_project, plain, read_source, source_root, use_color};
+use crate::{
+    Access, Directory, Result, hints, open_project, plain, read_source, source_root, use_color,
+};
 use abel_session::Session;
 use abel_wit::Packages;
 use std::path::Path;
 use std::process::ExitCode;
 
 /// Runs the tests whose names contain any of `filter`, or all of them if that is empty.
-pub fn run(file: Option<&Path>, filter: &[String], http: bool) -> Result<ExitCode> {
+pub fn run(file: Option<&Path>, filter: &[String], access: &Access) -> Result<ExitCode> {
     let color = use_color(std::io::stdout());
     let mut session = load(file)?;
-    session.host().grants.http = http;
+    access.grant(session.host())?;
     let mut tests = session.tests();
     let all = tests.len();
     tests.retain(|(_, name)| filter.is_empty() || filter.iter().any(|text| name.contains(text)));
@@ -39,6 +41,9 @@ pub fn run(file: Option<&Path>, filter: &[String], http: bool) -> Result<ExitCod
         0 => String::new(),
         skipped => format!(", {skipped} not run"),
     };
+    for hint in hints(session.host()) {
+        println!("{hint}");
+    }
     println!("{passed} passed, {failed} failed{skipped}");
     Ok(if failed == 0 { ExitCode::SUCCESS } else { ExitCode::FAILURE })
 }

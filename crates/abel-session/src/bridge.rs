@@ -29,6 +29,8 @@ enum Kind {
     Scalar(Type),
     String,
     List(Box<Layout>),
+    /// A bit for each.
+    Flags(Vec<String>),
     /// An end of a stream or future: a number for the session. Those of a function are counted.
     Channel(usize),
     /// A resource, also as a number, and whether it is given away.
@@ -121,6 +123,11 @@ impl Layout {
                 let cases = all.names().map(|_| Vec::new()).collect();
                 Self::cases(Shape::Enum(names(all.names().collect())), cases, channels)?
             }
+            Type::Flags(flags) => {
+                let names: Vec<_> = flags.names().map(str::to_owned).collect();
+                let size = [1, 2, 4][(names.len() > 8) as usize + (names.len() > 16) as usize];
+                Layout { kind: Kind::Flags(names), ..scalar(size, Flat::I32) }
+            }
             Type::Option(option) => {
                 Self::cases(Shape::Option, vec![vec![], vec![option.ty()]], channels)?
             }
@@ -185,6 +192,7 @@ impl Layout {
         match &self.kind {
             Kind::Scalar(ty) => scalar(ty, bits[0]),
             Kind::Channel(_) | Kind::Handle(_) => Ok(Val::U32(bits[0] as u32)),
+            Kind::Flags(names) => Ok(flags(names, bits[0])),
             Kind::String | Kind::List(_) => self.lift_block(memory, bits[0] as u32, bits[1] as u32),
             Kind::Cases(shape, tag, cases) => {
                 let (case, mut rest) = match tag {
@@ -206,6 +214,7 @@ impl Layout {
         match &self.kind {
             Kind::Scalar(ty) => scalar(ty, read(memory, at, self.size)?),
             Kind::Channel(_) | Kind::Handle(_) => Ok(Val::U32(read(memory, at, 4)? as u32)),
+            Kind::Flags(names) => Ok(flags(names, read(memory, at, self.size)?)),
             Kind::String | Kind::List(_) => {
                 let (pointer, length) = (read(memory, at, 4)?, read(memory, at + 4, 4)?);
                 self.lift_block(memory, pointer as u32, length as u32)
@@ -258,8 +267,11 @@ impl Layout {
                 let mut all = cases[case].iter().zip(values);
                 all.try_for_each(|((_, field), value)| field.parts(flows, value, convert))
             }
-            // Items of lists can't have an owner.
-            Kind::Scalar(_) | Kind::String | Kind::List(_) => Ok(()),
+            Kind::List(item) => {
+                let Val::List(items) = value else { unreachable!("its type says so") };
+                items.iter_mut().try_for_each(|value| item.parts(flows, value, convert))
+            }
+            Kind::Scalar(_) | Kind::String | Kind::Flags(_) => Ok(()),
         }
     }
 
@@ -269,6 +281,7 @@ impl Layout {
             Kind::Scalar(_) | Kind::Channel(_) | Kind::Handle(_) => {
                 write(memory.data(), at, self.size, scalar_bits(value))
             }
+            Kind::Flags(names) => write(memory.data(), at, self.size, flag_bits(names, value)),
             Kind::String | Kind::List(_) => {
                 let (pointer, length) = self.lower_block(memory, value)?;
                 write(memory.data(), at, 4, pointer.into());
@@ -289,6 +302,7 @@ impl Layout {
     fn lower(&self, memory: &mut dyn Memory, value: &Val) -> Result<Vec<u64>> {
         Ok(match &self.kind {
             Kind::Scalar(_) | Kind::Channel(_) | Kind::Handle(_) => vec![scalar_bits(value)],
+            Kind::Flags(names) => vec![flag_bits(names, value)],
             Kind::String | Kind::List(_) => {
                 let (pointer, length) = self.lower_block(memory, value)?;
                 vec![pointer.into(), length.into()]
@@ -372,6 +386,17 @@ impl Shape {
     }
 }
 
+fn flags(names: &[String], bits: u64) -> Val {
+    let set = names.iter().enumerate().filter(|(i, _)| bits >> i & 1 == 1);
+    Val::Flags(set.map(|(_, name)| name.clone()).collect())
+}
+
+fn flag_bits(names: &[String], value: &Val) -> u64 {
+    let Val::Flags(set) = value else { unreachable!("Wasmtime checks the types of values") };
+    let bit = |(i, name): (usize, &String)| u64::from(set.contains(name)) << i;
+    names.iter().enumerate().map(bit).sum()
+}
+
 fn scalar(ty: &Type, bits: u64) -> Result<Val> {
     Ok(match ty {
         Type::Bool => Val::Bool(bits as u32 != 0),
@@ -453,6 +478,9 @@ fn expand(ty: &Type) -> String {
         }
         Type::Enum(all) => {
             format!("enum {{ {} }}", join(all.names().map(str::to_owned).collect()))
+        }
+        Type::Flags(all) => {
+            format!("flags {{ {} }}", join(all.names().map(str::to_owned).collect()))
         }
         // Which resource it is has no name here.
         Type::Own(_) => "own".into(),

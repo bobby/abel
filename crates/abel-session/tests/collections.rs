@@ -180,22 +180,28 @@ const MAPS: &str = "
            (= (set (vec m)) (set (into-array again))))))
 ";
 
-/// A number with a certain hash: the inverse of the runtime's `mix`.
-fn with_hash(hash: u32, which: u32) -> i64 {
-    const FACTOR: u64 = 0x9e37_79b9_7f4a_7c15;
-    // Newton's method doubles the number of right bits.
-    let inverse = (0..6).fold(FACTOR, |inverse: u64, _| {
-        inverse.wrapping_mul(2u64.wrapping_sub(FACTOR.wrapping_mul(inverse)))
-    });
-    let product = u64::from(which) << 32 | u64::from(which ^ hash);
-    product.wrapping_mul(inverse) as i64
-}
+/// Numbers with the same hash in a session, whose key for hashes is always the same. They were
+/// found by trying six billion.
+const SAME_HASH: [i64; 8] =
+    [1326160056, 1511776206, 650087638, 789221305, 806578659, 818470427, 820281922, 878584924];
+const SAME_HASH_2: [i64; 7] =
+    [1201338537, 1209009684, 1295556408, 1407050793, 141472257, 1553613626, 504700715];
 
-/// Few hashes, some of which only differ in the last bits that a map looks at.
+/// Few hashes. Those of the last keys only differ from the first in the last bits that a map
+/// looks at.
 fn colliding_keys() -> Vec<i64> {
-    let hashes = [0, 1, 1 << 5, 1 << 30, 3 << 30, 0x1234_5678, 0x5234_5678];
-    let keys = |which| hashes.into_iter().map(move |hash| with_hash(hash, which));
-    (1..7).flat_map(keys).chain(0..30).collect()
+    let near = [
+        1738075784,
+        13336939626,
+        14021796451,
+        15770172446,
+        1251740534,
+        355760988,
+        661748238,
+        1006980525,
+        1097539152,
+    ];
+    SAME_HASH.into_iter().chain(SAME_HASH_2).chain(near).chain(0..30).collect()
 }
 
 /// Random operations on maps from the given keys, which are written as Abel code.
@@ -266,10 +272,12 @@ fn random_maps_with_colliding_hashes() {
     let keys: Vec<_> = colliding_keys().iter().map(i64::to_string).collect();
     let s = &mut session();
     // Otherwise this tests nothing.
-    let hashes = [0, 1, 5].map(|i| with_hash(0x1234_5678, i));
-    for key in hashes {
-        assert_eq!(eval(s, &format!("(hash {key})")), format!("{} : u32", 0x1234_5678));
+    for (keys, hash) in [(&SAME_HASH[..], 0x04f4_c147), (&SAME_HASH_2, 0x0007_48b6)] {
+        for key in keys {
+            assert_eq!(eval(s, &format!("(hash {key})")), format!("{hash} : u32"));
+        }
     }
+    assert_eq!(eval(s, "(hash 1738075784)"), format!("{} : u32", 0x84f4_c147u32));
     maps(1, &keys, NUMBER_VALUES, 45);
 }
 
@@ -283,4 +291,27 @@ fn random_maps_with_colliding_hashes_2() {
 fn random_maps_of_text() {
     let keys: Vec<_> = (0..80).map(|i| format!("(str \"key\" \"{i}\")")).collect();
     maps(3, &keys, TEXT_VALUES, 45);
+}
+
+/// With a weaker function, changing certain bits of two neighbors leaves the hash as it is,
+/// whatever its key. Multiplying and folding, which Abel once did, is such a function.
+#[test]
+fn chosen_keys_do_not_collide() {
+    let s = &mut session();
+    eval(
+        s,
+        "(defn chosen ^(Vec u64) [^s64 n]
+           (loop [i 0 all []]
+             (if (= i 10)
+               all
+               (let [flip (odd? (bit-shift-right n i))]
+                 (recur (inc i)
+                   (conj all
+                     (if flip (u64 0x8000000000000000) (u64 0))
+                     (if flip (u64 0x8000000080000000) (u64 0))))))))",
+    );
+    assert_eq!(
+        eval(s, "(count (set (map (fn [n] (hash (chosen n))) (range 1024))))"),
+        "1024 : s64"
+    );
 }

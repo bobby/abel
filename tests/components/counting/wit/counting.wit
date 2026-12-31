@@ -1,0 +1,27 @@
+/// Resources that a program in Abel implements.
+package demo:counting;
+
+interface counters {
+  /// Counts from a number.
+  resource counter {
+    constructor(start: s64);
+    get: func() -> s64;
+    add: func(count: s64);
+    /// Another one that starts where this is.
+    copy: func() -> counter;
+    /// Adds what comes later.
+    wait: async func(count: future<s64>) -> s64;
+    parse: static func(text: string) -> result<counter, string>;
+    merge: static func(a: counter, b: borrow<counter>) -> counter;
+    later: static async func(start: future<s64>) -> option<counter>;
+  }
+  sum: func(a: borrow<counter>, b: borrow<counter>) -> s64;
+  reverse: func(all: list<counter>) -> list<counter>;
+  swap: async func(both: tuple<counter, counter>) -> tuple<counter, counter>;
+  total: func(some: option<counter>) -> s64;
+  keep: func(counter: counter);
+  kept: func() -> option<counter>;
+}
+
+world program { export counters; }
+world user { import counters; export run: async func(number: u32) -> string; }

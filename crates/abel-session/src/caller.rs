@@ -105,6 +105,7 @@ impl Names {
             TypeDefKind::Record(_)
             | TypeDefKind::Variant(_)
             | TypeDefKind::Enum(_)
+            | TypeDefKind::Flags(_)
             | TypeDefKind::Resource => {
                 self.has_resources |= matches!(def.kind, TypeDefKind::Resource);
                 let TypeOwner::Interface(interface) = def.owner else { return None };

@@ -16,6 +16,9 @@ use std::collections::BTreeSet;
 use std::ops::Range;
 use std::sync::Arc;
 
+/// The start of the message about a resource that no type is exported as.
+pub(crate) const UNIMPLEMENTED: &str = "nothing implements the resource";
+
 /// A type in a WIT package.
 #[derive(Clone, Debug, PartialEq)]
 pub enum WitType {
@@ -29,7 +32,11 @@ pub enum WitType {
     /// The type of the items is `unit` if there are none.
     Stream(Box<WitType>),
     Future(Box<WitType>),
-    /// A record, variant or enum, by the full name of its interface and its own name.
+    /// Something with an owner in a list or stream, where Abel shares it.
+    Shared(Box<WitType>),
+    /// A resource that the program itself exports, by its interface and name.
+    Exported(String, String),
+    /// A record, variant, enum or type of flags, by the full name of its interface and its own name.
     Named(String, String),
 }
 
@@ -47,6 +54,8 @@ pub struct WitSignature {
 pub struct ExportType {
     /// The name that `wit-component` expects the core function to have.
     pub core_name: String,
+    /// The full name, which finds only this function.
+    pub path: String,
     pub signature: WitSignature,
     /// Names the WIT function in messages.
     pub description: String,
@@ -72,6 +81,7 @@ pub struct Item {
 
 pub enum ItemKind {
     Record(Vec<(String, WitType)>),
+    Flags(Vec<String>),
     /// Cases with what they hold. An enum is a variant whose cases hold nothing.
     Variant(Vec<(String, Option<WitType>)>),
     /// A resource, with the module that core modules import what drops it from.
@@ -117,6 +127,10 @@ pub trait Wit {
         arity: usize,
     ) -> Result<Option<ExportType>, Diagnostic>;
 
+    /// Matches an `^:export` mark of a type with a resource of an interface that the program
+    /// exports. Returns the full name of the interface and that of the resource.
+    fn export_type(&self, name: &str, export: &Export) -> Result<(String, String), Diagnostic>;
+
     /// Describes an interface. Its version can be left out if there is only one. The
     /// error has no source position yet.
     fn interface(&self, name: &str) -> Result<Interface, Diagnostic>;
@@ -128,6 +142,11 @@ pub struct NoWit;
 impl Wit for NoWit {
     fn export(&self, _: &str, _: &Export, _: usize) -> Result<Option<ExportType>, Diagnostic> {
         Ok(None)
+    }
+
+    fn export_type(&self, _: &str, export: &Export) -> Result<(String, String), Diagnostic> {
+        Err(Diagnostic::at(export.span, "exporting a type needs a WIT world", "")
+            .note("name the project's world in `abel.edn`"))
     }
 
     fn interface(&self, name: &str) -> Result<Interface, Diagnostic> {
@@ -146,7 +165,7 @@ impl State {
         let is = |name: &str| self.core_def(name) == Some(id);
         match () {
             () if is("start-output") => OUTPUT,
-            () if is("start-input") => INPUT,
+            () if is("read-input") => INPUT,
             () => &[],
         }
     }
@@ -215,12 +234,18 @@ impl Compiler {
         for item in interface.items {
             let at = place(&item.at);
             let mut resource = None;
+            let is_flags = matches!(item.kind, ItemKind::Flags(_));
             let kind = match item.kind {
                 ItemKind::Resource(module) => {
                     resource = Some(module.into());
                     // Only the compiler sees this. The number is gone once it is given away.
                     let ty = Type::new(Con::Atom, [Prim::U32.into()]);
                     TypeKind::Record(vec![Field { name: "handle".into(), ty, span: at }])
+                }
+                ItemKind::Flags(names) => {
+                    let ty = Type::from(Prim::Bool);
+                    let field = |name| Field { name, ty: ty.clone(), span: at };
+                    TypeKind::Record(names.into_iter().map(field).collect())
                 }
                 ItemKind::Record(fields) => {
                     let field = |(name, ty): (String, WitType)| {
@@ -298,6 +323,8 @@ impl Compiler {
                 params: 0,
                 is_owned: resource.is_some(),
                 resource,
+                exported: None,
+                is_flags,
                 kind,
             }));
             self.add_cases(&full, def);
@@ -414,6 +441,23 @@ impl Compiler {
                 let is_future = matches!(ty, WitType::Future(_));
                 let con = self.state.core_con(if is_future { "Future" } else { "Reader" });
                 Type::new(con, [self.wit_type(item, span)?])
+            }
+            WitType::Shared(owned) => {
+                Type::new(self.state.core_con("Shared"), [self.wit_type(owned, span)?])
+            }
+            WitType::Exported(interface, name) => {
+                let found = self
+                    .state
+                    .exported_types()
+                    .find(|(_, exported)| exported.0 == *interface && exported.1 == *name);
+                match found {
+                    Some((id, _)) => self.state.type_of_def(self.state.type_def(id).def),
+                    None => {
+                        let message = format!("{UNIMPLEMENTED} `{name}`");
+                        return Err(one(Diagnostic::at(span, message, "this function needs it")
+                            .note("mark a record or variant with `^:export`")));
+                    }
+                }
             }
             WitType::Named(interface, name) => {
                 let interface = self.require_interface(interface, span)?;

@@ -145,11 +145,16 @@ world flow {{ import signal; export {own}; }}"
             "(i32.shr_u (local.get $code) (i32.const 4))",
         ),
     };
-    // The value of a future that nobody took can have resources, which the session keeps.
-    let kept = match *is_future && item.is_some() {
-        true => "(i32.ne (i32.and (local.get $code) (i32.const 15)) (i32.const 0))",
-        false => "(i32.const 0)",
+    // What nobody took can have resources, which the session keeps.
+    let given = match *is_future {
+        true => "(i32.eqz (i32.and (local.get $code) (i32.const 15)))",
+        false => "(i32.shr_u (local.get $code) (i32.const 4))",
     };
+    let kept = match source.has_resources {
+        true => format!("(i32.sub (i32.load offset=20 (local.get $call)) {given})"),
+        false => "(i32.const 0)".to_owned(),
+    };
+    let given = if source.has_resources { given } else { "(i32.const 0)" };
     // Items without data are only counted.
     let read_count = if item.is_some() { read_count } else { "(i32.const 0)" };
     let lift = |name: &str, params: &str, start: &str, finish: &str, cancel: &str| {
@@ -206,11 +211,14 @@ world flow {{ import signal; export {own}; }}"
         &format!(
             "(local.set $call (call $begin (i32.const 8)))
              (i32.store offset=16 (local.get $call) (local.get $items))
+             (i32.store offset=20 (local.get $call) (local.get $length))
              (local.set $code (call $write (local.get $handle) (local.get $items) {count}))"
         ),
         &format!(
             "(call $return-write
-               (i32.load offset=16 (local.get $call)) {kept} (local.get $code))
+               (i32.add (i32.load offset=16 (local.get $call))
+                 (i32.mul {given} (i32.const {size})))
+               {kept} (local.get $code))
              (drop (call $end))"
         ),
         "$cancel-write",
@@ -521,7 +529,13 @@ impl Flow {
             return Ok(value);
         };
         lent.iter().for_each(|id| _ = running.resources.remove(id));
-        let mut ids = lent.into_iter();
+        let mut kept = 0;
+        self.resources(items, &mut |_| {
+            kept += 1;
+            Ok(())
+        })?;
+        // They are the last ones.
+        let mut ids = lent[lent.len() - kept..].iter().copied();
         self.resources(items, &mut |value| {
             let Val::Resource(resource) = value else { unreachable!("its type says so") };
             running.resources.insert(ids.next().unwrap(), Some(*resource));

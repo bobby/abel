@@ -1,13 +1,26 @@
 //! The standard streams of a session.
 //!
 //! A component uses those of WASI, which are asynchronous. In a session the same code calls
-//! these functions, which are always done at once.
+//! these functions. Writing is always done at once, and reading is if anything is there.
 
 use std::io::{ErrorKind, Read, Write};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 use wasmtime::{Memory, Result, StoreContextMut, Val};
 
 /// What the results of the canonical ABI's reads and writes say, besides a count.
 const CLOSED: u32 = 1;
+const CANCELLED: u32 = 2;
+/// Nothing has happened yet.
+pub const BLOCKED: u32 = u32::MAX;
+
+/// The number of the stream from standard input, which no other stream has.
+pub const INPUT: u32 = 1;
+/// How many bytes are read at most.
+pub const ROOM: usize = 4096;
+/// How long a read waits before it looks again.
+pub const PAUSE: Duration = Duration::from_millis(10);
 
 pub struct Streams {
     pub output: Box<dyn Write + Send>,
@@ -16,8 +29,8 @@ pub struct Streams {
 }
 
 pub enum Input {
-    /// That of this process. An interrupt ends waiting for it.
-    Process,
+    /// That of this process.
+    Process(Ready),
     Other(Box<dyn Read + Send>),
 }
 
@@ -26,47 +39,79 @@ impl Default for Streams {
         Self {
             output: Box::new(std::io::stdout()),
             error: Box::new(std::io::stderr()),
-            input: Input::Process,
+            input: Input::Process(Ready::default()),
         }
     }
 }
 
 impl Input {
-    fn read(&mut self, bytes: &mut [u8], is_interrupted: &dyn Fn() -> bool) -> Result<usize> {
-        loop {
-            let result = match self {
-                Input::Other(input) => input.read(bytes),
-                Input::Process => read_process(bytes, is_interrupted),
-            };
-            return match result {
-                Err(e) if e.kind() == ErrorKind::Interrupted && is_interrupted() => {
-                    Err(wasmtime::Trap::Interrupt.into())
-                }
-                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                // Like the end of the input, there is nothing more to come.
-                Err(_) => Ok(0),
-                Ok(count) => Ok(count),
-            };
+    /// Reads what is there. Returns `None` if nothing is yet.
+    fn read(&mut self, count: usize) -> Option<std::io::Result<Vec<u8>>> {
+        match self {
+            Input::Other(input) => {
+                let mut bytes = vec![0; count];
+                Some(retry(|| input.read(&mut bytes)).map(|count| {
+                    bytes.truncate(count);
+                    bytes
+                }))
+            }
+            Input::Process(ready) => ready.read(count),
         }
     }
 }
 
-/// Reads without a buffer, because the prompt reads from the same terminal.
-#[cfg(unix)]
-fn read_process(bytes: &mut [u8], is_interrupted: &dyn Fn() -> bool) -> std::io::Result<usize> {
-    use rustix::event::{PollFd, PollFlags, Timespec, poll};
-    let input = rustix::stdio::stdin();
-    let pause = Timespec { tv_sec: 0, tv_nsec: 50_000_000 };
-    while poll(&mut [PollFd::new(&input, PollFlags::IN)], Some(&pause))? == 0 {
-        if is_interrupted() {
-            return Err(ErrorKind::Interrupted.into());
+fn retry(mut action: impl FnMut() -> std::io::Result<usize>) -> std::io::Result<usize> {
+    loop {
+        match action() {
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            result => return result,
         }
     }
-    Ok(rustix::io::read(input, bytes)?)
+}
+
+/// The standard input of this process.
+#[derive(Clone, Default)]
+pub struct Ready {
+    /// Whether the prompt reads from the same terminal now, so that nothing else may.
+    pub at_prompt: Arc<AtomicBool>,
+}
+
+impl Ready {
+    /// Reads what is there, without a buffer because of the prompt.
+    pub fn read(&self, count: usize) -> Option<std::io::Result<Vec<u8>>> {
+        if self.at_prompt.load(Ordering::SeqCst) || !is_ready() {
+            return None;
+        }
+        let mut bytes = vec![0; count];
+        Some(retry(|| read_process(&mut bytes)).map(|count| {
+            bytes.truncate(count);
+            bytes
+        }))
+    }
+}
+
+#[cfg(unix)]
+fn is_ready() -> bool {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    let input = rustix::stdio::stdin();
+    let now = Timespec { tv_sec: 0, tv_nsec: 0 };
+    // A read explains a failure.
+    poll(&mut [PollFd::new(&input, PollFlags::IN)], Some(&now)) != Ok(0)
+}
+
+#[cfg(unix)]
+fn read_process(bytes: &mut [u8]) -> std::io::Result<usize> {
+    Ok(rustix::io::read(rustix::stdio::stdin(), bytes)?)
+}
+
+/// Elsewhere, reading stops the whole session.
+#[cfg(not(unix))]
+fn is_ready() -> bool {
+    true
 }
 
 #[cfg(not(unix))]
-fn read_process(bytes: &mut [u8], _: &dyn Fn() -> bool) -> std::io::Result<usize> {
+fn read_process(bytes: &mut [u8]) -> std::io::Result<usize> {
     std::io::stdin().read(bytes)
 }
 
@@ -86,12 +131,11 @@ impl Streams {
         name: &str,
         params: &[Val],
         memory: (Memory, StoreContextMut<'_, T>),
-        is_interrupted: &dyn Fn() -> bool,
     ) -> Result<Option<Val>> {
         let word = |i: usize| params[i].unwrap_i32() as u32;
         let (memory, store) = memory;
         let result = match name {
-            "output_open" | "input_open" => params.first().map_or(1, |_| 1 + word(0)),
+            "output_open" | "input_open" => params.first().map_or(INPUT, |_| 1 + word(0)),
             "output_write" => {
                 // The result has no room for a larger count.
                 let count = word(1).min(u32::MAX >> 4) as usize;
@@ -100,21 +144,25 @@ impl Streams {
                 self.write(bytes.ok_or(wasmtime::Trap::MemoryOutOfBounds)?, word(2) == 2)
             }
             "output_close" => return Ok(None),
-            "input_read" => {
-                let count = params[2].unwrap_i64() as usize;
-                let bytes = memory.data_mut(store).get_mut(word(0) as usize..);
-                let bytes = bytes.and_then(|bytes| bytes.get_mut(..count));
-                match self
-                    .input
-                    .read(bytes.ok_or(wasmtime::Trap::MemoryOutOfBounds)?, is_interrupted)?
-                {
-                    0 => CLOSED,
-                    count => (count as u32) << 4,
-                }
-            }
+            "input_read" => match self.input.read(ROOM) {
+                Some(read) => store_input(memory.data_mut(store), word(0), &read)?,
+                None => BLOCKED,
+            },
+            "input_cancel" => CANCELLED,
             "can_wait_here" => 1,
             _ => unreachable!("nothing has to wait for these streams"),
         };
         Ok(Some(Val::I32(result as i32)))
     }
+}
+
+/// Puts what was read into memory. Returns what the canonical ABI does. After a failure, as at
+/// the end, there is nothing more to come.
+pub fn store_input(memory: &mut [u8], to: u32, read: &std::io::Result<Vec<u8>>) -> Result<u32> {
+    let Some(bytes) = read.as_ref().ok().filter(|bytes| !bytes.is_empty()) else {
+        return Ok(CLOSED);
+    };
+    let room = memory.get_mut(to as usize..).and_then(|room| room.get_mut(..bytes.len()));
+    room.ok_or(wasmtime::Trap::MemoryOutOfBounds)?.copy_from_slice(bytes);
+    Ok((bytes.len() as u32) << 4)
 }

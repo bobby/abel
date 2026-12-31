@@ -1,5 +1,5 @@
 ;; Uses a component that has resources. Each case of `run` leaves none behind.
-(ns app (:require ["demo:things/things" :as t]))
+(ns app (:require ["demo:things/things" :as t] ["demo:things/many" :as m]))
 
 (defrecord Box [^string label ^t/item item])
 
@@ -13,6 +13,9 @@
   (t/item.wait @a @b))
 
 (defn await-nothing ^(~> unit) [] (match (promise) (tuple p f) (let [^unit u (await f)] (deliver p ()) u)))
+
+(defn cat ^string [texts] (reduce (fn [^string a ^string b] (str a b)) "" texts))
+(defn names-of [items] (map (fn [item] (name-of item)) items))
 
 (defn ^:export run-async [n]
   (case n
@@ -128,6 +131,33 @@
            (cancel call)
            (t/hold false)
            (str (match (try-join call) (some text) text (none) "none") (t/count))))
+    ; Lists and streams, which share them
+    34 (let [all (m/make (array "a" "b" "c"))] (str (count all) (t/count) (cat (m/names all)) (t/count)))
+    35 (str (cat (names-of (m/make (array "a" "b")))) (t/count))
+    36 (cat (map (fn [entry] (match entry (tuple item note) (str (name-of item) (or-else note "-"))))
+              (m/noted (array "a" "b"))))
+    37 (let [all (m/notes (m/noted (array "a" "b" "c")))]
+         (str (cat (map (fn [entry] (match entry (ok item) (name-of item) (err e) e)) all)) (t/count)))
+    38 (let [all (m/make (array "a" "b"))] (str (cat (m/names all)) (count all) (t/count)))
+    39 (let [items (m/each (array "a" "b" "c"))]
+         (loop [out ""]
+           (match (read! items)
+             (some all) (recur (str out (cat (names-of all))))
+             (none) (str out (t/count)))))
+    40 (let [items (m/each (array "a" "b" "c"))]
+         (match (read! items 1) (some all) (cat (names-of all)) (none) "none"))
+    41 (match (stream)
+         (tuple writer items)
+           (let [names (spawn (m/take items 10))]
+             (write! writer (m/make (array "a" "b" "c")))
+             (close! writer)
+             (str (cat (join names)) (t/count))))
+    42 (match (stream)
+         (tuple writer items)
+           (let [names (spawn (m/take items 2))
+                 all (write! writer (m/make (array "a" "b" "c")))]
+             (str (cat (join names)) all (t/count))))
+    43 (str (cat (m/names (array))) (count (m/make (array))) (count (m/notes (array))))
     100 (str (t/count))
     "?"))
 

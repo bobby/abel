@@ -6,6 +6,7 @@
 use crate::bridge::Signature;
 use crate::flow::Flow;
 use crate::host::{Host, Running};
+use crate::standard::{self, Ready};
 use crate::wasi::Wasi;
 use abel_compiler::wit::Import;
 use std::collections::HashMap;
@@ -76,6 +77,8 @@ pub enum Expected {
     Result(Arc<Signature>),
     /// What an operation of a stream or future did.
     Items(Arc<Flow>),
+    /// Bytes of standard input.
+    Input,
 }
 
 /// A call that starts.
@@ -143,6 +146,29 @@ impl Host {
         Ok(())
     }
 
+    /// Starts to read standard input into memory at `to`.
+    pub fn read_input(&self, running: &mut Running, to: u32, ready: Ready) -> Result<()> {
+        let (done, result) = oneshot::channel();
+        running.store.spawn(async move |_: &Accessor<Wasi>| {
+            // Bytes that nobody wants any more must stay for the next read.
+            while !done.is_closed() {
+                if let Some(read) = ready.read(standard::ROOM) {
+                    let bytes = read.unwrap_or_default().into_iter().map(Val::U8).collect();
+                    let _ = done.send(Ok(vec![Val::List(bytes)]));
+                    break;
+                }
+                tokio::time::sleep(standard::PAUSE).await;
+            }
+            Ok(())
+        })?;
+        let import = Import { module: "abel".into(), name: "read-line".into(), suspends: true };
+        let ticket = running.next_ticket();
+        let expected = Expected::Input;
+        let call = Call { ticket, import, expected, to, lent: None, set: 0, result, stop: None };
+        running.calls.insert(standard::INPUT, call);
+        Ok(())
+    }
+
     /// Runs the components until one of the calls that `is_wanted` accepts has ended.
     /// Returns `None` if `signal` is sent before that.
     pub fn next_ended(
@@ -170,6 +196,7 @@ impl Host {
         // A call that returned at once never asked for this.
         self.stops.lock().unwrap().remove(&calls[&id].ticket);
         let signature = match calls[&id].expected.clone() {
+            Expected::Input => return Ok(Some((id, result.map(|mut values| values.pop())))),
             Expected::Result(signature) => signature,
             Expected::Items(flow) => {
                 let lent = calls.get_mut(&id).unwrap().lent.take();
@@ -316,17 +343,18 @@ mod tests {
         let count = || active.load(Ordering::SeqCst);
 
         let host = &mut host;
+        let first = standard::INPUT + 1;
         begin(host, running, import("source", "fetch"), vec![text("a")]);
-        assert_eq!(next(host, running), (1, Some(text("A"))));
+        assert_eq!(next(host, running), (first, Some(text("A"))));
         begin(host, running, import("jobs", "greet"), vec![text("al")]);
-        assert_eq!(next(host, running), (1, Some(text("hello al, KEY-AL and al"))));
+        assert_eq!(next(host, running), (first, Some(text("hello al, KEY-AL and al"))));
         begin(host, running, import("source", "pause"), vec![Val::U32(1)]);
-        assert_eq!(next(host, running), (1, Some(Val::Tuple(Vec::new()))));
+        assert_eq!(next(host, running), (first, Some(Val::Tuple(Vec::new()))));
         let names = Val::List(vec![text("a"), text("b")]);
         let args = vec![text("x"), names.clone(), Val::S64(2)];
         begin(host, running, import("source", "pick"), args);
         let found = Val::Result(Ok(Some(Box::new(names))));
-        assert_eq!(next(host, running), (1, Some(found)));
+        assert_eq!(next(host, running), (first, Some(found)));
 
         for (module, name) in [("source", "fetch"), ("jobs", "greet"), ("jobs", "nested")] {
             let slow = begin(host, running, import(module, name), vec![text("slow")]);

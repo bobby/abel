@@ -1,0 +1,228 @@
+(ns abel.fs
+  "Files and directories. A program can only use the directories that it is given: with
+  `abel run --dir data`, that is `data` and what is in it. Every function that can fail returns
+  a `Result` whose error says why, and all wait without stopping other tasks."
+  (:require [abel.string :as text]
+            ["wasi:filesystem/types@0.3.0" :as wasi]
+            ["wasi:filesystem/preopens@0.3.0" :as preopens]))
+
+(defrecord Error
+  "What went wrong, and with which path."
+  [^string path ^wasi/error-code reason])
+
+;;; Paths
+
+;; An open directory, and the path from there.
+(defrecord ^:private Place [^(Shared wasi/descriptor) directory ^string path])
+
+(defn ^:private without-dot ^string [^string path]
+  (if (text/starts-with? path "./") (recur (subs path 2 (byte-count path))) path))
+
+;; The path from the directory `name`, if it leads there.
+(defn ^:private path-from ^(Option string) [^string path ^string name]
+  (let [prefix (if (or (= name "") (text/ends-with? name "/")) name (str name "/"))]
+    (cond
+      (= name ".") (if (text/starts-with? path "/") (none) (some path))
+      (or (= path name) (= path prefix)) (some ".")
+      (text/starts-with? path prefix) (some (subs path (byte-count prefix) (byte-count path)))
+      :else (none))))
+
+;; Finds the innermost directory that has the path.
+(defn ^:private find-place ^(Option Place) [^string path]
+  (let [all (preopens/get-directories)
+        path (without-dot path)]
+    (loop [i 0 best (none) length -1]
+      (if (= i (array-count all))
+        best
+        (match (array-nth all i)
+          (tuple directory name)
+            (let [name (without-dot name)
+                  size (if (= name ".") 0 (byte-count name))]
+              (match (path-from path name)
+                (some rest)
+                  (if (> size length)
+                    (recur (inc i) (some (->Place directory rest)) size)
+                    (recur (inc i) best length))
+                (none) (recur (inc i) best length))))))))
+
+(defn ^:private place ^(Result Place Error) [^string path]
+  (match (find-place path)
+    (some place) (ok place)
+    (none)
+      (err (->Error path
+             (wasi/error-code.other
+               (some "it isn't in a directory that the program was given, for example with `--dir`"))))))
+
+;; Adds the path to an error.
+(defn ^:private about [^string path result]
+  (match result
+    (ok value) (ok value)
+    (err reason) (err (->Error path reason))))
+
+(defn ^:private follow ^wasi/path-flags [] (wasi/->path-flags :symlink-follow))
+
+(defn ^:private open ^(~> (Result wasi/descriptor Error))
+  [^string path ^wasi/open-flags how ^wasi/descriptor-flags flags]
+  (let [place (? (place path))]
+    (about path (wasi/descriptor.open-at @(:directory place) (follow) (:path place) how flags))))
+
+;;; Reading and writing
+
+(defn reader
+  "Opens a file as a stream of bytes. After the stream's end, the future says whether that is
+  the end of the file or something went wrong."
+  ^(~> (Result (Tuple (Reader u8) (Future (Result unit wasi/error-code))) Error)) [^string path]
+  (let [file (? (open path (wasi/->open-flags) (wasi/->descriptor-flags :read)))]
+    (ok (wasi/descriptor.read-via-stream file 0))))
+
+(defn ^:private read-all ^(~> (Array u8)) [^(Reader u8) reader]
+  (loop [all (array)]
+    (match (read! reader)
+      (some items) (recur (array-concat all items))
+      (none) all)))
+
+(defn slurp-bytes
+  "All bytes of a file."
+  ^(~> (Result (Array u8) Error)) [^string path]
+  (match (? (reader path))
+    (tuple reader end)
+      (let [all (read-all reader)]
+        (? (about path (await end)))
+        (ok all))))
+
+(defn slurp
+  "The text of a file. What isn't UTF-8 becomes U+FFFD."
+  ^(~> (Result string Error)) [^string path]
+  (ok (abel.core/lossy-text (? (slurp-bytes path)))))
+
+(defprotocol Content
+  "What can be written to a file: a string, bytes, or a `(Reader u8)`."
+  (as-reader ^(Reader u8) [content] "The bytes that are written."))
+
+(extend Content string (as-reader [content] (abel.core/ready-reader (bytes content))))
+(extend Content (Array u8) (as-reader [content] (abel.core/ready-reader content)))
+(extend Content (Reader u8) (as-reader [content] content))
+
+(defn spit
+  "Writes a file, which is created if it isn't there, and otherwise replaced. A stream is
+  written as it comes."
+  ^(~> (Result unit Error)) [^string path content]
+  (let [file (? (open path (wasi/->open-flags :create :truncate) (wasi/->descriptor-flags :write)))]
+    (about path (await (wasi/descriptor.write-via-stream file (as-reader content) 0)))))
+
+(defn append
+  "Writes to the end of a file, which is created if it isn't there."
+  ^(~> (Result unit Error)) [^string path content]
+  (let [file (? (open path (wasi/->open-flags :create) (wasi/->descriptor-flags :write)))]
+    (about path (await (wasi/descriptor.append-via-stream file (as-reader content))))))
+
+(defn copy
+  "Copies a file, replacing another one."
+  ^(~> (Result unit Error)) [^string from ^string to]
+  (match (? (reader from))
+    (tuple reader end)
+      (do
+        (? (spit to reader))
+        (about from (await end)))))
+
+;;; What is there
+
+(defn ^:private stat-with ^(~> (Result wasi/descriptor-stat Error))
+  [^string path ^wasi/path-flags flags]
+  (let [place (? (place path))]
+    (about path (wasi/descriptor.stat-at @(:directory place) flags (:path place)))))
+
+(defn stat
+  "What is known about a file or directory: its `:type`, its `:size` in bytes and its times.
+  For a symbolic link, that is what it leads to."
+  ^(~> (Result wasi/descriptor-stat Error)) [^string path]
+  (stat-with path (follow)))
+
+(defn exists?
+  "Whether the program can see a file or directory there."
+  ^(~> bool) [^string path]
+  (match (stat path) (ok _) true (err _) false))
+
+(defn file?
+  "Whether there is a regular file."
+  ^(~> bool) [^string path]
+  (match (stat path) (ok found) (= (:type found) (wasi/regular-file)) (err _) false))
+
+(defn directory?
+  "Whether there is a directory."
+  ^(~> bool) [^string path]
+  (match (stat path) (ok found) (= (:type found) (wasi/directory)) (err _) false))
+
+(defn list-dir
+  "What is in a directory, ordered by name. Each entry has a `:name`, without the directory, and
+  a `:type`."
+  ^(~> (Result (Vec wasi/directory-entry) Error)) [^string path]
+  (let [directory (? (open path (wasi/->open-flags :directory) (wasi/->descriptor-flags :read)))]
+    (match (wasi/descriptor.read-directory directory)
+      (tuple reader end)
+        (loop [all (array)]
+          (match (read! reader)
+            (some items) (recur (array-concat all items))
+            (none)
+              (do
+                (? (about path (await end)))
+                (ok (sort-by (fn [^wasi/directory-entry entry] (:name entry)) all))))))))
+
+;;; Changes
+
+(defn create-dir
+  "Creates a directory in one that exists. It must not be there yet."
+  ^(~> (Result unit Error)) [^string path]
+  (let [place (? (place path))]
+    (about path (wasi/descriptor.create-directory-at @(:directory place) (:path place)))))
+
+;; Where the next slash is, or the end.
+(defn ^:private slash ^s64 [^(Array u8) path ^s64 at]
+  (if (or (= at (array-count path)) (= (array-nth path at) 47)) at (recur path (inc at))))
+
+(defn create-dirs
+  "Creates a directory and those that it is in, as far as they aren't there."
+  ^(~> (Result unit Error)) [^string path]
+  (let [place (? (place path))
+        rest (:path place)
+        size (byte-count rest)]
+    (loop [end 0]
+      (let [end (slash (bytes rest) (min size (inc end)))
+            part (subs rest 0 end)
+            result (wasi/descriptor.create-directory-at @(:directory place) part)]
+        (cond
+          (< end size) (recur end)
+          (directory? path) (ok ())
+          :else (about path result))))))
+
+(defn delete
+  "Deletes a file, a symbolic link or an empty directory."
+  ^(~> (Result unit Error)) [^string path]
+  (let [place (? (place path))
+        directory (:directory place)
+        found (? (stat-with path (wasi/->path-flags)))]
+    (about path
+      (if (= (:type found) (wasi/directory))
+        (wasi/descriptor.remove-directory-at @directory (:path place))
+        (wasi/descriptor.unlink-file-at @directory (:path place))))))
+
+(defn delete-tree
+  "Deletes a file or a directory with everything in it. Symbolic links aren't followed."
+  ^(~> (Result unit Error)) [^string path]
+  (let [found (? (stat-with path (wasi/->path-flags)))]
+    (when (= (:type found) (wasi/directory))
+      (let [entries (? (list-dir path))]
+        (loop [i 0]
+          (when (< i (count entries))
+            (? (delete-tree (str path "/" (:name (nth entries i)))))
+            (recur (inc i))))))
+    (delete path)))
+
+(defn move
+  "Renames a file or directory, also into another directory. A file that is there is replaced."
+  ^(~> (Result unit Error)) [^string from ^string to]
+  (let [source (? (place from))
+        target (? (place to))]
+    (about from
+      (wasi/descriptor.rename-at @(:directory source) (:path source)
+        @(:directory target) (:path target)))))

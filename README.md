@@ -206,8 +206,9 @@ in the next form.
 [examples/math](examples/math) is a project that implements a WIT world. In its
 directory, the same commands work without a file name. A project can also use other
 components: `(:require ["demo:shop/stock" :as stock])` imports a WIT interface, and
-`:components` in `abel.edn` lists what implements it in `abel repl`, `abel run` and
-`abel test`. They can import from each other, and their functions can be async.
+`:components` in `abel.edn` lists what implements it. They can import from each other, and
+their functions can be async. `abel build` makes them a part of the result, unless
+`--no-components` is there. `:deps ["../pricing"]` lets a project use the namespaces of another.
 
 Clocks and random values are there too:
 
@@ -229,6 +230,42 @@ Functions for text have the names of `clojure.string`:
 ```
 
 ## An HTTP service
+
+A program can't use anything else unless you allow it. `run`, `repl` and `test` have the same
+flags for that: `--dir`, `--read-dir`, `--env`, `--http` and `--net`. If one is missing, `abel`
+says so.
+
+`abel.fs` reads and writes files, in the directories that `--dir` lets the program use:
+
+```clojure
+(ns notes (:require [abel.fs :as fs]))
+
+(defn ^:main start []
+  (? (fs/append "notes/today" "Water the plants\n"))
+  (println (? (fs/slurp "notes/today")))
+  (ok ()))
+```
+
+```sh
+mkdir notes
+abel run notes.abel --dir notes
+```
+
+`abel.net` has TCP, UDP and name lookup, which `--net` allows. This server answers any number
+of clients at the same time:
+
+```clojure
+(ns echo (:require [abel.net :as net]))
+
+(defn echo [^net/Connection client]
+  (match (net/receive client)
+    (ok (some bytes)) (do (net/send client bytes) (recur client))
+    _ ()))
+
+(defn ^:main start []
+  (net/serve (? (net/listen "127.0.0.1" 7000)) echo)
+  (ok ()))
+```
 
 `abel.http` follows Ring. A handler is a function from a request to a response:
 
@@ -278,7 +315,16 @@ last use. `share` lets several others use it:
   (map (fn [h] (accepts-all? @h)) both))
 ```
 
-`abel run` and the REPL have all of WASI, but no directories or sockets yet.
+A program can also implement a resource. With a WIT world that exports one, `^:export` marks the
+type and its functions, which have the same names as those of an imported resource:
+
+```clojure
+(defrecord ^:export Counter [^(Atom s64) value])
+(defn ^:export ->counter [start] (->Counter (atom start)))
+(defn ^:export counter.get [self] @(:value self))
+```
+
+`abel run` and the REPL have all of WASI. Directories, the network and HTTP requests need a flag.
 
 Tests are written as with `clojure.test`, and a project's are in its `test` directory.
 `abel test` runs them, shows what each failed check compared, and reports memory that a test

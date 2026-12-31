@@ -331,14 +331,28 @@ child has at least two entries below it. Equal maps therefore have trees of the 
 so `=` compares nodes, and only looks for entries in any order where whole hashes collide.
 A set is a map from its items to `()`, which takes no memory. `dissoc`, `disj`, `keys`,
 `vals`, `vec`, `set` and `into-array` complete the operations above. The order of entries
-follows from the hashes: it is the same in every run, but means nothing.
+follows from the hashes and means nothing.
 
 Every type that works with `=` can be a key, and `(hash x)` returns a `u32` that is the
 same for equal values. It is derived for each type like `=` itself. There is no protocol
 to implement for either, so the two can't disagree. As keys, all NaNs are the same, unlike
 with `=`, because they could never be found otherwise. `-0.0` and `0.0` are the same key,
-as they are equal. An atom hashes by its identity. Hashes have no secret, so someone who
-chooses a program's keys can make its maps slow.
+as they are equal. An atom hashes by its identity.
+
+Hashes are those of SipHash-1-3 with a secret key, so whoever chooses a program's keys, such
+as the headers of a request, can't make its maps slow:
+
+- A component gets the key from `wasi:random/insecure-seed`, which exists for this, when it
+  starts. Hashes and the order of entries therefore differ from run to run. Only components
+  that use hashes import it.
+- A world that is named must import it itself. If it doesn't, the key is always the same, and
+  `abel build` says so.
+- In sessions, tests and macros the key is always the same. What they print and build doesn't
+  change between runs.
+
+A secret alone wouldn't be enough: with a simpler function, some changes to a key leave the hash
+as it is, whatever the secret. Hashing a number takes about 9 ns, instead of 1 ns with
+multiplication, and a short string 17 ns, as before.
 
 A keyword such as `:name` is a value of the type `Keyword`, which has a name and works
 with `=`. `(assoc m :name value)` sets a field of a record or the value of a keyword in a
@@ -592,7 +606,7 @@ kind of value isn't finished until it follows all of them.
 | Values | Print as | Read | Compare and hash |
 |---|---|---|---|
 | Scalars, strings, keywords, `Syntax` | Source | Yes | By value |
-| Records, variants, `Option`, `Result`, tuples | Source | If their parts do | If their parts do |
+| Records, flags, variants, `Option`, `Result`, tuples | Source | If their parts do | If their parts do |
 | `Vec`, `Map`, `Set`, `Array` | Source | If their parts do | If their parts do |
 | Atoms | `(atom 1)` | No, it would be another one | By identity |
 | Tasks | `#<task>` | No | By identity |
@@ -625,7 +639,7 @@ Counts are not atomic because an instance never runs Abel code in parallel.
 
 ### 4.2 Inferred ownership
 
-Programmers don't write lifetimes or borrow annotations. A pass over the typed
+Programmers write no lifetimes, and don't need to say what is borrowed. A pass over the typed
 intermediate representation:
 
 1. Decides whether each parameter is **borrowed** or **consumed**.
@@ -656,9 +670,9 @@ is a compile error, which shows where that happened.
 - A function takes over an argument if it gives it away in turn: by returning it, putting
   it into another value or passing it to something that takes it over. Otherwise the
   function only borrows it, and its caller can go on using it. This is inferred. It isn't
-  part of the function's type, so when a session redefines a function that borrowed an
+  part of the function's type yet, so when a session redefines a function that borrowed an
   argument as one that takes it over, callers that rely on that are reported as broken.
-  A call through a function value takes over all of its arguments.
+  A call through a function value takes over all of its arguments. The next section changes both.
 - `let` gives a value another name. A `match` or a field access can take a part out,
   after which the other parts can still be used.
 - A value that is given away in a loop must be new each time, or be what `recur` passes on.
@@ -675,14 +689,75 @@ is a compile error, which shows where that happened.
   `(http/fields.get @shared "accept")`. Giving that away is an error. It is dropped with the
   last reference.
 
-### 4.4 Cycles
+### 4.4 Ownership in types
+
+This is designed, and not implemented yet.
+
+Whether a function takes over or borrows an argument with one owner becomes part of its type.
+Where there is a body, that is inferred, as now. Where there is none, the type has to say it:
+
+```clojure
+(defn each-line [^(Fn [^:borrow http/fields string] unit) f ^http/fields headers] ...)
+
+(defn copy-into ^unit [^:borrow ^Source from ^:take ^Sink to] ...)
+
+(defprotocol Store
+  (put ^unit [^:borrow ^Self store ^string key ^string value])  ; borrows the store
+  (finish ^unit [store]))                                       ; takes it over
+```
+
+- **`^:borrow` marks a parameter that is only borrowed.** It is a tag beside the type and not part
+  of it, and can be written for a parameter in a `Fn` type, a method or a `defn`, and nowhere
+  else: a result, a field or a type argument always owns what it has. A plain `T` in a `Fn` type
+  or a method is taken over, which is what a call through a function value does today. For a `T`
+  without a single owner, the tag means nothing and is allowed, so generic code can use it:
+  `(Fn [^:borrow a] b)`.
+- **A function that borrows fits where one that takes over is expected**, but not the other way
+  round. This costs nothing at run time, because a function holds a reference of its own to what
+  it borrows, so all calls work the same way (section 4.2).
+- **In a `defn`, `^:borrow` is a promise.** Giving the parameter away is then an error in that
+  function, and not in those that call it. Without it, a public function is inferred like any
+  other, and its type shows the result: `name-of : (Fn [^:borrow item] string)`. Whoever maintains
+  a library sees a change there, and can fix it with an annotation.
+- **`^:take` marks a parameter that is taken over**, even if the body only borrows it. It goes on
+  the parameter too, as others of the same function may differ. In a `Fn` type or a method it is
+  allowed, but says what holds anyway. It replaces `^:takes` before a function's name, which is
+  for all parameters at once.
+- A function that calls its parameter gets a requirement if it needs one:
+  `(defn twice [f x] (f x) (f x))` works for an `x` with one owner if `f` borrows it. This is
+  inferred together with what the function takes over, by the same pass. Its type shows it as
+  `(Fn [(Fn [^:borrow a] b) a] b)`.
+- An implementation of a method may borrow what the method takes over. If it gives away what the
+  method borrows, that is an error in the implementation, with the declaration as a second place.
+- WIT says the same with `borrow<T>` and `own<T>`, so imports and exports need no annotations.
+- An error names both places: where the callback is given and what gives its argument away, or
+  where the value is used again and which parameter took it.
+- There are no lifetimes. A borrowed value can't be returned, stored or captured by a function
+  value that stays, which is the present rule for every borrowed parameter. A type such as
+  "borrowed from this argument" isn't planned; `share` is the way out.
+
+The modes aren't part of type inference. Types are equal if they differ only in these, and the pass
+that checks owners compares them afterwards. This keeps inference as it is, and errors about
+owners separate from those about types.
+
+Both are keywords because `^name` is always a type: `^borrow` would be a type variable. `^:name`
+is a property, like `^:export`.
+
+Writing `@T` for a borrowed `T` was considered. `@` dereferences, which is something code does to a
+value, and a type would have used it to say how an argument is passed.
+
+Requiring an annotation on every public function was considered. It would make types with one
+owner the only ones that need annotations, and most functions only borrow. As code from other
+projects is compiled from source, a change that breaks a caller is always found when compiling.
+
+### 4.5 Cycles
 
 Strict immutable data can't form cycles; atoms can. A cycle leaks. The compiler
 warns when an atom's type could reach itself, including through a function type,
 and `Weak` references break cycles. REPL and test sessions can report live
 allocations by type.
 
-### 4.5 Layout
+### 4.6 Layout
 
 - Counted objects have a header of two words before the payload: the size class with a
   number for the type, and the count. Pointers refer to the payload. A count of zero
@@ -946,8 +1021,8 @@ The prototypes add these rules for generated code:
 | `tuple<...>` | Tuple |
 | `record`, `variant` | Record, variant |
 | `enum` | Variant with no payloads |
-| `flags` | Generated set-like type, stored as bits |
-| `own<R>`, `borrow<R>` | Owned value, borrowed parameter |
+| `flags` | A type of its own, stored as bits |
+| `own<R>`, `borrow<R>` | Owned value, borrowed parameter; `(Shared R)` in lists and streams |
 | `stream<T>`, `future<T>` | Owned read end |
 | `async func` | Function that may suspend |
 
@@ -967,8 +1042,38 @@ a record:
 
 The type is `http/fields`, also where WIT says `borrow<fields>`: what a function does with
 its argument is inferred (section 4.3). An export whose parameter is a `borrow` can't give it
-away. Lists and streams of resources aren't supported until the filesystem and sockets need
-them, and neither is a `borrow` inside another type.
+away.
+
+In a list or stream, a resource is shared: `list<tuple<descriptor, string>>` is an
+`(Array (Tuple (Shared descriptor) string))`. Values with one owner can't be in arrays, vectors
+or maps, and what a program does with several resources is `map`, `doseq` and the like. Each
+is dropped with the last reference to it, as usual. An array of them can also be given to
+another component. After that the resources belong to that component, and using one of them
+through what still refers to it is a trap. For a single resource, the compiler finds that
+mistake.
+
+Flags are made with the names of those that are there, and are otherwise used like a record of
+booleans:
+
+```clojure
+(let [flags (fs/->open-flags :create :truncate)]
+  (:create flags)                         ; true
+  (assoc flags :exclusive (not again)))
+```
+
+They are written in the same way. A name that the type doesn't have is a compile error. In memory
+they are the number that WIT defines, so they need no conversion. They can be compared with
+`=`, but not matched.
+
+What Abel can't pass between components yet is reported when it is used:
+
+- `borrow` inside another type, such as `option<borrow<R>>`
+- Streams and futures in lists, streams or futures
+- Records and variants with resources in lists or streams, whose fields can't be both owned and
+  shared. A tuple can be used instead.
+- Lists with resources in streams or futures
+- `error-context`, `map`, and lists of a fixed length
+- Resources that the program itself exports, in records, variants, streams or futures
 
 An interface's types are the same Abel types wherever the interface is used, and values
 cross the boundary in place: lists and strings that arrive are used where they are.
@@ -1010,8 +1115,33 @@ A program that names no world gets one from its exports and their inferred types
 Records and variants are included under kebab-case names, and a case that holds several
 values holds a tuple in WIT.
 
-A resource exported by Abel is a type that implements the resource's methods. The
-component's handle owns its value.
+A resource that a world exports is an ordinary record or variant with `^:export`. Its functions
+have the names that they would have if they were imported:
+
+```clojure
+(defrecord ^:export Counter [^(Atom s64) value])     ; resource counter
+
+(defn ^:export ->counter [start] (->Counter (atom start)))        ; constructor(start: s64)
+(defn ^:export counter.get [self] @(:value self))                 ; get: func() -> s64
+(defn ^:export counter.wait [self other]                          ; wait: async func(...)
+  (swap! (:value self) + (await other)))
+(defn ^:export counter.merge [a b]                                ; merge: static func(...)
+  (->counter (+ (counter.get a) (counter.get b))))
+```
+
+- In Abel, a counter is a value like any other. It can be shared, stored and compared, and a session
+  or a test calls these functions directly. Only state needs an atom.
+- For other components, a handle holds one reference to the value. When they drop it, that
+  reference is released, and the value goes away unless the program still has it. A value that is
+  given out twice has two handles. A method borrows the value for its call, so it can suspend.
+- The type can't have type variables or a single owner, because a handle and the program can have
+  the same value. A field can hold something with one owner as a `Shared`.
+- `^{:export "interface#counter"}` chooses the interface, as for functions.
+- Only a named world can have such resources: WIT needs an interface for them, and nothing in a
+  program says which one.
+
+The compiler makes a second function for each export that has such a type. In it, the
+type is a `Shared`, which is always one pointer; that is what the canonical ABI keeps for a handle.
 
 ### 6.3 Output
 
@@ -1055,35 +1185,43 @@ It has the names of `clojure.string`, such as `split`, `join`, `trim`, `replace`
 `Option`, and `(env)` a map. A function such as `exit`, whose result can have any type and
 therefore never comes, fits wherever something else is expected, or nothing.
 
-`print`, `println`, `prn`, `eprintln` and `read-line` are in `abel.core`. WASI only has
-asynchronous output, so each exists in two versions:
+`print`, `println`, `prn`, `eprintln`, `flush` and `read-line` are in `abel.core`. WASI only
+has asynchronous streams. **Printing doesn't suspend, and reading does**, because the host
+takes output almost at once, but input can depend on a person.
 
-- **The plain one blocks.** It doesn't count as suspending, so it can be used anywhere, also in
-  `atomic`. While it waits, every task of the program waits.
-- **The one that ends in `-async`,** such as `println-async`, suspends, so that other tasks go
-  on.
-- An export that isn't `async` can't block in WASI, and can't withdraw a write either. If the
-  host doesn't take output at once, the write stays open, and what is printed until the host has
-  taken it is dropped: a message shouldn't end the program or fill its memory. `read-line` traps
-  if it would have to wait.
-- What different tasks print is never mixed within one call. A call that blocks also finishes
-  what a waiting task was printing. What a cancelled task was printing can still appear, with the
-  next output. If the output is closed, printing does nothing.
-- `read-line` returns `none` at the end. What isn't UTF-8 becomes U+FFFD.
+- **Printing** offers its text to the host at once. What the host doesn't take yet is kept, and
+  a task of its own hands it over. So printing can be used anywhere, also in `atomic` and in
+  exports that aren't `async`, and other tasks go on.
+- Printing waits only when more than 64 KB is left. The whole program then stops until less is.
+  An export that isn't `async` can't wait in WASI. It loses such text, and the output says how
+  many bytes were lost.
+- `(flush)` waits until everything has been taken. A program marked `^:main` does that at its
+  end, and `exit` does too. Text that is left when another export that isn't `async` returns
+  comes with the next output.
+- A program that traps can lose what the host hadn't taken yet. In `wasmtime run`, a terminal,
+  a file and a pipe take everything at once.
+- What different tasks print is never mixed within one call. If the output is closed, printing
+  does nothing.
+- **`read-line` suspends**, so other tasks go on, and an export that uses it must be `async`.
+  It returns `none` at the end. What isn't UTF-8 becomes U+FFFD. A cancelled one loses nothing.
 - Several values are separated by spaces, and written as `str` does. `prn` uses `pr-str`.
-- The value of a `def` in a file and macros can't print, since both run where nothing can be
-  imported.
+- The value of a `def` in a file and macros can't print or read, since both run where nothing
+  can be imported.
 - A project whose world is named must import `wasi:cli/stdout` and `wasi:cli/stderr` itself, or
   `wasi:cli/stdin`. Inferred worlds import what is used.
-- In a session these functions use the streams of `abel` directly, so the `-async` versions never
-  let other tasks go on. `abel.cli/exit` ends only the form.
+- In a session, printing uses the streams of `abel` directly, and nothing is ever left. While
+  the prompt waits for a form, what is typed belongs to the prompt, and a task that reads goes
+  on once a form runs. `abel.cli/exit` ends only the form.
 
-These are the only functions with two versions. Whatever else waits, such as `sleep`, HTTP and
-files, suspends.
+Two alternatives were rejected. If printing suspended, it couldn't be used in `atomic`, in
+exports that aren't `async`, or for cleaning up, and what was printed before a trap would be
+lost more often. A separate function for debugging would need an import that only Abel's own
+host has. Earlier, each function had a version that blocks and one that suspends; those had to
+take over each other's operations, and blocking stopped all tasks for every slow write.
 
-Blocking works by starting the operation and calling `waitable-set.wait`, which Wasmtime 52
-allows by default in async exports. The synchronous form of `stream.write` needs a feature
-that is off by default. Both were tried with components written by hand.
+Waiting without suspending works by starting the operation and calling `waitable-set.wait`,
+which Wasmtime 52 allows by default in async exports. The synchronous form of `stream.write`
+needs a feature that is off by default.
 
 #### Time and random values: `abel.time` and `abel.random`
 
@@ -1112,6 +1250,60 @@ that is off by default. Both were tried with components written by hand.
 - A timeout is a `select` with a `sleep`.
 - `abel.random` has `rand`, `rand-int`, `rand-nth` and `shuffle`, from WASI's secure source.
   Every result of `rand-int` has exactly the same probability.
+
+#### Files: `abel.fs`
+
+The names are those of `clojure.core` and `babashka.fs`:
+
+```clojure
+(fs/spit "data/greeting" "Hello")
+(fs/slurp "data/greeting")                ; (ok "Hello")
+(doseq [entry (? (fs/list-dir "data"))]
+  (println (:name entry)))
+```
+
+- A program only sees the directories that it is given: `--dir data` in `abel run`, `repl`,
+  `test` and `wasmtime run`. A path is looked up in the innermost of them, and one that leads
+  out of it, also through a symbolic link, is an error value like any other.
+- Everything that can fail returns a `Result`. Its `Error` has the path and WASI's `error-code`.
+- Everything suspends, so other tasks go on. There are no blocking versions.
+- `slurp`, `slurp-bytes`, `spit` and `append` read and write whole files. What `spit` and
+  `append` write can be a string, bytes, a `(Reader u8)`, or any type that implements the
+  protocol `Content`. A stream is written as it comes, without keeping all of it.
+- `(fs/reader path)` is a stream with WASI's future, which tells whether the stream ended
+  because the file did.
+- `list-dir` returns WASI's entries ordered by name.
+- `copy`, `move`, `delete`, `delete-tree`, `create-dir`, `create-dirs`, `stat`, `exists?`,
+  `file?` and `directory?` do what they say. `delete-tree` doesn't follow symbolic links.
+- Anything else, such as reading from a position, is in `wasi:filesystem/types`.
+
+#### Network: `abel.net`
+
+```clojure
+(defn echo [^net/Connection client]
+  (match (net/receive client)
+    (ok (some bytes)) (do (net/send client bytes) (recur client))
+    _ ()))
+
+(net/serve (? (net/listen "127.0.0.1" 7000)) echo)
+```
+
+- A `Connection` is an ordinary value: one task can receive while another sends. It closes with
+  its last reference. **Cancelling the task that has a connection therefore closes it.**
+- `connect` takes a name or an address, and tries each address that the name has.
+- `receive` returns `(ok (none))` once the other side has finished. `send` takes a string or
+  bytes, and waits until the system has taken them, so a slow receiver slows the sender down.
+  `finish` ends only the sending half.
+- `serve` calls a function with each connection, in a task of its own, and calls `finish` when
+  that returns. Cancelling `serve` closes the server and all of its connections. `accept` waits
+  for one connection. With port 0 the system chooses a port, which `local-address` has.
+- `open-udp`, `send-to` and `receive-from` exchange single messages.
+- `lookup` finds the addresses of a name. Addresses are WASI's own types, and `address->string`
+  shows them.
+- Errors are WASI's `error-code`. That of a name lookup has another type, and is converted.
+- The options of sockets, such as keep-alive, are in `wasi:sockets/types`: `(:socket connection)`
+  is WASI's `tcp-socket`.
+- There is no encryption, because WASI 0.3.0 has none for sockets. `abel.http` has it.
 
 #### HTTP: `abel.http`
 
@@ -1318,7 +1510,10 @@ can disagree with the real one, so every test runs through both (section 11).
   `reset!`.
 - What most programs need works without asking: arguments, the standard streams, exit, clocks
   and random values. The rest is granted with flags, as in Wasmtime: `--env` for environment
-  variables, `--http` for outgoing requests, `--dir` for directories.
+  variables, `--http` for outgoing requests, `--net` for sockets, `--dir` for directories and `--read-dir` for those
+  that can't be changed. If something is denied, `abel` names the flag that allows it. For
+  files, the error itself does. An environment variable that isn't granted is one that isn't
+  set, which nobody is told.
 - `abel repl --listen` for editor connections is planned. It will use a small protocol
   of its own, not nREPL, so that it can carry types and suspension information.
 
@@ -1326,11 +1521,23 @@ can disagree with the real one, so every test runs through both (section 11).
 
 | Command | Purpose |
 |---|---|
-| `abel repl` | Start a session, loading the project if there is one. `--http` allows outgoing requests, also in `run` and `test` |
-| `abel run <file or component>` | Build if needed, then run the function marked `^:main`, with the arguments after `--`. `--env NAME=value`, or only the name, lets it see an environment variable. `--invoke 'add(1, 2)'` calls another function |
+| `abel repl` | Start a session, loading the project if there is one |
+| `abel run <file or component>` | Build if needed, then run the function marked `^:main`, with the arguments after `--`. `--invoke 'add(1, 2)'` calls another function |
 | `abel build` | Produce a component |
 | `abel check` | Type-check only |
 | `abel test` | Run the tests of a project or file in a session. `--filter` chooses them by name |
+
+`repl`, `run` and `test` have the same flags for what programs can use:
+
+| Flag | Allows |
+|---|---|
+| `--dir data` | Reading and changing everything in a directory. `--dir /srv/data::data` gives it another name |
+| `--read-dir data` | Only reading it |
+| `--env NAME=value` | Seeing an environment variable. With only the name, it has the value that `abel` sees |
+| `--http` | Outgoing HTTP requests |
+| `--net` | Connections to other computers, name lookup, and listening |
+
+Without them, a program has its arguments, the standard streams, clocks and random values.
 
 A project is a directory with an `abel.edn` file naming its source paths, WIT
 world and dependencies:
@@ -1338,16 +1545,40 @@ world and dependencies:
 ```clojure
 {:paths ["src"]             ; where namespaces are found, "src" by default
  :test-paths ["test"]       ; where those are that only tests use, "test" by default
+ :deps ["../pricing"]       ; other projects whose namespaces it uses
  :wit ["wit"]               ; WIT packages, as files or directories
  :world "demo:math/math"    ; can be left out if there is only one
- :components ["shop.wasm"]} ; implement imports in `abel repl` and `abel run`
+ :components ["shop.wasm"]} ; implement imports
 ```
 
 The namespace `shop.pricing` is in `shop/pricing.abel`. A file can also be built or run
 on its own; then its `^:export` functions become a world with inferred types.
 
-The first version supports local Abel source
-and WIT packages. A package registry is out of scope.
+A project can use three kinds of local dependencies:
+
+- **Other projects**, by their directories in `:deps`. Their namespaces can be required, and
+  are compiled as a part of the program, so generic functions and macros work as usual. Their
+  WIT packages, components and own `:deps` count too. Their worlds, tests and exports don't:
+  `^:export`, `^:main` and `^:http-handler` mean something only in the project that is built. An
+  exported function that others use as well needs annotations where its types came from WIT.
+- **WIT packages**, for what the host or another component will implement.
+- **Components**, in any language. They contain their WIT. In `abel repl`, `abel run` and `abel
+  test` they run beside the program. `abel build` includes those that the program needs, directly
+  or for another component, so the result only imports what none of them has. With
+  `--no-components` it imports what they implement, for composing it elsewhere.
+
+Conflicts are errors, because no choice between them would be right for everyone:
+
+- A namespace that two of the projects have.
+- WIT packages with different versions in different projects, or with the same version and
+  different contents. The project that is built can settle the first kind: if its own `:wit` has
+  all of those versions, each `:require` names the one it means.
+- An import whose interface a component has only in another version. The component model
+  would take these for unrelated interfaces, and the import would just be missing.
+
+If several components have the same interface, the first one is used, and those of the project
+itself come before those of its dependencies. There are no version numbers for projects, and
+nothing is downloaded: a package registry is out of scope.
 
 ## 10. Performance targets
 

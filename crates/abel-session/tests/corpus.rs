@@ -236,7 +236,9 @@ fn component_results(cases: &[Case], program: &str, results: &mut [String]) {
     }
     let component = built.unwrap_or_else(|e| panic!("{}", render(&compiler, e)));
     let state = compiler.state();
-    let running = Program::new(&component.bytes).unwrap();
+    let mut running = Program::new(&component.bytes).unwrap();
+    // Sessions have the same key for hashes, and so the same order in maps.
+    running.host.grants.change = Some(Box::new(|builder| _ = builder.insecure_random_seed(0)));
     let source = Some((state, &compiler.sources, &component.sites[..]));
     for (i, _) in cases.iter().enumerate().filter(|(_, case)| runs(case)) {
         let name = format!("case-{i}");
@@ -403,14 +405,20 @@ fn the_harness_detects_failures() {
 #[test]
 fn the_library_is_documented_and_tested() {
     let compiler = compile(
-        "(ns user (:require [abel.string] [abel.cli] [abel.time] [abel.random] [abel.http]))",
+        "(ns user (:require [abel.string] [abel.cli] [abel.time] [abel.random] [abel.http] [abel.fs] [abel.net]))",
     )
     .unwrap_or_else(|_| panic!());
     let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus");
     let files = std::fs::read_dir(directory).unwrap();
     let mut texts: Vec<_> =
         files.map(|file| std::fs::read_to_string(file.unwrap().path()).unwrap()).collect();
-    let tests = [include_str!("programs.rs"), include_str!("time.rs"), include_str!("http.rs")];
+    let tests = [
+        include_str!("programs.rs"),
+        include_str!("time.rs"),
+        include_str!("http.rs"),
+        include_str!("fs.rs"),
+        include_str!("net.rs"),
+    ];
     texts.extend(tests.map(str::to_owned));
     let is_part = |c: char| !c.is_whitespace() && !"()[]{};\"`^".contains(c);
     let words: std::collections::HashSet<_> = texts
@@ -423,8 +431,16 @@ fn the_library_is_documented_and_tested() {
         .collect();
     let state = compiler.state();
     let (mut count, mut missing) = (0, Vec::new());
-    let namespaces =
-        ["abel.core", "abel.string", "abel.cli", "abel.time", "abel.random", "abel.http"];
+    let namespaces = [
+        "abel.core",
+        "abel.string",
+        "abel.cli",
+        "abel.time",
+        "abel.random",
+        "abel.http",
+        "abel.fs",
+        "abel.net",
+    ];
     for def in namespaces.iter().flat_map(|ns| state.public_library(ns)) {
         count += 1;
         if def.docs.is_none() {

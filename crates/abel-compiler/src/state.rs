@@ -3,7 +3,7 @@ use crate::infer::Input;
 use crate::ir::Code;
 use crate::library::{CLI, HTTP, always_visible};
 use crate::protocol::{Head, Implementation, Part};
-use crate::types::{Con, Generic, Named, Signature, Type, TypeId};
+use crate::types::{Con, Generic, Named, Prim, Signature, Type, TypeId};
 use crate::wit::Import;
 use abel_syntax::{Diagnostic, Form, Span, Symbol};
 use std::borrow::Cow;
@@ -48,6 +48,11 @@ pub struct TypeDef {
     pub is_owned: bool,
     /// For a resource of another component, the module that has the function to drop it.
     pub resource: Option<Arc<str>>,
+    /// For a resource that the program exports, its interface and its name there.
+    pub exported: Option<Arc<(String, String)>>,
+    /// Whether it is a WIT type of flags. The compiler treats it as a record of booleans, but
+    /// each takes only one bit.
+    pub is_flags: bool,
     pub kind: TypeKind,
 }
 
@@ -115,6 +120,7 @@ pub struct Def {
     pub export: Option<Export>,
     /// The core export name that a WIT world gives it.
     pub export_name: Option<String>,
+    pub(crate) is_wrapped: bool,
     /// Which parameters a WIT world only lends it.
     pub(crate) borrows: Vec<bool>,
     pub(crate) deps: BTreeSet<DefId>,
@@ -186,6 +192,7 @@ impl Def {
             docs: None,
             export: None,
             export_name: None,
+            is_wrapped: false,
             borrows: Vec::new(),
             deps: BTreeSet::new(),
             kind: None,
@@ -298,6 +305,22 @@ impl State {
         self.def(id).class == Class::Function
     }
 
+    /// The types that the program exports as resources, with their interfaces and names. A
+    /// type that was replaced in a session isn't one.
+    pub fn exported_types(&self) -> impl Iterator<Item = (TypeId, &(String, String))> {
+        self.types.iter().enumerate().filter_map(|(index, ty)| {
+            let id = TypeId(index as u32);
+            let is_current = matches!(self.def(ty.def).kind, Some(DefKind::Type(now)) if now == id);
+            Some((id, &**ty.exported.as_ref().filter(|_| is_current)?))
+        })
+    }
+
+    /// Whether another definition is exported in its place, because its types have resources of
+    /// the program.
+    pub fn is_wrapped(&self, id: DefId) -> bool {
+        self.def(id).is_wrapped
+    }
+
     pub fn type_def(&self, id: TypeId) -> &TypeDef {
         &self.types[id.0 as usize]
     }
@@ -405,6 +428,17 @@ impl State {
             Con::Tuple => 1,
             Con::Fn | Con::Array | Con::String | Con::Atom | Con::Suspension(_) => 0,
         }
+    }
+
+    /// The type of the number that holds the flags of a type, if it is one of flags.
+    pub fn flags(&self, ty: &Type) -> Option<Prim> {
+        let def = self.type_def(ty.named()?.id);
+        let TypeKind::Record(fields) = &def.kind else { return None };
+        def.is_flags.then_some(match fields.len() {
+            0..=8 => Prim::U8,
+            9..=16 => Prim::U16,
+            _ => Prim::U32,
+        })
     }
 
     /// The fields of a record type.

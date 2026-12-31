@@ -198,7 +198,29 @@ impl Builder<'_> {
         self.call("write-text", vec![out, text])
     }
 
+    /// The names of the flags of a type.
+    fn flags(&self, ty: &Type) -> Option<(String, Vec<String>)> {
+        self.state.flags(ty)?;
+        let names = self.state.record(ty)?.iter().map(|field| field.name.clone()).collect();
+        Some((self.cases(ty).swap_remove(0).0, names))
+    }
+
+    fn write_flags(&mut self, name: &str, flags: &[String], value: LocalId) -> Expr {
+        let out = self.get(LocalId(0));
+        let mut out = self.write_text(out, &format!("({name}"));
+        for flag in flags {
+            let given = self.get(value);
+            let is_set = self.expr(ExprKind::Field(Box::new(given), flag.clone(), self.span));
+            let text = self.text(&format!(" :{flag}"));
+            out = self.call("write-flag", vec![out, is_set, text]);
+        }
+        self.write_text(out, ")")
+    }
+
     fn write_cases(&mut self, ty: &Type, value: LocalId) -> Expr {
+        if let Some((name, flags)) = self.flags(ty) {
+            return self.write_flags(&name, &flags, value);
+        }
         // The bytes are the function's first parameter.
         let out = LocalId(0);
         let mut branches = Vec::new();
@@ -292,6 +314,23 @@ impl Builder<'_> {
                 Con::Tuple => Maker::Tuple,
                 _ => unreachable!("it has no cases"),
             };
+            if let Some((_, flags)) = self.flags(ty) {
+                let texts: Vec<_> = flags.iter().map(|flag| self.text(flag)).collect();
+                let (args_again, names) = (self.get(args), self.expr(ExprKind::Array(texts)));
+                let checked = self.call("check-flags", vec![args_again, names]);
+                let checked = self.unwrap(checked);
+                let has = |this: &mut Self, flag: &String| {
+                    let (args, flag) = (this.get(args), this.text(flag));
+                    this.call("has-flag", vec![args, flag])
+                };
+                let values = flags.iter().map(|flag| has(self, flag)).collect();
+                let made = self.expr(ExprKind::Make(maker, name.clone(), values));
+                let made = self.ok(made);
+                let kind = ExprKind::Do(vec![checked], Box::new(made));
+                let pattern = self.pattern(PatternKind::String(Arc::from(name)));
+                branches.push((pattern, self.expr(kind)));
+                continue;
+            }
             let given = [form_again, args].map(|local| self.get(local));
             let count_expr = self.int(count as i128);
             let checked = self.call("check-count", given.into_iter().chain([count_expr]).collect());

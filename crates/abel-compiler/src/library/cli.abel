@@ -12,13 +12,13 @@
     "What the program ends with, after telling the user what went wrong."))
 
 (extend MainResult unit
-  (finish [result] (ok ())))
+  (finish [result] (flush) (ok ())))
 
 (extend MainResult (Result a b)
   (finish [result]
     (match result
-      (ok _) (ok ())
-      (err error) (do (eprintln error) (err ())))))
+      (ok _) (do (flush) (ok ()))
+      (err error) (do (eprintln error) (flush) (err ())))))
 
 (defn arguments
   "The arguments of the program, without its own name."
@@ -42,5 +42,6 @@
 (defn exit
   "Ends the program with a status, where 0 means success. Nothing after it is done."
   ^a [^u8 status]
+  (flush)
   (wasi/exit-with-code status)
   (fail-no-task))

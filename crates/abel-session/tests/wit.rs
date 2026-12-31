@@ -29,7 +29,8 @@ world math {
 }
 
 world two { export api; export other; }
-world hard { export text: func(s: string); export mode: func(m: mode); flags mode { a } }
+world hard { export text: func(s: string); export mode: func(m: mode); flags mode { a }
+  export error: func(e: error-context); }
 ";
 
 const MATH: &str = "
@@ -113,7 +114,7 @@ fn mismatched_exports() {
         ("(defn ^:export add [a] a)", "has 2 parameters, but this function has 1"),
         ("(defn ^:export add [a b] true)", "expected `s64`, found `bool`"),
         ("(defn ^:export add [^u8 a b] a)", "expected `s64`, found `u8`"),
-        ("(def ^:export add 1)", "only functions can be exported"),
+        ("(def ^:export add 1)", "only functions and types can be exported"),
         ("(defn ^{:export 5} add [a b] a)", "`:export` needs a string"),
         (
             "(defn ^{:export \"demo:math/nope#add\"} add [a b] a)",
@@ -159,6 +160,8 @@ fn ambiguous_names_need_an_interface() {
 fn unsupported_types_say_so() {
     let text = error("hard", "(defn ^:export text [s] ())");
     assert!(!text.contains("can't export `text`"), "{text}");
-    let mode = error("hard", "(defn ^:export mode [m] ())");
-    assert!(mode.contains("flags types aren't supported yet"), "{mode}");
+    let mode = error("hard", "(defn ^:export mode [m] (assert (:a m)))");
+    assert!(!mode.contains("can't export `mode`"), "{mode}");
+    let context = error("hard", "(defn ^:export error [e] ())");
+    assert!(context.contains("`error-context` values aren't supported yet"), "{context}");
 }

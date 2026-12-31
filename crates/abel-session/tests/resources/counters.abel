@@ -1,0 +1,27 @@
+;; Implements a resource that components in other languages use.
+(ns counters)
+
+(defrecord ^:export Counter [^(Atom s64) value])
+
+(defn ^:export ->counter [start] (->Counter (atom start)))
+(defn ^:export counter.get [self] @(:value self))
+(defn ^:export counter.add [self count] (do (swap! (:value self) + count) ()))
+(defn ^:export counter.copy [self] (->counter (counter.get self)))
+(defn ^:export counter.wait [self count]
+  (let [count (await count)] (swap! (:value self) + count)))
+(defn ^:export counter.parse [text]
+  (match (read-string text)
+    (ok start) (ok (->counter start))
+    (err _) (err (str "not a number: " text))))
+(defn ^:export counter.merge [a b] (->counter (+ (counter.get a) (counter.get b))))
+(defn ^:export counter.later [start]
+  (let [start (await start)] (if (< start 0) (none) (some (->counter start)))))
+
+(defn ^:export sum [a b] (+ (counter.get a) (counter.get b)))
+(defn ^{:export "demo:counting/counters#reverse"} reverse-all [all] (into-array (reverse all)))
+(defn ^:export swap [both] (match both (tuple a b) (tuple b a)))
+(defn ^:export total [some] (match some (some counter) (counter.get counter) (none) 0))
+
+(def ^(Atom (Option Counter)) last (atom (none)))
+(defn ^{:export "demo:counting/counters#keep"} keep-one [counter] (do (reset! last (some counter)) ()))
+(defn ^:export kept [] (let [counter @last] (do (reset! last (none)) counter)))

@@ -2021,7 +2021,9 @@ impl<'a> Engine<'a> {
                 };
                 let mut ids = (0..self.state.types.len() as u32).map(crate::TypeId);
                 let example = ids.find(|id| {
-                    self.state.is_current(*id) && has_field(&self.state.type_def(*id).kind)
+                    let ty = self.state.type_def(*id);
+                    let is_private = self.state.def(ty.def).is_private;
+                    self.state.is_current(*id) && !is_private && has_field(&ty.kind)
                 });
                 let diagnostic =
                     Diagnostic::at(record_span, "can't infer which record this is", "");
@@ -2303,6 +2305,10 @@ impl<'a> Engine<'a> {
                     Maker::None | Maker::Ok | Maker::Tuple => 0,
                     Maker::Some | Maker::Err => 1,
                 };
+                if let Some(bits) = self.state.flags(&ty) {
+                    let values = self.lower_all(args);
+                    return make_flags(&ty, bits, values, span);
+                }
                 ir::ExprKind::Make(case, self.lower_all(args))
             }
             ExprKind::Array(items) => ir::ExprKind::Array(self.lower_all(items)),
@@ -2335,6 +2341,9 @@ impl<'a> Engine<'a> {
                 let record = &this.locals[local.0 as usize];
                 let fields = this.state.record(record).unwrap();
                 let index = fields.iter().position(|f| f.name == *name).unwrap();
+                if let Some(bits) = this.state.flags(record) {
+                    return flag(local, bits, index, span);
+                }
                 let place =
                     ir::Place { local, path: vec![(0, index)], last: false, borrowed: false };
                 ir::Expr::new(ty.clone(), span, ir::ExprKind::Project(place))
@@ -2366,6 +2375,9 @@ impl<'a> Engine<'a> {
                 let values = (values.into_iter().enumerate())
                     .map(|(i, value)| {
                         value.unwrap_or_else(|| {
+                            if let Some(bits) = state.flags(&ty) {
+                                return flag(local, bits, i, span);
+                            }
                             let place = ir::Place {
                                 local,
                                 path: vec![(0, i)],
@@ -2377,7 +2389,10 @@ impl<'a> Engine<'a> {
                         })
                     })
                     .collect();
-                let make = ir::Expr::new(ty.clone(), span, ir::ExprKind::Make(0, values));
+                let make = match state.flags(&ty) {
+                    Some(bits) => make_flags(&ty, bits, values, span),
+                    None => ir::Expr::new(ty.clone(), span, ir::ExprKind::Make(0, values)),
+                };
                 let_all(bindings, make)
             }),
             ExprKind::Match(value, arms) => {
@@ -2553,6 +2568,10 @@ impl<'a> Engine<'a> {
                 fields.extend(args.iter().enumerate());
                 self.state.case_index(con, name).unwrap()
             }
+            PatternKind::Fields(_) if self.state.flags(ty).is_some() => {
+                self.diagnostics.push(crate::resolve::flags_pattern(pattern.span));
+                return ir::Pattern::Any;
+            }
             PatternKind::Fields(named) => {
                 let record = self.state.record(ty).unwrap();
                 for (name, _, pattern) in named {
@@ -2624,6 +2643,39 @@ fn let_all(bindings: Vec<(LocalId, ir::Expr)>, body: ir::Expr) -> ir::Expr {
         let (ty, span) = (body.ty.clone(), body.span);
         ir::Expr::new(ty, span, ir::ExprKind::Let(local, Box::new(value), Box::new(body)))
     })
+}
+
+/// Whether a flag is there, in a local with a value of flags.
+fn flag(local: LocalId, bits: Prim, index: usize, span: Span) -> ir::Expr {
+    let ty = Type::from(bits);
+    let place = ir::Place { local, path: vec![(0, 0)], last: false, borrowed: false };
+    let all = ir::Expr::new(ty.clone(), span, ir::ExprKind::Project(place));
+    let mask = ir::Expr::new(ty.clone(), span, ir::ExprKind::Int(1 << index));
+    let bit = ir::Expr::new(ty.clone(), span, ir::ExprKind::Op(Op::BitAnd, vec![all, mask]));
+    let zero = ir::Expr::new(ty, span, ir::ExprKind::Int(0));
+    ir::Expr::new(Prim::Bool.into(), span, ir::ExprKind::Op(Op::Ne, vec![bit, zero]))
+}
+
+/// A value of flags, given whether each is there.
+fn make_flags(ty: &Type, bits: Prim, values: Vec<ir::Expr>, span: Span) -> ir::Expr {
+    let number = |value: i128| ir::Expr::new(bits.into(), span, ir::ExprKind::Int(value));
+    let (mut known, mut others) = (0, Vec::new());
+    for (index, value) in values.into_iter().enumerate() {
+        let mask = 1 << index;
+        match value.kind {
+            ir::ExprKind::Bool(is_set) => known |= if is_set { mask } else { 0 },
+            _ => {
+                let parts = [value, number(mask), number(0)].map(Box::new);
+                let [condition, then, other] = parts;
+                let kind = ir::ExprKind::If(condition, then, other);
+                others.push(ir::Expr::new(bits.into(), span, kind));
+            }
+        }
+    }
+    let all = others.into_iter().fold(number(known), |all, part| {
+        ir::Expr::new(bits.into(), span, ir::ExprKind::Op(Op::BitOr, vec![all, part]))
+    });
+    ir::Expr::new(ty.clone(), span, ir::ExprKind::Make(0, vec![all]))
 }
 
 #[cfg(test)]

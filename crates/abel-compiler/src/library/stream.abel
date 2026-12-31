@@ -177,7 +177,7 @@
 (defn ^:private ^:trusted send ^(~> unit) [^(Flow a) flow ^u32 handle]
   (reset! (:room flow) (channel-lend @(:items flow)))
   (let [single (:single flow)
-        result (channel-write @(:room flow) single handle)]
+        result (channel-write @(:room flow) single handle (array-count @(:items flow)))]
     (if (not= result (blocked))
       (end-write flow result)
       (let [event (array (task-current) (blocked))]
@@ -347,6 +347,16 @@
 
 (defn ^:private ^:trusted unshare-future ^(Future a) [^(Shared (Future a)) shared]
   (->Future (moved-end (:end @shared))))
+
+;; Like `close!`, for everyone who shares the writer. Nothing can be written after that.
+(defn ^:private ^:trusted close-shared-writer ^(~> unit) [^(Shared (Writer a)) shared]
+  (let [flow (flow-of (:end @shared))]
+    (settle flow)
+    (when @(:writes flow)
+      (close-writer flow)
+      (reset! (:link flow) (link-none))
+      (reset! (:reads flow) false)
+      ())))
 
 ;; Moves the items of a stream to another one.
 (defn ^:private ^:trusted forward ^(~> unit) [^(Reader a) from ^(Writer a) to]

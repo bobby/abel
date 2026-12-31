@@ -5,7 +5,7 @@ use crate::flow::{self, Done, Lost};
 use crate::heap::{self, Heap};
 use crate::host::{Host, ImportFailed, Running};
 use crate::macros::MacroHost;
-use crate::standard::Streams;
+use crate::standard::{self, Input, Streams};
 use crate::trap::explain;
 use crate::value::{Value, bits};
 use abel_compiler::emit::{
@@ -260,6 +260,7 @@ fn call_import(
 
 // What the session tells its code about calls, as the canonical ABI does.
 const EVENT_SUBTASK: i32 = 1;
+const EVENT_READ: i32 = 2;
 const EVENT_CANCELLED: i32 = 6;
 const STARTED: i32 = 1;
 const RETURNED: i32 = 2;
@@ -309,6 +310,17 @@ fn write_result(
             flow.store(&mut Guest::new(store), to, &done)?;
             Ok([done.event, done.code as i32])
         }
+        Expected::Input => {
+            calls.remove(&id);
+            let wasmtime::component::Val::List(bytes) = value else { unreachable!("it read") };
+            let bytes = bytes.iter().map(|byte| match byte {
+                wasmtime::component::Val::U8(byte) => *byte,
+                _ => unreachable!("they are bytes"),
+            });
+            let memory = store.data().memory.unwrap();
+            let read = Ok(bytes.collect());
+            Ok([EVENT_READ, standard::store_input(memory.data_mut(store), to, &read)? as i32])
+        }
     }
 }
 
@@ -334,14 +346,26 @@ fn standard(
     results: &mut [Val],
 ) -> wasmtime::Result<()> {
     let outside = caller.data_mut();
-    let (memory, signal, count) =
-        (outside.memory.unwrap(), outside.signal.clone(), outside.signals);
+    let memory = outside.memory.unwrap();
     let mut streams = std::mem::take(&mut outside.streams);
-    let is_interrupted = || signal.count() > count;
-    let store = caller.as_context_mut();
-    let result = streams.call(name, params, (memory, store), &is_interrupted);
-    caller.data_mut().streams = streams;
-    results.iter_mut().zip(result?).for_each(|(to, result)| *to = result);
+    let result = streams.call(name, params, (memory, caller.as_context_mut()));
+    let ready = match &streams.input {
+        Input::Process(ready) => Some(ready.clone()),
+        Input::Other(_) => None,
+    };
+    let outside = caller.data_mut();
+    outside.streams = streams;
+    let result = result?;
+    if name == "input_cancel"
+        && let Some(running) = &mut outside.running
+    {
+        running.calls.remove(&standard::INPUT);
+    }
+    if let (Some(ready), "input_read", Some(Val::I32(-1))) = (ready, name, &result) {
+        let to = params[0].unwrap_i32() as u32;
+        outside.with(|host, running, _| host.read_input(running, to, ready))?;
+    }
+    results.iter_mut().zip(result).for_each(|(to, result)| *to = result);
     Ok(())
 }
 
@@ -813,6 +837,17 @@ impl Session {
     /// Lets tasks go on until none of them can, or until `is_enough`. Whoever sets that must
     /// call `Interrupter::wake` afterwards.
     pub fn run_tasks(&mut self, is_enough: &AtomicBool) {
+        // Meanwhile, input is for the prompt.
+        let prompt = match &self.store.data().streams.input {
+            Input::Process(ready) => ready.at_prompt.clone(),
+            Input::Other(_) => Arc::default(),
+        };
+        prompt.store(true, Ordering::SeqCst);
+        self.run_until(is_enough);
+        prompt.store(false, Ordering::SeqCst);
+    }
+
+    fn run_until(&mut self, is_enough: &AtomicBool) {
         loop {
             self.listen();
             let Some(root) = self.root().filter(|_| !is_enough.load(Ordering::SeqCst)) else {

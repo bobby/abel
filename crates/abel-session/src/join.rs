@@ -14,9 +14,18 @@ use wasmtime::{Result, format_err};
 ///
 /// The result exports what `main` does, or without it, what any component does.
 pub fn join(components: &[(String, Vec<u8>)], main: Option<&[u8]>) -> Result<Vec<u8>> {
+    Ok(link(components, main)?.0)
+}
+
+/// Joins a program with the components that it needs, and returns which those are.
+pub fn compose(components: &[(String, Vec<u8>)], main: &[u8]) -> Result<(Vec<u8>, Vec<usize>)> {
+    link(components, Some(main))
+}
+
+fn link(components: &[(String, Vec<u8>)], main: Option<&[u8]>) -> Result<(Vec<u8>, Vec<usize>)> {
     match (components, main) {
-        ([], Some(bytes)) => return Ok(bytes.to_owned()),
-        ([(_, bytes)], None) => return Ok(bytes.clone()),
+        ([], Some(bytes)) => return Ok((bytes.to_owned(), Vec::new())),
+        ([(_, bytes)], None) => return Ok((bytes.clone(), vec![0])),
         _ => {}
     }
     let mut graph = CompositionGraph::new();
@@ -40,6 +49,41 @@ pub fn join(components: &[(String, Vec<u8>)], main: Option<&[u8]>) -> Result<Vec
         for export in exports {
             provided.entry(export.clone()).or_insert(*i);
         }
+    }
+    if main.is_some() {
+        let mut needed = vec![components.len()];
+        let mut next = 0;
+        while let Some(i) = needed.get(next) {
+            let providers = waiting[*i].3.iter().filter_map(|import| provided.get(import));
+            let new: Vec<_> = providers.copied().filter(|i| !needed.contains(i)).collect();
+            // It can have several of the imports.
+            new.into_iter().for_each(|i| {
+                if !needed.contains(&i) {
+                    needed.push(i)
+                }
+            });
+            next += 1;
+        }
+        waiting.retain(|(i, ..)| needed.contains(i));
+    }
+    for (_, name, _, imports, _) in &waiting {
+        for import in imports.iter().filter(|import| !provided.contains_key(*import)) {
+            let is_other = |export: &&String| {
+                import.contains('/')
+                    && !import.starts_with("wasi:")
+                    && plain(export) == plain(import)
+            };
+            if let Some(other) = provided.keys().filter(is_other).min() {
+                let provider = &components[provided[other]].0;
+                return Err(format_err!(
+                    "{name} needs `{import}`, but {provider} has another version: `{other}`"
+                ));
+            }
+        }
+    }
+    let used = waiting.iter().map(|(i, ..)| *i).filter(|i| *i < components.len()).collect();
+    if let (1, Some(main)) = (waiting.len(), main) {
+        return Ok((main.to_owned(), used));
     }
     let mut instances = HashMap::new();
     while !waiting.is_empty() {
@@ -76,9 +120,14 @@ pub fn join(components: &[(String, Vec<u8>)], main: Option<&[u8]>) -> Result<Vec
         }
         instances.insert(i, instance);
     }
-    graph
-        .encode(EncodeOptions::default())
-        .map_err(|e| format_err!("can't join the components: {}", reasons(&e)))
+    let bytes = graph.encode(EncodeOptions::default());
+    let bytes = bytes.map_err(|e| format_err!("can't join the components: {}", reasons(&e)))?;
+    Ok((bytes, used))
+}
+
+/// The name of an interface without its version.
+fn plain(name: &str) -> &str {
+    name.split_once('@').map_or(name, |(name, _)| name)
 }
 
 /// An error with everything that led to it.

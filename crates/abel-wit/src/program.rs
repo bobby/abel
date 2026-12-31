@@ -1,7 +1,7 @@
 //! Describes a program that names no world: its exports with their inferred types, and
 //! everything it imports.
 
-use abel_compiler::{Compiler, Con, DefId, Prim, State, Type, TypeKind};
+use abel_compiler::{Class, Compiler, Con, DefId, Prim, State, Type, TypeKind};
 use abel_syntax::Diagnostic;
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write;
@@ -19,7 +19,7 @@ struct Types<'a> {
 }
 
 /// Turns a name such as `LineItem` into one that WIT allows.
-fn wit_name(name: &str) -> Result<String, String> {
+pub(crate) fn wit_name(name: &str) -> Result<String, String> {
     let mut out = String::new();
     let mut previous = '-';
     for c in name.chars() {
@@ -60,7 +60,7 @@ impl Types<'_> {
                 return Err("functions can't be passed between components".into());
             }
             Con::Atom => return Err("atoms can't be passed between components".into()),
-            Con::Array => format!("list<{}>", self.show(&parts[0])?),
+            Con::Array => format!("list<{}>", self.item(&parts[0])?),
             Con::Option => format!("option<{}>", self.show(&parts[0])?),
             Con::Tuple => self.tuple(parts)?,
             Con::Result => {
@@ -78,7 +78,8 @@ impl Types<'_> {
                 let kind = if is_future { "future" } else { "stream" };
                 match *item == Type::UNIT {
                     true => kind.into(),
-                    false => format!("{kind}<{}>", self.show(item)?),
+                    false if is_future => format!("{kind}<{}>", self.show(item)?),
+                    false => format!("{kind}<{}>", self.item(item)?),
                 }
             }
             Con::Named(_) if self.state.is_library_type(ty, "Buffer") => {
@@ -87,7 +88,9 @@ impl Types<'_> {
                     .into());
             }
             Con::Named(_) if self.state.is_library_type(ty, "Shared") => {
-                return Err("shared values can't be passed between components".into());
+                return Err("shared values can't be passed between components, except for \
+                            resources in arrays and streams"
+                    .into());
             }
             Con::Named(_)
                 if self.state.unreadable(ty).is_some() && self.state.resource(ty).is_none() =>
@@ -116,6 +119,11 @@ impl Types<'_> {
                 format!("%{name}")
             }
         })
+    }
+
+    /// The type of an item of a list or stream, where resources are shared.
+    fn item(&mut self, ty: &Type) -> Result<String, String> {
+        self.show(&self.state.unshared(ty))
     }
 
     fn tuple(&mut self, parts: &[Type]) -> Result<String, String> {
@@ -180,6 +188,9 @@ pub fn describe(resolve: &Resolve, compiler: &Compiler) -> Result<String, Vec<Di
     let mut interfaces = BTreeSet::new();
     for (id, def) in state.defs() {
         let Some(export) = &def.export else { continue };
+        if state.is_wrapped(id) || def.class == Class::Type {
+            continue;
+        }
         let name = export.path.as_deref().unwrap_or(&def.name);
         let core_name = def.export_name.as_deref().map(crate::plain);
         if let Some((interface, _)) = core_name.and_then(|name| name.split_once('#')) {

@@ -1,8 +1,13 @@
 //! What components can use of the computer that they run on.
 
-use wasmtime::component::{Linker, ResourceTable};
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use wasmtime::component::{Accessor, Linker, ResourceTable};
 use wasmtime::{Engine, Result};
-use wasmtime_wasi::{WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
+use wasmtime_wasi::p3::bindings::sockets::{ip_name_lookup, types::IpAddress};
+use wasmtime_wasi::sockets::{WasiSockets, WasiSocketsView};
+use wasmtime_wasi::{FsPerms, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 use wasmtime_wasi_http::{
     RequestOptions, WasiBody, WasiHttpCtx, WasiHttpCtxView, WasiHttpHooks, WasiHttpView,
     default_send_request,
@@ -13,12 +18,36 @@ pub struct Wasi {
     ctx: WasiCtx,
     http: WasiHttpCtx,
     requests: Requests,
+    net: bool,
     table: ResourceTable,
 }
 
 /// What happens to the HTTP requests that components make.
 struct Requests {
     allowed: bool,
+    denied: Denied,
+}
+
+/// Something that components can only use if it is granted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Access {
+    Http,
+    Net,
+}
+
+/// What components tried to use although it wasn't granted.
+#[derive(Clone, Default)]
+pub struct Denied(Arc<Mutex<BTreeSet<Access>>>);
+
+impl Denied {
+    fn note(&self, access: Access) {
+        self.0.lock().unwrap().insert(access);
+    }
+
+    /// Everything that was denied since this was last called.
+    pub fn take(&self) -> BTreeSet<Access> {
+        std::mem::take(&mut self.0.lock().unwrap())
+    }
 }
 
 type HttpError = wasmtime_wasi_http::Error;
@@ -32,6 +61,9 @@ impl WasiHttpHooks for Requests {
         _: Sent,
     ) -> Box<dyn Future<Output = Result<(http::Response<WasiBody>, Sent), HttpError>> + Send> {
         let allowed = self.allowed;
+        if !allowed {
+            self.denied.note(Access::Http);
+        }
         Box::new(async move {
             if !allowed {
                 return Err(HttpError::HttpRequestDenied);
@@ -55,14 +87,27 @@ impl WasiView for Wasi {
     }
 }
 
+/// A directory that components can use, with everything in it.
+pub struct Directory {
+    pub path: PathBuf,
+    /// What components call it.
+    pub name: String,
+    /// Whether they can change anything there.
+    pub writable: bool,
+}
+
 /// What components are given, besides the standard streams, clocks and random values.
 #[derive(Default)]
 pub struct Grants {
     /// The program's name and its arguments.
     pub args: Vec<String>,
     pub env: Vec<(String, String)>,
+    pub dirs: Vec<Directory>,
     /// Whether they can make HTTP requests.
     pub http: bool,
+    /// Whether they can use sockets and look up names.
+    pub net: bool,
+    pub denied: Denied,
     /// Changes the rest. Tests replace the standard streams with it.
     #[allow(clippy::type_complexity)]
     pub change: Option<Box<dyn Fn(&mut WasiCtxBuilder) + Send + Sync>>,
@@ -72,13 +117,27 @@ impl Grants {
     pub(crate) fn wasi(&self) -> Wasi {
         let mut builder = WasiCtx::builder();
         builder.inherit_stdio().args(&self.args).envs(&self.env);
+        let (allowed, denied) = (self.net, self.denied.clone());
+        builder.allow_ip_name_lookup(allowed).allow_tcp(true).allow_udp(true);
+        builder.socket_addr_check(move |_, _| {
+            if !allowed {
+                denied.note(Access::Net);
+            }
+            Box::pin(async move { allowed })
+        });
+        for Directory { path, name, writable } in &self.dirs {
+            let access = if *writable { FsPerms::ReadWrite } else { FsPerms::ReadOnly };
+            // One that isn't there any more is like one that was never given.
+            let _ = builder.preopened_dir(path, name, access);
+        }
         if let Some(change) = &self.change {
             change(&mut builder);
         }
         Wasi {
             ctx: builder.build(),
             http: WasiHttpCtx::new(),
-            requests: Requests { allowed: self.http },
+            requests: Requests { allowed: self.http, denied: self.denied.clone() },
+            net: self.net,
             table: ResourceTable::new(),
         }
     }
@@ -91,5 +150,30 @@ pub(crate) fn linker(engine: &Engine) -> Result<Linker<Wasi>> {
     wasmtime_wasi::p2::add_to_linker_async(&mut linker)?;
     wasmtime_wasi::p3::add_to_linker(&mut linker)?;
     wasmtime_wasi_http::p3::add_to_linker(&mut linker)?;
+    linker.allow_shadowing(true);
+    linker
+        .instance("wasi:sockets/ip-name-lookup@0.3.0")?
+        .func_wrap_concurrent("resolve-addresses", |store, (name,): (String,)| {
+            Box::pin(async move { Ok((look_up(store, name).await?,)) })
+        })?;
+    linker.allow_shadowing(false);
     Ok(linker)
+}
+
+type Found = std::result::Result<Vec<IpAddress>, ip_name_lookup::ErrorCode>;
+
+/// Finds the addresses of a name. Wasmtime's own function doesn't say if this isn't allowed.
+async fn look_up(store: &Accessor<Wasi>, name: String) -> Result<Found> {
+    let is_allowed = store.with(|mut store| {
+        let wasi = store.get();
+        if !wasi.net {
+            wasi.requests.denied.note(Access::Net);
+        }
+        wasi.net
+    });
+    if !is_allowed {
+        return Ok(Err(ip_name_lookup::ErrorCode::AccessDenied));
+    }
+    let sockets = store.with_getter::<WasiSockets>(|wasi| wasi.sockets());
+    <WasiSockets as ip_name_lookup::HostWithStore<Wasi>>::resolve_addresses(&sockets, name).await
 }

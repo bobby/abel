@@ -53,7 +53,7 @@ fn has(all: &HashSet<PackageName>, name: &str) -> bool {
 
 /// The names of the packages in a file, or in a directory and those that it needs. What can't
 /// be read has none, and is reported later.
-fn names(path: &Path) -> Vec<PackageName> {
+pub fn names(path: &Path) -> Vec<PackageName> {
     let mut names = Vec::new();
     let mut add = |path: PathBuf| {
         let group = match path.extension().and_then(|e| e.to_str()) {

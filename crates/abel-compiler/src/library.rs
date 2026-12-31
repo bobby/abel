@@ -12,6 +12,7 @@ use crate::types::{Collection, Con, Named, Signature, Type};
 use crate::wit::Import;
 use abel_syntax::{Diagnostic, Sources, Span, Symbol};
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::sync::{Arc, LazyLock};
 
 /// The namespace of everything that needs no prefix, including what is built in.
@@ -41,6 +42,8 @@ pub(crate) const BUNDLED: &[(&str, &str, &str)] = &[
     (TEST, "abel/test.abel", include_str!("library/test.abel")),
     (CLI, "abel/cli.abel", include_str!("library/cli.abel")),
     (HTTP, "abel/http.abel", include_str!("library/http.abel")),
+    ("abel.fs", "abel/fs.abel", include_str!("library/fs.abel")),
+    ("abel.net", "abel/net.abel", include_str!("library/net.abel")),
     ("abel.time", "abel/time.abel", include_str!("library/time.abel")),
     ("abel.random", "abel/random.abel", include_str!("library/random.abel")),
     (
@@ -218,10 +221,47 @@ impl State {
     /// Whether a type has something that components give each other as a number, but that is a
     /// block here: a stream, future or resource.
     pub(crate) fn has_handle(&self, ty: &Type) -> bool {
-        self.channel(ty).is_some() || self.resource(ty).is_some() || {
-            let cases = crate::layout::Layouts::new(self).cases(ty);
-            let mut slots = cases.iter().flat_map(|cases| &cases.cases).flatten();
-            slots.any(|slot| !slot.boxed && self.has_handle(&slot.ty))
+        self.finds_handle(ty, &mut HashSet::new())
+    }
+
+    fn finds_handle(&self, ty: &Type, seen: &mut HashSet<Type>) -> bool {
+        if self.channel(ty).is_some()
+            || self.resource(ty).is_some()
+            || self.shared_resource(ty).is_some()
+            || self.exported_resource(ty).is_some()
+        {
+            return true;
+        }
+        // Items can have the array's own type in them.
+        if let Type::Con(Con::Array, parts) = ty {
+            return seen.insert(ty.clone()) && self.finds_handle(&parts[0], seen);
+        }
+        let cases = crate::layout::Layouts::new(self).cases(ty);
+        let mut slots = cases.iter().flat_map(|cases| &cases.cases).flatten();
+        slots.any(|slot| !slot.boxed && self.finds_handle(&slot.ty, seen))
+    }
+
+    /// The resource that a type shares. In lists and streams, components give each other that.
+    pub fn shared_resource<'t>(&self, ty: &'t Type) -> Option<&'t Type> {
+        let Type::Con(_, parts) = ty else { return None };
+        parts.first().filter(|part| self.is_shared(ty) && self.resource(part).is_some())
+    }
+
+    /// The interface and name of a resource of the program. Exported functions have it shared.
+    pub(crate) fn exported_resource(&self, ty: &Type) -> Option<&(String, String)> {
+        let Type::Con(_, parts) = ty else { return None };
+        let shared = parts.first().filter(|_| self.is_shared(ty))?;
+        self.type_def(shared.named()?.id).exported.as_deref()
+    }
+
+    /// The type of an item of a list or stream without what makes resources in it shared.
+    pub fn unshared(&self, ty: &Type) -> Type {
+        match ty {
+            _ if let Some(resource) = self.shared_resource(ty) => resource.clone(),
+            Type::Con(con @ (Con::Tuple | Con::Option | Con::Result), parts) => {
+                Type::new(con.clone(), parts.iter().map(|part| self.unshared(part)))
+            }
+            _ => ty.clone(),
         }
     }
 

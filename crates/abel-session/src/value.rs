@@ -343,6 +343,13 @@ impl Reader<'_> {
         {
             return Data::Keyword(name.clone());
         }
+        if let (Some(_), [Data::Int(bits)]) = (self.state.flags(ty), &args[..]) {
+            let fields = self.state.record(ty).expect("flags are a record");
+            let is_set = |(i, _): &(usize, _)| bits >> i & 1 == 1;
+            let set = fields.iter().enumerate().filter(is_set);
+            let set = set.map(|(_, field)| Data::Keyword(field.name.clone())).collect();
+            return Data::Call(self.state.constructor(self.namespace, con, case), set, 0);
+        }
         // A constructor around nothing that is shown says little.
         if !args.is_empty() && args.iter().all(|arg| matches!(arg, Data::Hidden)) {
             return Data::Hidden;

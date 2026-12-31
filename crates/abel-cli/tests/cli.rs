@@ -47,9 +47,14 @@ impl Project {
     }
 
     fn abel_with(&self, args: &[&str], input: &str) -> Output {
+        self.abel_in("", args, input)
+    }
+
+    /// Runs `abel` in one of the project's directories.
+    fn abel_in(&self, directory: &str, args: &[&str], input: &str) -> Output {
         let mut child = Command::new(env!("CARGO_BIN_EXE_abel"))
             .args(args)
-            .current_dir(self.path())
+            .current_dir(self.path().join(directory))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -413,6 +418,117 @@ world till { import stock; export price: func(name: string) -> string; }";
     assert_eq!(stdout(till.abel_with(&["repl"], input)), expected);
 }
 
+/// A project uses the source, the WIT and the components of others.
+#[test]
+fn projects_that_depend_on_others() {
+    let shop = "package demo:shop@1.0.0;
+interface stock { find: func(name: string) -> option<s64>; }
+world shop { export stock; }";
+    let all = Project::empty();
+    let abel = |directory: &str, args: &[&str], input: &str| all.abel_in(directory, args, input);
+    all.write("shop/abel.edn", "{:wit [\"shop.wit\"] :world \"shop\"}");
+    all.write("shop/shop.wit", shop);
+    all.write(
+        "shop/src/shop.abel",
+        "(ns shop) (defn ^:export find [name] (if (= name \"tea\") (some 450) (none)))",
+    );
+    stdout(abel("shop", &["build", "-o", "../pricing/shop.wasm"], ""));
+
+    // Its own export matters only when it is built itself.
+    all.write("money/abel.edn", "{}");
+    all.write(
+        "money/src/money.abel",
+        "(ns money) (defn ^:export show [^s64 cents] (str \"$\" (quot cents 100)))
+         (defn ^:main demo [] (println (show 100)))",
+    );
+    all.write(
+        "pricing/abel.edn",
+        "{:deps [\"../money\"] :wit [\"wit\"] :components [\"shop.wasm\"]}",
+    );
+    all.write("pricing/wit/shop.wit", shop);
+    all.write(
+        "pricing/src/pricing/core.abel",
+        "(ns pricing.core (:require [money] [\"demo:shop/stock\" :as stock]))
+         (defn price [name] (if-let [cents (stock/find name)] (money/show cents) \"unknown\"))",
+    );
+    let till = "{:deps [\"../pricing\" \"../money\"] :wit [\"till.wit\"] :world \"till\"}";
+    all.write("till/abel.edn", till);
+    all.write(
+        "till/till.wit",
+        "package demo:till; world till { import demo:shop/stock@1.0.0;
+           export price: func(name: string) -> string; }
+         package demo:shop@1.0.0 { interface stock { find: func(name: string) -> option<s64>; }
+           world shop { export stock; } }",
+    );
+    all.write(
+        "till/src/till.abel",
+        "(ns till (:require [pricing.core :as pricing] [money]))
+         (defn ^:export price [name] (str (pricing/price name) \"!\"))",
+    );
+    let call = ["run", "--invoke", "price(\"tea\")"];
+    assert_eq!(stdout(abel("till", &call, "")), "\"$4!\"\n");
+    let input = "(ns user (:require [till] [money]))\n(till/price \"pie\")\n(money/show 200)";
+    let expected = "in user\n\"unknown!\" : string\n\"$2\" : string\n";
+    assert_eq!(stdout(abel("till", &["repl"], input)), expected);
+
+    // Two namespaces require one with a mistake, which is reported once.
+    let money = std::fs::read_to_string(all.path().join("money/src/money.abel")).unwrap();
+    all.write("money/src/money.abel", &money.replace("quot", "quit"));
+    let error = stderr(abel("till", &["check"], ""));
+    assert_eq!(error.matches("error").count(), 1, "{error}");
+    assert!(error.contains("--> ../money/src/money.abel:1:"), "{error}");
+    all.write("money/src/money.abel", &money);
+
+    // The component of `pricing` is a part of what is built.
+    let output = stdout(abel("till", &["build", "-o", "till.wasm"], ""));
+    assert!(output.contains(", with ../pricing/shop.wasm)"), "{output}");
+    let call = ["run", "till.wasm", "--invoke", "price(\"tea\")"];
+    let alone = Project::empty();
+    std::fs::copy(all.path().join("till/till.wasm"), alone.path().join("till.wasm")).unwrap();
+    assert_eq!(stdout(alone.abel(&call)), "\"$4!\"\n");
+    let output = stdout(abel("till", &["build", "-o", "till.wasm", "--no-components"], ""));
+    assert!(!output.contains("with"), "{output}");
+    let error = stderr(abel("till", &call, ""));
+    assert!(error.contains("demo:shop/stock@1.0.0"), "{error}");
+
+    // Another version of the component than what the program needs.
+    let newer = shop.replace("1.0.0", "1.1.0");
+    all.write("shop/shop.wit", &newer);
+    stdout(abel("shop", &["build", "-o", "../pricing/shop.wasm"], ""));
+    let error = stderr(abel("till", &["build"], ""));
+    assert!(error.contains("several versions of `demo:shop/stock`"), "{error}");
+    let core = std::fs::read_to_string(all.path().join("pricing/src/pricing/core.abel")).unwrap();
+    all.write("pricing/src/pricing/core.abel", &core.replace("/stock\"", "/stock@1.0.0\""));
+    let error = stderr(abel("till", &["build"], ""));
+    let message = "the program needs `demo:shop/stock@1.0.0`, but ../pricing/shop.wasm has \
+                   another version: `demo:shop/stock@1.1.0`";
+    assert!(error.contains(message), "{error}");
+
+    all.write("pricing/wit/shop.wit", &newer);
+    let error = stderr(abel("till", &["check"], ""));
+    let message = "this project and `../pricing` need different versions of a WIT package: \
+                   `demo:shop@1.0.0` and `demo:shop@1.1.0`";
+    assert!(error.contains(message), "{error}");
+    all.write("pricing/wit/shop.wit", &shop.replace("s64", "s32"));
+    let error = stderr(abel("till", &["check"], ""));
+    assert!(error.contains("the WIT packages of `../pricing` don't fit"), "{error}");
+    assert!(error.contains("`demo:shop/stock@1.0.0#find` has another type"), "{error}");
+
+    all.write("pricing/wit/shop.wit", shop);
+    all.write("till/src/money.abel", "(ns money)");
+    let error = stderr(abel("till", &["check"], ""));
+    assert!(error.contains("this project and `../money` both have `money`"), "{error}");
+    for (settings, message) in [
+        ("{:deps [\"src\"]}", "\"src\" isn't a project"),
+        ("{:deps [\"../nope\"]}", "`../nope` doesn't exist"),
+        ("{:deps \"../money\"}", "expected a vector of strings"),
+    ] {
+        all.write("till/abel.edn", settings);
+        let error = stderr(abel("till", &["check"], ""));
+        assert!(error.contains(message), "{settings}: {error}");
+    }
+}
+
 /// `:components` can have async functions, and import from each other.
 #[test]
 fn a_program_waits_for_components() {
@@ -591,16 +707,130 @@ fn a_program_that_makes_requests() {
          (defn ^:main main [] (println (ask)))
          (defn ^:test refused [] (is (= (ask) \"(err (connection-refused))\")))",
     );
-    let denied = stdout(project.abel(&["run", "ask.abel"]));
-    assert_eq!(denied, "(err (HTTP-request-denied))\n");
+    let denied = project.abel(&["run", "ask.abel"]);
+    let hint = "note: an HTTP request was denied; `--http` allows them\n";
+    assert_eq!(String::from_utf8_lossy(&denied.stderr), hint);
+    assert_eq!(stdout(denied), "(err (HTTP-request-denied))\n");
     let refused = "(err (connection-refused))\n";
     assert_eq!(stdout(project.abel(&["run", "ask.abel", "--http"])), refused);
     stdout(project.abel(&["build", "ask.abel"]));
     assert_eq!(stdout(project.abel(&["run", "ask.wasm", "--http"])), refused);
-    assert_eq!(project.abel(&["test", "ask.abel"]).status.code(), Some(1));
+    let denied = project.abel(&["test", "ask.abel"]);
+    assert_eq!(denied.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&denied.stdout).contains(hint));
     stdout(project.abel(&["test", "ask.abel", "--http"]));
     let form =
         "(ns user (:require [abel.http :as http]))\n(str (http/get \"http://127.0.0.1:1/\"))";
     let shown = stdout(project.abel_with(&["repl", "--http"], form));
     assert!(shown.contains("(err (connection-refused))"), "{shown}");
+}
+
+/// The network is denied at whichever step comes first.
+#[test]
+fn a_program_that_uses_the_network() {
+    let project = Project::empty();
+    project.write(
+        "net.abel",
+        "(ns net (:require [abel.net :as net] [\"wasi:sockets/types\" :as wasi]))
+         (defn ^:export named ^(~> string) [] (str (net/connect \"127.0.0.1\" 1)))
+         (defn ^:export direct ^(~> string) []
+           (match (wasi/tcp-socket.create (wasi/ip-address-family.ipv4))
+             (ok socket)
+               (str (wasi/tcp-socket.connect socket
+                 (wasi/ip-socket-address.ipv4
+                   (wasi/->ipv4-socket-address 1 (tuple 127 0 0 1)))))
+             (err reason) (str reason)))",
+    );
+    let hint = "note: the use of the network was denied; `--net` allows it\n";
+    for name in ["named()", "direct()"] {
+        let denied = project.abel(&["run", "net.abel", "--invoke", name]);
+        assert_eq!(String::from_utf8_lossy(&denied.stderr), hint, "{name}");
+        assert_eq!(stdout(denied), "\"(err (access-denied))\"\n", "{name}");
+        let allowed = project.abel(&["run", "net.abel", "--invoke", name, "--net"]);
+        assert_eq!(String::from_utf8_lossy(&allowed.stderr), "", "{name}");
+        assert_eq!(stdout(allowed), "\"(err (connection-refused))\"\n", "{name}");
+    }
+    let form = "(ns user (:require [abel.net :as net]))\n(net/lookup \"localhost\")\n1";
+    let shown = stdout(project.abel_with(&["repl"], form));
+    assert!(shown.contains("(err (access-denied))") || shown.contains("/access-denied"), "{shown}");
+    // It is said once, after the form that it is about.
+    assert!(shown.contains(&format!("{hint}1 : s64")), "{shown}");
+}
+
+#[test]
+fn a_program_that_uses_files() {
+    let project = Project::empty();
+    project.write("data/in", "text");
+    project.write(
+        "copy.abel",
+        "(ns copy (:require [abel.fs :as fs] [abel.test :refer [is]]))
+         (defn ^:main main []
+           (? (fs/copy \"data/in\" \"data/out\"))
+           (println (? (fs/slurp \"data/out\")))
+           (ok ()))
+         (defn ^:test found [] (is (= (fs/slurp \"data/in\") (ok \"text\"))))",
+    );
+    let denied = stderr(project.abel(&["run", "copy.abel"]));
+    assert!(denied.contains("for example with `--dir`"), "{denied}");
+    let denied = stderr(project.abel(&["run", "copy.abel", "--read-dir", "data"]));
+    assert_eq!(denied, "(->Error \"data/out\" (not-permitted))\n");
+    assert_eq!(stdout(project.abel(&["run", "copy.abel", "--dir", "data"])), "text\n");
+    // The directory can have another name on this computer.
+    project.write("elsewhere/in", "other");
+    stdout(project.abel(&["build", "copy.abel"]));
+    let given = ["run", "copy.wasm", "--dir", "elsewhere::data"];
+    assert_eq!(stdout(project.abel(&given)), "other\n");
+    assert!(project.path().join("elsewhere/out").exists());
+    stdout(project.abel(&["test", "copy.abel", "--read-dir", "data"]));
+    let form = "(ns user (:require [abel.fs :as fs]))\n(fs/slurp \"data/in\")";
+    let shown = stdout(project.abel_with(&["repl", "--dir", "."], form));
+    assert!(shown.contains("(ok \"text\")"), "{shown}");
+    let missing = stderr(project.abel(&["run", "copy.abel", "--dir", "none"]));
+    assert!(missing.contains("none: No such file"), "{missing}");
+}
+
+/// Whether a component that is built from a file imports a seed for hashes.
+fn has_seed(project: &Project, file: &str) -> bool {
+    stdout(project.abel(&["build", file, "-o", "built.wasm"]));
+    let bytes = std::fs::read(project.path().join("built.wasm")).unwrap();
+    let name = b"wasi:random/insecure-seed@0.3.0";
+    bytes.windows(name.len()).any(|part| part == name)
+}
+
+#[test]
+fn only_components_with_hashes_import_a_seed() {
+    let project = Project::empty();
+    project.write("plain.abel", "(defn ^:export main ^s64 [] 1)");
+    assert!(!has_seed(&project, "plain.abel"));
+    // The map is made before the program starts, but with the same key.
+    project.write(
+        "maps.abel",
+        "(def all {\"a\" 1 \"b\" 2})
+         (def hashed (hash \"a\"))
+         (defn ^:export main ^u32 [] (if (and (= (get all (str \"a\")) (some 1))
+                                            (= hashed (hash (str \"a\")))) hashed (u32 0)))",
+    );
+    assert!(has_seed(&project, "maps.abel"));
+    let results: std::collections::BTreeSet<_> =
+        (0..4).map(|_| stdout(project.abel(&["run", "maps.abel"]))).collect();
+    assert!(!results.contains("0\n"));
+    assert!(results.len() > 1, "{results:?}");
+}
+
+#[test]
+fn a_world_without_a_seed() {
+    let project = Project::empty();
+    project.write("abel.edn", "{:wit [\"w.wit\"] :world \"w\"}");
+    project.write("src/w.abel", "(ns w)\n(defn ^:export f [s] (count #{s \"b\"}))");
+    let build = |world: &str| {
+        project.write("w.wit", &format!("package demo:w;\nworld w {{ {world} }}"));
+        let output = project.abel(&["build"]);
+        let note = String::from_utf8_lossy(&output.stderr).into_owned();
+        stdout(output);
+        note
+    };
+    let note = build("export f: func(s: string) -> s64;");
+    assert!(note.contains("`import wasi:random/insecure-seed@0.3.0;`"), "{note}");
+    let import = "import wasi:random/insecure-seed@0.3.0;";
+    assert_eq!(build(&format!("{import} export f: func(s: string) -> s64;")), "");
 }
