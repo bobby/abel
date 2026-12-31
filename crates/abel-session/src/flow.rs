@@ -13,11 +13,12 @@ use crate::bridge::{Layout, Memory, Part, Signature};
 use crate::caller::{Names, SHARED, functions_of};
 use crate::calls::{Expected, New, Signal};
 use crate::host::{Host, Running};
+use crate::prelude;
 use abel_compiler::wit::Import;
 use abel_wit::Packages;
 use std::collections::HashSet;
 use std::sync::Arc;
-use wasmtime::component::{Component, Func, Val};
+use wasmtime::component::{Func, Val};
 use wasmtime::{Result, format_err};
 use wit_component::{ComponentEncoder, StringEncoding, embed_component_metadata};
 use wit_parser::{SizeAlign, TypeDefKind};
@@ -272,6 +273,9 @@ world flow {{ import signal; export {own}; }}"
         .map_err(|e| fail("encoding", format!("{e:#}")))
 }
 
+/// The interface of a component for one kind of stream or future.
+const FLOW: &str = "abel:caller/channel";
+
 impl Host {
     /// The operations for each stream and future in the type of an import.
     pub fn flows(
@@ -298,16 +302,15 @@ impl Host {
             return Ok(flow.clone());
         }
         if joined.is_none() && !self.flows.contains_key(&source) {
-            let interface = format!("abel:caller/flow{}", self.flows.len());
-            let bytes = component(packages, &source, &interface)?;
-            let component = Component::new(&self.engine, bytes)?;
-            self.flows.insert(source.clone(), (component, interface));
+            let bytes = component(packages, &source, FLOW)?;
+            let component = prelude::component(&self.engine, &bytes)?;
+            self.flows.insert(source.clone(), (component, bytes));
         }
         let (instance, interface) = match joined {
             Some(interface) => (running.instance.expect("it has started"), interface),
             None => {
-                let (component, interface) = &self.flows[&source];
-                (self.instantiate(&mut running.store, component)?, interface.clone())
+                let (component, _) = &self.flows[&source];
+                (self.instantiate(&mut running.store, component)?, FLOW.to_owned())
             }
         };
         let mut find = |name: &str| {

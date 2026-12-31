@@ -9,12 +9,13 @@ use crate::types::Type;
 use crate::wit::Import;
 use crate::{DefId, LocalId};
 use abel_syntax::Span;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 /// The code of one definition. The first function is the definition itself (or a
 /// value's initializer), and the others are its local functions.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Code {
     pub functions: Vec<Function>,
     /// Types of all locals, shared by the functions.
@@ -34,7 +35,7 @@ impl Code {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Function {
     pub name: String,
     /// How many of the parameters are captured locals, which come first.
@@ -53,7 +54,7 @@ pub struct Function {
 /// Identifies a loop within a definition.
 pub type LoopId = u32;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Expr {
     pub ty: Type,
     pub span: Span,
@@ -61,7 +62,7 @@ pub struct Expr {
 }
 
 /// What reading a local does to the value's reference count.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Use {
     /// The local keeps its value, so the reader gets its own reference.
     Copy,
@@ -71,7 +72,7 @@ pub enum Use {
     Borrow,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum ExprKind {
     Unit,
     Bool(bool),
@@ -114,7 +115,7 @@ pub enum ExprKind {
     Drop(Vec<LocalId>, Box<Expr>),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Loop {
     pub id: LoopId,
     /// The locals that `recur` sets. A function that uses `recur` on itself has a loop
@@ -125,7 +126,7 @@ pub struct Loop {
     pub body: Box<Expr>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Await {
     /// A `Call` or a `CallValue`.
     pub call: Expr,
@@ -137,7 +138,7 @@ pub struct Await {
 }
 
 /// A path into a local's value.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Place {
     pub local: LocalId,
     /// The case and the field to take at each step. Records have one case.
@@ -158,7 +159,7 @@ impl Place {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Pattern {
     Any,
     Bool(bool),
@@ -169,7 +170,7 @@ pub enum Pattern {
     Case(usize, Vec<(usize, Pattern)>),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Callee {
     Def(DefId),
     /// An index into the definition's functions.

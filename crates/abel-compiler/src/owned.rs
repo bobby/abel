@@ -23,6 +23,7 @@ use crate::state::{Def, DefKind, State, TypeKind};
 use crate::types::{Con, Type};
 use crate::{DefId, LocalId};
 use abel_syntax::{Diagnostic, Kind, Span};
+use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -151,7 +152,7 @@ impl State {
 }
 
 /// What a function does with owned values.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Ownership {
     /// Which arguments it takes over, if any.
     pub takes: Vec<bool>,

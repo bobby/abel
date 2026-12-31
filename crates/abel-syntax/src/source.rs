@@ -1,6 +1,7 @@
+use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct FileId(u32);
 
 impl FileId {
@@ -11,7 +12,7 @@ impl FileId {
 }
 
 /// A range of bytes in one source file.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct Span {
     pub file: FileId,
     pub start: u32,
@@ -26,6 +27,7 @@ impl Span {
     }
 }
 
+#[derive(Serialize, Deserialize)]
 struct File {
     name: String,
     text: Arc<str>,
@@ -33,7 +35,7 @@ struct File {
 }
 
 /// Every piece of source text that spans can refer to.
-#[derive(Clone, Default)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Sources {
     files: Vec<Arc<File>>,
 }

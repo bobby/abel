@@ -1,7 +1,8 @@
 use crate::Span;
+use serde::{Deserialize, Serialize};
 use std::fmt;
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Symbol {
     pub namespace: Option<Box<str>>,
     pub name: Box<str>,
@@ -23,7 +24,7 @@ impl fmt::Display for Symbol {
 }
 
 /// A piece of source, as data. Equality ignores where it came from.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Form {
     pub kind: Kind,
     pub span: Span,
@@ -31,7 +32,7 @@ pub struct Form {
     pub meta: Vec<Form>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Kind {
     Bool(bool),
     Int(i128),

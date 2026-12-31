@@ -9,6 +9,7 @@ pub mod heap;
 mod host;
 mod join;
 mod macros;
+pub mod prelude;
 mod project;
 mod session;
 pub mod standard;

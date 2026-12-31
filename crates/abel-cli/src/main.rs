@@ -5,7 +5,7 @@ mod sizes;
 mod test;
 
 use abel_compiler::{Compiler, Loader};
-use abel_session::{Error, Host, MacroHost, Program, Project, Source, wasi};
+use abel_session::{Error, Host, MacroHost, Program, Project, Source, prelude, wasi};
 use abel_syntax::{Kind, Sources, read_one};
 use abel_wit::{Component, Packages};
 use clap::{Parser, Subcommand};
@@ -123,7 +123,13 @@ impl Access {
 /// An error that is ready to print.
 type Result<T> = std::result::Result<T, String>;
 
+/// The library, which `build.rs` compiled.
+static PRELUDE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/prelude"));
+
 fn main() -> ExitCode {
+    // SAFETY: The build script got it from `prelude::build`.
+    let is_usable = unsafe { prelude::provide(PRELUDE) };
+    debug_assert!(is_usable, "it has the format of this version");
     let args = Args::parse();
     // Long expressions nest deeply, so leave plenty of stack for the compiler.
     let thread = std::thread::Builder::new().stack_size(256 << 20).spawn(move || run(args.command));

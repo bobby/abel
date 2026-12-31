@@ -1500,9 +1500,9 @@ start from those Suss has proven together: Wasmtime 52.0.1 and the 0.258 `wasm-t
 crates, with WASI 0.3.0, the version of the WIT packages in Wasmtime 52.
 
 The runtime itself (allocator, counts, task scheduler) is small. The standard library
-is written in Abel, in the namespaces `abel.core` and `abel.syntax`. A process checks it
-once, in about 20 ms, and every session and build starts from the result. Its
-functions are compiled when something first uses them.
+is written in Abel, in the namespaces `abel.core` and `abel.syntax`. It is checked when Abel
+is built, with the namespaces that must be required, and `abel` starts from the result
+(section 8.1). Those namespaces stay hidden until something requires them.
 
 ## 8. REPL
 
@@ -1518,11 +1518,27 @@ A session has **two Wasmtime stores**: one for session code, and one for compone
 containing components after any trap or interrupt, so with one store, an overflow at
 the prompt would end the session.
 
-The standard library and the bridge's components for WASI ship with the binary as
-native code for a baseline processor, so startup involves no compilation. Generic
-functions can only be shipped compiled for common types. The typed form of the others is
-loaded when it is needed and compiled for the types in use. If Wasmtime rejects that code, the
-session compiles the embedded Wasm instead.
+The build script of `abel` compiles the library with the compiler itself and embeds three
+things, so that starting involves no compilation:
+
+- **The state of the compiler** after it has checked the library, with the typed form of all
+  functions. It has 1.6 MB and is read in about 5 ms, while checking the library takes 45 ms and
+  the namespaces that must be required up to 60 ms each.
+- **Native code** for a baseline processor: a module for each namespace, those of the library's
+  macros, and the bridge's components for the functions of WASI that the library uses. A session
+  loads each when something first uses it. Its code calls the library through the table, as it
+  calls everything.
+- **The WebAssembly of all that**, by which native code is found. If there is none, or Wasmtime
+  rejects it because of its version or the processor, the WebAssembly is compiled instead.
+
+A session calls copies of generic functions for the types that it uses them with. For the most
+common types these come compiled: vectors, maps, sets and tasks of numbers, strings and keywords,
+and what is often done with them. `library/common.abel` lists these uses, which were chosen by
+counting the copies that the programs in `tests/corpus` need. Copies for other types are compiled
+when a form first needs them, which takes a few milliseconds.
+
+Nothing depends on what is embedded. A program that uses the compiler as a library, such as most
+tests, compiles Abel's library when it starts.
 
 ### 8.2 Redefinition
 
@@ -1709,8 +1725,9 @@ On the author's Mac (M3 Pro), on 2026-12-31:
 
 | Measure | Result | Goal met |
 |---|---|---|
-| `abel repl` to prompt, warm | 66 ms | Yes |
-| Evaluate `(+ 1 2)` | 2.8 ms | Yes |
+| `abel repl` to prompt, warm | 15 ms | Yes |
+| Evaluate `(+ 1 2)` | 0.5 ms | Yes |
+| First use of `map` on a new record type | 7 ms | Yes |
 | Core module for three scalar functions | 145 bytes | Yes |
 | HTTP "hello" core module | 49.9 KB | Yes |
 

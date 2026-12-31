@@ -1,9 +1,10 @@
 use crate::DefId;
 use crate::types::{Collections, Mask, Prim};
+use serde::{Deserialize, Serialize};
 
 /// Operations that compile to WebAssembly instructions. Operands are evaluated in
 /// order, and all of them have one type unless noted.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Op {
     Add,
     Sub,
@@ -196,7 +197,7 @@ pub enum Op {
 }
 
 /// Why the library can't go on.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Unable {
     /// `join` of a task that was cancelled.
     Cancelled,
@@ -216,7 +217,7 @@ pub enum Unable {
 
 /// Operations on the standard streams of WASI. Streams are given by their numbers, and what
 /// happened to them as in the canonical ABI.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Standard {
     /// Opens standard error if its operand is true, and otherwise standard output.
     OpenOutput,
@@ -276,7 +277,7 @@ pub enum Scheme {
 }
 
 /// What a constructor makes.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub enum Maker {
     /// A record, or a case of a variant.
     Case(DefId, usize),
@@ -333,7 +334,7 @@ pub enum Builtin {
 }
 
 /// How printed values become text.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Printed {
     Text,
     /// As text that ends a line.

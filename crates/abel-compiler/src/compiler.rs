@@ -62,6 +62,8 @@ pub struct Unit {
     pub extended: Option<String>,
     /// Functions with new code.
     pub functions: Vec<DefId>,
+    /// The modules that were compiled with the library whose functions it uses for the first time.
+    pub modules: BTreeSet<u32>,
     /// Values to initialize.
     pub values: Vec<DefId>,
     /// An expression to evaluate, as a function with no parameters.
@@ -89,7 +91,7 @@ pub struct Compiler {
     namespace: String,
     /// Whether `*1` names the value of the last expression.
     pub keep_last: bool,
-    loader: Box<dyn Loader>,
+    pub(crate) loader: Box<dyn Loader>,
     pub(crate) wit: Box<dyn Wit>,
     pub(crate) unit: Unit,
     /// Namespaces being loaded, with where each was required.
@@ -110,6 +112,11 @@ pub struct Compiler {
     /// Where the current change uses macros.
     pub(crate) expansions: Vec<Expansion>,
     pub(crate) expansion_count: Cell<u32>,
+    /// The interfaces that are being defined, and those that each needs.
+    pub(crate) describing: Vec<String>,
+    /// Which of the modules that `Precompiled` has contain a function.
+    pub(crate) homes: BTreeMap<DefId, u32>,
+    pub(crate) needs: BTreeMap<String, BTreeSet<String>>,
     /// Definitions that use something that changed, until they are compiled again.
     pub(crate) stale: BTreeSet<DefId>,
 }
@@ -136,14 +143,28 @@ type Exported = (Option<String>, Vec<bool>);
 
 impl Compiler {
     pub fn new(loader: Box<dyn Loader>, wit: Box<dyn Wit>) -> Self {
-        let Library { sources, mut state, slots, globals, order } = Library::compiled();
+        Self::with_library(Library::compiled(), loader, wit)
+    }
+
+    pub(crate) fn with_library(
+        library: Library,
+        loader: Box<dyn Loader>,
+        wit: Box<dyn Wit>,
+    ) -> Self {
+        let Library { sources, mut state, slots, globals, order, homes } = library;
         state.namespaces.insert("user".into(), Namespace::default());
+        if !wit.has_standard_wasi() {
+            // What was compiled with the library is for other interfaces.
+            state.asleep.clear();
+            state.channels.clear();
+        }
         Self {
             sources,
             state,
             slots,
             globals,
             order,
+            homes,
             namespace: "user".into(),
             loader,
             wit,
@@ -176,6 +197,9 @@ impl Compiler {
             expansions: Vec::new(),
             expansion_count: Cell::new(0),
             stale: BTreeSet::new(),
+            describing: Vec::new(),
+            homes: BTreeMap::new(),
+            needs: BTreeMap::new(),
         }
     }
 
@@ -208,6 +232,11 @@ impl Compiler {
         self.slots
     }
 
+    /// Compiles everything that a session uses instead of loading the modules of `Precompiled`.
+    pub fn forget_modules(&mut self) {
+        self.homes.clear();
+    }
+
     /// Allocates slots for a module's own functions.
     pub fn reserve_slots(&mut self, count: u32) {
         self.slots += count;
@@ -224,11 +253,10 @@ impl Compiler {
         let saved = self.save();
         self.unit = Unit::default();
         self.loading.clear();
-        let current = |(id, def): (DefId, &Def)| match def.kind {
-            Some(DefKind::Type(ty)) => Some((id, ty)),
-            _ => None,
-        };
-        self.previous = self.state.defs().filter_map(current).collect();
+        self.describing.clear();
+        let types = (0..self.state.types.len() as u32).map(TypeId);
+        let current = types.filter(|id| self.state.is_current(*id));
+        self.previous = current.map(|id| (self.state.type_def(id).def, id)).collect();
         self.unfinished.clear();
         self.unchecked.clear();
         self.expansions.clear();
@@ -421,7 +449,8 @@ impl Compiler {
         self.state.last = Some(id);
         self.unit.last = Some(id);
         let Some(old) = old else { return };
-        let is_used = self.state.defs().any(|(_, def)| {
+        // What came with Abel can't.
+        let is_used = self.state.defs[self.state.compiled as usize..].iter().any(|def| {
             def.deps.contains(&old)
                 && match &def.kind {
                     // Its own code is done, but functions that it made may not be.

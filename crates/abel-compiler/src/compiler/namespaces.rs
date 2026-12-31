@@ -3,6 +3,18 @@
 use super::*;
 
 impl Compiler {
+    /// Makes one of Abel's namespaces that were compiled with the library visible.
+    pub(crate) fn wake(&mut self, namespace: &str) -> bool {
+        let Some(values) = self.state.wake(namespace) else { return false };
+        // Its functions are installed when something uses them.
+        for id in values {
+            if self.state.installed.insert(id) {
+                self.unit.values.push(id);
+            }
+        }
+        true
+    }
+
     pub(crate) fn require_from(&mut self, namespace: &str, span: Option<Span>) -> Result<()> {
         if let Some(start) = self.loading.iter().position(|(n, _)| n == namespace) {
             let mut diagnostic = Diagnostic::new("namespaces require each other in a cycle");
@@ -13,7 +25,7 @@ impl Compiler {
             }
             return Err(one(diagnostic));
         }
-        if self.state.has_namespace(namespace) {
+        if self.state.has_namespace(namespace) || self.wake(namespace) {
             return Ok(());
         }
         let message = |text: String| {

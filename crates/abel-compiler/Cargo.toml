@@ -8,6 +8,8 @@ publish.workspace = true
 
 [dependencies]
 abel-syntax.workspace = true
+postcard.workspace = true
+serde.workspace = true
 wasm-encoder.workspace = true
 wasmparser.workspace = true
 

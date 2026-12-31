@@ -24,6 +24,7 @@ use crate::types::{Prim, Signature, Type};
 use crate::wit::Import;
 use crate::{DefId, LocalId, Unit};
 use abel_syntax::Span;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use wasm_encoder::{
@@ -34,7 +35,7 @@ use wasm_encoder::{
 };
 
 /// Why code emitted by the compiler traps.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Trap {
     Overflow,
     DivideByZero,
@@ -66,7 +67,7 @@ pub enum Trap {
 }
 
 /// An instruction that can trap, and the source it came from.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct Site {
     pub function: u32,
     /// The first and last instruction that the trap can be attributed to, in bytes from
@@ -120,7 +121,7 @@ pub struct Output {
 }
 
 /// What a function in the table that drops a block finds there.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Holder {
     /// The environment of a function, with what follows its first word.
     Environment(Vec<Type>),

@@ -1,15 +1,16 @@
 use crate::{FileId, Sources, Span};
+use serde::{Deserialize, Serialize};
 use std::fmt::Write;
 
 /// Text attached to a place in the source.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Label {
     pub span: Span,
     pub text: String,
 }
 
 /// An error, with the places that explain it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Diagnostic {
     pub message: String,
     /// The first label is where the problem is. The others are related places.

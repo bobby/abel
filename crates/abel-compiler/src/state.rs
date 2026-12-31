@@ -7,12 +7,13 @@ use crate::protocol::{Head, Implementation, Part};
 use crate::types::{Con, Generic, Named, Prim, Signature, Type, TypeId};
 use crate::wit::Import;
 use abel_syntax::{Diagnostic, Form, Span, Symbol};
+use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 /// Every namespace and definition. Cloning is cheap enough to undo a failed change.
-#[derive(Clone, Default)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct State {
     pub(crate) namespaces: BTreeMap<String, Namespace>,
     pub(crate) defs: Vec<Arc<Def>>,
@@ -24,6 +25,9 @@ pub struct State {
     pub(crate) replacements: BTreeMap<DefId, DefId>,
     /// How many of the definitions belong to the library. They come first.
     pub(crate) library: u32,
+    /// How many definitions the snapshot has that this started with, or the library if there is
+    /// none. They are installed when something uses them.
+    pub(crate) compiled: u32,
     /// Generic functions compiled for concrete types. Each is a definition of its own,
     /// which no namespace contains.
     pub(crate) instances: HashMap<(DefId, Arc<[Type]>), DefId>,
@@ -36,12 +40,24 @@ pub struct State {
     pub(crate) channels: HashMap<(bool, Type), Vec<(Import, u32)>>,
     /// The files of Abel's namespaces that were required.
     pub(crate) bundled_files: Vec<abel_syntax::FileId>,
+    /// Namespaces that were compiled with the library but that nothing has required.
+    pub(crate) asleep: BTreeMap<String, Arc<Asleep>>,
     /// The value of the last expression, which `*1` names, if a session keeps it.
     pub(crate) last: Option<DefId>,
 }
 
+/// A namespace that nobody can see until it is required.
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct Asleep {
+    pub namespace: Namespace,
+    /// Its definitions, also those that it has no names for.
+    pub defs: Vec<DefId>,
+    /// The namespaces that must be awake with it.
+    pub needs: BTreeSet<String>,
+}
+
 /// The type `(Dyn P)`.
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) enum Dynamic {
     /// A hidden record with a function for each method.
     Type(DefId),
@@ -50,7 +66,7 @@ pub(crate) enum Dynamic {
 }
 
 /// A record or variant type. It never changes: redefining a name makes a new type.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TypeDef {
     pub name: String,
     pub def: DefId,
@@ -68,13 +84,13 @@ pub struct TypeDef {
     pub kind: TypeKind,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum TypeKind {
     Record(Vec<Field>),
     Variant(Vec<Case>),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Field {
     pub name: String,
     pub ty: Type,
@@ -83,7 +99,7 @@ pub struct Field {
     pub span: Span,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Case {
     pub name: String,
     pub fields: Vec<Field>,
@@ -91,7 +107,7 @@ pub struct Case {
 }
 
 /// What a name is defined as.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Class {
     Function,
     Value,
@@ -99,7 +115,7 @@ pub enum Class {
     Protocol,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub(crate) struct Namespace {
     pub aliases: BTreeMap<String, String>,
     pub refers: BTreeMap<String, DefId>,
@@ -113,20 +129,21 @@ pub(crate) struct Namespace {
 }
 
 /// An `^:export` mark.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Export {
     /// `interface#function`, if it was given.
     pub path: Option<String>,
     pub span: Span,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Def {
     pub namespace: String,
     pub name: String,
     /// Where the name is.
     pub span: Span,
     /// The whole definition, for checking it again.
+    #[serde(with = "crate::snapshot::shared")]
     pub(crate) form: Arc<Form>,
     pub param_spans: Vec<Span>,
     /// What a WIT package says about it.
@@ -157,6 +174,8 @@ pub struct Def {
     pub(crate) is_private: bool,
     /// Whether it is part of one of Abel's namespaces that must be required.
     pub(crate) is_bundled: bool,
+    /// Whether its namespace is one that nothing has required.
+    pub(crate) is_asleep: bool,
     /// Whether `^:test` marks it as a test.
     pub is_test: bool,
     /// Whether a session gave up its value, which nothing uses any more.
@@ -164,7 +183,7 @@ pub struct Def {
 }
 
 /// How many arguments a macro takes.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub(crate) struct MacroParams {
     pub required: usize,
     pub has_rest: bool,
@@ -186,7 +205,7 @@ impl<'a> From<&'a str> for Scope<'a> {
 }
 
 /// What a specialized function was made from.
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Instance {
     pub generic: DefId,
     pub args: Arc<[Type]>,
@@ -220,6 +239,7 @@ impl Def {
             expanded: false,
             is_private: false,
             is_bundled: crate::library::is_bundled(ns),
+            is_asleep: false,
             is_test: false,
             is_released: false,
         }
@@ -261,24 +281,26 @@ impl Def {
 
 /// A function that no longer type-checks because something it uses changed. It keeps
 /// its old signature, and calling it traps.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Broken {
     pub diagnostics: Arc<Vec<Diagnostic>>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 pub enum DefKind {
     Function {
         signature: Signature,
         /// The table slot that session code calls it through. A slot's signature never
         /// changes.
         slot: u32,
+        #[serde(with = "crate::snapshot::shared")]
         code: Arc<Code>,
     },
     /// A function that is compiled for each combination of types it is used with.
     Generic {
         generic: Generic,
         /// The definitions it was inferred with, and its position among them.
+        #[serde(with = "crate::snapshot::shared")]
         group: Arc<Vec<Input>>,
         index: usize,
     },
@@ -286,6 +308,7 @@ pub enum DefKind {
         ty: Type,
         /// The session global that holds it. A global's type never changes.
         global: u32,
+        #[serde(with = "crate::snapshot::shared")]
         code: Arc<Code>,
         /// Position in initialization order.
         order: u32,
@@ -315,8 +338,40 @@ impl State {
         Arc::make_mut(&mut self.defs[id.0 as usize])
     }
 
+    /// Everything that is defined, apart from namespaces of Abel that nothing requires.
     pub fn defs(&self) -> impl Iterator<Item = (DefId, &Def)> {
-        self.defs.iter().enumerate().map(|(i, def)| (DefId(i as u32), &**def))
+        let all = self.defs.iter().enumerate().map(|(i, def)| (DefId(i as u32), &**def));
+        all.filter(|(_, def)| !def.is_asleep)
+    }
+
+    /// Hides namespaces until something requires them. `needs` has the interfaces that others
+    /// use the types of.
+    pub(crate) fn put_to_sleep(&mut self, needs: &BTreeMap<String, BTreeSet<String>>) {
+        let names: Vec<_> = self.namespaces.keys().cloned().collect();
+        for name in names.into_iter().filter(|name| always_visible(name).is_none()) {
+            let namespace = self.namespaces.remove(&name).unwrap();
+            let needs = namespace.aliases.values().chain(needs.get(&name).into_iter().flatten());
+            let needs = needs.filter(|other| **other != name && always_visible(other).is_none());
+            let needs = needs.cloned().collect();
+            let ids = 0..self.defs.len();
+            let own = ids.filter(|id| self.defs[*id].namespace == name);
+            let defs: Vec<_> = own.map(|id| DefId(id as u32)).collect();
+            defs.iter().for_each(|id| self.def_mut(*id).is_asleep = true);
+            self.asleep.insert(name, Asleep { namespace, defs, needs }.into());
+        }
+    }
+
+    /// Makes a namespace visible if it is asleep, with those that it needs. Returns the values
+    /// that it defines, or `None` if there is no such namespace.
+    pub(crate) fn wake(&mut self, name: &str) -> Option<Vec<DefId>> {
+        let Asleep { namespace, defs, needs } = Arc::unwrap_or_clone(self.asleep.remove(name)?);
+        let mut values: Vec<_> =
+            needs.iter().filter_map(|name| self.wake(name)).flatten().collect();
+        defs.into_iter().for_each(|id| self.def_mut(id).is_asleep = false);
+        let own = namespace.defs.values().filter(|id| self.def(**id).class == Class::Value);
+        values.extend(own.filter(|id| !self.def(**id).is_lazy()));
+        self.namespaces.insert(name.to_owned(), namespace);
+        Some(values)
     }
 
     pub fn is_function(&self, id: DefId) -> bool {

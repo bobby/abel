@@ -25,22 +25,25 @@ mod protocol;
 mod quote;
 mod resolve;
 pub mod runtime;
+pub mod snapshot;
 mod state;
 mod types;
 pub mod wit;
 
 pub use compiler::{Compiler, Loader, NoLoader, Saved, Unit};
 pub use expand::{Failure, Macros, NoMacros};
+pub use library::{Precompiled, provide};
 pub use lower::suspend;
 pub use op::Unable;
 pub use state::{Broken, Case, Class, Def, DefKind, Export, Field, State, TypeDef, TypeKind};
 pub use types::{Collection, Collections, Con, Generic, Named, Prim, Signature, Type, TypeId};
 pub use wit::{NoWit, Wit};
 
+use serde::{Deserialize, Serialize};
 /// A top-level definition. Redefining a name keeps its identity.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct DefId(pub(crate) u32);
 
 /// A parameter or local name within one definition.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct LocalId(pub(crate) u32);

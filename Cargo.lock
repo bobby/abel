@@ -21,6 +21,8 @@ name = "abel-compiler"
 version = "0.1.0"
 dependencies = [
  "abel-syntax",
+ "postcard",
+ "serde",
  "wasm-encoder 0.258.0",
  "wasmparser 0.258.0",
  "wasmtime",
@@ -37,7 +39,9 @@ dependencies = [
  "futures",
  "http",
  "http-body-util",
+ "postcard",
  "rustix",
+ "serde",
  "tempfile",
  "tokio",
  "wac-graph",
@@ -53,6 +57,9 @@ dependencies = [
 [[package]]
 name = "abel-syntax"
 version = "0.1.0"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "abel-wit"

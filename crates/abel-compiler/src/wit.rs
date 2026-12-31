@@ -13,6 +13,7 @@ use crate::state::{Case, Class, Def, DefKind, Export, Field, Namespace, State, T
 use crate::types::{Con, Prim, Signature, Type, TypeId};
 use crate::{DefId, LocalId};
 use abel_syntax::{Diagnostic, Form, Kind, Span};
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::ops::Range;
 use std::sync::Arc;
@@ -100,7 +101,7 @@ pub enum ItemKind {
 }
 
 /// An imported function, by its names in a core module.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct Import {
     pub module: String,
     pub name: String,
@@ -135,6 +136,11 @@ pub trait Wit {
     /// Describes an interface. Its version can be left out if there is only one. The
     /// error has no source position yet.
     fn interface(&self, name: &str) -> Result<Interface, Diagnostic>;
+
+    /// Whether the interfaces of WASI are those that come with Abel.
+    fn has_standard_wasi(&self) -> bool {
+        false
+    }
 }
 
 /// No WIT packages at all.
@@ -202,7 +208,7 @@ impl Compiler {
         name: &str,
         span: Span,
     ) -> Result<String, Vec<Diagnostic>> {
-        if self.state.namespaces.contains_key(name) {
+        if self.state.namespaces.contains_key(name) && self.describing.is_empty() {
             return Ok(name.to_owned());
         }
         let interface = self.wit.interface(name).map_err(|mut diagnostic| {
@@ -211,17 +217,33 @@ impl Compiler {
             one(diagnostic)
         })?;
         let full = interface.name;
-        if self.state.namespaces.contains_key(&full) {
+        if let Some(user) = self.describing.last() {
+            self.needs.entry(user.clone()).or_default().insert(full.clone());
+        }
+        if self.state.namespaces.contains_key(&full) || self.wake(&full) {
             return Ok(full);
         }
+        self.describing.push(full.clone());
+        let result = self.define_interface(full, interface.text, interface.items, span);
+        self.describing.pop();
+        result
+    }
+
+    fn define_interface(
+        &mut self,
+        full: String,
+        text: String,
+        items: Vec<Item>,
+        span: Span,
+    ) -> Result<String, Vec<Diagnostic>> {
         self.state.namespaces.insert(full.clone(), Namespace::default());
-        let file = self.sources.add(full.clone(), interface.text);
+        let file = self.sources.add(full.clone(), text);
         let place = |at: &Range<u32>| Span { file, start: at.start, end: at.end };
 
         // The names of cases must differ from all others in a namespace, but not in
         // WIT. Those that don't are written with the type's name as well.
         let (mut names, mut repeated) = (BTreeSet::new(), BTreeSet::new());
-        for item in &interface.items {
+        for item in &items {
             let cases = match &item.kind {
                 ItemKind::Variant(cases) => &cases[..],
                 _ => &[],
@@ -232,7 +254,7 @@ impl Compiler {
                 }
             }
         }
-        for item in interface.items {
+        for item in items {
             let at = place(&item.at);
             let mut resource = None;
             let is_flags = matches!(item.kind, ItemKind::Flags(_));
@@ -488,6 +510,9 @@ impl Compiler {
     /// Adds what a change uses for the first time to what must take effect: imports, and
     /// functions that were compiled with the library.
     pub(crate) fn install_used(&mut self) {
+        // One that is compiled again must replace the one in its module, not the reverse.
+        let homes = self.unit.functions.iter().filter_map(|id| self.homes.get(id));
+        self.unit.modules.extend(homes);
         let mut open: Vec<_> =
             self.unit.functions.iter().chain(&self.unit.values).copied().collect();
         let mut used = Vec::new();
@@ -496,7 +521,11 @@ impl Compiler {
         }
         loop {
             for id in std::mem::take(&mut used) {
-                let is_ready = |id| self.state.import(id).is_some() || self.state.is_library(id);
+                let is_ready = |id: DefId| {
+                    id.0 < self.state.compiled
+                        || self.state.import(id).is_some()
+                        || self.state.is_library(id)
+                };
                 if let Some(import) = self.state.replaced_import(id) {
                     if self.state.installed.insert(id) {
                         self.unit.values.push(id);
@@ -510,13 +539,21 @@ impl Compiler {
                         Class::Value if self.unit.values.contains(&id) => {}
                         // Others may need it.
                         Class::Value => self.unit.values.insert(0, id),
-                        _ => self.unit.functions.push(id),
+                        _ => match self.homes.get(&id) {
+                            Some(module) => {
+                                self.unit.modules.insert(*module);
+                            }
+                            None => self.unit.functions.push(id),
+                        },
                     }
                     open.push(id);
                 }
             }
             let Some(id) = open.pop() else { return };
             used = self.state.uses(id);
+            if self.state.import(id).is_some() {
+                used.extend(self.state.converters_of(self.state.signature(id)));
+            }
         }
     }
 

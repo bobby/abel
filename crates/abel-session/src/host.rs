@@ -5,6 +5,7 @@ use crate::caller::{self, Caller};
 use crate::calls::{self, Call, Stops};
 use crate::flow::{self, End, Flow, Lost, Source};
 use crate::join::join;
+use crate::prelude;
 use crate::wasi::{self, Grants, Wasi};
 use abel_compiler::wit::Import;
 use abel_wit::Packages;
@@ -35,8 +36,8 @@ pub struct Host {
     /// Callers of the host's async functions.
     callers: HashMap<Import, (Component, Caller)>,
     pub(crate) stops: Stops,
-    /// Components for streams and futures, with their interfaces.
-    pub(crate) flows: HashMap<Source, (Component, String)>,
+    /// Components for streams and futures, with what they were made from.
+    pub(crate) flows: HashMap<Source, (Component, Vec<u8>)>,
     /// The highest number that anything of an earlier instance had.
     last_id: u32,
 }
@@ -150,6 +151,13 @@ impl Host {
         self.components.push((name.to_owned(), bytes.to_owned()));
         self.joined = None;
         Ok(())
+    }
+
+    /// The components that were made for functions and streams of the host.
+    pub(crate) fn helpers(&self) -> impl Iterator<Item = &[u8]> {
+        let callers = self.forwarders.values().chain(self.callers.values());
+        let callers = callers.map(|(_, caller)| &caller.bytes[..]);
+        callers.chain(self.flows.values().map(|(_, bytes)| &bytes[..]))
     }
 
     /// How many components were added. None is ever removed.
@@ -338,10 +346,9 @@ impl Host {
             // The host may have it.
             if !self.callers.contains_key(import) {
                 let is_same = |name: &str| name == import.name;
-                let number = self.callers.len();
-                let caller = caller::caller(packages, &import.module, number, true, is_same)?;
+                let caller = caller::caller(packages, &import.module, 0, true, is_same)?;
                 let caller = caller.ok_or_else(|| missing(import))?;
-                let component = Component::new(&self.engine, &caller.bytes)?;
+                let component = prelude::component(&self.engine, &caller.bytes)?;
                 self.callers.insert(import.clone(), (component, caller));
             }
             let (component, caller) = &self.callers[import];
@@ -364,11 +371,10 @@ impl Host {
     ) -> Result<Option<Func>> {
         let Import { module, name, .. } = import;
         if !self.forwarders.contains_key(module) {
-            let number = self.forwarders.len();
-            let Some(caller) = caller::caller(packages, module, number, false, |_| true)? else {
+            let Some(caller) = caller::caller(packages, module, 0, false, |_| true)? else {
                 return Ok(None);
             };
-            let component = Component::new(&self.engine, &caller.bytes)?;
+            let component = prelude::component(&self.engine, &caller.bytes)?;
             self.forwarders.insert(module.clone(), (component, caller));
         }
         let (component, caller) = &self.forwarders[module];

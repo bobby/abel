@@ -22,6 +22,7 @@ use crate::state::{Class, DefKind, Dynamic, Field, Scope, State, TypeKind};
 use crate::types::{Con, Prim, Type};
 use crate::{DefId, LocalId};
 use abel_syntax::{Diagnostic, Form, Kind, Span, Symbol};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
@@ -61,7 +62,7 @@ pub const SPECIAL: &[&str] = &[
     "unquote-splicing",
 ];
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Annotation {
     pub ty: Type,
     pub span: Span,
@@ -71,7 +72,7 @@ pub struct Annotation {
     pub modes: Modes,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Local {
     pub name: String,
     pub span: Span,
@@ -95,7 +96,7 @@ impl Local {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Lambda {
     pub name: String,
     pub params: Vec<LocalId>,
@@ -120,7 +121,7 @@ impl Lambda {
 }
 
 /// A resolved definition or expression.
-#[derive(Debug)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Body {
     /// The definition is the first function, and is the only one for a value.
     pub functions: Vec<Lambda>,
@@ -135,14 +136,14 @@ pub struct Body {
     pub(crate) expansions: Vec<Expansion>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Expr {
     pub id: usize,
     pub span: Span,
     pub kind: ExprKind,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Serialize, Deserialize)]
 pub enum ExprKind {
     Unit,
     Bool(bool),
@@ -186,7 +187,7 @@ pub enum ExprKind {
     Recur(LoopId, Vec<LocalId>, Vec<Expr>),
     Ascribe(Annotation, Box<Expr>),
     /// An expression that must finish without suspending, because of what is at the span.
-    Steady(Box<Expr>, Span, &'static str),
+    Steady(Box<Expr>, Span, Steady),
     /// The value of the body of a form that `?` left or didn't, given the result of the
     /// function for that body. If it did, the function around the form returns too.
     Left(Box<Expr>),
@@ -197,14 +198,14 @@ pub enum ExprKind {
     Error,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Pattern {
     pub id: usize,
     pub span: Span,
     pub kind: PatternKind,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Serialize, Deserialize)]
 pub enum PatternKind {
     Any,
     Bind(LocalId),
@@ -239,11 +240,24 @@ struct Target {
     is_deferred: bool,
 }
 
-/// Why what is in `Steady` can't suspend.
-const SWAP_IS_STEADY: &str = "`swap!` needs a function that can't suspend";
-/// This one is about each call in it, not about one function.
-pub(crate) const ATOMIC_IS_STEADY: &str = "`atomic` needs a body that can't suspend";
-pub(crate) const DEFER_IS_STEADY: &str = "`defer` needs cleanup that can't suspend";
+/// Why something can't suspend.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Steady {
+    Swap,
+    /// This one is about each call in it, not about one function.
+    Atomic,
+    Defer,
+}
+
+impl Steady {
+    pub(crate) fn reason(self) -> &'static str {
+        match self {
+            Steady::Swap => "`swap!` needs a function that can't suspend",
+            Steady::Atomic => "`atomic` needs a body that can't suspend",
+            Steady::Defer => "`defer` needs cleanup that can't suspend",
+        }
+    }
+}
 
 /// The parts of a function form after its name.
 pub struct FnSyntax<'f> {

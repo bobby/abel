@@ -5,15 +5,18 @@
 //! that defines such a name itself hides the library's.
 
 use crate::DefId;
-use crate::compiler::Compiler;
+use crate::compiler::{Compiler, NoLoader, Unit};
+use crate::emit::{self, Output};
+use crate::expand::Macros;
 use crate::protocol::Part;
-use crate::state::{Class, Def, Scope, State};
+use crate::state::{Class, Def, DefKind, Scope, State};
 use crate::types::{Collection, Con, Named, Signature, Type};
-use crate::wit::Import;
-use abel_syntax::{Diagnostic, Sources, Span, Symbol};
+use crate::wit::{Import, Wit};
+use abel_syntax::{Diagnostic, Form, Kind, Sources, Span, Symbol};
+use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
-use std::collections::HashSet;
-use std::sync::{Arc, LazyLock};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::{Arc, LazyLock, OnceLock};
 
 /// The namespace of everything that needs no prefix, including what is built in.
 pub const CORE: &str = "abel.core";
@@ -88,16 +91,34 @@ pub(crate) const LAST: &str = "*1";
 const VISIBLE: &[&str] = &["Syntax", "MacroError"];
 
 /// What every compiler starts with.
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Library {
     pub sources: Sources,
     pub state: State,
     pub slots: u32,
     pub globals: u32,
     pub order: u32,
+    pub homes: BTreeMap<DefId, u32>,
+}
+
+/// The library as `Precompiled::new` wrote it.
+static SNAPSHOT: OnceLock<&[u8]> = OnceLock::new();
+
+/// Lets this process read what `Precompiled::new` wrote instead of compiling the library. This must come
+/// before the first compiler is made.
+pub fn provide(snapshot: &'static [u8]) {
+    // A second one says the same.
+    let _ = SNAPSHOT.set(snapshot);
 }
 
 static COMPILED: LazyLock<Library> = LazyLock::new(|| {
+    if let Some(library) = SNAPSHOT.get().and_then(|bytes| crate::snapshot::read(bytes)) {
+        return library;
+    }
+    compile()
+});
+
+fn compile() -> Library {
     let mut compiler = Compiler::empty();
     for (name, text) in FILES {
         if let Err(errors) = compiler.load_file(name, text) {
@@ -108,10 +129,12 @@ static COMPILED: LazyLock<Library> = LazyLock::new(|| {
     let mut state = compiler.state;
     state.hide_arities(0);
     state.library = state.defs.len() as u32;
+    state.compiled = state.library;
     state.installed.clear();
     let (slots, globals, order) = (compiler.slots, compiler.globals, compiler.order);
-    Library { sources: compiler.sources, state, slots, globals, order }
-});
+    let homes = BTreeMap::new();
+    Library { sources: compiler.sources, state, slots, globals, order, homes }
+}
 
 /// The library's name for a namespace that need not be required.
 pub(crate) fn always_visible(namespace: &str) -> Option<&'static str> {
@@ -124,7 +147,121 @@ impl Library {
     }
 }
 
+/// The library in the form in which it is quick to load.
+pub struct Precompiled {
+    /// For `provide`.
+    pub snapshot: Vec<u8>,
+    /// Modules for sessions, which `Unit::modules` refers to.
+    pub modules: Vec<Output>,
+    /// A compiler that starts with all that.
+    pub compiler: Compiler,
+}
+
+/// What programs often use, for the copies of generic functions that it needs.
+const COMMON: &str = include_str!("library/common.abel");
+
+impl Compiler {
+    /// Loads all namespaces that come with Abel.
+    pub fn require_all(&mut self) -> Result<(), Vec<Diagnostic>> {
+        BUNDLED.iter().try_for_each(|(name, ..)| self.require(name).map(|_| ()))
+    }
+}
+
+impl Precompiled {
+    /// Compiles the library with all namespaces that come with Abel, and copies of generic
+    /// functions for common types.
+    pub fn new(wit: Box<dyn Wit>, macros: Box<dyn Macros>) -> Result<Self, Vec<Diagnostic>> {
+        // This doesn't use the library that other compilers start with, which could come from
+        // here.
+        let mut compiler = Compiler::with_library(compile(), Box::new(NoLoader), wit);
+        compiler.macros = macros;
+        compiler.require_all()?;
+        compiler.load_file("abel/common.abel", COMMON)?;
+        let Compiler { sources, mut state, mut slots, globals, order, needs, wit, macros, .. } =
+            compiler;
+        state.namespaces.remove("user");
+        state.put_to_sleep(&needs);
+        // Nothing can use its definitions, only the copies.
+        state.asleep.remove("abel.common");
+        state.compiled = state.defs.len() as u32;
+        state.installed.clear();
+        state.shorten_forms();
+
+        let mut groups: BTreeMap<&str, Vec<DefId>> = BTreeMap::new();
+        for id in (0..state.compiled).map(DefId) {
+            let def = state.def(id);
+            // An import that is replaced is compiled again, and is short.
+            let is_ready = matches!(def.kind, Some(DefKind::Function { .. }))
+                && def.broken.is_none()
+                && state.import(id).is_none();
+            let is_known = always_visible(&def.namespace).is_some() || is_bundled(&def.namespace);
+            if is_ready && is_known {
+                groups.entry(&def.namespace).or_default().push(id);
+            }
+        }
+        let (mut homes, mut modules) = (BTreeMap::new(), Vec::new());
+        for (index, functions) in groups.into_values().enumerate() {
+            homes.extend(functions.iter().map(|id| (*id, index as u32)));
+            let unit = Unit { functions, ..Unit::default() };
+            let name = index.to_string();
+            let output = emit::session(&state, &unit, &name, slots, emit::Options::default());
+            slots += output.slots;
+            modules.push(output);
+        }
+        let library = Library { sources, state, slots, globals, order, homes };
+        let snapshot = crate::snapshot::write(&library);
+        let mut compiler = Compiler::with_library(library, Box::new(NoLoader), wit);
+        compiler.macros = macros;
+        Ok(Self { snapshot, modules, compiler })
+    }
+}
+
 impl State {
+    /// Leaves out what only matters when a definition is checked again. What needs no prefix has
+    /// no protocols that a program could implement, so its functions and values never are.
+    fn shorten_forms(&mut self) {
+        // Copies of a generic function share its form.
+        let mut known: HashMap<*const Form, Arc<Form>> = HashMap::new();
+        for def in &mut self.defs {
+            let Kind::List(items) = &def.form.kind else { continue };
+            let is_fixed = def.part.is_none()
+                && always_visible(&def.namespace).is_some()
+                && matches!(def.class, Class::Function | Class::Value);
+            if !is_fixed {
+                continue;
+            }
+            let form = known.entry(Arc::as_ptr(&def.form)).or_insert_with(|| {
+                let kind = Kind::List(items.iter().take(2).cloned().collect());
+                Form { kind, ..Form::clone(&def.form) }.into()
+            });
+            let form = form.clone();
+            Arc::make_mut(def).form = form;
+        }
+    }
+
+    /// The functions that a call with this signature uses to pass streams and futures on.
+    pub(crate) fn converters_of(&self, signature: &Signature) -> Vec<DefId> {
+        let all = self.channels_of(signature).into_iter().flat_map(|(is_future, item)| {
+            let args: Arc<[Type]> = [item].into();
+            converters(is_future).map(|name| {
+                let generic = self.core_def(name).expect("the library has it");
+                self.instances.get(&(generic, args.clone())).copied()
+            })
+        });
+        all.flatten().collect()
+    }
+
+    pub fn macros(&self) -> impl Iterator<Item = DefId> {
+        self.defs().filter(|(_, def)| def.macro_params.is_some()).map(|(id, _)| id)
+    }
+
+    /// The imports that Abel's namespaces use.
+    pub fn library_imports(&self) -> BTreeSet<Import> {
+        let own = self.defs().filter(|(_, def)| is_bundled(&def.namespace));
+        let used = own.flat_map(|(id, _)| self.uses(id));
+        used.filter_map(|id| self.import(id).cloned()).collect()
+    }
+
     /// Whether something was defined in Abel's own namespaces.
     pub fn is_library(&self, id: DefId) -> bool {
         id.0 < self.library || self.library == 0 || self.def(id).is_bundled
@@ -201,7 +338,10 @@ impl State {
     pub fn channel_sources(&self) -> impl Iterator<Item = (String, &(Import, u32))> {
         let all = self.channels.iter();
         all.filter_map(|((is_future, item), all)| {
-            Some((channel_name(*is_future, item), all.first()?))
+            // Those outside of interfaces belong to the program.
+            let is_known = |(import, _): &&(Import, u32)| !self.asleep.contains_key(&import.module);
+            let first = all.iter().find(is_known)?;
+            Some((channel_name(*is_future, item), first))
         })
     }
 
