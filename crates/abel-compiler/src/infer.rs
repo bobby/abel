@@ -679,7 +679,7 @@ impl<'a> Engine<'a> {
         {
             diagnostic = match expected.single() {
                 Some(to) if found.single().is_some() || found == Mask::FLOAT => diagnostic.note(
-                    format!("only a wider type is converted to automatically; use `({to} ...)`"),
+                    format!("numbers are converted only to types that hold all their values; use `({to} ...)`"),
                 ),
                 _ => diagnostic,
             };
@@ -2242,9 +2242,7 @@ impl<'a> Engine<'a> {
             ExprKind::LocalFunction(index) => {
                 ir::ExprKind::Closure(ir::Callee::Local(*index), self.captures(*index, span))
             }
-            ExprKind::Op(op, _, _, args) if op.is_comparison() => {
-                self.lower_comparison(*op, args, span)
-            }
+            ExprKind::Op(op, _, _, args) if op.is_comparison() => self.lower_comparison(*op, args),
             ExprKind::Op(Op::Atom, _, _, args) => {
                 let value = self.lower_all(args);
                 let inner = Type::new(Con::Option, [value[0].ty.clone()]);

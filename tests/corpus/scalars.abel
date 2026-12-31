@@ -47,12 +47,14 @@ true
 ;=> trap: integer overflow
 (+ (u32 4000000000) (s8 -1))
 ;=> 3999999999 : s64
-(+ (u64 5) (s8 -6))
+(+ (s64 (u64 5)) (s8 -6))
 ;=> -1 : s64
-(+ (u64 18446744073709551615) (s8 -1))
-;=> trap: the value doesn't fit in `s64`
-(+ (s64 1) 1.5)
+(+ (f64 (s64 1)) 1.5)
 ;=> 2.5 : f64
+(+ (s32 1) 1.5)
+;=> 2.5 : f64
+(+ (f32 0.5) 16777217)
+;=> 16777217.5 : f64
 (+ (f32 0.5) (u16 1))
 ;=> 1.5 : f32
 (+ (f32 0.5) (u32 1))
@@ -71,16 +73,16 @@ true
 ;=> 0.5 : f64
 (sqrt 16)
 ;=> 4.0 : f64
-(< (s64 -1) (u64 18446744073709551615))
+(< (s64 -1) (u32 4294967295))
 ;=> true : bool
-(= (s8 -1) (u64 18446744073709551615))
+(= (s8 -1) (u8 255))
 ;=> false : bool
 (= (u8 1) (s64 1))
 ;=> true : bool
 (== 1 1.0 (u8 1))
 ;=> true : bool
-(= (s64 1) (f64 1.0))
-;=> error: an integer and a decimal number are never equal
+[(= (s32 1) (f64 1.0)) (= (s32 1) 1.5) (= 1 1.0) (not= (u8 1) (f32 1.0))]
+;=> [true false true false] : (Vec bool)
 (== "a" "a")
 ;=> error: expected a number, found `string`
 (let [^s64 x (u32 7)] x)
@@ -92,6 +94,32 @@ true
 ^f64 (s32 7)
 ;=> 7.0 : f64
 
+; Nothing is converted if that could round or trap.
+(+ (u64 5) (s8 -6))
+;=> error: `u64` and `s8` can't be mixed, because no type holds all their values
+(+ (u64 5) -6)
+;=> error: `u64` and -6 can't be mixed, because no type holds all their values
+(+ (s64 1) 1.5)
+;=> error: `s64` and `f64` can't be mixed, because no type holds all their values
+(+ (f64 1) 9007199254740993)
+;=> error: `f64` and 9007199254740993 can't be mixed, because no type holds all their values
+(< (u64 1) (s64 2))
+;=> error: `u64` and `s64` can't be mixed, because no type holds all their values
+(= (s64 1) (f64 1))
+;=> error: `s64` and `f64` can't be mixed, because no type holds all their values
+(== (u64 1) (s8 1))
+;=> error: `u64` and `s8` can't be mixed, because no type holds all their values
+(/ (s64 1) (s64 2))
+;=> error: `/` needs decimal numbers, but `f64` can't hold every `s64`
+(/ (s64 1) 2)
+;=> error: `/` needs decimal numbers, but `f64` can't hold every `s64`
+(sqrt (u64 4))
+;=> error: `sqrt` needs decimal numbers, but `f64` can't hold every `u64`
+(let [^f64 x (s64 7)] x)
+;=> error: expected `f64`, found `s64`
+((fn [a b] (< a b)) (u64 1) (s64 1))
+;=> error: `u64` and `s64` can't be mixed, because no type holds all their values
+
 ; A name that starts as a literal isn't narrowed by what it meets.
 (loop [total 0 i (u8 0)] (if (< i 100) (recur (+ total (u8 200)) (inc i)) total))
 ;=> 20000 : s64
@@ -99,6 +127,22 @@ true
 ;=> 4.5 : f64
 (let [x 1] (+ x (u8 255)))
 ;=> 256 : s64
+(let [x 1] (* x 2.5))
+;=> 2.5 : f64
+(let [x 1] [(* x 2.5) (/ x 2)])
+;=> [2.5 0.5] : (Vec f64)
+(let [x 1] (+ x (u64 5)))
+;=> 6 : u64
+(let [x -1] (+ x (u64 5)))
+;=> error: `s64` and `u64` can't be mixed, because no type holds all their values
+(let [x 1] (+ x (u64 5)) (+ x (s8 5)))
+;=> error: `u64` and `s8` can't be mixed, because no type holds all their values
+(let [x 1 ^s64 y x] (+ x 1.5))
+;=> error: `s64` and `f64` can't be mixed, because no type holds all their values
+(loop [total 0 i (u8 0)] (if (< i 3) (recur (+ total (u64 7)) (inc i)) total))
+;=> 21 : u64
+(/ (s16 -3) (u32 2))
+;=> -1.5 : f64
 
 ; There is no truthiness.
 (if 1 2 3)

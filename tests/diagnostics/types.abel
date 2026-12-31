@@ -25,3 +25,13 @@
 
 (defn never-equal [^s64 a ^f64 b]
   (= a b))
+
+(defn divides [^s64 a ^s64 b]
+  (/ a b))
+
+(defn name-meets-both [^u64 size ^s64 offset]
+  (let [total 0]
+    (+ (+ total size) (+ total offset))))
+
+(defn expects-decimal ^f64 [^s64 a]
+  a)

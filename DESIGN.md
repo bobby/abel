@@ -156,29 +156,34 @@ Operations on two types first convert both to one type, which is also the result
 | The same type | That type |
 | Both signed, or both unsigned | The wider one |
 | Signed and unsigned | The smallest signed type that holds both |
-| `u64` and a signed type | `s64`; traps if the `u64` doesn't fit |
+| `f32` and `f64` | `f64` |
 | `f32` and an integer of up to 16 bits | `f32` |
-| Any other mix with `f32` or `f64` | `f64` |
+| `f32` and an integer of 32 bits | `f64` |
+| `f64` and an integer of up to 32 bits | `f64` |
+| `u64` and a signed type | An error |
+| `s64` or `u64` and a decimal | An error |
 
-These conversions are exact, except that `s64` and `u64` are rounded when they become
-`f64`.
+The type is the smallest that holds every value of both, so a conversion that isn't written
+never changes a number and never traps. Where there is no such type, the program says what it
+wants: `(f64 n)` rounds an integer beyond 2^53, and `(s64 n)` traps if a `u64` doesn't fit.
 
 - **Where a type is expected**, as for an argument, a field, a result or an annotated
-  binding, a number converts if the table gives the expected type. `u64` to `s64` is the
-  exception: it must be written. So must anything narrower. Types that contain numbers
-  don't convert: an `(Array u8)` is never an `(Array s64)`.
+  binding, a number converts if the table gives the expected type. Anything else must be
+  written. Types that contain numbers don't convert: an `(Array u8)` is never an
+  `(Array s64)`.
 - **Literals** take the type of the other operand, or the type that is expected. One
-  that doesn't fit the other operand counts as `s64`, or `f64` for a decimal. With
-  nothing to decide, they are `s64` and `f64`.
-- **A `let` or `loop` name** that starts as an integer literal is `s64`, or `f64` if it
-  meets decimals. The total in a loop that starts at 0 and adds bytes is therefore not a
-  `u8`. An annotation, as in `(loop [^u32 i 2] …)`, chooses another type.
+  that doesn't fit the other operand counts as `s64`, or `f64` if there are decimals. With
+  nothing to decide, they are `s64` and `f64`. A literal is never rounded to fit.
+- **A `let` or `loop` name** that starts as an integer literal is `s64`, or `u64` or `f64`
+  if that is what it meets. It is only one of them, wherever it is used. The total in a loop
+  that starts at 0 and adds bytes is therefore not a `u8`. An annotation, as in
+  `(loop [^u32 i 2] …)`, chooses another type.
 - **Division:** `/` always gives a decimal: `f32` for two `f32`s, otherwise `f64`. `quot`,
-  `rem` and `mod` are for integers.
-- **Comparison:** `<` and the like, and `==`, accept any two numbers. Integers are
-  compared exactly, whatever their types. `=` also accepts integers of different types,
-  but an integer and a decimal are an error that suggests `==`, because Clojure's `=`
-  would always be false.
+  `rem` and `mod` are for integers. Dividing 64-bit integers therefore needs a conversion,
+  `(/ (f64 a) (f64 b))`, or is meant to be `quot`.
+- **Comparison** follows the same table, so it is exact: `=`, `<` and the like convert both
+  numbers and compare the values. `(= (s32 1) 1.0)` is true, unlike in Clojure, where the
+  type counts. `==` does the same as `=`, but accepts only numbers.
 - **Overflow** and integer division by zero trap. A result never changes type to fit its
   value. `(wrapping-add a b)` keeps the low bits, `(add-overflows? a b)` tells whether
   `(+ a b)` would trap, and `(checked-add a b)` returns an `Option`.

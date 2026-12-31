@@ -41,9 +41,9 @@ echo tea | wasmtime run -S p3=y -W component-model-async=y greet.wasm Ada
 
 `abel.cli` has `exit` and `env`, for environment variables that `--env` lets the program see.
 
-Numbers have WIT's types, such as `u8`, `s64` and `f64`. Operations can mix them, and
-convert to a type that holds both: `(+ (u8 1) 2.5)` is `3.5`. Making a number narrower
-must be written, as in `(u8 n)`.
+Numbers have WIT's types, such as `u8`, `s64` and `f64`. Operations can mix them if
+there is a type that holds all values of both: `(+ (u8 1) 2.5)` is `3.5`. Whatever could
+round or trap must be written, as in `(u8 n)` or `(f64 n)` for an `s64`.
 
 Records and variants are checked, and pass to other components as they are:
 
