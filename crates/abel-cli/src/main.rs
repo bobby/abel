@@ -225,6 +225,15 @@ fn arguments(file: Option<&Path>, args: Vec<String>) -> Vec<String> {
     std::iter::once(name).chain(args).collect()
 }
 
+/// Says which flags allow what was denied since the last time.
+fn hints(host: &Host) -> Vec<String> {
+    let hint = |access| match access {
+        wasi::Access::Http => "note: an HTTP request was denied; `--http` allows them",
+        wasi::Access::Net => "note: the use of the network was denied; `--net` allows it",
+    };
+    host.grants.denied.take().into_iter().map(|access| hint(access).to_owned()).collect()
+}
+
 /// Runs a program and prints what a function returns.
 fn start(
     program: &Program,
@@ -239,6 +248,9 @@ fn start(
             0
         }),
     };
+    for hint in hints(&program.host) {
+        eprintln!("{hint}");
+    }
     match result {
         // Systems have no larger ones.
         Ok(status) | Err(Error::Exit(status)) => Ok(ExitCode::from(status as u8)),

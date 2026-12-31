@@ -230,6 +230,10 @@ Functions for text have the names of `clojure.string`:
 
 ## An HTTP service
 
+A program can't use anything else unless you allow it. `run`, `repl` and `test` have the same
+flags for that: `--dir`, `--read-dir`, `--env`, `--http` and `--net`. If one is missing, `abel`
+says so.
+
 `abel.fs` reads and writes files, in the directories that `--dir` lets the program use:
 
 ```clojure

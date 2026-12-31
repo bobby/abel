@@ -1425,7 +1425,9 @@ can disagree with the real one, so every test runs through both (section 11).
 - What most programs need works without asking: arguments, the standard streams, exit, clocks
   and random values. The rest is granted with flags, as in Wasmtime: `--env` for environment
   variables, `--http` for outgoing requests, `--net` for sockets, `--dir` for directories and `--read-dir` for those
-  that can't be changed.
+  that can't be changed. If something is denied, `abel` names the flag that allows it. For
+  files, the error itself does. An environment variable that isn't granted is one that isn't
+  set, which nobody is told.
 - `abel repl --listen` for editor connections is planned. It will use a small protocol
   of its own, not nREPL, so that it can carry types and suspension information.
 
@@ -1448,6 +1450,8 @@ can disagree with the real one, so every test runs through both (section 11).
 | `--env NAME=value` | Seeing an environment variable. With only the name, it has the value that `abel` sees |
 | `--http` | Outgoing HTTP requests |
 | `--net` | Connections to other computers, name lookup, and listening |
+
+Without them, a program has its arguments, the standard streams, clocks and random values.
 
 A project is a directory with an `abel.edn` file naming its source paths, WIT
 world and dependencies:

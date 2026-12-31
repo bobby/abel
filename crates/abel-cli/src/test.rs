@@ -1,6 +1,8 @@
 //! Runs tests.
 
-use crate::{Access, Directory, Result, open_project, plain, read_source, source_root, use_color};
+use crate::{
+    Access, Directory, Result, hints, open_project, plain, read_source, source_root, use_color,
+};
 use abel_session::Session;
 use abel_wit::Packages;
 use std::path::Path;
@@ -39,6 +41,9 @@ pub fn run(file: Option<&Path>, filter: &[String], access: &Access) -> Result<Ex
         0 => String::new(),
         skipped => format!(", {skipped} not run"),
     };
+    for hint in hints(session.host()) {
+        println!("{hint}");
+    }
     println!("{passed} passed, {failed} failed{skipped}");
     Ok(if failed == 0 { ExitCode::SUCCESS } else { ExitCode::FAILURE })
 }

@@ -1,6 +1,6 @@
 //! The interactive session.
 
-use crate::{Access, Result, plain, use_color};
+use crate::{Access, Result, hints, plain, use_color};
 use abel_compiler::NoLoader;
 use abel_session::{Evaluated, Project, Session};
 use abel_syntax::{Kind, Sources, read_all, read_one};
@@ -199,6 +199,9 @@ fn evaluate(session: &mut Session, name: &str, text: &str, color: bool) -> Optio
                 ok = false;
                 println!("{}", error.render(&session.compiler.sources, color));
             }
+        }
+        for hint in hints(session.host()) {
+            println!("{hint}");
         }
     }
 }

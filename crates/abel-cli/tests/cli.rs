@@ -591,18 +591,54 @@ fn a_program_that_makes_requests() {
          (defn ^:main main [] (println (ask)))
          (defn ^:test refused [] (is (= (ask) \"(err (connection-refused))\")))",
     );
-    let denied = stdout(project.abel(&["run", "ask.abel"]));
-    assert_eq!(denied, "(err (HTTP-request-denied))\n");
+    let denied = project.abel(&["run", "ask.abel"]);
+    let hint = "note: an HTTP request was denied; `--http` allows them\n";
+    assert_eq!(String::from_utf8_lossy(&denied.stderr), hint);
+    assert_eq!(stdout(denied), "(err (HTTP-request-denied))\n");
     let refused = "(err (connection-refused))\n";
     assert_eq!(stdout(project.abel(&["run", "ask.abel", "--http"])), refused);
     stdout(project.abel(&["build", "ask.abel"]));
     assert_eq!(stdout(project.abel(&["run", "ask.wasm", "--http"])), refused);
-    assert_eq!(project.abel(&["test", "ask.abel"]).status.code(), Some(1));
+    let denied = project.abel(&["test", "ask.abel"]);
+    assert_eq!(denied.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&denied.stdout).contains(hint));
     stdout(project.abel(&["test", "ask.abel", "--http"]));
     let form =
         "(ns user (:require [abel.http :as http]))\n(str (http/get \"http://127.0.0.1:1/\"))";
     let shown = stdout(project.abel_with(&["repl", "--http"], form));
     assert!(shown.contains("(err (connection-refused))"), "{shown}");
+}
+
+/// The network is denied at whichever step comes first.
+#[test]
+fn a_program_that_uses_the_network() {
+    let project = Project::empty();
+    project.write(
+        "net.abel",
+        "(ns net (:require [abel.net :as net] [\"wasi:sockets/types\" :as wasi]))
+         (defn ^:export named ^(~> string) [] (str (net/connect \"127.0.0.1\" 1)))
+         (defn ^:export direct ^(~> string) []
+           (match (wasi/tcp-socket.create (wasi/ip-address-family.ipv4))
+             (ok socket)
+               (str (wasi/tcp-socket.connect socket
+                 (wasi/ip-socket-address.ipv4
+                   (wasi/->ipv4-socket-address 1 (tuple 127 0 0 1)))))
+             (err reason) (str reason)))",
+    );
+    let hint = "note: the use of the network was denied; `--net` allows it\n";
+    for name in ["named()", "direct()"] {
+        let denied = project.abel(&["run", "net.abel", "--invoke", name]);
+        assert_eq!(String::from_utf8_lossy(&denied.stderr), hint, "{name}");
+        assert_eq!(stdout(denied), "\"(err (access-denied))\"\n", "{name}");
+        let allowed = project.abel(&["run", "net.abel", "--invoke", name, "--net"]);
+        assert_eq!(String::from_utf8_lossy(&allowed.stderr), "", "{name}");
+        assert_eq!(stdout(allowed), "\"(err (connection-refused))\"\n", "{name}");
+    }
+    let form = "(ns user (:require [abel.net :as net]))\n(net/lookup \"localhost\")\n1";
+    let shown = stdout(project.abel_with(&["repl"], form));
+    assert!(shown.contains("(err (access-denied))") || shown.contains("/access-denied"), "{shown}");
+    // It is said once, after the form that it is about.
+    assert!(shown.contains(&format!("{hint}1 : s64")), "{shown}");
 }
 
 #[test]
