@@ -84,6 +84,9 @@ struct Access {
     /// Let programs make HTTP requests
     #[arg(long)]
     http: bool,
+    /// Let programs connect to other computers, look up names and listen for connections
+    #[arg(long)]
+    net: bool,
 }
 
 impl Access {
@@ -95,6 +98,7 @@ impl Access {
         };
         host.grants.env = self.env.iter().filter_map(variable).collect();
         host.grants.http = self.http;
+        host.grants.net = self.net;
         let all = self.dir.iter().map(|text| (text, true));
         for (text, writable) in all.chain(self.read_dir.iter().map(|text| (text, false))) {
             let (path, name) = text.split_once("::").unwrap_or((text, text));

@@ -1191,6 +1191,34 @@ The names are those of `clojure.core` and `babashka.fs`:
   `file?` and `directory?` do what they say. `delete-tree` doesn't follow symbolic links.
 - Anything else, such as reading from a position, is in `wasi:filesystem/types`.
 
+#### Network: `abel.net`
+
+```clojure
+(defn echo [^net/Connection client]
+  (match (net/receive client)
+    (ok (some bytes)) (do (net/send client bytes) (recur client))
+    _ ()))
+
+(net/serve (? (net/listen "127.0.0.1" 7000)) echo)
+```
+
+- A `Connection` is an ordinary value: one task can receive while another sends. It closes with
+  its last reference. **Cancelling the task that has a connection therefore closes it.**
+- `connect` takes a name or an address, and tries each address that the name has.
+- `receive` returns `(ok (none))` once the other side has finished. `send` takes a string or
+  bytes, and waits until the system has taken them, so a slow receiver slows the sender down.
+  `finish` ends only the sending half.
+- `serve` calls a function with each connection, in a task of its own, and calls `finish` when
+  that returns. Cancelling `serve` closes the server and all of its connections. `accept` waits
+  for one connection. With port 0 the system chooses a port, which `local-address` has.
+- `open-udp`, `send-to` and `receive-from` exchange single messages.
+- `lookup` finds the addresses of a name. Addresses are WASI's own types, and `address->string`
+  shows them.
+- Errors are WASI's `error-code`. That of a name lookup has another type, and is converted.
+- The options of sockets, such as keep-alive, are in `wasi:sockets/types`: `(:socket connection)`
+  is WASI's `tcp-socket`.
+- There is no encryption, because WASI 0.3.0 has none for sockets. `abel.http` has it.
+
 #### HTTP: `abel.http`
 
 It follows Ring. A handler is a function from a request to a response, both of them records:
@@ -1396,7 +1424,7 @@ can disagree with the real one, so every test runs through both (section 11).
   `reset!`.
 - What most programs need works without asking: arguments, the standard streams, exit, clocks
   and random values. The rest is granted with flags, as in Wasmtime: `--env` for environment
-  variables, `--http` for outgoing requests, `--dir` for directories and `--read-dir` for those
+  variables, `--http` for outgoing requests, `--net` for sockets, `--dir` for directories and `--read-dir` for those
   that can't be changed.
 - `abel repl --listen` for editor connections is planned. It will use a small protocol
   of its own, not nREPL, so that it can carry types and suspension information.
@@ -1419,6 +1447,7 @@ can disagree with the real one, so every test runs through both (section 11).
 | `--read-dir data` | Only reading it |
 | `--env NAME=value` | Seeing an environment variable. With only the name, it has the value that `abel` sees |
 | `--http` | Outgoing HTTP requests |
+| `--net` | Connections to other computers, name lookup, and listening |
 
 A project is a directory with an `abel.edn` file naming its source paths, WIT
 world and dependencies:

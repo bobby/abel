@@ -74,6 +74,8 @@ pub struct Grants {
     pub dirs: Vec<Directory>,
     /// Whether they can make HTTP requests.
     pub http: bool,
+    /// Whether they can use sockets and look up names.
+    pub net: bool,
     /// Changes the rest. Tests replace the standard streams with it.
     #[allow(clippy::type_complexity)]
     pub change: Option<Box<dyn Fn(&mut WasiCtxBuilder) + Send + Sync>>,
@@ -83,6 +85,9 @@ impl Grants {
     pub(crate) fn wasi(&self) -> Wasi {
         let mut builder = WasiCtx::builder();
         builder.inherit_stdio().args(&self.args).envs(&self.env);
+        if self.net {
+            builder.inherit_network().allow_ip_name_lookup(true).allow_tcp(true).allow_udp(true);
+        }
         for Directory { path, name, writable } in &self.dirs {
             let access = if *writable { FsPerms::ReadWrite } else { FsPerms::ReadOnly };
             // One that isn't there any more is like one that was never given.

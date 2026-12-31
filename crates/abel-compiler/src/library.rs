@@ -43,6 +43,7 @@ pub(crate) const BUNDLED: &[(&str, &str, &str)] = &[
     (CLI, "abel/cli.abel", include_str!("library/cli.abel")),
     (HTTP, "abel/http.abel", include_str!("library/http.abel")),
     ("abel.fs", "abel/fs.abel", include_str!("library/fs.abel")),
+    ("abel.net", "abel/net.abel", include_str!("library/net.abel")),
     ("abel.time", "abel/time.abel", include_str!("library/time.abel")),
     ("abel.random", "abel/random.abel", include_str!("library/random.abel")),
     (

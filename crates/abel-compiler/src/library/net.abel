@@ -1,0 +1,214 @@
+(ns abel.net
+  "Connections over TCP, messages over UDP, and the addresses of computers. A program can use
+  the network only if it is allowed to: `abel run` has `--net` for that. Everything that waits
+  lets other tasks go on. What goes wrong is WASI's `error-code`."
+  (:require ["wasi:sockets/types@0.3.0" :as wasi]
+            ["wasi:sockets/ip-name-lookup@0.3.0" :as names]))
+
+;;; Addresses
+
+(defn lookup
+  "The addresses that a computer has, given its name. The text of an address gives just that."
+  ^(~> (Result (Vec wasi/ip-address) wasi/error-code)) [^string name]
+  (match (names/resolve-addresses name)
+    (ok found) (ok (vec found))
+    (err (names/access-denied)) (err (wasi/access-denied))
+    (err (names/invalid-argument)) (err (wasi/invalid-argument))
+    (err _) (err (wasi/other (some (str "can't find the address of `" name "`"))))))
+
+(defn ^:private with-port ^wasi/ip-socket-address [^wasi/ip-address address ^u16 port]
+  (match address
+    (wasi/ip-address.ipv4 all)
+      (wasi/ip-socket-address.ipv4 (wasi/->ipv4-socket-address port all))
+    (wasi/ip-address.ipv6 all)
+      (wasi/ip-socket-address.ipv6 (wasi/->ipv6-socket-address port 0 all 0))))
+
+(defn address
+  "The first address of a computer, together with a port."
+  ^(~> (Result wasi/ip-socket-address wasi/error-code)) [^string host ^u16 port]
+  (let [all (? (lookup host))]
+    (match (get all 0)
+      (some first) (ok (with-port first port))
+      (none) (err (wasi/remote-unreachable)))))
+
+(defn port
+  "The port of an address."
+  ^u16 [^wasi/ip-socket-address address]
+  (match address
+    (wasi/ip-socket-address.ipv4 found) (:port found)
+    (wasi/ip-socket-address.ipv6 found) (:port found)))
+
+(defn ^:private hex ^string [^u32 n]
+  (let [digit (rem n 16)
+        last (chars->string (array (char (+ digit (if (< digit 10) 48 87)))))]
+    (if (< n 16) last (str (hex (quot n 16)) last))))
+
+(defn address->string
+  "The text of an address with its port, such as `127.0.0.1:80` or `[0:0:0:0:0:0:0:1]:80`."
+  ^string [^wasi/ip-socket-address address]
+  (match address
+    (wasi/ip-socket-address.ipv4 {:port port :address (tuple a b c d)})
+      (str a "." b "." c "." d ":" port)
+    (wasi/ip-socket-address.ipv6 {:port port :address (tuple a b c d e f g h)})
+      (str "[" (hex a) ":" (hex b) ":" (hex c) ":" (hex d) ":" (hex e) ":" (hex f) ":" (hex g)
+           ":" (hex h) "]:" port)))
+
+(defn ^:private family ^wasi/ip-address-family [^wasi/ip-socket-address address]
+  (match address
+    (wasi/ip-socket-address.ipv4 _) (wasi/ip-address-family.ipv4)
+    (wasi/ip-socket-address.ipv6 _) (wasi/ip-address-family.ipv6)))
+
+(defprotocol Content
+  "What can be sent: a string or bytes."
+  (as-bytes ^(Array u8) [content] "The bytes that are sent."))
+
+(extend Content string (as-bytes [content] (bytes content)))
+(extend Content (Array u8) (as-bytes [content] content))
+
+;;; TCP
+
+(defrecord Connection
+  "A TCP connection. It is an ordinary value that tasks can share: one can receive while another
+  sends. The connection is closed once nothing uses it any more, so also when the task that has
+  it is cancelled."
+  [^(Shared wasi/tcp-socket) socket
+   ^(Shared (Reader u8)) reader
+   ^(Shared (Writer u8)) writer
+   ;; Why each direction has ended.
+   ^(Shared (Future (Result unit wasi/error-code))) received
+   ^(Shared (Future (Result unit wasi/error-code))) sent])
+
+(defn ^:private connection ^Connection [^(Shared wasi/tcp-socket) socket]
+  (match (wasi/tcp-socket.receive @socket)
+    (tuple reader received)
+      (match (stream)
+        (tuple writer data)
+          (let [sent (wasi/tcp-socket.send @socket data)]
+            (->Connection socket (share reader) (share writer) (share received) (share sent))))))
+
+(defn connect
+  "Connects to a computer, by name or address, trying each of its addresses."
+  ^(~> (Result Connection wasi/error-code)) [^string host ^u16 port]
+  (let [all (? (lookup host))]
+    (loop [i 0 reason (wasi/remote-unreachable)]
+      (if (= i (count all))
+        (err reason)
+        (let [address (with-port (nth all i) port)
+              socket (share (? (wasi/tcp-socket.create (family address))))]
+          (match (wasi/tcp-socket.connect @socket address)
+            (ok _) (ok (connection socket))
+            (err reason) (recur (inc i) reason)))))))
+
+;; Why a direction has ended. Only the first one who asks gets an error.
+(defn ^:private ending ^(~> (Result unit wasi/error-code))
+  [^(Shared (Future (Result unit wasi/error-code))) end]
+  (match (try-await (abel.core/unshare-future end))
+    (some result) result
+    (none) (ok ())))
+
+(defn receive
+  "Waits for the next bytes of a connection. It is `(ok (none))` once the other side has
+  finished."
+  ^(~> (Result (Option (Array u8)) wasi/error-code)) [^Connection connection]
+  (match (read! @(:reader connection))
+    (some all) (ok (some all))
+    (none)
+      (do
+        (? (ending (:received connection)))
+        (ok (none)))))
+
+(defn send
+  "Sends a string or bytes, and waits until the system has taken them."
+  ^(~> (Result unit wasi/error-code)) [^Connection connection content]
+  (if (write! @(:writer connection) (as-bytes content))
+    (ok ())
+    (do
+      (? (ending (:sent connection)))
+      (err (wasi/connection-broken)))))
+
+(defn finish
+  "Tells the other side that nothing else will be sent, and waits until everything has been.
+  The connection can still receive."
+  ^(~> (Result unit wasi/error-code)) [^Connection connection]
+  (abel.core/close-shared-writer (:writer connection))
+  (ending (:sent connection)))
+
+(defrecord Server
+  "A TCP server. It stops accepting connections once nothing uses it any more."
+  [^(Shared wasi/tcp-socket) socket ^(Shared (Reader (Shared wasi/tcp-socket))) connections])
+
+(defn listen
+  "Starts a server at an address of this computer, such as `127.0.0.1`, or `0.0.0.0` for all.
+  With port 0, the system chooses one, which `local-address` has."
+  ^(~> (Result Server wasi/error-code)) [^string host ^u16 port]
+  (let [address (? (address host port))
+        socket (? (wasi/tcp-socket.create (family address)))]
+    (? (wasi/tcp-socket.bind socket address))
+    (let [connections (? (wasi/tcp-socket.listen socket))]
+      (ok (->Server (share socket) (share connections))))))
+
+(defn accept
+  "Waits for the next connection. It is `none` if the server has stopped."
+  ^(~> (Option Connection)) [^Server server]
+  (match (read! @(:connections server) 1)
+    (some all) (some (connection (nth all 0)))
+    (none) (none)))
+
+(defn ^:private serve-all ^(~> unit) [^Server server handler]
+  (match (accept server)
+    (some connection)
+      (do
+        (spawn (do (handler connection) (finish connection) ()))
+        (recur server handler))
+    (none) ()))
+
+(defn serve
+  "Calls a function with each connection, in a task of its own. When the function returns, what
+  it has sent is delivered, and the connection is closed. This goes on until it is cancelled,
+  which closes all connections."
+  ^(~> unit) [^Server server ^(Fn [Connection] (~> a)) handler]
+  (with-scope (serve-all server handler)))
+
+;;; UDP
+
+(defrecord UdpSocket
+  "Sends and receives messages, which can be lost or change their order."
+  [^(Shared wasi/udp-socket) socket])
+
+(defn open-udp
+  "Makes a UDP socket at an address of this computer. With port 0, the system chooses one."
+  ^(~> (Result UdpSocket wasi/error-code)) [^string host ^u16 port]
+  (let [address (? (address host port))
+        socket (? (wasi/udp-socket.create (family address)))]
+    (? (wasi/udp-socket.bind socket address))
+    (ok (->UdpSocket (share socket)))))
+
+(defn send-to
+  "Sends a string or bytes as one message to an address."
+  ^(~> (Result unit wasi/error-code))
+  [^UdpSocket socket content ^wasi/ip-socket-address address]
+  (wasi/udp-socket.send @(:socket socket) (as-bytes content) (some address)))
+
+(defn receive-from
+  "Waits for a message, and returns it with the address that sent it."
+  ^(~> (Result (Tuple (Array u8) wasi/ip-socket-address) wasi/error-code)) [^UdpSocket socket]
+  (wasi/udp-socket.receive @(:socket socket)))
+
+;;; Both
+
+(defprotocol Socket
+  "A connection, a server or a UDP socket."
+  (local-address ^(Result wasi/ip-socket-address wasi/error-code) [socket]
+    "Its address on this computer."))
+
+(extend Socket Connection
+  (local-address [connection] (wasi/tcp-socket.get-local-address @(:socket connection))))
+(extend Socket Server
+  (local-address [server] (wasi/tcp-socket.get-local-address @(:socket server))))
+(extend Socket UdpSocket
+  (local-address [socket] (wasi/udp-socket.get-local-address @(:socket socket))))
+
+(defn remote-address
+  "The address of the other side of a connection."
+  ^(Result wasi/ip-socket-address wasi/error-code) [^Connection connection]
+  (wasi/tcp-socket.get-remote-address @(:socket connection)))

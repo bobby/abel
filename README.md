@@ -246,6 +246,22 @@ mkdir notes
 abel run notes.abel --dir notes
 ```
 
+`abel.net` has TCP, UDP and name lookup, which `--net` allows. This server answers any number
+of clients at the same time:
+
+```clojure
+(ns echo (:require [abel.net :as net]))
+
+(defn echo [^net/Connection client]
+  (match (net/receive client)
+    (ok (some bytes)) (do (net/send client bytes) (recur client))
+    _ ()))
+
+(defn ^:main start []
+  (net/serve (? (net/listen "127.0.0.1" 7000)) echo)
+  (ok ()))
+```
+
 `abel.http` follows Ring. A handler is a function from a request to a response:
 
 ```clojure

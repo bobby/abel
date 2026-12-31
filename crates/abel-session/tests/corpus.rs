@@ -405,7 +405,7 @@ fn the_harness_detects_failures() {
 #[test]
 fn the_library_is_documented_and_tested() {
     let compiler = compile(
-        "(ns user (:require [abel.string] [abel.cli] [abel.time] [abel.random] [abel.http] [abel.fs]))",
+        "(ns user (:require [abel.string] [abel.cli] [abel.time] [abel.random] [abel.http] [abel.fs] [abel.net]))",
     )
     .unwrap_or_else(|_| panic!());
     let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus");
@@ -417,6 +417,7 @@ fn the_library_is_documented_and_tested() {
         include_str!("time.rs"),
         include_str!("http.rs"),
         include_str!("fs.rs"),
+        include_str!("net.rs"),
     ];
     texts.extend(tests.map(str::to_owned));
     let is_part = |c: char| !c.is_whitespace() && !"()[]{};\"`^".contains(c);
@@ -438,6 +439,7 @@ fn the_library_is_documented_and_tested() {
         "abel.random",
         "abel.http",
         "abel.fs",
+        "abel.net",
     ];
     for def in namespaces.iter().flat_map(|ns| state.public_library(ns)) {
         count += 1;

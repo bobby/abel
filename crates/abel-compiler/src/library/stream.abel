@@ -348,6 +348,16 @@
 (defn ^:private ^:trusted unshare-future ^(Future a) [^(Shared (Future a)) shared]
   (->Future (moved-end (:end @shared))))
 
+;; Like `close!`, for everyone who shares the writer. Nothing can be written after that.
+(defn ^:private ^:trusted close-shared-writer ^(~> unit) [^(Shared (Writer a)) shared]
+  (let [flow (flow-of (:end @shared))]
+    (settle flow)
+    (when @(:writes flow)
+      (close-writer flow)
+      (reset! (:link flow) (link-none))
+      (reset! (:reads flow) false)
+      ())))
+
 ;; Moves the items of a stream to another one.
 (defn ^:private ^:trusted forward ^(~> unit) [^(Reader a) from ^(Writer a) to]
   (match (read! from)
