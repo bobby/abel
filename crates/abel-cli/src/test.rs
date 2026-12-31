@@ -42,7 +42,7 @@ pub fn run(file: Option<&Path>, filter: &[String], access: &Access) -> Result<Ex
         0 => String::new(),
         skipped => format!(", {skipped} not run"),
     };
-    for hint in hints(session.host()) {
+    for hint in hints(session.grants()) {
         println!("{hint}");
     }
     println!("{passed} passed, {failed} failed{skipped}");

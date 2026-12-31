@@ -299,7 +299,7 @@ fn evaluate(
                 println!("{}", error.render(&session.compiler.sources, color));
             }
         }
-        for hint in hints(session.host()) {
+        for hint in hints(session.grants()) {
             println!("{hint}");
         }
     }

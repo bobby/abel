@@ -187,6 +187,18 @@ fn a_piped_session() {
     assert!(text.ends_with("\n5 : s64\n"), "{text}");
 }
 
+/// What a task waits for isn't stopped between forms.
+#[test]
+fn tasks_wait_between_forms() {
+    let input = "(ns user (:require [abel.time :as time]))
+        (def t (spawn (time/sleep (time/ms 20)) (+ 1 2)))
+        (+ 1 1)
+        (join t)
+        (do (spawn (time/sleep (time/ms 20)) (println \"last\")) ())";
+    let shown = stdout(Project::empty().abel_with(&["repl"], input));
+    assert_eq!(shown, "in user\nt : (Task s64)\n2 : s64\n3 : s64\n() : unit\nlast\n");
+}
+
 #[test]
 fn the_example_works() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/math");

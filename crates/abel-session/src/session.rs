@@ -9,6 +9,7 @@ use crate::prelude;
 use crate::standard::{self, Input, Streams};
 use crate::trap::explain;
 use crate::value::{Value, bits};
+use crate::wasi::Grants;
 use abel_compiler::emit::{
     self, EVAL, FINISH, INIT, INIT_ONE, KEEP_ONE, MEMORY, Options, REALLOC, RELEASE, RESET,
     SESSION, Site, TABLE, global_name,
@@ -598,6 +599,11 @@ impl Session {
             self.clean_up();
         }
         &mut self.store.data_mut().host
+    }
+
+    /// What the components may use, and what they were denied. This doesn't stop them.
+    pub fn grants(&self) -> &Grants {
+        &self.store.data().host.grants
     }
 
     /// Loads a file, and makes its namespace the current one.
