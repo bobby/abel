@@ -237,6 +237,8 @@ pub enum Standard {
     Poll,
     /// Whether the current export can wait.
     CanWait,
+    /// Ends what the prompt evaluates, which then shows some text.
+    Stop,
 }
 
 impl Standard {
@@ -252,6 +254,7 @@ impl Standard {
             Standard::Wait => "wait_here",
             Standard::Poll => "poll_here",
             Standard::CanWait => "can_wait_here",
+            Standard::Stop => "stop_here",
         }
     }
 }
@@ -520,6 +523,7 @@ const INTERNAL: &[(&str, Builtin)] = &[
     ("input-cancel", Builtin::Exact(Op::Standard(Standard::CancelRead), 1)),
     ("wait-here", Builtin::Exact(Op::Standard(Standard::Wait), 1)),
     ("poll-here", Builtin::Exact(Op::Standard(Standard::Poll), 1)),
+    ("stop-with", Builtin::Exact(Op::Standard(Standard::Stop), 1)),
     ("can-wait-here?", Builtin::Exact(Op::Standard(Standard::CanWait), 0)),
     ("may-wait?", Builtin::Exact(Op::MayWait, 1)),
     ("recoveries", Builtin::Exact(Op::Recoveries, 0)),
@@ -764,6 +768,7 @@ impl Op {
                 Standard::CancelRead | Standard::Wait | Standard::Poll => (&[TASK], TASK),
                 Standard::CloseOutput => (&[TASK], UNIT),
                 Standard::CanWait => (&[], BOOL),
+                Standard::Stop => (&[BYTES], UNIT),
             },
             Op::MayWait => (&[Thunk(&Any, None)], Prim(crate::types::Prim::Bool)),
             Op::Finally => (&[Thunk(&Any, None), Thunk(&UNIT, Some(false))], Any),

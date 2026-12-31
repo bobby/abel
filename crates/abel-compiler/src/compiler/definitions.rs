@@ -64,7 +64,8 @@ impl Compiler {
             return Ok((input, Exported::default()));
         }
         let syntax = def_syntax(&form).map_err(one)?;
-        let resolver = Resolver::new(&self.state, def.scope(), self.expander());
+        let mut resolver = Resolver::new(&self.state, def.scope(), self.expander());
+        resolver.at_prompt = self.at_prompt;
         let name = def.name.clone();
         let body = match &syntax.content {
             Content::Function(function) => resolver.function(&name, function)?,

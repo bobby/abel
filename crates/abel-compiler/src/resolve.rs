@@ -175,8 +175,9 @@ pub enum ExprKind {
     Update(Box<Expr>, Vec<(String, Span, Expr)>),
     Match(Box<Expr>, Vec<(Pattern, Expr)>),
     /// Unwraps a success or returns the failure, converting an error with an expression
-    /// over the local if there is one. The span is where it was written.
-    Try(Box<Expr>, Option<(LocalId, Box<Expr>)>, Span),
+    /// over the local if there is one. The span is where it was written. At the prompt, the last
+    /// expression ends the evaluation instead of returning, and its local is the failure.
+    Try(Box<Expr>, Option<(LocalId, Box<Expr>)>, Span, Option<(LocalId, Box<Expr>)>),
     Let(Vec<(LocalId, Expr)>, Box<Expr>),
     Do(Vec<Expr>, Box<Expr>),
     /// The condition's requirement is explained at this span.
@@ -289,6 +290,8 @@ pub struct Resolver<'a> {
     vars: Vec<(String, Span)>,
     /// Whether the outermost code is a value, which has no function to return from.
     is_value: bool,
+    /// Whether `?` ends the evaluation where there is no function to return from.
+    pub(crate) at_prompt: bool,
     /// Parts of the quoted form being read that are made before it.
     pub(crate) parts: Vec<(LocalId, Expr)>,
     pub(crate) expander: Expander<'a>,
@@ -343,6 +346,7 @@ impl<'a> Resolver<'a> {
             deps: BTreeSet::new(),
             vars: Vec::new(),
             is_value: false,
+            at_prompt: false,
             parts: Vec::new(),
             expander,
             expansions: Vec::new(),

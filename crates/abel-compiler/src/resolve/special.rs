@@ -176,7 +176,8 @@ impl<'a> Resolver<'a> {
                 // It returns from the function around the forms that it is in.
                 let forms = self.active.iter().rev().take_while(|f| self.inner.contains_key(f));
                 let forms: Vec<_> = forms.copied().collect();
-                if self.is_value && self.active.len() == 1 + forms.len() {
+                let is_outside = self.is_value && self.active.len() == 1 + forms.len();
+                if is_outside && !self.at_prompt {
                     self.expr(value, None);
                     return self.report(Diagnostic::at(
                         form.span,
@@ -184,7 +185,9 @@ impl<'a> Resolver<'a> {
                         "there is nothing to return from",
                     ));
                 }
-                self.inner.extend(forms.into_iter().map(|form| (form, true)));
+                if !is_outside {
+                    self.inner.extend(forms.into_iter().map(|form| (form, true)));
+                }
                 let value = self.expr(value, None);
                 let convert = convert.map(|convert| {
                     let scope = self.scope.len();
@@ -197,7 +200,14 @@ impl<'a> Resolver<'a> {
                     self.scope.truncate(scope);
                     (local, Box::new(call))
                 });
-                ExprKind::Try(Box::new(value), convert, head)
+                // At the prompt, a failure is shown instead of returned.
+                let stop = is_outside.then(|| {
+                    let local = self.new_local("(failure)", form.span, None);
+                    let failure = self.new_expr(form.span, ExprKind::Local(local));
+                    let text = self.library_call(form.span, "pr-str", vec![failure]);
+                    (local, Box::new(self.library_call(form.span, "stop-here", vec![text])))
+                });
+                ExprKind::Try(Box::new(value), convert, head, stop)
             }
             "and" | "or" => {
                 let Some((first, rest)) = args.split_first() else {

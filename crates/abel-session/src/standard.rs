@@ -22,6 +22,18 @@ pub const ROOM: usize = 4096;
 /// How long a read waits before it looks again.
 pub const PAUSE: Duration = Duration::from_millis(10);
 
+/// `?` found this failure at the prompt.
+#[derive(Debug)]
+pub struct Stopped(pub String);
+
+impl std::fmt::Display for Stopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "this failed with `{}`", self.0)
+    }
+}
+
+impl std::error::Error for Stopped {}
+
 pub struct Streams {
     pub output: Box<dyn Write + Send>,
     pub error: Box<dyn Write + Send>,
@@ -144,6 +156,12 @@ impl Streams {
                 self.write(bytes.ok_or(wasmtime::Trap::MemoryOutOfBounds)?, word(2) == 2)
             }
             "output_close" => return Ok(None),
+            "stop_here" => {
+                let all = memory.data(&store).get(word(0) as usize..);
+                let bytes = all.and_then(|bytes| bytes.get(..word(1) as usize));
+                let bytes = bytes.ok_or(wasmtime::Trap::MemoryOutOfBounds)?;
+                return Err(Stopped(String::from_utf8_lossy(bytes).into_owned()).into());
+            }
             "input_read" => match self.input.read(ROOM) {
                 Some(read) => store_input(memory.data_mut(store), word(0), &read)?,
                 None => BLOCKED,

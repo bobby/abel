@@ -199,6 +199,22 @@ fn tasks_wait_between_forms() {
     assert_eq!(shown, "in user\nt : (Task s64)\n2 : s64\n3 : s64\n() : unit\nlast\n");
 }
 
+/// A form that fails takes nothing from the tasks that it started, although it was the first to
+/// print.
+#[test]
+fn tasks_outlive_a_form_that_fails() {
+    let input = "(ns user (:require [abel.time :as time]))
+        (do (spawn (time/sleep (time/ms 30)) (println \"still\"))
+            (time/sleep (time/ms 1))
+            (? (none))
+            ())
+        (time/sleep (time/ms 60))
+        (println \"end\")";
+    let shown = String::from_utf8(Project::empty().abel_with(&["repl"], input).stdout).unwrap();
+    assert!(shown.starts_with("in user\nerror: this failed with `(none)`\n"), "{shown}");
+    assert!(shown.ends_with("\nstill\n() : unit\nend\n() : unit\n"), "{shown}");
+}
+
 #[test]
 fn the_example_works() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/math");

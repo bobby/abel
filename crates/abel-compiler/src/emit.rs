@@ -114,7 +114,7 @@ pub struct Output {
     /// Whether it has maps, sets or other hashes.
     pub hashes: bool,
     /// The types of the values that are initialized in turn.
-    pub steps: Vec<Type>,
+    pub steps: Vec<(DefId, Type)>,
     /// The session globals whose values `init` must be given to drop, if values are
     /// initialized in turn.
     pub old: Vec<String>,
@@ -478,7 +478,7 @@ struct Emitter<'a> {
     /// a function that has one, and which of its streams and futures it is.
     channels: HashMap<(bool, Type), (String, String, u32)>,
     old: Vec<String>,
-    steps: Vec<Type>,
+    steps: Vec<(DefId, Type)>,
 }
 
 /// A function body under construction.
@@ -730,7 +730,7 @@ impl<'a> Emitter<'a> {
         if init.iter().any(|id| self.suspends(*id)) {
             // The host runs the steps, since it has to wait between some of them.
             for (step, id) in init.iter().enumerate() {
-                self.steps.push(self.type_of(*id).clone());
+                self.steps.push((*id, self.type_of(*id).clone()));
                 let first = match self.suspends(*id) {
                     true => {
                         let keep = self.function(Key::FinishOne(Some(*id)));

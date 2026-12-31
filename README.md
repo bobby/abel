@@ -403,4 +403,14 @@ it with `UPDATE_EXPECTED=1 cargo test -p abel-session --test performance`.
 Every example in `docs/guide.md` is run too. `UPDATE_EXPECTED=1 cargo test -p abel-cli --test guide`
 writes what they print into it.
 
+GitHub runs `check.sh` for each pull request and whenever `main` changes.
+
 Work is tracked as git issues. List them with `git issue ls`.
+
+## License
+
+Abel is licensed under either of the [Apache License 2.0](LICENSE-APACHE) and the
+[MIT license](LICENSE-MIT), whichever you prefer.
+
+Unless you say otherwise, what you contribute to Abel is licensed in the same way, without any
+additional terms.

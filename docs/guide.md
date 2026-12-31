@@ -372,6 +372,18 @@ user=> (quarter 6)
 (err "3 is odd") : (Result s64 string)
 ```
 
+At the prompt you can use `?` without a function. A failure then ends the form:
+
+```clojure repl
+user=> (+ 1 (? (half 6)))
+4 : s64
+user=> (+ 1 (? (half 3)))
+error: this failed with `(err "3 is odd")`
+ --> repl:1:6
+1 | (+ 1 (? (half 3)))
+  |      ^^^^^^^^^^^^
+```
+
 A mistake in the program itself, such as an index that doesn't exist, can't be handled. It ends the
 program, or at the prompt the form. `(assert condition "why")` does that on purpose.
 

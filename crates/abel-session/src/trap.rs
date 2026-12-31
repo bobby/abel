@@ -1,4 +1,5 @@
 use crate::host::ImportFailed;
+use crate::standard::Stopped;
 use abel_compiler::emit::{Site, Trap};
 use abel_compiler::{State, Unable};
 use abel_syntax::{Diagnostic, Kind, Sources, Span, read_one};
@@ -40,6 +41,15 @@ pub fn explain<'a>(
                 .filter(|_| is_unreachable)
         })
     });
+    if let Some(stopped) = error.downcast_ref::<Stopped>() {
+        // The library does this for the program's own code.
+        let is_own = |span: &Span| !state.is_library_file(*span);
+        let span = sites.flatten().filter_map(|site| site.span).find(is_own);
+        return match span {
+            Some(span) => Diagnostic::at(span, stopped.to_string(), ""),
+            None => Diagnostic::new(stopped.to_string()),
+        };
+    }
     let site = sites.next().flatten().map(|site| {
         // Blame the program's own code for what the library finds wrong.
         let is_library = |site: &&Site| site.span.is_some_and(|span| state.is_library_file(span));

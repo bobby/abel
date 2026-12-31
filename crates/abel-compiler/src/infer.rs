@@ -189,7 +189,15 @@ enum Pending<'a> {
     /// Values of the type can be compared.
     Compare { ty: Ty, op: Op, name: &'a str, head: Span, span: Span },
     /// `value` is an `Option` or `Result` that `?` can unwrap.
-    Try { value: Ty, value_span: Span, ret: Ty, convert: Option<(Ty, Ty)>, head: Span, result: Ty },
+    Try {
+        value: Ty,
+        value_span: Span,
+        ret: Ty,
+        convert: Option<(Ty, Ty)>,
+        head: Span,
+        result: Ty,
+        stops: Option<usize>,
+    },
 }
 
 struct Engine<'a> {

@@ -127,7 +127,8 @@ fn check(section: &str) -> String {
     let root = directory.path();
     let mut results: Vec<Option<String>> = Vec::new();
     let mut entered = Vec::new();
-    let has_wasmtime = Command::new("wasmtime").arg("--version").output().is_ok();
+    let version = Command::new("wasmtime").arg("--version").output();
+    let has_wasmtime = version.is_ok_and(|output| output.status.success());
     let all = blocks(section);
     for (info, lines) in &all {
         results.push(None);

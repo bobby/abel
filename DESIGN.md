@@ -1656,6 +1656,9 @@ can disagree with the real one, so every test runs through both (section 11).
 - Results print with their type and, for functions, whether they suspend.
 - `*1` is the value of the last expression. It is kept until the next one, or as long as a
   function that was defined with it.
+- **`?` works at the prompt** outside of a function too. A failure ends the form and is shown, and
+  a `def` keeps its old value. In a file this is still an error, since the value of a `def` has no
+  function to return from.
 - Suspending calls work at the prompt. The session runs the event loop until the form
   completes; spawned tasks continue in a session-wide root scope.
 - A trap ends only the task that it happens in, and the form only if that is its own code or a
