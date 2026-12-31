@@ -411,6 +411,12 @@
     (some text) text
     (none) ""))
 
+;; What `?` does with a failure at the prompt, where there is no function to return from.
+(defn ^:private ^:trusted stop-here [^string failure]
+  (stop-with (bytes failure))
+  ;; This is never reached, but says that there is no result.
+  (fail-no-task))
+
 ;;; Text as values
 
 (defn ^:private wrong-form

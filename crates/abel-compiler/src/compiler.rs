@@ -93,6 +93,8 @@ pub struct Compiler {
     pub(crate) namespace: String,
     /// Whether `*1` names the value of the last expression.
     pub keep_last: bool,
+    /// Whether a form is evaluated, and not a file or what it requires.
+    at_prompt: bool,
     pub(crate) loader: Box<dyn Loader>,
     pub(crate) wit: Box<dyn Wit>,
     pub(crate) unit: Unit,
@@ -187,6 +189,7 @@ impl Compiler {
             loader: Box::new(NoLoader),
             wit: Box::new(NoWit),
             keep_last: false,
+            at_prompt: false,
             unit: Unit::default(),
             loading: Vec::new(),
             // An index of zero means that a function has nothing to drop.
@@ -226,6 +229,14 @@ impl Compiler {
         };
         let functions = unit.functions.iter().copied().filter(existed).collect();
         Unit { functions, ..Unit::default() }
+    }
+
+    /// Keeps those values that belong to the library, although the change that used them first
+    /// is undone: tasks that go on can use them.
+    pub fn keep_values(&mut self, done: &[DefId]) {
+        let existed = |id: &DefId| (id.0 as usize) < self.state.defs.len();
+        let values = done.iter().copied().filter(|id| existed(id) && self.state.is_library(*id));
+        self.state.installed.extend(values.collect::<Vec<_>>());
     }
 
     pub fn namespace(&self) -> &str {
@@ -348,10 +359,13 @@ impl Compiler {
             }
             let forms = c.expand_top(&ns, form)?;
             let count = forms.len();
-            for (index, (form, expanded)) in forms.iter().enumerate() {
-                c.eval_expanded(&ns, form, *expanded, index + 1 == count)?;
-            }
-            Ok(())
+            c.at_prompt = true;
+            let mut forms = forms.iter().enumerate();
+            let result = forms.try_for_each(|(index, (form, expanded))| {
+                c.eval_expanded(&ns, form, *expanded, index + 1 == count)
+            });
+            c.at_prompt = false;
+            result
         })
     }
 
@@ -424,7 +438,8 @@ impl Compiler {
                 return Err(one(Diagnostic::at(form.span, message, label)));
             }
             _ => {
-                let resolver = Resolver::new(&c.state, scope, c.expander());
+                let mut resolver = Resolver::new(&c.state, scope, c.expander());
+                resolver.at_prompt = c.at_prompt;
                 let mut body = resolver.value("result", None, form)?;
                 c.expansions.append(&mut body.expansions);
                 let deps = body.deps.clone();

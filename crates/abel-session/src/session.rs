@@ -6,7 +6,7 @@ use crate::heap::{self, Heap};
 use crate::host::{Host, ImportFailed, Running};
 use crate::macros::MacroHost;
 use crate::prelude;
-use crate::standard::{self, Input, Streams};
+use crate::standard::{self, Input, Stopped, Streams};
 use crate::trap::explain;
 use crate::value::{Value, bits};
 use crate::wasi::Grants;
@@ -117,6 +117,10 @@ pub struct Session {
     interrupter: Interrupter,
     /// Whether the functions for the host are being loaded.
     is_starting: bool,
+    /// The values that the last change has initialized.
+    done: Vec<DefId>,
+    /// Why `?` ended a part of the form that runs.
+    stopped: Option<Diagnostic>,
 }
 
 /// What a form waits for can't come.
@@ -578,6 +582,8 @@ impl Session {
             loaded: BTreeSet::new(),
             interrupter,
             is_starting: false,
+            done: Vec::new(),
+            stopped: None,
         })
     }
 
@@ -836,6 +842,11 @@ impl Session {
         if had_form && !self.has_form() {
             return Some(error);
         }
+        if error.is::<Stopped>() {
+            // Only a part of the form can do that, such as one of a `par`, which then fails too.
+            self.stopped = Some(diagnostic);
+            return None;
+        }
         self.failures.push(diagnostic.note("this ended a task that `spawn` started"));
         None
     }
@@ -920,6 +931,8 @@ impl Session {
         change: impl FnOnce(&mut Compiler) -> Result<Unit, Vec<Diagnostic>>,
     ) -> Result<(Unit, Option<Value>), Error> {
         self.listen();
+        self.stopped = None;
+        self.done.clear();
         let saved = self.compiler.save();
         let unit = change(&mut self.compiler).map_err(Error::Compile)?;
         let outside = self.store.data();
@@ -934,8 +947,11 @@ impl Session {
                 Ok((unit, value))
             }
             Err(error) => {
-                let diagnostic = self.explain(&error);
+                let explained = self.stopped.take();
+                let diagnostic = explained.unwrap_or_else(|| self.explain(&error));
                 let undo = self.compiler.restore(saved, &unit);
+                let done = std::mem::take(&mut self.done);
+                self.compiler.keep_values(&done);
                 self.execute(&undo).expect("replacing functions runs no code");
                 self.set_word(runtime::FINISHED, 0);
                 self.clean_up();
@@ -976,12 +992,24 @@ impl Session {
         self.grow()?;
         let module = Module::new(self.store.engine(), &output.wasm)?;
         let (instance, saved) = self.instantiate(&module)?;
+        self.done.clear();
         if let Err(error) = self.initialize(&instance, &output.old, &output.steps) {
-            for (global, value) in saved {
+            // The library's values stay, because tasks that go on can use them.
+            let state = self.compiler.state();
+            let mut kept = Vec::new();
+            for id in self.done.iter().filter(|id| state.is_library(**id)) {
+                let DefKind::Value { ty, global, .. } = state.def(*id).kind() else { continue };
+                let parts = 0..Layouts::new(state).flat(ty).len();
+                kept.extend(parts.map(|part| self.globals[&global_name(*global, part)]));
+            }
+            let kept: Vec<_> =
+                kept.into_iter().map(|global| (global, global.get(&mut self.store))).collect();
+            for (global, value) in saved.into_iter().chain(kept) {
                 global.set(&mut self.store, value)?;
             }
             return Err(error);
         }
+        self.done.clone_from(&unit.values);
         if let Some(id) = unit.last {
             return Ok(Some(self.kept(id)));
         }
@@ -1071,7 +1099,7 @@ impl Session {
         &mut self,
         instance: &Instance,
         old: &[String],
-        steps: &[Type],
+        steps: &[(DefId, Type)],
     ) -> wasmtime::Result<()> {
         let old: Vec<_> = old.iter().map(|name| self.globals[name]).collect();
         let old: Vec<_> = old.iter().map(|global| global.get(&mut self.store)).collect();
@@ -1079,11 +1107,12 @@ impl Session {
         while let Some(first) = instance.get_func(&mut self.store, &format!("{INIT_ONE}{step}")) {
             match instance.get_func(&mut self.store, &format!("{KEEP_ONE}{step}")) {
                 Some(keep) => {
-                    self.start(first, &steps[step])?;
+                    self.start(first, &steps[step].1)?;
                     keep.call(&mut self.store, &[], &mut [])?;
                 }
                 None => first.call(&mut self.store, &[], &mut [])?,
             }
+            self.done.push(steps[step].0);
             step += 1;
         }
         match instance.get_func(&mut self.store, INIT) {

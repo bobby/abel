@@ -1453,4 +1453,8 @@
   ;; Whether that is possible, which it is in async exports.
   (func (export "can_wait_here") (result i32)
     (i32.ne (i32.load (i32.const 4)) (i32.const 0)))
+
+  ;; Only a session can do this.
+  (func (export "stop_here") (param $text i32) (param $count i32)
+    (unreachable))
 )

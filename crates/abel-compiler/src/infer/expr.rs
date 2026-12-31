@@ -254,13 +254,16 @@ impl<'a> Engine<'a> {
                 }
                 result
             }
-            ExprKind::Try(value, convert, head) => {
+            ExprKind::Try(value, convert, head, stop) => {
                 let ty = self.expr(value);
                 let convert = convert.as_ref().map(|(local, converted)| {
                     let error = self.types[current].locals[local.0 as usize];
                     (error, self.expr(converted))
                 });
-                let ret = self.types[current].returns[self.around(self.function)];
+                let ret = match stop {
+                    Some((local, _)) => self.types[current].locals[local.0 as usize],
+                    None => self.types[current].returns[self.around(self.function)],
+                };
                 let (result, value_span) = (self.any(), result_span(value));
                 self.require(Pending::Try {
                     value: ty,
@@ -269,7 +272,12 @@ impl<'a> Engine<'a> {
                     convert,
                     head: *head,
                     result,
+                    stops: stop.as_ref().map(|_| current),
                 });
+                if let Some((_, stop)) = stop {
+                    let stopped = self.expr(stop);
+                    self.unify(stopped, result, value_span);
+                }
                 result
             }
             ExprKind::Let(bindings, body) => {

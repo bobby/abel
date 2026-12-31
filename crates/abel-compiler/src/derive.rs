@@ -114,7 +114,7 @@ impl Builder<'_> {
 
     /// The value of an `ok`, or returns the error.
     fn unwrap(&mut self, value: Expr) -> Expr {
-        self.expr(ExprKind::Try(Box::new(value), None, self.span))
+        self.expr(ExprKind::Try(Box::new(value), None, self.span, None))
     }
 
     fn ok(&mut self, value: Expr) -> Expr {

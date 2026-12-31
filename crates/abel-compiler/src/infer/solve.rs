@@ -133,7 +133,7 @@ impl<'a> Engine<'a> {
                     true
                 }
             },
-            Pending::Try { value, value_span, ret, convert, head, result } => {
+            Pending::Try { value, value_span, ret, convert, head, result, stops } => {
                 let (failure, error, reported) = match self.shape(value).clone() {
                     Shape::Any => return false,
                     Shape::Con(Con::Option, parts) => {
@@ -168,6 +168,11 @@ impl<'a> Engine<'a> {
                     }
                 };
                 let success = self.any();
+                if let Some(user) = stops {
+                    // Nothing else says what a failure that isn't returned could have been.
+                    let parts = [Some(success), error].into_iter().flatten();
+                    self.endless.extend(parts.map(|ty| (user, ty)));
+                }
                 let expected = self.new_type(
                     Shape::Con(failure, [success].into_iter().chain(error).collect()),
                     Some(Reason { span: head, text: "`?` returns the failure from here".into() }),

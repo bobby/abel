@@ -680,13 +680,69 @@ fn a_failure_ends_one_task() {
     assert!(!test.session.has_tasks());
 }
 
+/// Where there is no function to return from, a failure ends the form.
+#[test]
+fn failures_end_a_form() {
+    let (mut test, gate) = with_gates();
+    let test = &mut test;
+    let run = |test: &mut Test, text: &str| eval_with_tasks(test, text);
+    run(test, "(defn half [n] (if (even? n) (ok (quot n 2)) (err (str n \" is odd\"))))").unwrap();
+    run(
+        test,
+        "(defn slow [n] (let [k (str n)] (source/pause 1) (if (= k \"\") (err k) (half n))))",
+    )
+    .unwrap();
+    for (text, expected) in [
+        ("(? (half 6))", "3 : s64"),
+        ("(+ (? (some 1)) (? (slow 8)))", "5 : s64"),
+        // Nothing says what the failure could have been.
+        ("(? (ok 1))", "1 : s64"),
+        ("(def a (? (half 8)))", "a : s64"),
+        ("(with-scope (? (slow 2)))", "1 : s64"),
+        ("(par [a (? (slow 2)) b (? (some 5))] (+ a b))", "6 : s64"),
+    ] {
+        assert_eq!(run(test, text).unwrap(), expected, "{text}");
+    }
+    for (text, shown, place) in [
+        ("(? (half 3))", "(err \"3 is odd\")", 1),
+        ("(str \"a\" 1 (? (get {1 2} 3)))", "(none)", 12),
+        ("(def a (? (slow 9)))", "(err \"9 is odd\")", 8),
+        ("(let [k (str \"k\" 1)] (str k (? (slow 5))))", "(err \"5 is odd\")", 29),
+        ("(? (slow 5) (fn [e] (str e \"!\")))", "(err \"5 is odd!\")", 1),
+        ("(with-scope (? (slow 3)))", "(err \"3 is odd\")", 13),
+        ("(atomic (? (half 3)))", "(err \"3 is odd\")", 9),
+        ("(par [a (slow 2) b (? (slow 3))] b)", "(err \"3 is odd\")", 20),
+        ("(select [a (? (slow 3))] a)", "(err \"3 is odd\")", 12),
+    ] {
+        let error = run(test, text).unwrap_err();
+        let expected = format!("error: this failed with `{shown}`\n --> test:1:{place}\n");
+        assert!(error.starts_with(&expected), "{text}: {error}");
+        assert_eq!(failures(test), "", "{text}");
+    }
+    // The old definition is still there, and functions return as ever.
+    assert_eq!(run(test, "a").unwrap(), "4 : s64");
+    run(test, "(defn f [] (? (half 3)) (ok 1))").unwrap();
+    assert_eq!(run(test, "(f)").unwrap(), "(err \"3 is odd\") : (Result s64 string)");
+    // Other tasks go on, also one that the form started.
+    run(test, "(def t (spawn (jobs/quick \"a\")))").unwrap();
+    run(test, "(def ^(Atom (Vec string)) done (atom []))").unwrap();
+    let text = "(do (spawn (swap! done conj (jobs/quick \"b\"))) (? (slow 3)))";
+    run(test, text).unwrap_err();
+    gate.add_permits(2);
+    assert_eq!(run(test, "(join t)").unwrap(), "\"A\" : string");
+    test.session.run_tasks(&ENOUGH);
+    assert_eq!(run(test, "@done").unwrap(), "[\"B\"] : (Vec string)");
+    // A file isn't a prompt.
+    let error = test.session.load_file("app.abel", "(ns app) (def b (? (some 1)))").unwrap_err();
+    let error = error.render(&test.session.compiler.sources, false);
+    assert!(error.contains("`?` can only be used in a function"), "{error}");
+}
+
 #[test]
 fn mistakes_with_tasks() {
     let (mut test, gate) = with_gates();
     let test = &mut test;
     let run = |test: &mut Test, text: &str| eval_with_tasks(test, text);
-    let error = run(test, "(with-scope (? (some 1)))").unwrap_err();
-    assert!(error.contains("`?` can only be used in a function"), "{error}");
     let itself = "(let [me (atom (none)) t (spawn (do (source/pause 1)
                     (match @me (some t) (join t) (none) 0)))]
                   (reset! me (some t)) (join t))";

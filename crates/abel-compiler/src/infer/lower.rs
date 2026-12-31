@@ -441,7 +441,7 @@ impl<'a> Engine<'a> {
             ExprKind::Match(value, arms) => {
                 self.with_local(value, |this, local| this.lower_match(local, arms, &ty, span))
             }
-            ExprKind::Try(value, convert, _) => self.with_local(value, |this, local| {
+            ExprKind::Try(value, convert, _, stop) => self.with_local(value, |this, local| {
                 let (value_ty, span) = (this.locals[local.0 as usize].clone(), value.span);
                 let Type::Con(con, parts) = &value_ty else { unreachable!() };
                 let is_option = *con == Con::Option;
@@ -458,18 +458,24 @@ impl<'a> Engine<'a> {
                     }
                 };
                 let failure = ir::ExprKind::Make(!is_option as usize, failure);
-                let failure = this.leave(this.function, span, failure);
+                let failed = match stop {
+                    Some((failed, stop)) => {
+                        let shown = this.locals[failed.0 as usize].clone();
+                        let failure = ir::Expr::new(shown, span, failure);
+                        let_all(vec![(*failed, failure)], this.lower(stop)).kind
+                    }
+                    None => {
+                        let failure = this.leave(this.function, span, failure);
+                        ir::ExprKind::Return(Box::new(failure))
+                    }
+                };
                 let success = is_option as usize;
                 let place = ir::Place::new(local, Vec::new());
                 let test = ir::ExprKind::Matches(place, ir::Pattern::Case(success, Vec::new()));
                 let kind = ir::ExprKind::If(
                     Box::new(ir::Expr::new(Prim::Bool.into(), span, test)),
                     Box::new(project(success, &parts[0])),
-                    Box::new(ir::Expr::new(
-                        ty.clone(),
-                        span,
-                        ir::ExprKind::Return(Box::new(failure)),
-                    )),
+                    Box::new(ir::Expr::new(ty.clone(), span, failed)),
                 );
                 ir::Expr::new(ty.clone(), span, kind)
             }),
