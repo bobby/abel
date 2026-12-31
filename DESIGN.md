@@ -1165,6 +1165,32 @@ needs a feature that is off by default.
 - `abel.random` has `rand`, `rand-int`, `rand-nth` and `shuffle`, from WASI's secure source.
   Every result of `rand-int` has exactly the same probability.
 
+#### Files: `abel.fs`
+
+The names are those of `clojure.core` and `babashka.fs`:
+
+```clojure
+(fs/spit "data/greeting" "Hello")
+(fs/slurp "data/greeting")                ; (ok "Hello")
+(doseq [entry (? (fs/list-dir "data"))]
+  (println (:name entry)))
+```
+
+- A program only sees the directories that it is given: `--dir data` in `abel run`, `repl`,
+  `test` and `wasmtime run`. A path is looked up in the innermost of them, and one that leads
+  out of it, also through a symbolic link, is an error value like any other.
+- Everything that can fail returns a `Result`. Its `Error` has the path and WASI's `error-code`.
+- Everything suspends, so other tasks go on. There are no blocking versions.
+- `slurp`, `slurp-bytes`, `spit` and `append` read and write whole files. What `spit` and
+  `append` write can be a string, bytes, a `(Reader u8)`, or any type that implements the
+  protocol `Content`. A stream is written as it comes, without keeping all of it.
+- `(fs/reader path)` is a stream with WASI's future, which tells whether the stream ended
+  because the file did.
+- `list-dir` returns WASI's entries ordered by name.
+- `copy`, `move`, `delete`, `delete-tree`, `create-dir`, `create-dirs`, `stat`, `exists?`,
+  `file?` and `directory?` do what they say. `delete-tree` doesn't follow symbolic links.
+- Anything else, such as reading from a position, is in `wasi:filesystem/types`.
+
 #### HTTP: `abel.http`
 
 It follows Ring. A handler is a function from a request to a response, both of them records:
@@ -1370,7 +1396,8 @@ can disagree with the real one, so every test runs through both (section 11).
   `reset!`.
 - What most programs need works without asking: arguments, the standard streams, exit, clocks
   and random values. The rest is granted with flags, as in Wasmtime: `--env` for environment
-  variables, `--http` for outgoing requests, `--dir` for directories.
+  variables, `--http` for outgoing requests, `--dir` for directories and `--read-dir` for those
+  that can't be changed.
 - `abel repl --listen` for editor connections is planned. It will use a small protocol
   of its own, not nREPL, so that it can carry types and suspension information.
 
@@ -1378,11 +1405,20 @@ can disagree with the real one, so every test runs through both (section 11).
 
 | Command | Purpose |
 |---|---|
-| `abel repl` | Start a session, loading the project if there is one. `--http` allows outgoing requests, also in `run` and `test` |
-| `abel run <file or component>` | Build if needed, then run the function marked `^:main`, with the arguments after `--`. `--env NAME=value`, or only the name, lets it see an environment variable. `--invoke 'add(1, 2)'` calls another function |
+| `abel repl` | Start a session, loading the project if there is one |
+| `abel run <file or component>` | Build if needed, then run the function marked `^:main`, with the arguments after `--`. `--invoke 'add(1, 2)'` calls another function |
 | `abel build` | Produce a component |
 | `abel check` | Type-check only |
 | `abel test` | Run the tests of a project or file in a session. `--filter` chooses them by name |
+
+`repl`, `run` and `test` have the same flags for what programs can use:
+
+| Flag | Allows |
+|---|---|
+| `--dir data` | Reading and changing everything in a directory. `--dir /srv/data::data` gives it another name |
+| `--read-dir data` | Only reading it |
+| `--env NAME=value` | Seeing an environment variable. With only the name, it has the value that `abel` sees |
+| `--http` | Outgoing HTTP requests |
 
 A project is a directory with an `abel.edn` file naming its source paths, WIT
 world and dependencies:

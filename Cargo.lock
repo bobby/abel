@@ -38,6 +38,7 @@ dependencies = [
  "http",
  "http-body-util",
  "rustix",
+ "tempfile",
  "tokio",
  "wac-graph",
  "wasmprinter 0.258.0",

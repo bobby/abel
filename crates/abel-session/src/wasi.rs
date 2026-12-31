@@ -1,8 +1,9 @@
 //! What components can use of the computer that they run on.
 
+use std::path::PathBuf;
 use wasmtime::component::{Linker, ResourceTable};
 use wasmtime::{Engine, Result};
-use wasmtime_wasi::{WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
+use wasmtime_wasi::{FsPerms, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 use wasmtime_wasi_http::{
     RequestOptions, WasiBody, WasiHttpCtx, WasiHttpCtxView, WasiHttpHooks, WasiHttpView,
     default_send_request,
@@ -55,12 +56,22 @@ impl WasiView for Wasi {
     }
 }
 
+/// A directory that components can use, with everything in it.
+pub struct Directory {
+    pub path: PathBuf,
+    /// What components call it.
+    pub name: String,
+    /// Whether they can change anything there.
+    pub writable: bool,
+}
+
 /// What components are given, besides the standard streams, clocks and random values.
 #[derive(Default)]
 pub struct Grants {
     /// The program's name and its arguments.
     pub args: Vec<String>,
     pub env: Vec<(String, String)>,
+    pub dirs: Vec<Directory>,
     /// Whether they can make HTTP requests.
     pub http: bool,
     /// Changes the rest. Tests replace the standard streams with it.
@@ -72,6 +83,11 @@ impl Grants {
     pub(crate) fn wasi(&self) -> Wasi {
         let mut builder = WasiCtx::builder();
         builder.inherit_stdio().args(&self.args).envs(&self.env);
+        for Directory { path, name, writable } in &self.dirs {
+            let access = if *writable { FsPerms::ReadWrite } else { FsPerms::ReadOnly };
+            // One that isn't there any more is like one that was never given.
+            let _ = builder.preopened_dir(path, name, access);
+        }
         if let Some(change) = &self.change {
             change(&mut builder);
         }

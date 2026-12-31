@@ -605,6 +605,38 @@ fn a_program_that_makes_requests() {
     assert!(shown.contains("(err (connection-refused))"), "{shown}");
 }
 
+#[test]
+fn a_program_that_uses_files() {
+    let project = Project::empty();
+    project.write("data/in", "text");
+    project.write(
+        "copy.abel",
+        "(ns copy (:require [abel.fs :as fs] [abel.test :refer [is]]))
+         (defn ^:main main []
+           (? (fs/copy \"data/in\" \"data/out\"))
+           (println (? (fs/slurp \"data/out\")))
+           (ok ()))
+         (defn ^:test found [] (is (= (fs/slurp \"data/in\") (ok \"text\"))))",
+    );
+    let denied = stderr(project.abel(&["run", "copy.abel"]));
+    assert!(denied.contains("for example with `--dir`"), "{denied}");
+    let denied = stderr(project.abel(&["run", "copy.abel", "--read-dir", "data"]));
+    assert_eq!(denied, "(->Error \"data/out\" (not-permitted))\n");
+    assert_eq!(stdout(project.abel(&["run", "copy.abel", "--dir", "data"])), "text\n");
+    // The directory can have another name on this computer.
+    project.write("elsewhere/in", "other");
+    stdout(project.abel(&["build", "copy.abel"]));
+    let given = ["run", "copy.wasm", "--dir", "elsewhere::data"];
+    assert_eq!(stdout(project.abel(&given)), "other\n");
+    assert!(project.path().join("elsewhere/out").exists());
+    stdout(project.abel(&["test", "copy.abel", "--read-dir", "data"]));
+    let form = "(ns user (:require [abel.fs :as fs]))\n(fs/slurp \"data/in\")";
+    let shown = stdout(project.abel_with(&["repl", "--dir", "."], form));
+    assert!(shown.contains("(ok \"text\")"), "{shown}");
+    let missing = stderr(project.abel(&["run", "copy.abel", "--dir", "none"]));
+    assert!(missing.contains("none: No such file"), "{missing}");
+}
+
 /// Whether a component that is built from a file imports a seed for hashes.
 fn has_seed(project: &Project, file: &str) -> bool {
     stdout(project.abel(&["build", file, "-o", "built.wasm"]));

@@ -4,7 +4,7 @@ mod repl;
 mod test;
 
 use abel_compiler::{Compiler, Loader};
-use abel_session::{Error, MacroHost, Program, Project, Source};
+use abel_session::{Error, Host, MacroHost, Program, Project, Source, wasi};
 use abel_syntax::{Kind, Sources, read_one};
 use abel_wit::{Component, Packages};
 use clap::{Parser, Subcommand};
@@ -24,9 +24,8 @@ struct Args {
 enum Command {
     /// Start an interactive session, loading the current project if there is one
     Repl {
-        /// Let programs make HTTP requests
-        #[arg(long)]
-        http: bool,
+        #[command(flatten)]
+        access: Access,
     },
     /// Run a source file, a component, or the current project
     Run {
@@ -36,13 +35,8 @@ enum Command {
         /// that is marked `^:main`
         #[arg(long, value_name = "CALL")]
         invoke: Option<String>,
-        /// An environment variable that the program can see. Without a value, it has that
-        /// which `abel` sees
-        #[arg(long, value_name = "NAME[=VALUE]")]
-        env: Vec<String>,
-        /// Let the program make HTTP requests
-        #[arg(long)]
-        http: bool,
+        #[command(flatten)]
+        access: Access,
         /// The program's own arguments, after `--`
         #[arg(last = true)]
         args: Vec<String>,
@@ -62,15 +56,57 @@ enum Command {
         /// Only run tests whose full name, such as `shop.pricing-test/discounts`, contains this
         #[arg(short, long, value_name = "TEXT")]
         filter: Vec<String>,
-        /// Let the tests make HTTP requests
-        #[arg(long)]
-        http: bool,
+        #[command(flatten)]
+        access: Access,
     },
     /// Report errors without writing anything
     Check {
         /// An `.abel` file
         file: Option<PathBuf>,
     },
+}
+
+/// What programs can use besides the standard streams, clocks and random values.
+#[derive(clap::Args)]
+#[command(next_help_heading = "Access")]
+struct Access {
+    /// A directory that programs can read and change, with everything in it. They can know it
+    /// by another name
+    #[arg(long, value_name = "PATH[::NAME]")]
+    dir: Vec<String>,
+    /// A directory that programs can only read
+    #[arg(long, value_name = "PATH[::NAME]")]
+    read_dir: Vec<String>,
+    /// An environment variable that programs can see. Without a value, it has that which
+    /// `abel` sees
+    #[arg(long, value_name = "NAME[=VALUE]")]
+    env: Vec<String>,
+    /// Let programs make HTTP requests
+    #[arg(long)]
+    http: bool,
+}
+
+impl Access {
+    /// Gives this to what the host runs.
+    fn grant(&self, host: &mut Host) -> Result<()> {
+        let variable = |text: &String| match text.split_once('=') {
+            Some((name, value)) => Some((name.to_owned(), value.to_owned())),
+            None => Some((text.clone(), std::env::var(text).ok()?)),
+        };
+        host.grants.env = self.env.iter().filter_map(variable).collect();
+        host.grants.http = self.http;
+        let all = self.dir.iter().map(|text| (text, true));
+        for (text, writable) in all.chain(self.read_dir.iter().map(|text| (text, false))) {
+            let (path, name) = text.split_once("::").unwrap_or((text, text));
+            std::fs::read_dir(path).map_err(|e| plain(format!("{path}: {e}")))?;
+            host.grants.dirs.push(wasi::Directory {
+                path: path.into(),
+                name: name.into(),
+                writable,
+            });
+        }
+        Ok(())
+    }
 }
 
 /// An error that is ready to print.
@@ -93,19 +129,19 @@ fn main() -> ExitCode {
 
 fn run(command: Command) -> Result<ExitCode> {
     match command {
-        Command::Repl { http } => return repl::run(http),
-        Command::Test { file, filter, http } => {
-            return test::run(file.as_deref(), &filter, http);
+        Command::Repl { access } => return repl::run(&access),
+        Command::Test { file, filter, access } => {
+            return test::run(file.as_deref(), &filter, &access);
         }
-        Command::Run { file: Some(file), invoke, env, http, args } if !is_source(&file) => {
+        Command::Run { file: Some(file), invoke, access, args } if !is_source(&file) => {
             let bytes = read(&file)?;
             let mut program =
                 Program::new(&bytes).map_err(|e| plain(format!("{}: {e:#}", file.display())))?;
-            grant(&mut program, Some(&file), &env, args);
-            program.host.grants.http = http;
+            access.grant(&mut program.host)?;
+            program.host.grants.args = arguments(Some(&file), args);
             return start(&program, invoke.as_deref(), None, &Sources::default());
         }
-        Command::Run { file, invoke, env, http, args } => {
+        Command::Run { file, invoke, access, args } => {
             let built = Built::new(file.as_deref())?;
             let mut program =
                 Program::new(&built.component.bytes).map_err(|e| plain(format!("{e:#}")))?;
@@ -114,8 +150,8 @@ fn run(command: Command) -> Result<ExitCode> {
             }
             let source =
                 Some((built.compiler.state(), &built.compiler.sources, &built.component.sites[..]));
-            grant(&mut program, file.as_deref(), &env, args);
-            program.host.grants.http = http;
+            access.grant(&mut program.host)?;
+            program.host.grants.args = arguments(file.as_deref(), args);
             return start(&program, invoke.as_deref(), source, &built.compiler.sources);
         }
         Command::Build { file, output } => {
@@ -179,17 +215,10 @@ fn open_project() -> Result<Project> {
     Project::open(&root, use_color(std::io::stderr()))
 }
 
-/// Gives a program its arguments and environment variables.
-fn grant(program: &mut Program, file: Option<&Path>, env: &[String], args: Vec<String>) {
+/// A program's arguments, the first of which is its own name.
+fn arguments(file: Option<&Path>, args: Vec<String>) -> Vec<String> {
     let name = file.map_or("program".into(), |file| file.display().to_string());
-    let grants = &mut program.host.grants;
-    grants.args = std::iter::once(name).chain(args).collect();
-    grants.env = (env.iter())
-        .filter_map(|text| match text.split_once('=') {
-            Some((name, value)) => Some((name.to_owned(), value.to_owned())),
-            None => Some((text.clone(), std::env::var(text).ok()?)),
-        })
-        .collect();
+    std::iter::once(name).chain(args).collect()
 }
 
 /// Runs a program and prints what a function returns.

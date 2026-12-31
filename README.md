@@ -230,6 +230,22 @@ Functions for text have the names of `clojure.string`:
 
 ## An HTTP service
 
+`abel.fs` reads and writes files, in the directories that `--dir` lets the program use:
+
+```clojure
+(ns notes (:require [abel.fs :as fs]))
+
+(defn ^:main start []
+  (? (fs/append "notes/today" "Water the plants\n"))
+  (println (? (fs/slurp "notes/today")))
+  (ok ()))
+```
+
+```sh
+mkdir notes
+abel run notes.abel --dir notes
+```
+
 `abel.http` follows Ring. A handler is a function from a request to a response:
 
 ```clojure

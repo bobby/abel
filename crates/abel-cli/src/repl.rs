@@ -1,6 +1,6 @@
 //! The interactive session.
 
-use crate::{Result, plain, use_color};
+use crate::{Access, Result, plain, use_color};
 use abel_compiler::NoLoader;
 use abel_session::{Evaluated, Project, Session};
 use abel_syntax::{Kind, Sources, read_all, read_one};
@@ -58,11 +58,11 @@ fn open_session(color: bool) -> Result<Session> {
     Ok(session)
 }
 
-pub fn run(http: bool) -> Result<ExitCode> {
+pub fn run(access: &Access) -> Result<ExitCode> {
     let interactive = std::io::stdin().is_terminal();
     let color = use_color(std::io::stdout());
     let mut session = open_session(color)?;
-    session.host().grants.http = http;
+    access.grant(session.host())?;
     session.compiler.keep_last = true;
     let interrupter = session.interrupter();
     // While a line is being edited, the terminal doesn't send this signal.
