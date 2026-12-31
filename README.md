@@ -382,6 +382,8 @@ rustup target add wasm32-unknown-unknown
 `tests/corpus` holds language tests, each of which runs both in a session and as a
 component. `tests/components` has an interface with every kind of type, implemented in
 Rust and in Abel. `tests/diagnostics` holds expected error messages; accept changes to them
-with `UPDATE_EXPECTED=1 cargo test -p abel-session --test diagnostics`.
+with `UPDATE_EXPECTED=1 cargo test -p abel-session --test diagnostics`. `tests/performance` holds
+programs and what they are known to cost; if a change makes that better or worse on purpose, accept
+it with `UPDATE_EXPECTED=1 cargo test -p abel-session --test performance`.
 
 Work is tracked as git issues. List them with `git issue ls`.

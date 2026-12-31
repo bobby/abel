@@ -20,7 +20,7 @@ impl Loader for Files {
 }
 
 fn session(files: Texts) -> Session {
-    let checked = Options { checked: true, fault: None };
+    let checked = Options { checked: true, fault: None, names: false };
     Session::with_options(Box::new(Files(files)), Packages::default(), checked).unwrap()
 }
 

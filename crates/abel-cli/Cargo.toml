@@ -24,3 +24,7 @@ workspace = true
 [[bin]]
 name = "abel"
 path = "src/main.rs"
+
+[[bench]]
+name = "performance"
+harness = false

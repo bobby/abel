@@ -73,7 +73,7 @@ fn case_tables_are_those_of_rust() {
 }
 
 fn session() -> Session {
-    let options = Options { checked: true, fault: None };
+    let options = Options { checked: true, fault: None, names: false };
     let mut session =
         Session::with_options(Box::new(NoLoader), Packages::default(), options).unwrap();
     eval(&mut session, "(ns user (:require [abel.string :as s]))");

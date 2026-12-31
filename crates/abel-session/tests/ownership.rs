@@ -26,7 +26,7 @@ fn eval(session: &mut Session, text: &str) -> Result<String, String> {
 }
 
 fn run(seeds: std::ops::Range<u64>, fault: Option<Fault>) -> Result<(), String> {
-    let options = Options { checked: true, fault };
+    let options = Options { checked: true, fault, names: false };
     let mut session =
         Session::with_options(Box::new(NoLoader), Packages::default(), options).unwrap();
     eval(&mut session, TYPES).unwrap();

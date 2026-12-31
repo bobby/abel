@@ -1,5 +1,5 @@
 #!/bin/sh
-# Runs every check: formatting, dependency rules, lints and tests.
+# Runs every check: formatting, dependency rules, lints, tests and the goals for time.
 set -eu
 cd "$(dirname "$0")"
 
@@ -16,3 +16,4 @@ done
 
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace
+cargo bench --locked -p abel-cli

@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, Ordering::SeqCst};
 use wasmtime::{Engine, Instance, Linker, Module, Store, Val, component};
 
-const CHECKED: Options = Options { checked: true, fault: None };
+const CHECKED: Options = Options { checked: true, fault: None, names: false };
 
 struct Case {
     source: String,

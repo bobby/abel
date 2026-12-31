@@ -138,6 +138,8 @@ pub struct Options {
     pub checked: bool,
     /// A mistake to make, which the checks must find.
     pub fault: Option<Fault>,
+    /// Names the functions in the module, as in sessions and checked builds.
+    pub names: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -944,7 +946,7 @@ impl<'a> Emitter<'a> {
         if self.uses_memory && !self.session {
             module.section(&runtime::data(&self.data));
         }
-        if self.session || self.options.checked {
+        if self.session || self.options.checked || self.options.names {
             let mut names = NameMap::new();
             for (index, (import, _)) in self.imports.iter().enumerate() {
                 names.append(index as u32, &format!("{}#{}", import.module, import.name));

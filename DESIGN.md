@@ -1637,28 +1637,45 @@ If several components have the same interface, the first one is used, and those 
 itself come before those of its dependencies. There are no version numbers for projects, and
 nothing is downloaded: a package registry is out of scope.
 
-## 10. Performance targets
+## 10. Performance
 
-These are goals. The prototypes suggest that the first two are realistic: starting
-from a 4 MB precompiled library and running one form took 9–18 ms for the whole
-process, without a type checker. The first run of a new binary took about 0.5 s.
+### 10.1 Goals
 
-| Measure | Target |
+| Measure | Goal |
 |---|---|
 | `abel repl` to prompt, warm | Under 100 ms |
 | Evaluate a small form | Under 20 ms |
 | Core module for a scalar-only component | Under 2 KB, with no allocator |
 | HTTP "hello" core module | Under 50 KB |
 
-For context, on the author's Mac on 2026-12-29, `suss -e '(+ 1 2)'` took about 5 s
-warm and 33 s on its first run. The installed Wasmtime CLI ran an empty core module
-in about 17 ms. CI should track all four measures from the first milestone that
-produces them.
+### 10.2 Measured
 
-On 2026-12-30, the core module of an HTTP "hello" that uses `abel.http` had 69 KB of code, and the
-component 80 KB, or 24 KB with gzip. The target is not met. Streams of bytes take about 13 KB
-of it, WASI's two types of futures 12 KB and maps with strings as keys 6 KB; the rest is
-spread over many functions.
+On the author's Mac (M3 Pro), on 2026-12-31:
+
+| Measure | Result | Goal met |
+|---|---|---|
+| `abel repl` to prompt, warm | 66 ms | Yes |
+| Evaluate `(+ 1 2)` | 2.8 ms | Yes |
+| Core module for three scalar functions | 157 bytes | Yes |
+| HTTP "hello" core module | 70 KB | No |
+
+The first run of a new binary takes about a second, because the system checks it. In the HTTP
+"hello", streams of bytes take about 13 KB, WASI's two types of futures 12 KB and maps with
+strings as keys 6 KB; the rest is spread over many functions.
+
+For context, on the same computer `suss -e '(+ 1 2)'` took about 5 s warm and 33 s on its first
+run, and the installed Wasmtime CLI ran an empty core module in about 17 ms.
+
+### 10.3 Checks
+
+- **What is the same on every computer** is compared with recorded values by an ordinary test:
+  the sizes, and for the programs in `tests/performance` the instructions, allocations and
+  changes of reference counts that they need. A difference of more than 3% fails, also if it is
+  an improvement, so that the recorded values stay close. `UPDATE_EXPECTED=1` accepts it, and the
+  change of `measured.txt` shows what a commit costs or gains.
+- **Time** is compared only with the goals, by `cargo bench -p abel-cli`. It takes the fastest of
+  many runs, and more of them if a goal is missed, because other programs can only make it
+  slower.
 
 ## 11. Testing
 
