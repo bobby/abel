@@ -150,6 +150,7 @@ impl<'a> Engine<'a> {
                 captures: function.captures.len(),
                 params: function.captures.iter().chain(&function.params).copied().collect(),
                 suspends: suspensions[index] == Type::suspension(true),
+                is_library: false,
                 ret_modes: match &body.method {
                     Some((_, ret)) if index == 0 => Some(ret.clone()),
                     _ => function.ret.as_ref().map(|annotation| annotation.modes.clone()),

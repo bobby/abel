@@ -126,7 +126,7 @@ fn parts_taken<'e>(expr: &'e mut Expr, visit: &mut impl FnMut(&mut Expr)) -> &'e
 }
 
 /// Makes an expression evaluate some values first.
-fn bind_all(bindings: Vec<(LocalId, Expr)>, expr: &mut Expr) {
+pub(super) fn bind_all(bindings: Vec<(LocalId, Expr)>, expr: &mut Expr) {
     for (local, value) in bindings.into_iter().rev() {
         let (ty, span) = (expr.ty.clone(), expr.span);
         let kind = ExprKind::Let(local, Box::new(value), Box::new(take(expr)));

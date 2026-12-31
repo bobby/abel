@@ -45,6 +45,8 @@ pub struct Function {
     pub ret_modes: Option<Modes>,
     /// Whether it is compiled so that it can wait. See `suspend`.
     pub suspends: bool,
+    /// Whether it is a copy of a function of the library, which others may have in their code.
+    pub is_library: bool,
     pub body: Expr,
 }
 

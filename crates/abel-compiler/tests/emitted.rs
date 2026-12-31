@@ -86,13 +86,37 @@ fn known_functions_are_called_directly() {
     );
     assert_eq!((found.functions, found.indirect_calls), (4, 0));
     assert!(found.sections.is_empty(), "{:?}", found.sections);
-    // Only a function that is used as a value goes through the table.
-    let found = compile(
-        "(defn twice ^s64 [^(Fn [s64] s64) f ^s64 x] (f (f x)))
-         (defn main ^s64 [^s64 n] (twice inc n))",
-    );
+    // Also one that is given to another function, even if functions make it.
+    let twice = "(defn twice ^s64 [^(Fn [s64] s64) f ^s64 x] (f (f x)))";
+    let found = compile(&format!("{twice} (defn main ^s64 [^s64 n] (twice (comp inc dec) n))"));
+    assert_eq!(found.indirect_calls, 0);
+    assert!(found.sections.is_empty(), "{:?}", found.sections);
+    // Only one that isn't known goes through the table.
+    let found = compile(&format!(
+        "{twice} (defn main ^s64 [^s64 n] (twice (nth (array inc dec) (rem n 2)) n))"
+    ));
     assert!(found.indirect_calls >= 2);
     assert!(found.sections.contains("table"));
+}
+
+/// Copies of functions for others that they are given can't get out of hand. Here, each level
+/// calls the one below twice, with functions that contain more and more others.
+#[test]
+fn copies_for_known_functions_are_limited() {
+    let program = |levels: usize| {
+        let mut text = "(defn level0 ^s64 [^(Fn [s64] s64) f ^s64 x] (f (f x)))".to_owned();
+        for level in 1..=levels {
+            let below = level - 1;
+            text += &format!(
+                "(defn level{level} ^s64 [^(Fn [s64] s64) f ^s64 x]
+                   (level{below} (fn [y] (+ (f y) (level{below} f {level}))) (level{below} f x)))"
+            );
+        }
+        text + &format!("(defn main ^s64 [^s64 n] (level{levels} (fn [x] (+ x n)) n))")
+    };
+    let sizes = [4, 8, 16, 32].map(|levels| compile(&program(levels)).size);
+    println!("{sizes:?}");
+    assert!(sizes[3] < 40 * 1024, "{sizes:?}");
 }
 
 /// A program carries only the parts of the runtime that it uses.

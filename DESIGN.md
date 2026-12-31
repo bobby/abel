@@ -413,11 +413,10 @@ reduction. Pipelines of those make no collections in between, and stop early:
 ```
 
 A step returns a `Step`, which is `(continue result)` or `(reduced result)`. There is no
-step at the end as in Clojure, so `partition-all` is only eager. Transducers are functions
-that are called through function values: on a million integers, the first example took
-103 ms, the same with eager functions 116 ms, and one `reduce` with everything in its
-function 12 ms. What they save is memory and, with `take` and the like, work. The compiler
-could later copy a function for the functions it is given, and so make one loop of them.
+step at the end as in Clojure, so `partition-all` is only eager. In a component, the compiler
+copies functions for the functions that they are given (section 7), so the first example becomes
+one loop: on a million integers, it takes 1.5 ms, as does one `reduce` with everything in its
+function. In a session, each step is called through a function value.
 A transducer in a `def` has no type yet; a function that returns it works.
 
 Function parameters have no annotations in the library, so all of these functions accept
@@ -1445,7 +1444,8 @@ Interceptors, as in Pedestal, and routing can be libraries on either level.
 
 ```text
 source → reader → macro expansion → name resolution → type and suspension inference
-  → typed IR → specialization → lowering (ownership → suspension) → Wasm → component
+  → typed IR → specialization → lowering (known functions → borrowing → ownership
+  → suspension) → Wasm → component
 ```
 
 - **Typed IR** has a concrete type for every expression. A generic function is kept as
@@ -1458,6 +1458,14 @@ source → reader → macro expansion → name resolution → type and suspensio
   error. In a finished component, functions with the same code become one, also if they call
   each other. Most of those are copies for types with the same layout. Functions that can
   fail in different places stay separate, so that failures can be explained.
+- **Known functions** are followed from where they are made to where they are called, in components
+  only. Calls of them are direct, a function that is given some is copied for them, and small code
+  takes the place of a call. Code usually gets smaller, because the copies replace the functions
+  that they are made from, and function values with what they capture disappear: the programs in
+  `tests/performance` need 1.7% less. Copies stop when those for one definition, or for the whole
+  program, reach a limit, and calls go through function values from there on. Functions that wait
+  aren't copied. Failures in copies of the library's code are still explained with the
+  program's own.
 - **Lowering** starts from typed IR that knows nothing about memory, which is what a definition
   keeps. It happens when a module is made, for what that module needs, so its passes can
   look at the whole program. Ownership runs before suspension lowering, so saved frames have

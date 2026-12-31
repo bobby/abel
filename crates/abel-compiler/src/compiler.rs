@@ -280,6 +280,7 @@ impl Compiler {
             params: Vec::new(),
             ret: ret.clone(),
             ret_modes: None,
+            is_library: false,
             body: ir::Expr::new(ret.clone(), def.span, call),
         };
         let code = Arc::new(ir::Code::of(function, Vec::new()));

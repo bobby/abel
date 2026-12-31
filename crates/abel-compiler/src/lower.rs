@@ -4,12 +4,14 @@
 //! that is what a definition keeps. When a module is made, this stage turns the code of
 //! everything that the module needs into what `emit` translates:
 //!
-//! 1. `borrow` finds out which values a function or a local only borrows. For a component, it
+//! 1. For a component, `known` copies functions for the functions that they are given.
+//! 2. `borrow` finds out which values a function or a local only borrows. For a component, it
 //!    looks at the whole program.
-//! 2. `own` decides which uses move a value and where values are dropped.
-//! 3. `suspend` finds out what functions that wait must save.
+//! 3. `own` decides which uses move a value and where values are dropped.
+//! 4. `suspend` finds out what functions that wait must save.
 
 mod borrow;
+mod known;
 mod own;
 pub mod suspend;
 
@@ -31,10 +33,12 @@ pub(crate) struct Lowering<'a> {
     state: &'a State,
     /// The expression being evaluated, if the module is for one.
     pub entry: Option<Arc<Code>>,
-    /// Whether to borrow nothing, so that tests can compare the results.
+    /// Whether to leave out what only saves work, so that tests can compare the results.
     naive: bool,
     /// What the whole program borrows, unless the module is for a session.
     program: Option<Borrowed>,
+    /// The code of the program after `known`.
+    copies: HashMap<Owner, Arc<Code>>,
     done: RefCell<HashMap<Owner, Lowered>>,
 }
 
@@ -48,7 +52,14 @@ struct Lowered {
 impl<'a> Lowering<'a> {
     /// Lowers code for a session, where all definitions can be replaced.
     pub fn session(state: &'a State, naive: bool) -> Self {
-        Self { state, entry: None, naive, program: None, done: RefCell::default() }
+        Self {
+            state,
+            entry: None,
+            naive,
+            program: None,
+            copies: HashMap::new(),
+            done: RefCell::default(),
+        }
     }
 
     /// Lowers a program that is called through some of its definitions.
@@ -63,10 +74,30 @@ impl<'a> Lowering<'a> {
         let instances = state.instances.iter();
         let used = instances.filter(|((generic, _), _)| converters.contains(generic));
         let roots: Vec<_> = exports.iter().copied().chain(used.map(|(_, id)| *id)).collect();
-        let (mut seen, mut all) = (HashSet::new(), Vec::new());
-        for id in roots.iter().flat_map(|id| state.reachable(*id)) {
-            if seen.insert(id) && !(naive || state.def(id).kind.is_none()) {
-                all.push((Some(id), this.typed(Some(id)).clone()));
+        let mut all = Vec::new();
+        if !naive {
+            let mut found = HashSet::new();
+            let reachable = roots.iter().flat_map(|id| state.reachable(*id));
+            let reachable =
+                reachable.filter(|id| found.insert(*id) && state.def(*id).kind.is_some());
+            let mut budget = known::budget(reachable.map(|id| typed(state, None, Some(id))));
+            let (mut seen, mut open) =
+                (roots.iter().copied().collect::<HashSet<_>>(), roots.clone());
+            while let Some(id) = open.pop() {
+                if state.def(id).kind.is_none() {
+                    continue;
+                }
+                let code = known::specialize(
+                    state,
+                    &|owner| typed(state, None, owner),
+                    Some(id),
+                    &mut budget,
+                );
+                let mut used = Vec::new();
+                code.uses(&mut used);
+                open.extend(used.into_iter().filter(|id| seen.insert(*id)));
+                this.copies.insert(Some(id), code.clone());
+                all.push((Some(id), code));
             }
         }
         let roots = roots.into_iter().map(Some).collect();
@@ -75,13 +106,7 @@ impl<'a> Lowering<'a> {
     }
 
     fn typed(&self, owner: Owner) -> &Arc<Code> {
-        match owner {
-            None => self.entry.as_ref().expect("the module is for an expression"),
-            Some(id) => match self.state.def(id).kind.as_ref() {
-                Some(DefKind::Function { code, .. } | DefKind::Value { code, .. }) => code,
-                _ => unreachable!("other definitions have no code"),
-            },
-        }
+        self.copies.get(&owner).unwrap_or_else(|| typed(self.state, self.entry.as_ref(), owner))
     }
 
     /// The code of a definition, or of the entry.
@@ -152,5 +177,16 @@ impl<'a> Lowering<'a> {
         });
         suspend::plan(&mut code);
         Lowered { code: Arc::new(code), borrows }
+    }
+}
+
+/// The code that `infer` made.
+fn typed<'s>(state: &'s State, entry: Option<&'s Arc<Code>>, owner: Owner) -> &'s Arc<Code> {
+    match owner {
+        None => entry.expect("the module is for an expression"),
+        Some(id) => match state.def(id).kind.as_ref() {
+            Some(DefKind::Function { code, .. } | DefKind::Value { code, .. }) => code,
+            _ => unreachable!("other definitions have no code"),
+        },
     }
 }

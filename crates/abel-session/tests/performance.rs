@@ -69,7 +69,7 @@ fn count_calls(wasm: &[u8], names: &[&str]) -> Vec<u8> {
 type Costs = (String, Vec<Val>, Vec<(&'static str, u64)>);
 
 /// Runs each exported function.
-fn costs(naive: bool) -> Vec<Costs> {
+fn costs(naive: bool) -> (usize, Vec<Costs>) {
     const COUNTED: [&str; 3] = ["alloc", "retain", "release"];
     let compiler = compile(&std::fs::read_to_string(file("programs.abel")).unwrap());
     let state = compiler.state();
@@ -116,19 +116,23 @@ fn costs(naive: bool) -> Vec<Costs> {
         }
         all.push((name.clone(), result, costs));
     }
-    all
+    (output.wasm.len(), all)
 }
 
 #[test]
 fn costs_stay_as_they_were() {
     // There are goals for these sizes in DESIGN.md.
+    let ((size, optimized), (naive_size, naive)) = (costs(false), costs(true));
     let mut measured = vec![
         ("size scalars".to_owned(), core_size("scalars.abel")),
         ("size http".to_owned(), core_size("http.abel")),
+        // With names. Copies of functions for others add to it.
+        ("size programs".to_owned(), size as u64),
+        ("size programs naive".to_owned(), naive_size as u64),
     ];
-    let results: Vec<_> = costs(false)
+    let results: Vec<_> = optimized
         .into_iter()
-        .zip(costs(true))
+        .zip(naive)
         .map(|((name, result, costs), (_, naive_result, naive))| {
             assert_eq!(format!("{result:?}"), format!("{naive_result:?}"));
             measured.extend(costs.iter().map(|(what, n)| (format!("{name} {what}"), *n)));

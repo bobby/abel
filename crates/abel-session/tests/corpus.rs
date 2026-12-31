@@ -388,6 +388,34 @@ fn corpus() {
     assert!(report.is_empty(), "\n{report}");
 }
 
+/// Components have copies of the library's functions, and their code in place of calls. What goes
+/// wrong there is still the fault of the program's own code.
+#[test]
+fn failures_in_copies_are_explained() {
+    let cases = [
+        ("(reduce (fn [a b] (+ a b)) items)", "(reduce (fn [a b] (+ a b)) items)"),
+        ("(count (map (fn [i] (nth items i)) [0]))", "(nth items i)"),
+        ("(transduce (comp (map (fn [i] (nth items i))) (filter even?)) + 0 [1])", "(nth items i)"),
+        ("(count (filter (comp even? (fn [x] (quot x 0))) [1]))", "(quot x 0)"),
+        ("(count (map (partial-nth items) [0]))", "(nth items i)"),
+    ];
+    for (body, blamed) in cases {
+        let text = format!(
+            "(defn partial-nth [^(Vec s64) items] (fn [i] (nth items i)))
+             (defn ^:export run ^s64 [] (let [^(Vec s64) items []] {body}))"
+        );
+        let compiler = compile(&text).unwrap_or_else(|e| panic!("{}", describe(&e)));
+        let component = Packages::default().build(&compiler).unwrap();
+        let running = Program::new(&component.bytes).unwrap();
+        let source = Some((compiler.state(), &compiler.sources, &component.sites[..]));
+        let Err(Error::Trap(diagnostic)) = running.invoke("run", &[], source) else {
+            panic!("{body} works")
+        };
+        let span = diagnostic.labels.first().unwrap_or_else(|| panic!("{diagnostic:?}")).span;
+        assert_eq!(&text[span.start as usize..span.end as usize], blamed, "{body}");
+    }
+}
+
 #[test]
 fn the_harness_detects_failures() {
     assert_eq!(

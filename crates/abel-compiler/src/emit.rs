@@ -141,7 +141,7 @@ pub struct Options {
     pub fault: Option<Fault>,
     /// Names the functions in the module, as in sessions and checked builds.
     pub names: bool,
-    /// Counts references without borrowing anything.
+    /// Leaves out what only saves work: borrowing, taking parts and copies for known functions.
     pub naive: bool,
 }
 
@@ -463,6 +463,8 @@ struct Emitter<'a> {
 struct Body {
     /// Definition the code came from, or `None` for the entry.
     owner: Option<DefId>,
+    /// Whether it came from the library.
+    is_library: bool,
     /// Set for a function that may suspend.
     waiting: Option<suspend::Waiting>,
     params: u32,
@@ -1127,6 +1129,7 @@ impl<'a> Emitter<'a> {
         }
         let (ty, mut body) = self.new_function(params, results);
         body.owner = owner;
+        body.is_library = function.is_library || owner.is_some_and(|id| self.is_library(id));
         for (local, slots, ty) in names {
             body.names.insert(local, slots);
             body.types.insert(local, ty);
@@ -1366,8 +1369,15 @@ impl<'a> Emitter<'a> {
 
     /// Whether a call leads from the user's code to the library.
     fn enters_library(&self, body: &Body, callee: Callee) -> bool {
-        let is_library = |id| self.state.is_library(self.state.origin(id));
-        matches!(callee, Callee::Def(id) if is_library(id)) && !body.owner.is_some_and(is_library)
+        !body.is_library
+            && match callee {
+                Callee::Def(id) => self.is_library(id),
+                Callee::Local(index) => self.lowering.code(body.owner).functions[index].is_library,
+            }
+    }
+
+    fn is_library(&self, id: DefId) -> bool {
+        self.state.is_library(self.state.origin(id))
     }
 
     /// The function that code in a body refers to.
@@ -1463,6 +1473,7 @@ impl Body {
     fn new(owner: Option<DefId>) -> Self {
         Self {
             owner,
+            is_library: false,
             waiting: None,
             params: 0,
             locals: Vec::new(),
