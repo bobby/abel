@@ -44,12 +44,76 @@ pub fn weak_block() -> Type {
     Type::new(Con::Weak, [])
 }
 
-/// The type that can hold either of two flat values.
-pub fn join(a: ValType, b: ValType) -> ValType {
-    match (a, b) {
-        _ if a == b => a,
-        (ValType::I32, ValType::F32) | (ValType::F32, ValType::I32) => ValType::I32,
-        _ => ValType::I64,
+/// What the canonical ABI says about places in memory, whatever the types are. Sessions use it
+/// too, but find out on their own what a type consists of.
+pub mod abi {
+    use super::ValType;
+
+    /// More flat parameters than this are passed in memory.
+    pub const MAX_PARAMS: usize = 16;
+    /// The same for a call of an async function.
+    pub const MAX_ASYNC_PARAMS: usize = 4;
+
+    /// The bytes of the number that says which of some cases a value has.
+    pub fn tag_size(cases: usize) -> u32 {
+        match cases {
+            0..=0x100 => 1,
+            0x101..=0x10000 => 2,
+            _ => 4,
+        }
+    }
+
+    /// Where the fields of each case are.
+    pub struct Places {
+        pub offsets: Vec<Vec<u32>>,
+        pub size: u32,
+        pub align: u32,
+    }
+
+    /// Places fields after a tag, which has no bytes if there is only one case. Each field has a
+    /// size and an alignment.
+    pub fn place(tag: u32, cases: &[Vec<(u32, u32)>]) -> Places {
+        let align = cases.iter().flatten().map(|field| field.1).max().unwrap_or(1);
+        let start = tag.next_multiple_of(align);
+        let mut size = start;
+        let place_case = |fields: &Vec<(u32, u32)>| {
+            let mut end = start;
+            let place_field = |&(size, align): &(u32, u32)| {
+                let at = end.next_multiple_of(align);
+                end = at + size;
+                at
+            };
+            let offsets = fields.iter().map(place_field).collect();
+            size = size.max(end);
+            offsets
+        };
+        let offsets = cases.iter().map(place_case).collect();
+        let align = align.max(tag);
+        Places { offsets, size: size.next_multiple_of(align), align }
+    }
+
+    /// The type that can hold either of two flat values.
+    fn join(a: ValType, b: ValType) -> ValType {
+        match (a, b) {
+            _ if a == b => a,
+            (ValType::I32, ValType::F32) | (ValType::F32, ValType::I32) => ValType::I32,
+            _ => ValType::I64,
+        }
+    }
+
+    /// The core values for one of some cases, given those of each. They share the same ones.
+    pub fn flatten(tag: u32, cases: impl IntoIterator<Item = Vec<ValType>>) -> Vec<ValType> {
+        let mut all = if tag == 0 { Vec::new() } else { vec![ValType::I32] };
+        let start = all.len();
+        for case in cases {
+            for (i, ty) in case.into_iter().enumerate() {
+                match all.get_mut(start + i) {
+                    Some(joined) => *joined = join(*joined, ty),
+                    None => all.push(ty),
+                }
+            }
+        }
+        all
     }
 }
 
@@ -66,14 +130,8 @@ impl<'a> Layouts<'a> {
     pub fn cases(&self, ty: &Type) -> Option<Cases> {
         let Type::Con(con, parts) = ty else { return None };
         let plain = |ty: &Type| Slot { ty: ty.clone(), boxed: false };
-        let with_tag = |cases: Vec<Vec<Slot>>| {
-            let tag = match cases.len() {
-                0..=0x100 => 1,
-                0x101..=0x10000 => 2,
-                _ => 4,
-            };
-            Some(Cases { tag, cases })
-        };
+        let with_tag =
+            |cases: Vec<Vec<Slot>>| Some(Cases { tag: abi::tag_size(cases.len()), cases });
         match con {
             Con::Named(_) => {
                 let slot = |inner: &Type| Slot {
@@ -225,19 +283,8 @@ impl<'a> Layouts<'a> {
                 Type::Con(..) => vec![ValType::I32; 2],
             };
         };
-        if cases.tag == 0 {
-            return cases.cases[0].iter().flat_map(|slot| self.flat_slot(slot)).collect();
-        }
-        let mut all = vec![ValType::I32];
-        for case in &cases.cases {
-            for (i, ty) in case.iter().flat_map(|slot| self.flat_slot(slot)).enumerate() {
-                match all.get_mut(i + 1) {
-                    Some(joined) => *joined = join(*joined, ty),
-                    None => all.push(ty),
-                }
-            }
-        }
-        all
+        let flat = |case: &Vec<Slot>| case.iter().flat_map(|slot| self.flat_slot(slot)).collect();
+        abi::flatten(cases.tag, cases.cases.iter().map(flat))
     }
 
     pub fn flat_slot(&self, slot: &Slot) -> Vec<ValType> {
@@ -256,42 +303,21 @@ impl<'a> Layouts<'a> {
                 Type::Var(_) => unreachable!("code is specialized"),
             };
         };
-        let (mut size, mut align) = (cases.tag, cases.tag.max(1));
-        for case in &cases.cases {
-            align = align.max(self.fields(case).2);
-        }
-        let start = self.payload_offset(&cases);
-        for case in &cases.cases {
-            size = size.max(start + self.fields(case).1);
-        }
-        (align_to(size, align), align)
+        let places = self.places(&cases);
+        (places.size, places.align)
     }
 
     fn slot_size_align(&self, slot: &Slot) -> (u32, u32) {
         if slot.boxed { (4, 4) } else { self.size_align(&slot.ty) }
     }
 
-    /// The offset of each field, and the size and alignment of all of them.
-    fn fields(&self, slots: &[Slot]) -> (Vec<u32>, u32, u32) {
-        let (mut offsets, mut end, mut align) = (Vec::new(), 0, 1);
-        for slot in slots {
-            let (size, field_align) = self.slot_size_align(slot);
-            end = align_to(end, field_align);
-            offsets.push(end);
-            end += size;
-            align = align.max(field_align);
-        }
-        (offsets, align_to(end, align), align)
-    }
-
-    fn payload_offset(&self, cases: &Cases) -> u32 {
-        let align = cases.cases.iter().map(|case| self.fields(case).2).max().unwrap_or(1);
-        align_to(cases.tag, align)
+    fn places(&self, cases: &Cases) -> abi::Places {
+        let case = |case: &Vec<Slot>| case.iter().map(|slot| self.slot_size_align(slot)).collect();
+        abi::place(cases.tag, &cases.cases.iter().map(case).collect::<Vec<_>>())
     }
 
     /// Where the fields of a case are in memory.
     pub fn offsets(&self, cases: &Cases, case: usize) -> Vec<u32> {
-        let start = self.payload_offset(cases);
-        self.fields(&cases.cases[case]).0.into_iter().map(|offset| start + offset).collect()
+        self.places(cases).offsets.swap_remove(case)
     }
 }

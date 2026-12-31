@@ -1616,6 +1616,27 @@ These components depend only on layouts, so they are simple to generate. Compili
 (hundreds of milliseconds for all of WASI), so those for WASI are precompiled and
 those for other interfaces are generated on first use and cached.
 
+Their code is made with `wasm-encoder`, as the compiler's is. The bridge finds out on its own
+what a WIT type consists of, and shares only the arithmetic of the canonical ABI with the
+compiler: sizes of tags, places of fields, and how cases share flat values. That hides no
+mistake, because built components meet Wasmtime's implementation, and a test compares random
+types with `wit-parser`'s.
+
+Each of these parts can go once Wasmtime has what it stands in for. This is how things are in
+version 52, and a test fails when the version changes, so that somebody looks again:
+
+| Missing in Wasmtime | What it would make unnecessary | State |
+|---|---|---|
+| Calling a host function without a component | Forwarders | `get_func` doesn't return one that a component exports again |
+| Cancelling a call that the host has started | Callers | Only by dropping the store. Planned as issue 11833 |
+| Reading and writing streams of any type | Stream components | `StreamAny` can be passed on and closed. To read one, its type must be known when the host is compiled |
+| Going on after a trap in a component | Starting all components again | A trap still ends everything in its store |
+
+The first three are independent of each other. None of them would replace the bridge itself:
+session code is made of core modules, so something has to translate its values. That would
+end only if Wasmtime could lower a component's function for a core module of the host's choice.
+For now nothing can be removed.
+
 The session alternates between two phases: running session code, and running the
 component store's event loop until a suspended task can continue. Results are written
 to session memory only when their event is delivered. Session code uses the same state

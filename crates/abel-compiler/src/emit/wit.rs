@@ -7,14 +7,12 @@ use super::data::{At, Slots, parameters};
 use super::{Body, Emitter, Key};
 use crate::DefId;
 use crate::ir::Callee;
+use crate::layout::abi::MAX_PARAMS;
 use crate::lower::suspend::LIFT;
 use crate::op::Op;
 use crate::types::{Con, Signature, Type};
 use crate::wit::Import;
 use wasm_encoder::{BlockType, Instruction as I, ValType};
-
-/// More flat parameters than this are passed in memory.
-const MAX_PARAMS: usize = 16;
 
 /// The streams, futures and resources in a value are numbers for other components, but blocks here.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]

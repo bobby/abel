@@ -14,12 +14,15 @@
 //! address of what the call left in memory. Arguments that have to be in memory are passed
 //! as a list too.
 
+use crate::asm::{Code, Func, Global, Local, Module};
 use abel_wit::Packages;
 use std::collections::BTreeMap;
 use std::fmt::Write;
+use wasm_encoder::Instruction;
+use wasm_encoder::ValType::{self, I32};
 use wasmtime::{Result, format_err};
 use wit_component::{ComponentEncoder, StringEncoding, embed_component_metadata};
-use wit_parser::abi::{AbiVariant, FlatTypes, WasmType};
+use wit_parser::abi::{AbiVariant, FlatTypes, WasmSignature, WasmType};
 use wit_parser::{
     Function, FunctionKind, Handle, Int, Resolve, SizeAlign, Type, TypeDefKind, TypeId, TypeOwner,
     WorldItem,
@@ -122,12 +125,12 @@ fn is_free(function: &Function) -> bool {
     matches!(function.kind, FunctionKind::Freestanding | FunctionKind::AsyncFreestanding)
 }
 
-fn core_type(ty: &WasmType) -> &'static str {
+pub fn core_type(ty: &WasmType) -> ValType {
     match ty {
-        WasmType::I64 | WasmType::PointerOrI64 => "i64",
-        WasmType::F32 => "f32",
-        WasmType::F64 => "f64",
-        WasmType::I32 | WasmType::Pointer | WasmType::Length => "i32",
+        WasmType::I64 | WasmType::PointerOrI64 => ValType::I64,
+        WasmType::F32 => ValType::F32,
+        WasmType::F64 => ValType::F64,
+        WasmType::I32 | WasmType::Pointer | WasmType::Length => ValType::I32,
     }
 }
 
@@ -151,14 +154,15 @@ pub fn functions_of<'r>(resolve: &'r Resolve, module: &str) -> Vec<&'r Function>
     found
 }
 
-/// The module of a resource, and the name of the function there that drops one.
-fn drop_function(resolve: &Resolve, mut id: TypeId) -> Option<(String, String)> {
+/// Imports the function that drops a resource.
+fn drop_function(resolve: &Resolve, module: &mut Module, mut id: TypeId) -> Option<Func> {
     while let TypeDefKind::Type(Type::Id(other)) = resolve.types[id].kind {
         id = other;
     }
     let def = &resolve.types[id];
     let TypeOwner::Interface(interface) = def.owner else { return None };
-    Some((resolve.id_of(interface)?, format!("[resource-drop]{}", def.name.as_ref()?)))
+    let name = format!("[resource-drop]{}", def.name.as_ref()?);
+    Some(module.import(&resolve.id_of(interface)?, &name, &[I32], &[]))
 }
 
 /// Drops what the arguments of a call own if it was cancelled before it started.
@@ -167,22 +171,14 @@ struct Dropper<'a> {
     sizes: &'a SizeAlign,
     /// The module and name of the function that is called.
     function: (&'a str, &'a str),
-    /// The functions that drop something.
-    drops: &'a mut Vec<(String, String)>,
+    module: &'a mut Module,
     /// How many streams and futures came before, which are numbered.
     channels: usize,
-    /// What the addresses are relative to, if the arguments are in memory. Otherwise each of
-    /// the flat ones has eight bytes.
+    /// Where the arguments are, in a local.
+    args: Local,
+    /// Whether they are laid out as in memory. Otherwise each of the flat ones has eight bytes.
     in_memory: bool,
-    code: String,
-}
-
-/// Returns the number of a function, which is new or known.
-fn number_of(drops: &mut Vec<(String, String)>, drop: (String, String)) -> usize {
-    drops.iter().position(|known| *known == drop).unwrap_or_else(|| {
-        drops.push(drop);
-        drops.len() - 1
-    })
+    code: Code,
 }
 
 impl Dropper<'_> {
@@ -214,28 +210,29 @@ impl Dropper<'_> {
             }
             false => at + 8,
         };
-        let load = match (self.in_memory, tag) {
-            (true, Int::U8) => "i32.load8_u",
-            (true, Int::U16) => "i32.load16_u",
-            _ => "i32.load",
+        let tag = match (self.in_memory, tag) {
+            (true, Int::U8) => 1,
+            (true, Int::U16) => 2,
+            _ => 4,
         };
+        let args = self.args;
         for (index, ty) in cases.iter().enumerate() {
             let Some(ty) = ty else { continue };
-            let before = std::mem::take(&mut self.code);
-            self.add(ty, payload);
-            let inside = std::mem::replace(&mut self.code, before);
-            if !inside.is_empty() {
-                self.code += &format!(
-                    "(if (i32.eq ({load} offset={at} (local.get $args)) (i32.const {index}))
-                       (then {inside}))"
-                );
-            }
+            let mut code = std::mem::take(&mut self.code);
+            code.when_needed(
+                |code| _ = code.load_sized(args, at as u32, tag).number(index as i32).equals(),
+                |code| {
+                    std::mem::swap(code, &mut self.code);
+                    self.add(ty, payload);
+                    std::mem::swap(code, &mut self.code);
+                },
+            );
+            self.code = code;
         }
     }
 
-    fn drop(&mut self, function: (String, String), at: usize) {
-        let number = number_of(self.drops, function);
-        self.code += &format!("(call $drop{number} (i32.load offset={at} (local.get $args)))");
+    fn drop(&mut self, function: Func, at: usize) {
+        self.code.load(self.args, at as u32).call(function);
     }
 
     /// Adds the code for a value at an address.
@@ -245,7 +242,7 @@ impl Dropper<'_> {
         match &resolve.types[*id].kind {
             TypeDefKind::Type(ty) => self.add(ty, at),
             TypeDefKind::Handle(Handle::Own(id)) => {
-                if let Some(function) = drop_function(resolve, *id) {
+                if let Some(function) = drop_function(resolve, self.module, *id) {
                     self.drop(function, at);
                 }
             }
@@ -254,7 +251,8 @@ impl Dropper<'_> {
                 let (module, name) = self.function;
                 let name = format!("[{kind}-drop-readable-{}]{name}", self.channels);
                 self.channels += 1;
-                self.drop((module.to_owned(), name), at);
+                let function = self.module.import(module, &name, &[I32], &[]);
+                self.drop(function, at);
             }
             TypeDefKind::Record(record) => {
                 self.fields(&record.fields.iter().map(|field| field.ty).collect::<Vec<_>>(), at);
@@ -272,14 +270,24 @@ impl Dropper<'_> {
     }
 }
 
-/// The resource that a parameter borrows, as the module and name of the function to drop it.
-fn borrowed(resolve: &Resolve, ty: &Type) -> Option<(String, String)> {
+/// The function that drops what a parameter borrows, if it is a resource.
+fn borrowed(resolve: &Resolve, module: &mut Module, ty: &Type) -> Option<Func> {
     let Type::Id(id) = ty else { return None };
     match &resolve.types[*id].kind {
-        TypeDefKind::Type(ty) => borrowed(resolve, ty),
-        TypeDefKind::Handle(Handle::Borrow(id)) => drop_function(resolve, *id),
+        TypeDefKind::Type(ty) => borrowed(resolve, module, ty),
+        TypeDefKind::Handle(Handle::Borrow(id)) => drop_function(resolve, module, *id),
         _ => None,
     }
+}
+
+/// A borrowed handle, which must be dropped before the function returns. Until then, it is
+/// kept after the result.
+struct Borrowed {
+    drop: Func,
+    /// Its place in what belongs to the call.
+    place: u32,
+    /// Where it is in the arguments: an offset if they are in memory, or else a parameter.
+    from: usize,
 }
 
 /// Makes the component for some functions of an interface, either the async ones or the
@@ -297,10 +305,10 @@ pub fn caller(
     let mut sizes = SizeAlign::default();
     sizes.fill(resolve);
     let (mut names, mut shapes) = (Names::default(), BTreeMap::new());
-    let (mut signatures, mut imported, mut code) = (String::new(), String::new(), String::new());
-    let mut imports = String::new();
+    let (mut signatures, mut imports) = (String::new(), String::new());
+    let mut core = Module::default();
+    let shared = Shared::new(&mut core);
     let all = functions_of(resolve, module).into_iter();
-    let mut drops: Vec<(String, String)> = Vec::new();
     let all = all.filter(|f| f.kind.is_async() == is_async && (module != ROOT || is_free(f)));
     for function in all.filter(|f| is_wanted(&f.name)) {
         let name = &function.name;
@@ -343,163 +351,21 @@ pub fn caller(
             let kind = if is_async { "async func" } else { "func" };
             writeln!(imports, "  import %{name}: {kind}({params}){result};")?;
         }
-        let index = shape.number;
-        let mut core: Vec<_> = abi.params.iter().map(core_type).collect();
-        let core_params = core.join(" ");
-        if is_async {
-            writeln!(
-                imported,
-                r#"(import "{module}" "[async-lower]{name}"
-                  (func $call{index} (param {core_params}) (result i32)))
-                (import "[export]{interface}" "[task-return]{own_name}"
-                  (func $return{index} (param i32 i32)))"#,
-            )?;
-        }
-        if abi.retptr {
-            core.pop();
-        }
-        let mut passed = String::new();
-        for i in 0..core.len() {
-            write!(passed, "(local.get $p{i}) ")?;
-        }
-        if abi.retptr {
-            passed += "(i32.add (local.get $call) (i32.const 16))";
-        }
-        let mut params = String::new();
-        for (i, ty) in core.iter().enumerate() {
-            write!(params, "(param $p{i} {ty}) ")?;
-        }
-        if shape.in_memory {
-            params += "(param $length i32)";
-        }
-        let size = function.result.as_ref().map_or(0, |ty| sizes.size(ty).size_wasm32());
-        // Handles that are borrowed must be dropped before the function returns. Until then,
-        // they are kept after the result.
-        let kept = 16 + size.next_multiple_of(4);
-        let (mut keep, mut give_back, mut count) = (String::new(), String::new(), 0);
-        let types: Vec<_> = function.params.iter().map(|param| param.ty).collect();
-        let offsets = sizes.field_offsets(&types);
-        let mut flat = 0;
-        for (ty, (offset, _)) in types.iter().zip(offsets) {
-            let mut storage = [WasmType::I32; 64];
-            let mut parts = FlatTypes::new(&mut storage);
-            let is_flat = resolve.push_flat(ty, &mut parts);
-            let at = flat;
-            flat += if is_flat { parts.to_vec().len() } else { 0 };
-            let Some(drop) = borrowed(resolve, ty) else { continue };
-            let known = number_of(&mut drops, drop);
-            let handle = match abi.indirect_params {
-                true => format!("(i32.load offset={} (local.get $p0))", offset.size_wasm32()),
-                false => format!("(local.get $p{at})"),
-            };
-            let place = kept + 4 * count;
-            count += 1;
-            write!(keep, "(i32.store offset={place} (local.get $call) {handle})")?;
-            write!(give_back, "(call $drop{known} (i32.load offset={place} (local.get $call)))")?;
-        }
-        // The others are the callee's once it has started.
-        let args = (kept + 4 * count).next_multiple_of(8);
-        let mut dropper = Dropper {
+        let build = Build {
             resolve,
             sizes: &sizes,
-            function: (module, name),
-            drops: &mut drops,
-            channels: 0,
-            in_memory: abi.indirect_params,
-            code: String::new(),
+            shared: &shared,
+            module,
+            interface: &interface,
+            function,
+            shape,
+            abi: &abi,
         };
-        dropper.fields(&types, if abi.indirect_params { 0 } else { args });
-        let mut end = args;
-        let mut drop_args = String::new();
-        if is_async && !dropper.code.is_empty() {
-            for (i, ty) in core.iter().enumerate() {
-                write!(keep, "({ty}.store offset={end} (local.get $call) (local.get $p{i}))")?;
-                end += 8;
-            }
-            let base = match abi.indirect_params {
-                true => format!("(i32.load offset={args} (local.get $call))"),
-                false => "(local.get $call)".to_owned(),
-            };
-            drop_args = format!(
-                "(if (i32.load offset=12 (local.get $call))
-                   (then (local.set $args {base}) {}))",
-                dropper.code
-            );
-        }
-        let size = end - 16;
-        if !is_async {
-            let (results, returned) = match (&abi.results[..], abi.retptr) {
-                ([ty], _) => {
-                    (format!("(result {})", core_type(ty)), format!("(result {})", core_type(ty)))
-                }
-                (_, true) => (String::new(), "(result i32)".to_owned()),
-                _ => (String::new(), String::new()),
-            };
-            writeln!(
-                imported,
-                r#"(import "{module}" "{name}" (func $call{index} (param {core_params}) {results}))"#
-            )?;
-            // A result in memory is there until the caller has read it.
-            let (last, post) = match abi.retptr {
-                true => (
-                    "(i32.add (local.get $call) (i32.const 16))",
-                    format!(
-                        r#"(func (export "cabi_post_{interface}#{own_name}") (param i32)
-                          (drop (call $end)))"#
-                    ),
-                ),
-                false => ("(drop (call $end))", String::new()),
-            };
-            writeln!(
-                code,
-                r#"(func (export "{interface}#{own_name}") {params} {returned}
-                  (local $call i32)
-                  (local.set $call (call $begin (i32.const {size})))
-                  {keep}
-                  (call $call{index} {passed})
-                  {give_back}
-                  {last})
-                {post}"#
-            )?;
-            shapes.insert(name.clone(), shape);
-            continue;
-        }
-        writeln!(
-            code,
-            r#"(func (export "[async-lift]{interface}#{own_name}")
-              (param $ticket i32) {params} (result i32)
-              (local $call i32) (local $status i32)
-              (local.set $call (call $begin (i32.const {size})))
-              {keep}
-              (local.set $status (call $call{index} {passed}))
-              (if (i32.eq (i32.and (local.get $status) (i32.const 15)) (i32.const 2))
-                (then
-                  {give_back}
-                  (call $return{index}
-                    (i32.add (local.get $call) (i32.const 16)) (i32.const 1))
-                  (return (call $end))))
-              (call $wait (local.get $call)
-                (i32.shr_u (local.get $status) (i32.const 4)) (local.get $ticket)))
-            (func (export "[callback][async-lift]{interface}#{own_name}")
-              (param $event i32) (param $index i32) (param $state i32) (result i32)
-              (local $call i32) (local $count i32) (local $args i32)
-              (local.set $call (call $context-get))
-              (if (i32.ne (local.get $state) (i32.const 2))
-                (then (return (call $keep-waiting (local.get $call)))))
-              (local.set $count (call $finish (local.get $call) (local.get $index)))
-              {drop_args}
-              {give_back}
-              (call $return{index}
-                (i32.add (local.get $call) (i32.const 16)) (local.get $count))
-              (call $end))"#,
-        )?;
+        build.function(&mut core, is_async);
         shapes.insert(name.clone(), shape);
     }
     if shapes.is_empty() {
         return Ok(None);
-    }
-    for (index, (module, name)) in drops.iter().enumerate() {
-        writeln!(imported, r#"(import "{module}" "{name}" (func $drop{index} (param i32)))"#)?;
     }
     if module != ROOT {
         writeln!(imports, "  import {module};")?;
@@ -512,7 +378,6 @@ interface signal {{ stop: async func(ticket: u32); }}
 interface {own} {{\n{uses}{signatures}}}
 world caller {{\n  import signal;\n{world_uses}{imports}  export {own};\n}}"
     );
-    let wat = format!("(module\n{imported}\n{SHARED}\n{code})");
     let fail = |what: &str, error: String| {
         format_err!("can't make a caller for `{module}`: {what}: {error}")
     };
@@ -522,86 +387,340 @@ world caller {{\n  import signal;\n{world_uses}{imports}  export {own};\n}}"
     let world = resolve
         .select_world(&[package], Some("caller"))
         .map_err(|e| fail("its world", format!("{e:#}")))?;
-    let mut wasm = wat::parse_str(&wat).map_err(|e| fail("its code", e.to_string()))?;
+    let mut wasm = core.finish();
     let bytes = embed_component_metadata(&mut wasm, &resolve, world, StringEncoding::UTF8)
         .and_then(|()| ComponentEncoder::default().validate(true).module(&wasm)?.encode())
         .map_err(|e| fail("encoding", format!("{e:#}")))?;
     Ok(Some(Caller { bytes, interface, functions: shapes }))
 }
 
-/// What the functions have in common. Memory is free again when no call is active, which
-/// suits a prompt.
-///
-/// For each call there are the set of what it waits for, the call and `stop`, whether it was
-/// cancelled before it started, and from byte 16 the result.
-pub const SHARED: &str = r#"
-  (import "abel:caller/signal" "[async-lower]stop" (func $stop (param i32) (result i32)))
-  (import "$root" "[waitable-set-new]" (func $set-new (result i32)))
-  (import "$root" "[waitable-set-drop]" (func $set-drop (param i32)))
-  (import "$root" "[waitable-join]" (func $join (param i32 i32)))
-  (import "$root" "[subtask-cancel]" (func $cancel (param i32) (result i32)))
-  (import "$root" "[subtask-drop]" (func $drop (param i32)))
-  (import "$root" "[context-get-0]" (func $context-get (result i32)))
-  (import "$root" "[context-set-0]" (func $context-set (param i32)))
-  (memory (export "memory") 1)
-  (global $top (mut i32) (i32.const 1024))
-  (global $active (mut i32) (i32.const 0))
-  (global $base (mut i32) (i32.const 1024))
-  (func $allocate (export "cabi_realloc")
-    (param $old i32) (param $old-size i32) (param $align i32) (param $size i32) (result i32)
-    (local $at i32) (local $end i64)
-    (local.set $at (i32.and
-      (i32.add (global.get $top) (i32.sub (local.get $align) (i32.const 1)))
-      (i32.sub (i32.const 0) (local.get $align))))
-    (local.set $end
-      (i64.add (i64.extend_i32_u (local.get $at)) (i64.extend_i32_u (local.get $size))))
-    (if (i64.gt_u (local.get $end) (i64.shl (i64.extend_i32_u (memory.size)) (i64.const 16)))
-      (then
-        (if (i32.eq (i32.const -1)
-              (memory.grow (i32.wrap_i64 (i64.shr_u
-                (i64.sub (i64.add (local.get $end) (i64.const 65535))
-                  (i64.shl (i64.extend_i32_u (memory.size)) (i64.const 16)))
-                (i64.const 16)))))
-          (then (unreachable)))))
-    (global.set $top (i32.wrap_i64 (local.get $end)))
-    (memory.copy (local.get $at) (local.get $old) (local.get $old-size))
-    (local.get $at))
-  (func $begin (param $size i32) (result i32)
-    (global.set $active (i32.add (global.get $active) (i32.const 1)))
-    (call $allocate (i32.const 0) (i32.const 0) (i32.const 8)
-      (i32.add (local.get $size) (i32.const 16))))
-  (func $end (result i32)
-    (global.set $active (i32.sub (global.get $active) (i32.const 1)))
-    (if (i32.eqz (global.get $active)) (then (global.set $top (global.get $base))))
-    (i32.const 0))
-  (func $keep-waiting (param $call i32) (result i32)
-    (i32.or (i32.const 2) (i32.shl (i32.load (local.get $call)) (i32.const 4))))
-  (func $wait (param $call i32) (param $task i32) (param $ticket i32) (result i32)
-    (call $context-set (local.get $call))
-    (i32.store (local.get $call) (call $set-new))
-    (i32.store offset=4 (local.get $call) (local.get $task))
-    ;; The host never returns from `stop` at once.
-    (i32.store offset=8 (local.get $call)
-      (i32.shr_u (call $stop (local.get $ticket)) (i32.const 4)))
-    (call $join (i32.load offset=4 (local.get $call)) (i32.load (local.get $call)))
-    (call $join (i32.load offset=8 (local.get $call)) (i32.load (local.get $call)))
-    (call $keep-waiting (local.get $call)))
-  ;; Ends both, given which one has returned. Returns whether there is a result.
-  (func $finish (param $call i32) (param $done i32) (result i32)
-    (local $other i32) (local $is-stopped i32) (local $state i32)
-    (local.set $is-stopped
-      (i32.eq (local.get $done) (i32.load offset=8 (local.get $call))))
-    (local.set $other
-      (select (i32.load offset=4 (local.get $call)) (i32.load offset=8 (local.get $call))
-        (local.get $is-stopped)))
-    (call $join (local.get $other) (i32.const 0))
-    (local.set $state (call $cancel (local.get $other)))
-    (call $join (local.get $done) (i32.const 0))
-    (call $drop (local.get $done))
-    (call $drop (local.get $other))
-    (i32.store offset=12 (local.get $call)
-      (i32.and (local.get $is-stopped) (i32.eq (local.get $state) (i32.const 3))))
-    (call $set-drop (i32.load (local.get $call)))
-    ;; The call can have returned before it was cancelled.
-    (i32.or (i32.eqz (local.get $is-stopped)) (i32.eq (local.get $state) (i32.const 2))))
-"#;
+/// The parts of a call's block in memory. The result follows them, and then what is borrowed
+/// and what must be dropped.
+pub mod block {
+    /// The set of what the call waits for.
+    pub const SET: u32 = 0;
+    /// The call itself.
+    pub const TASK: u32 = 4;
+    /// The call of `stop`.
+    pub const STOP: u32 = 8;
+    /// Whether it was cancelled before it started.
+    pub const IS_UNSTARTED: u32 = 12;
+    pub const RESULT: u32 = 16;
+}
+
+/// What it takes to make one function.
+struct Build<'a> {
+    resolve: &'a Resolve,
+    sizes: &'a SizeAlign,
+    shared: &'a Shared,
+    /// Where the function that is called comes from.
+    module: &'a str,
+    /// The interface of the function that calls it.
+    interface: &'a str,
+    function: &'a Function,
+    shape: Shape,
+    abi: &'a WasmSignature,
+}
+
+impl Build<'_> {
+    fn function(&self, core: &mut Module, is_async: bool) {
+        let (abi, name) = (self.abi, &self.function.name);
+        let mut params: Vec<_> = abi.params.iter().map(core_type).collect();
+        let results: Vec<_> = abi.results.iter().map(core_type).collect();
+        let lowered = if is_async { format!("[async-lower]{name}") } else { name.clone() };
+        let callee_results = if is_async { &[I32][..] } else { &results };
+        let callee = core.import(self.module, &lowered, &params, callee_results);
+        if abi.retptr {
+            // The caller's block has the result.
+            params.pop();
+        }
+
+        let types: Vec<_> = self.function.params.iter().map(|param| param.ty).collect();
+        let result = self.function.result.as_ref();
+        let size = result.map_or(0, |ty| self.sizes.size(ty).size_wasm32()) as u32;
+        let mut end = block::RESULT + size.next_multiple_of(4);
+        let all_borrowed = self.borrowed(core, &types, &mut end);
+        let args = end.next_multiple_of(8);
+        if !is_async {
+            let size = args - block::RESULT;
+            self.forward(core, callee, &params, &results, &all_borrowed, size);
+            return;
+        }
+
+        // What isn't borrowed is the callee's once it has started.
+        let mut dropper = Dropper {
+            resolve: self.resolve,
+            sizes: self.sizes,
+            function: (self.module, name),
+            module: core,
+            channels: 0,
+            args: CALLBACK_ARGS,
+            in_memory: abi.indirect_params,
+            code: Code::default(),
+        };
+        dropper.fields(&types, if abi.indirect_params { 0 } else { args as usize });
+        let drops = dropper.code;
+        let kept = if drops.is_empty() { &[][..] } else { &params };
+        let size = args + 8 * kept.len() as u32 - block::RESULT;
+
+        let own_name = self.shape.name();
+        let task_return = format!("[task-return]{own_name}");
+        let export = format!("[export]{}", self.interface);
+        let task_return = core.import(&export, &task_return, &[I32, I32], &[]);
+        let shared = self.shared;
+        // The first one is the number of the call, and a list has a length.
+        let mut own_params = vec![I32];
+        own_params.extend(&params);
+        own_params.extend(self.shape.in_memory.then_some(I32));
+        let start = core.function_of(&own_params, &[I32], |code, locals| {
+            let (ticket, passed) = (locals[0], &locals[1..=params.len()]);
+            let (call, status) = (code.local(), code.local());
+            code.number(size as i32).call(shared.begin).set(call);
+            self.keep(code, call, passed, &all_borrowed);
+            for (i, ty) in kept.iter().enumerate() {
+                code.store_as(*ty, call, args + 8 * i as u32, |code| code.get(passed[i]));
+            }
+            self.call(code, call, passed, callee);
+            code.set(status);
+            code.get(status).number(15).and().number(RETURNED).equals().when(|code| {
+                give_back(code, call, &all_borrowed);
+                code.get(call).number(block::RESULT as i32).add().number(1).call(task_return);
+                code.call(shared.end).ret();
+            });
+            code.get(call).get(status).shift_right(4).get(ticket).call(shared.wait);
+        });
+        core.export(format!("[async-lift]{}#{own_name}", self.interface), start);
+        let callback = core.function([I32; 3], &[I32], |code, [_, index, state]| {
+            let (call, count) = (code.local(), code.local());
+            let args_at = code.local();
+            debug_assert_eq!(args_at.0, CALLBACK_ARGS.0);
+            code.call(shared.context_get).set(call);
+            code.get(state).number(RETURNED).differs().when(|code| {
+                code.get(call).call(shared.keep_waiting).ret();
+            });
+            code.get(call).get(index).call(shared.finish).set(count);
+            if !drops.is_empty() {
+                code.load(call, block::IS_UNSTARTED).when(|code| {
+                    match abi.indirect_params {
+                        true => code.load(call, args),
+                        false => code.get(call),
+                    };
+                    code.set(args_at).append(&drops);
+                });
+            }
+            give_back(code, call, &all_borrowed);
+            code.get(call).number(block::RESULT as i32).add().get(count).call(task_return);
+            code.call(shared.end);
+        });
+        core.export(format!("[callback][async-lift]{}#{own_name}", self.interface), callback);
+    }
+
+    /// Makes a function that isn't async.
+    fn forward(
+        &self,
+        core: &mut Module,
+        callee: Func,
+        params: &[ValType],
+        results: &[ValType],
+        all_borrowed: &[Borrowed],
+        size: u32,
+    ) {
+        let (shared, in_memory) = (self.shared, self.abi.retptr);
+        let own_results = if in_memory { &[I32][..] } else { results };
+        let function = core.function_of(params, own_results, |code, passed| {
+            let call = code.local();
+            code.number(size as i32).call(shared.begin).set(call);
+            self.keep(code, call, passed, all_borrowed);
+            // A result that isn't in memory stays on the stack.
+            self.call(code, call, passed, callee);
+            give_back(code, call, all_borrowed);
+            match in_memory {
+                true => code.get(call).number(block::RESULT as i32).add(),
+                false => code.call(shared.end).drop(),
+            };
+        });
+        let name = format!("{}#{}", self.interface, self.shape.name());
+        if in_memory {
+            // It is there until the caller has read it.
+            let post = core.function([I32], &[], |code, _| _ = code.call(shared.end).drop());
+            core.export(format!("cabi_post_{name}"), post);
+        }
+        core.export(name, function);
+    }
+
+    /// The borrowed handles among the parameters. `end` is where there is room for them.
+    fn borrowed(&self, core: &mut Module, types: &[Type], end: &mut u32) -> Vec<Borrowed> {
+        let (mut all, mut flat) = (Vec::new(), 0);
+        for (ty, (offset, _)) in types.iter().zip(self.sizes.field_offsets(types)) {
+            let mut storage = [WasmType::I32; 64];
+            let mut parts = FlatTypes::new(&mut storage);
+            let is_flat = self.resolve.push_flat(ty, &mut parts);
+            let at = flat;
+            flat += if is_flat { parts.to_vec().len() } else { 0 };
+            let Some(drop) = borrowed(self.resolve, core, ty) else { continue };
+            let from = if self.abi.indirect_params { offset.size_wasm32() } else { at };
+            all.push(Borrowed { drop, place: *end, from });
+            *end += 4;
+        }
+        all
+    }
+
+    fn keep(&self, code: &mut Code, call: Local, passed: &[Local], all: &[Borrowed]) {
+        for one in all {
+            code.store(call, one.place, |code| match self.abi.indirect_params {
+                true => code.load(passed[0], one.from as u32),
+                false => code.get(passed[one.from]),
+            });
+        }
+    }
+
+    fn call(&self, code: &mut Code, call: Local, passed: &[Local], callee: Func) {
+        passed.iter().for_each(|param| _ = code.get(*param));
+        if self.abi.retptr {
+            code.get(call).number(block::RESULT as i32).add();
+        }
+        code.call(callee);
+    }
+}
+
+fn give_back(code: &mut Code, call: Local, all: &[Borrowed]) {
+    all.iter().for_each(|one| _ = code.load(call, one.place).call(one.drop));
+}
+
+/// The local of a callback with the address of the arguments that must be dropped.
+const CALLBACK_ARGS: Local = Local(5);
+
+/// The state of a call that has returned.
+pub const RETURNED: i32 = 2;
+/// The state of a call that was cancelled before it started.
+const CANCELLED_UNSTARTED: i32 = 3;
+/// What a function returns to wait for a set, whose number is in the higher bits.
+const WAIT: i32 = 2;
+
+/// What the functions of such components have in common. Memory is free again when no call is
+/// active, which suits a prompt.
+pub struct Shared {
+    pub set_drop: Func,
+    /// Puts something in a set, or takes it out of any.
+    pub join: Func,
+    pub cancel: Func,
+    pub drop: Func,
+    pub context_get: Func,
+    /// Allocates memory like `realloc`.
+    pub allocate: Func,
+    /// Makes the block of a call, with room for some bytes after its first parts.
+    pub begin: Func,
+    /// Ends a call. Returns zero, which also is what a function returns when it is done.
+    pub end: Func,
+    pub keep_waiting: Func,
+    /// Starts to wait for a call or `stop`.
+    pub wait: Func,
+    /// Ends both, given which one has returned. Returns whether there is a result.
+    pub finish: Func,
+    /// Where free memory starts.
+    pub top: Global,
+    /// Where it starts when no call is active.
+    pub base: Global,
+}
+
+impl Shared {
+    pub fn new(core: &mut Module) -> Self {
+        let mut built_in = |name: &str, params: &[ValType], results: &[ValType]| {
+            core.import(ROOT, name, params, results)
+        };
+        let set_new = built_in("[waitable-set-new]", &[], &[I32]);
+        let set_drop = built_in("[waitable-set-drop]", &[I32], &[]);
+        let join = built_in("[waitable-join]", &[I32, I32], &[]);
+        let cancel = built_in("[subtask-cancel]", &[I32], &[I32]);
+        let drop = built_in("[subtask-drop]", &[I32], &[]);
+        let context_get = built_in("[context-get-0]", &[], &[I32]);
+        let context_set = built_in("[context-set-0]", &[I32], &[]);
+        let stop = core.import(SIGNAL, "[async-lower]stop", &[I32], &[I32]);
+        let (top, active, base) = (core.global(1024), core.global(0), core.global(1024));
+        let allocate = Self::allocate(core, top);
+        core.export("cabi_realloc", allocate);
+
+        let begin = core.function([I32], &[I32], |code, [size]| {
+            code.get_global(active).number(1).add().set_global(active);
+            code.number(0).number(0).number(8);
+            code.get(size).number(block::RESULT as i32).add().call(allocate);
+        });
+        let end = core.function([], &[I32], |code, []| {
+            code.get_global(active).number(1).sub().set_global(active);
+            code.get_global(active)
+                .is_zero()
+                .when(|code| _ = code.get_global(base).set_global(top));
+            code.number(0);
+        });
+        let keep_waiting = core.function([I32], &[I32], |code, [call]| {
+            code.load(call, block::SET).shift_left(4).number(WAIT).or();
+        });
+        let wait = core.function([I32; 3], &[I32], |code, [call, task, ticket]| {
+            code.get(call).call(context_set);
+            code.store(call, block::SET, |code| code.call(set_new));
+            code.store(call, block::TASK, |code| code.get(task));
+            // The host never returns from `stop` at once.
+            code.store(call, block::STOP, |code| code.get(ticket).call(stop).shift_right(4));
+            code.load(call, block::TASK).load(call, block::SET).call(join);
+            code.load(call, block::STOP).load(call, block::SET).call(join);
+            code.get(call).call(keep_waiting);
+        });
+        let finish = core.function([I32; 2], &[I32], |code, [call, done]| {
+            let (other, is_stopped, state) = (code.local(), code.local(), code.local());
+            code.get(done).load(call, block::STOP).equals().set(is_stopped);
+            code.load(call, block::TASK).load(call, block::STOP).get(is_stopped);
+            code.op(Instruction::Select).set(other);
+            code.get(other).number(0).call(join);
+            code.get(other).call(cancel).set(state);
+            code.get(done).number(0).call(join);
+            code.get(done).call(drop);
+            code.get(other).call(drop);
+            code.store(call, block::IS_UNSTARTED, |code| {
+                code.get(is_stopped).get(state).number(CANCELLED_UNSTARTED).equals().and()
+            });
+            code.load(call, block::SET).call(set_drop);
+            // The call can have returned before it was cancelled.
+            code.get(is_stopped).is_zero().get(state).number(RETURNED).equals().or();
+        });
+        Self {
+            set_drop,
+            join,
+            cancel,
+            drop,
+            context_get,
+            allocate,
+            begin,
+            end,
+            keep_waiting,
+            wait,
+            finish,
+            top,
+            base,
+        }
+    }
+
+    fn allocate(core: &mut Module, top: Global) -> Func {
+        use Instruction::*;
+        // The bytes of memory that there are.
+        let available = |code: &mut Code| {
+            code.op(MemorySize(0)).op(I64ExtendI32U).op(I64Const(16)).op(I64Shl);
+        };
+        core.function([I32; 4], &[I32], |code, [old, old_size, align, size]| {
+            let (at, end) = (code.local(), code.local_as(ValType::I64));
+            code.get_global(top).get(align).number(1).sub().add();
+            code.number(0).get(align).sub().and().set(at);
+            code.get(at).op(I64ExtendI32U).get(size).op(I64ExtendI32U).op(I64Add).set(end);
+            code.get(end);
+            available(code);
+            code.op(I64GtU).when(|code| {
+                code.get(end).op(I64Const(0xffff)).op(I64Add);
+                available(code);
+                code.op(I64Sub).op(I64Const(16)).op(I64ShrU).op(I32WrapI64).op(MemoryGrow(0));
+                code.number(-1).equals().when(|code| _ = code.op(Unreachable));
+            });
+            code.get(end).op(I32WrapI64).set_global(top);
+            code.get(at).get(old).get(old_size).op(MemoryCopy { src_mem: 0, dst_mem: 0 });
+            code.get(at);
+        })
+    }
+}

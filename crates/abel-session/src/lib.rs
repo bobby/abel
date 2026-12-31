@@ -1,5 +1,6 @@
 //! Wasmtime host for the REPL, macros and tests.
 
+mod asm;
 mod bridge;
 mod caller;
 mod calls;

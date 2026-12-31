@@ -9,8 +9,9 @@
 //! number of the session. An operation never returns at once. Until it is done it is a call
 //! like those of async imports, and it is cancelled in the same way (see `caller.rs`).
 
+use crate::asm::{self, Code, Local, Module};
 use crate::bridge::{Layout, Memory, Part, Signature};
-use crate::caller::{Names, SHARED, functions_of};
+use crate::caller::{self, Names, Shared, functions_of};
 use crate::calls::{Expected, New, Signal};
 use crate::host::{Host, Running};
 use crate::prelude;
@@ -18,6 +19,7 @@ use abel_compiler::wit::Import;
 use abel_wit::Packages;
 use std::collections::HashSet;
 use std::sync::Arc;
+use wasm_encoder::ValType::{I32, I64};
 use wasmtime::component::{Func, Val};
 use wasmtime::{Result, format_err};
 use wit_component::{ComponentEncoder, StringEncoding, embed_component_metadata};
@@ -111,7 +113,7 @@ pub fn sources(packages: &Packages, import: &Import) -> Vec<Source> {
 }
 
 pub fn component(packages: &Packages, source: &Source, interface: &str) -> Result<Vec<u8>> {
-    let Source { is_future, item, uses, size, .. } = source;
+    let Source { is_future, item, uses, .. } = source;
     let kind = if *is_future { "future" } else { "stream" };
     let ty = item.as_ref().map_or(kind.to_owned(), |item| format!("{kind}<{item}>"));
     let list = item.as_deref().unwrap_or("u8");
@@ -132,134 +134,7 @@ interface {own} {{
 }}
 world flow {{ import signal; export {own}; }}"
     );
-    let module = format!("[export]{interface}");
-    let number = if item.is_some() { "0" } else { "unit" };
-    // Reads use blocks of one size, which are used again: a stream can be read for a long
-    // time while another read of the same component waits.
-    let room = 24 + (*size).max(1 << 16);
-    let (count_param, max, count, read_count) = match is_future {
-        true => ("", "", "", "(i32.eqz (i32.and (local.get $code) (i32.const 15)))"),
-        false => (
-            "i32",
-            "(local.get $max)",
-            "(local.get $count)",
-            "(i32.shr_u (local.get $code) (i32.const 4))",
-        ),
-    };
-    // What nobody took can have resources, which the session keeps.
-    let given = match *is_future {
-        true => "(i32.eqz (i32.and (local.get $code) (i32.const 15)))",
-        false => "(i32.shr_u (local.get $code) (i32.const 4))",
-    };
-    let kept = match source.has_resources {
-        true => format!("(i32.sub (i32.load offset=20 (local.get $call)) {given})"),
-        false => "(i32.const 0)".to_owned(),
-    };
-    let given = if source.has_resources { given } else { "(i32.const 0)" };
-    // Items without data are only counted.
-    let read_count = if item.is_some() { read_count } else { "(i32.const 0)" };
-    let lift = |name: &str, params: &str, start: &str, finish: &str, cancel: &str| {
-        format!(
-            r#"(func (export "[async-lift]{interface}#{name}")
-              (param $ticket i32) (param $handle i32) {params} (result i32)
-              (local $call i32) (local $code i32)
-              {start}
-              (if (i32.ne (local.get $code) (i32.const -1))
-                (then {finish} (return (i32.const 0))))
-              (call $wait (local.get $call) (local.get $handle) (local.get $ticket)))
-            (func (export "[callback][async-lift]{interface}#{name}")
-              (param $event i32) (param $index i32) (param $code i32) (result i32)
-              (local $call i32) (local $stop i32)
-              (local.set $call (call $context-get))
-              (local.set $stop (i32.load offset=8 (local.get $call)))
-              (if (i32.eq (local.get $event) (i32.const 1))
-                (then
-                  (if (i32.ne (local.get $code) (i32.const 2))
-                    (then (return (call $keep-waiting (local.get $call)))))
-                  (call $join (i32.load offset=4 (local.get $call)) (i32.const 0))
-                  (call $join (local.get $stop) (i32.const 0))
-                  (local.set $code
-                    (call {cancel} (i32.load offset=4 (local.get $call)))))
-                (else
-                  (call $join (i32.load offset=4 (local.get $call)) (i32.const 0))
-                  (call $join (local.get $stop) (i32.const 0))
-                  (drop (call $cancel (local.get $stop)))))
-              (call $drop (local.get $stop))
-              (call $set-drop (i32.load (local.get $call)))
-              {finish}
-              (i32.const 0))"#
-        )
-    };
-    let read_function = lift(
-        "read",
-        "(param $max i32)",
-        &format!(
-            "(local.set $call (call $block))
-             (local.set $code (call $read (local.get $handle)
-               (i32.add (local.get $call) (i32.const 24)) {max}))"
-        ),
-        &format!(
-            "(call $return-read (i32.add (local.get $call) (i32.const 24))
-               {read_count} (local.get $code))
-             (i32.store (local.get $call) (global.get $free))
-             (global.set $free (local.get $call))"
-        ),
-        "$cancel-read",
-    );
-    let write_function = lift(
-        "write",
-        "(param $count i32) (param $items i32) (param $length i32)",
-        &format!(
-            "(local.set $call (call $begin (i32.const 8)))
-             (i32.store offset=16 (local.get $call) (local.get $items))
-             (i32.store offset=20 (local.get $call) (local.get $length))
-             (local.set $code (call $write (local.get $handle) (local.get $items) {count}))"
-        ),
-        &format!(
-            "(call $return-write
-               (i32.add (i32.load offset=16 (local.get $call))
-                 (i32.mul {given} (i32.const {size})))
-               {kept} (local.get $code))
-             (drop (call $end))"
-        ),
-        "$cancel-write",
-    );
-    let wat = format!(
-        r#"(module
-  (import "{module}" "[{kind}-new-{number}]adopt" (func $new (result i64)))
-  (import "{module}" "[async-lower][{kind}-read-{number}]adopt"
-    (func $read (param i32 i32 {count_param}) (result i32)))
-  (import "{module}" "[async-lower][{kind}-write-{number}]adopt"
-    (func $write (param i32 i32 {count_param}) (result i32)))
-  (import "{module}" "[{kind}-cancel-read-{number}]adopt"
-    (func $cancel-read (param i32) (result i32)))
-  (import "{module}" "[{kind}-cancel-write-{number}]adopt"
-    (func $cancel-write (param i32) (result i32)))
-  (import "{module}" "[{kind}-drop-readable-{number}]adopt" (func $drop-reader (param i32)))
-  (import "{module}" "[{kind}-drop-writable-{number}]adopt" (func $drop-writer (param i32)))
-  (import "{module}" "[task-return]read" (func $return-read (param i32 i32 i32)))
-  (import "{module}" "[task-return]write" (func $return-write (param i32 i32 i32)))
-  {SHARED}
-  ;; The calls of `read` that are over.
-  (global $free (mut i32) (i32.const 0))
-  ;; Such blocks stay, and the others come after them.
-  (func $block (result i32)
-    (local $block i32)
-    (local.set $block (global.get $free))
-    (if (local.get $block)
-      (then (global.set $free (i32.load (local.get $block))) (return (local.get $block))))
-    (local.set $block
-      (call $allocate (i32.const 0) (i32.const 0) (i32.const 8) (i32.const {room})))
-    (global.set $base (global.get $top))
-    (local.get $block))
-  (func (export "{interface}#adopt") (param i32) (result i32) (local.get 0))
-  (func (export "{interface}#release") (param i32) (result i32) (local.get 0))
-  (func (export "{interface}#make") (result i64) (call $new))
-  (func (export "{interface}#drop-reader") (param i32) (call $drop-reader (local.get 0)))
-  (func (export "{interface}#drop-writer") (param i32) (call $drop-writer (local.get 0)))
-  {read_function}
-  {write_function})"#
-    );
+    let mut wasm = core_module(source, interface);
     let fail = |what: &str, error: String| format_err!("can't make a `{ty}`: {what}: {error}");
     let mut resolve = packages.resolve().clone();
     let package =
@@ -267,10 +142,210 @@ world flow {{ import signal; export {own}; }}"
     let world = resolve
         .select_world(&[package], Some("flow"))
         .map_err(|e| fail("its world", format!("{e:#}")))?;
-    let mut wasm = wat::parse_str(&wat).map_err(|e| fail("its code", e.to_string()))?;
     embed_component_metadata(&mut wasm, &resolve, world, StringEncoding::UTF8)
         .and_then(|()| ComponentEncoder::default().validate(true).module(&wasm)?.encode())
         .map_err(|e| fail("encoding", format!("{e:#}")))
+}
+
+/// What a call's block has after the first parts, which are those of `Shared`.
+mod block {
+    /// Where the items of a read start.
+    pub const ITEMS: u32 = 24;
+    /// The address and number of the items to write.
+    pub const FROM: u32 = 16;
+    pub const COUNT: u32 = 20;
+    /// While the block is free, the next free one.
+    pub const NEXT: u32 = 0;
+}
+
+/// The operations return this if they must wait.
+const BLOCKED: i32 = -1;
+/// The event for a change of a call, which here is that of `stop`.
+const EVENT_SUBTASK: i32 = 1;
+
+/// The component's code. Its functions have the names that `component` declares.
+fn core_module(source: &Source, interface: &str) -> Vec<u8> {
+    let &Source { is_future, has_resources, size, .. } = source;
+    let mut core = Module::default();
+    let shared = &Shared::new(&mut core);
+    let has_items = source.item.is_some();
+    let kind = if is_future { "future" } else { "stream" };
+    let number = if has_items { "0" } else { "unit" };
+    let module = format!("[export]{interface}");
+    let new = core.import(&module, &format!("[{kind}-new-{number}]adopt"), &[], &[I64]);
+    // A future has only one item, so its operations don't take a number.
+    let transfer: &[_] = if is_future { &[I32; 2] } else { &[I32; 3] };
+    let mut operation = |name: &str| {
+        let own = core.import(
+            &module,
+            &format!("[async-lower][{kind}-{name}-{number}]adopt"),
+            transfer,
+            &[I32],
+        );
+        let cancel = format!("[{kind}-cancel-{name}-{number}]adopt");
+        let cancel = core.import(&module, &cancel, &[I32], &[I32]);
+        let end = core.import(&module, &format!("[task-return]{name}"), &[I32; 3], &[]);
+        (own, cancel, end)
+    };
+    let (read, cancel_read, return_read) = operation("read");
+    let (write, cancel_write, return_write) = operation("write");
+    for (name, end) in [("drop-reader", "readable"), ("drop-writer", "writable")] {
+        let drop = format!("[{kind}-drop-{end}-{number}]adopt");
+        let drop = core.import(&module, &drop, &[I32], &[]);
+        let own = core.function([I32], &[], |code, [handle]| _ = code.get(handle).call(drop));
+        core.export(format!("{interface}#{name}"), own);
+    }
+    for name in ["adopt", "release"] {
+        let own = core.function([I32], &[I32], |code, [handle]| _ = code.get(handle));
+        core.export(format!("{interface}#{name}"), own);
+    }
+    let make = core.function([], &[I64], |code, []| _ = code.call(new));
+    core.export(format!("{interface}#make"), make);
+
+    // Reads use blocks of one size, which are used again: a stream can be read for a long
+    // time while another read of the same component waits.
+    let free = core.global(0);
+    let room = block::ITEMS + size.max(1 << 16);
+    let new_block = core.function([], &[I32], |code, []| {
+        let block = code.local();
+        code.get_global(free).set(block);
+        code.get(block).when(|code| {
+            code.load(block, block::NEXT).set_global(free);
+            code.get(block).ret();
+        });
+        code.number(0).number(0).number(8).number(room as i32).call(shared.allocate).set(block);
+        // Such blocks stay, and the others come after them.
+        code.get_global(shared.top).set_global(shared.base);
+        code.get(block);
+    });
+    // How many items an operation passed on, given its result.
+    let passed = |code: &mut Code, result: Local| {
+        match is_future {
+            true => code.get(result).number(15).and().is_zero(),
+            false => code.get(result).shift_right(4),
+        };
+    };
+
+    let own = Operation { name: "read", params: 1, cancel: cancel_read };
+    own.add(
+        &mut core,
+        shared,
+        interface,
+        |code, call, handle, params| {
+            code.call(new_block).set(call);
+            code.get(handle).get(call).number(block::ITEMS as i32).add();
+            if !is_future {
+                code.get(params[0]);
+            }
+            code.call(read);
+        },
+        |code, call, result| {
+            code.get(call).number(block::ITEMS as i32).add();
+            // Items without data are only counted.
+            match has_items {
+                true => passed(code, result),
+                false => _ = code.number(0),
+            }
+            code.get(result).call(return_read);
+            code.store(call, block::NEXT, |code| code.get_global(free));
+            code.get(call).set_global(free);
+        },
+    );
+    let own = Operation { name: "write", params: 3, cancel: cancel_write };
+    own.add(
+        &mut core,
+        shared,
+        interface,
+        |code, call, handle, params| {
+            let [count, items, length] = params[..] else { unreachable!("it has these") };
+            code.number(8).call(shared.begin).set(call);
+            code.store(call, block::FROM, |code| code.get(items));
+            code.store(call, block::COUNT, |code| code.get(length));
+            code.get(handle).get(items);
+            if !is_future {
+                code.get(count);
+            }
+            code.call(write);
+        },
+        |code, call, result| {
+            // What nobody took can have resources, which the session keeps.
+            code.load(call, block::FROM);
+            if has_resources {
+                passed(code, result);
+                code.number(size as i32).mul().add();
+                code.load(call, block::COUNT);
+                passed(code, result);
+                code.sub();
+            } else {
+                code.number(0);
+            }
+            code.get(result).call(return_write);
+            code.call(shared.end).drop();
+        },
+    );
+    core.finish()
+}
+
+/// An operation that can wait and be cancelled.
+struct Operation {
+    name: &'static str,
+    /// How many parameters it has besides the number of the call and the end.
+    params: usize,
+    cancel: asm::Func,
+}
+
+impl Operation {
+    /// Adds its functions. `start` sets the block of the call and puts the first result on the
+    /// stack, and `finish` returns the last one.
+    fn add(
+        &self,
+        core: &mut Module,
+        shared: &Shared,
+        interface: &str,
+        start: impl FnOnce(&mut Code, Local, Local, &[Local]),
+        finish: impl Fn(&mut Code, Local, Local),
+    ) {
+        let params = vec![I32; 2 + self.params];
+        let function = core.function_of(&params, &[I32], |code, locals| {
+            let (ticket, handle) = (locals[0], locals[1]);
+            let (call, result) = (code.local(), code.local());
+            start(code, call, handle, &locals[2..]);
+            code.set(result);
+            code.get(result).number(BLOCKED).differs().when(|code| {
+                finish(code, call, result);
+                code.number(0).ret();
+            });
+            code.get(call).get(handle).get(ticket).call(shared.wait);
+        });
+        core.export(format!("[async-lift]{interface}#{}", self.name), function);
+        let callback = core.function([I32; 3], &[I32], |code, [event, _, result]| {
+            let (call, stop) = (code.local(), code.local());
+            code.call(shared.context_get).set(call);
+            code.load(call, caller::block::STOP).set(stop);
+            let leave_set = |code: &mut Code| {
+                code.load(call, caller::block::TASK).number(0).call(shared.join);
+                code.get(stop).number(0).call(shared.join);
+            };
+            code.get(event).number(EVENT_SUBTASK).equals().when_else(
+                |code| {
+                    code.get(result).number(caller::RETURNED).differs().when(|code| {
+                        code.get(call).call(shared.keep_waiting).ret();
+                    });
+                    leave_set(code);
+                    code.load(call, caller::block::TASK).call(self.cancel).set(result);
+                },
+                |code| {
+                    leave_set(code);
+                    code.get(stop).call(shared.cancel).drop();
+                },
+            );
+            code.get(stop).call(shared.drop);
+            code.load(call, caller::block::SET).call(shared.set_drop);
+            finish(code, call, result);
+            code.number(0);
+        });
+        core.export(format!("[callback][async-lift]{interface}#{}", self.name), callback);
+    }
 }
 
 /// The interface of a component for one kind of stream or future.

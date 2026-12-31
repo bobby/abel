@@ -47,6 +47,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "wac-graph",
+ "wasm-encoder 0.258.0",
  "wasmprinter 0.258.0",
  "wasmtime",
  "wasmtime-wasi",
