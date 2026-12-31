@@ -47,9 +47,14 @@ impl Project {
     }
 
     fn abel_with(&self, args: &[&str], input: &str) -> Output {
+        self.abel_in("", args, input)
+    }
+
+    /// Runs `abel` in one of the project's directories.
+    fn abel_in(&self, directory: &str, args: &[&str], input: &str) -> Output {
         let mut child = Command::new(env!("CARGO_BIN_EXE_abel"))
             .args(args)
-            .current_dir(self.path())
+            .current_dir(self.path().join(directory))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -411,6 +416,117 @@ world till { import stock; export price: func(name: string) -> string; }";
 (till/price \"tea\")";
     let expected = "in user\n(some (s/->item \"tea\" 450)) : (Option item)\n\"high\" : string\n";
     assert_eq!(stdout(till.abel_with(&["repl"], input)), expected);
+}
+
+/// A project uses the source, the WIT and the components of others.
+#[test]
+fn projects_that_depend_on_others() {
+    let shop = "package demo:shop@1.0.0;
+interface stock { find: func(name: string) -> option<s64>; }
+world shop { export stock; }";
+    let all = Project::empty();
+    let abel = |directory: &str, args: &[&str], input: &str| all.abel_in(directory, args, input);
+    all.write("shop/abel.edn", "{:wit [\"shop.wit\"] :world \"shop\"}");
+    all.write("shop/shop.wit", shop);
+    all.write(
+        "shop/src/shop.abel",
+        "(ns shop) (defn ^:export find [name] (if (= name \"tea\") (some 450) (none)))",
+    );
+    stdout(abel("shop", &["build", "-o", "../pricing/shop.wasm"], ""));
+
+    // Its own export matters only when it is built itself.
+    all.write("money/abel.edn", "{}");
+    all.write(
+        "money/src/money.abel",
+        "(ns money) (defn ^:export show [^s64 cents] (str \"$\" (quot cents 100)))
+         (defn ^:main demo [] (println (show 100)))",
+    );
+    all.write(
+        "pricing/abel.edn",
+        "{:deps [\"../money\"] :wit [\"wit\"] :components [\"shop.wasm\"]}",
+    );
+    all.write("pricing/wit/shop.wit", shop);
+    all.write(
+        "pricing/src/pricing/core.abel",
+        "(ns pricing.core (:require [money] [\"demo:shop/stock\" :as stock]))
+         (defn price [name] (if-let [cents (stock/find name)] (money/show cents) \"unknown\"))",
+    );
+    let till = "{:deps [\"../pricing\" \"../money\"] :wit [\"till.wit\"] :world \"till\"}";
+    all.write("till/abel.edn", till);
+    all.write(
+        "till/till.wit",
+        "package demo:till; world till { import demo:shop/stock@1.0.0;
+           export price: func(name: string) -> string; }
+         package demo:shop@1.0.0 { interface stock { find: func(name: string) -> option<s64>; }
+           world shop { export stock; } }",
+    );
+    all.write(
+        "till/src/till.abel",
+        "(ns till (:require [pricing.core :as pricing] [money]))
+         (defn ^:export price [name] (str (pricing/price name) \"!\"))",
+    );
+    let call = ["run", "--invoke", "price(\"tea\")"];
+    assert_eq!(stdout(abel("till", &call, "")), "\"$4!\"\n");
+    let input = "(ns user (:require [till] [money]))\n(till/price \"pie\")\n(money/show 200)";
+    let expected = "in user\n\"unknown!\" : string\n\"$2\" : string\n";
+    assert_eq!(stdout(abel("till", &["repl"], input)), expected);
+
+    // Two namespaces require one with a mistake, which is reported once.
+    let money = std::fs::read_to_string(all.path().join("money/src/money.abel")).unwrap();
+    all.write("money/src/money.abel", &money.replace("quot", "quit"));
+    let error = stderr(abel("till", &["check"], ""));
+    assert_eq!(error.matches("error").count(), 1, "{error}");
+    assert!(error.contains("--> ../money/src/money.abel:1:"), "{error}");
+    all.write("money/src/money.abel", &money);
+
+    // The component of `pricing` is a part of what is built.
+    let output = stdout(abel("till", &["build", "-o", "till.wasm"], ""));
+    assert!(output.contains(", with ../pricing/shop.wasm)"), "{output}");
+    let call = ["run", "till.wasm", "--invoke", "price(\"tea\")"];
+    let alone = Project::empty();
+    std::fs::copy(all.path().join("till/till.wasm"), alone.path().join("till.wasm")).unwrap();
+    assert_eq!(stdout(alone.abel(&call)), "\"$4!\"\n");
+    let output = stdout(abel("till", &["build", "-o", "till.wasm", "--no-components"], ""));
+    assert!(!output.contains("with"), "{output}");
+    let error = stderr(abel("till", &call, ""));
+    assert!(error.contains("demo:shop/stock@1.0.0"), "{error}");
+
+    // Another version of the component than what the program needs.
+    let newer = shop.replace("1.0.0", "1.1.0");
+    all.write("shop/shop.wit", &newer);
+    stdout(abel("shop", &["build", "-o", "../pricing/shop.wasm"], ""));
+    let error = stderr(abel("till", &["build"], ""));
+    assert!(error.contains("several versions of `demo:shop/stock`"), "{error}");
+    let core = std::fs::read_to_string(all.path().join("pricing/src/pricing/core.abel")).unwrap();
+    all.write("pricing/src/pricing/core.abel", &core.replace("/stock\"", "/stock@1.0.0\""));
+    let error = stderr(abel("till", &["build"], ""));
+    let message = "the program needs `demo:shop/stock@1.0.0`, but ../pricing/shop.wasm has \
+                   another version: `demo:shop/stock@1.1.0`";
+    assert!(error.contains(message), "{error}");
+
+    all.write("pricing/wit/shop.wit", &newer);
+    let error = stderr(abel("till", &["check"], ""));
+    let message = "this project and `../pricing` need different versions of a WIT package: \
+                   `demo:shop@1.0.0` and `demo:shop@1.1.0`";
+    assert!(error.contains(message), "{error}");
+    all.write("pricing/wit/shop.wit", &shop.replace("s64", "s32"));
+    let error = stderr(abel("till", &["check"], ""));
+    assert!(error.contains("the WIT packages of `../pricing` don't fit"), "{error}");
+    assert!(error.contains("`demo:shop/stock@1.0.0#find` has another type"), "{error}");
+
+    all.write("pricing/wit/shop.wit", shop);
+    all.write("till/src/money.abel", "(ns money)");
+    let error = stderr(abel("till", &["check"], ""));
+    assert!(error.contains("this project and `../money` both have `money`"), "{error}");
+    for (settings, message) in [
+        ("{:deps [\"src\"]}", "\"src\" isn't a project"),
+        ("{:deps [\"../nope\"]}", "`../nope` doesn't exist"),
+        ("{:deps \"../money\"}", "expected a vector of strings"),
+    ] {
+        all.write("till/abel.edn", settings);
+        let error = stderr(abel("till", &["check"], ""));
+        assert!(error.contains(message), "{settings}: {error}");
+    }
 }
 
 /// `:components` can have async functions, and import from each other.

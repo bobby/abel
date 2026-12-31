@@ -37,7 +37,7 @@ fn wasi_is_always_there() {
     let wit =
         "package a:b; world w { import wasi:http/types@0.3.0; include wasi:cli/imports@0.3.0; }";
     let root = write("uses", &[("w.wit", wit)]);
-    let packages = Packages::load(&[root], &[], None).unwrap();
+    let packages = Packages::load(&[root], &[], &[], None).unwrap();
     assert_eq!(names(&packages)[1..], ALL);
 }
 
@@ -46,7 +46,7 @@ fn what_a_project_has_itself_wins() {
     let main = "package a:b; world w { import wasi:clocks/mine@0.3.0; }";
     let clocks = "package wasi:clocks@0.3.0; interface mine { f: func(); }";
     let root = write("own", &[("w.wit", main), ("deps/clocks.wit", clocks)]);
-    let packages = Packages::load(&[root], &[], None).unwrap();
+    let packages = Packages::load(&[root], &[], &[], None).unwrap();
     // Those that need more than this one has are left out.
     let expected = ["a:b", "wasi:clocks@0.3.0", "wasi:random@0.3.0"];
     assert_eq!(names(&packages), expected);
@@ -54,14 +54,14 @@ fn what_a_project_has_itself_wins() {
     let clocks = include_str!("../wit/clocks.wit");
     let main = "package a:b; world w { import wasi:clocks/system-clock@0.3.0; }";
     let root = write("same", &[("w.wit", main), ("deps/clocks/clocks.wit", clocks)]);
-    let packages = Packages::load(&[root], &[], None).unwrap();
+    let packages = Packages::load(&[root], &[], &[], None).unwrap();
     assert_eq!(names(&packages)[1..], ALL);
 
     // Another version is the only one too.
     let clocks = clocks.replace("0.3.0", "0.2.0");
     let main = "package a:b; world w { import wasi:clocks/system-clock@0.2.0; }";
     let root = write("older", &[("w.wit", main), ("deps/clocks.wit", &clocks)]);
-    let packages = Packages::load(&[root], &[], None).unwrap();
+    let packages = Packages::load(&[root], &[], &[], None).unwrap();
     assert!(names(&packages).contains(&"wasi:clocks@0.2.0".to_owned()));
     assert!(!names(&packages).contains(&"wasi:clocks@0.3.0".to_owned()));
 }
@@ -69,6 +69,6 @@ fn what_a_project_has_itself_wins() {
 #[test]
 fn mistakes_in_a_project_are_reported() {
     let root = write("wrong", &[("w.wit", "package a:b; world w { import wasi:no/such; }")]);
-    let error = Packages::load(&[root], &[], None).err().unwrap();
+    let error = Packages::load(&[root], &[], &[], None).err().unwrap();
     assert!(error.contains("wasi:no"), "{error}");
 }

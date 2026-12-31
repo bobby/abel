@@ -1531,16 +1531,40 @@ world and dependencies:
 ```clojure
 {:paths ["src"]             ; where namespaces are found, "src" by default
  :test-paths ["test"]       ; where those are that only tests use, "test" by default
+ :deps ["../pricing"]       ; other projects whose namespaces it uses
  :wit ["wit"]               ; WIT packages, as files or directories
  :world "demo:math/math"    ; can be left out if there is only one
- :components ["shop.wasm"]} ; implement imports in `abel repl` and `abel run`
+ :components ["shop.wasm"]} ; implement imports
 ```
 
 The namespace `shop.pricing` is in `shop/pricing.abel`. A file can also be built or run
 on its own; then its `^:export` functions become a world with inferred types.
 
-The first version supports local Abel source
-and WIT packages. A package registry is out of scope.
+A project can use three kinds of local dependencies:
+
+- **Other projects**, by their directories in `:deps`. Their namespaces can be required, and
+  are compiled as a part of the program, so generic functions and macros work as usual. Their
+  WIT packages, components and own `:deps` count too. Their worlds, tests and exports don't:
+  `^:export`, `^:main` and `^:http-handler` mean something only in the project that is built. An
+  exported function that others use as well needs annotations where its types came from WIT.
+- **WIT packages**, for what the host or another component will implement.
+- **Components**, in any language. They contain their WIT. In `abel repl`, `abel run` and `abel
+  test` they run beside the program. `abel build` includes those that the program needs, directly
+  or for another component, so the result only imports what none of them has. With
+  `--no-components` it imports what they implement, for composing it elsewhere.
+
+Conflicts are errors, because no choice between them would be right for everyone:
+
+- A namespace that two of the projects have.
+- WIT packages with different versions in different projects, or with the same version and
+  different contents. The project that is built can settle the first kind: if its own `:wit` has
+  all of those versions, each `:require` names the one it means.
+- An import whose interface a component has only in another version. The component model
+  would take these for unrelated interfaces, and the import would just be missing.
+
+If several components have the same interface, the first one is used, and those of the project
+itself come before those of its dependencies. There are no version numbers for projects, and
+nothing is downloaded: a package registry is out of scope.
 
 ## 10. Performance targets
 

@@ -48,6 +48,9 @@ enum Command {
         /// Where to write the component
         #[arg(short, long, value_name = "FILE")]
         output: Option<PathBuf>,
+        /// Import what the project's `:components` implement, instead of including them
+        #[arg(long)]
+        no_components: bool,
     },
     /// Run the tests of a source file or the current project
     Test {
@@ -158,19 +161,29 @@ fn run(command: Command) -> Result<ExitCode> {
             program.host.grants.args = arguments(file.as_deref(), args);
             return start(&program, invoke.as_deref(), source, &built.compiler.sources);
         }
-        Command::Build { file, output } => {
+        Command::Build { file, output, no_components } => {
             let built = Built::new(file.as_deref())?;
             let output = output.unwrap_or(built.output);
             if let Some(directory) = output.parent() {
                 std::fs::create_dir_all(directory)
                     .map_err(|e| plain(format!("{}: {e}", directory.display())))?;
             }
-            std::fs::write(&output, &built.component.bytes)
+            let (bytes, included) = match &built.project {
+                Some(project) if !no_components => {
+                    project.compose(&built.component.bytes).map_err(|e| plain(format!("{e:#}")))?
+                }
+                _ => (built.component.bytes.clone(), Vec::new()),
+            };
+            std::fs::write(&output, &bytes)
                 .map_err(|e| plain(format!("{}: {e}", output.display())))?;
+            let with = match included.is_empty() {
+                true => String::new(),
+                false => format!(", with {}", included.join(", ")),
+            };
             println!(
-                "wrote {} ({} bytes, of which {} are code)",
+                "wrote {} ({} bytes, of which {} are code{with})",
                 output.display(),
-                built.component.bytes.len(),
+                bytes.len(),
                 built.component.core_size
             );
             if built.component.known_hashes {

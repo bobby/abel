@@ -206,8 +206,9 @@ in the next form.
 [examples/math](examples/math) is a project that implements a WIT world. In its
 directory, the same commands work without a file name. A project can also use other
 components: `(:require ["demo:shop/stock" :as stock])` imports a WIT interface, and
-`:components` in `abel.edn` lists what implements it in `abel repl`, `abel run` and
-`abel test`. They can import from each other, and their functions can be async.
+`:components` in `abel.edn` lists what implements it. They can import from each other, and
+their functions can be async. `abel build` makes them a part of the result, unless
+`--no-components` is there. `:deps ["../pricing"]` lets a project use the namespaces of another.
 
 Clocks and random values are there too:
 

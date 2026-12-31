@@ -30,6 +30,11 @@ pub(crate) type Result<T> = std::result::Result<T, Vec<Diagnostic>>;
 pub trait Loader {
     /// The name and text of the file that defines a namespace, if there is one.
     fn load(&self, namespace: &str) -> std::result::Result<Option<(String, String)>, String>;
+
+    /// Whether a namespace belongs to another project, whose exports aren't those of this one.
+    fn is_dependency(&self, _: &str) -> bool {
+        false
+    }
 }
 
 pub struct NoLoader;
@@ -233,6 +238,27 @@ pub(crate) fn export_mark(name: &Form) -> std::result::Result<Option<Export>, Di
         }
     }
     Ok(None)
+}
+
+/// Makes an exported definition an ordinary one.
+fn remove_exports(form: &mut Form) {
+    if !is_definition(form) {
+        return;
+    }
+    let Kind::List(items) = &mut form.kind else { return };
+    let Some(name) = items.get_mut(1) else { return };
+    let is_export = |key: &Form| {
+        let marks = ENTRIES.iter().map(|entry| entry.mark).chain(["export"]);
+        matches!(&key.kind, Kind::Keyword(k) if k.namespace.is_none()
+            && marks.into_iter().any(|mark| *k.name == *mark))
+    };
+    name.meta.retain(|meta| !is_export(meta));
+    for meta in &mut name.meta {
+        if let Kind::Map(entries) = &mut meta.kind {
+            let kept = entries.chunks(2).filter(|entry| !is_export(&entry[0]));
+            *entries = kept.flatten().cloned().collect();
+        }
+    }
 }
 
 /// The string after the name of a definition.
@@ -783,11 +809,13 @@ impl Compiler {
             Err(error) => return Err(message(error)),
         };
         self.loading.push((namespace.to_owned(), span));
-        self.load(&name, &text, Some(namespace))?;
+        let result = self.load(&name, &text, Some(namespace));
+        // Others can require it too, and it isn't a cycle if it failed.
+        self.loading.pop();
+        result?;
         if is_bundled {
             self.state.hide_arities(start);
         }
-        self.loading.pop();
         Ok(())
     }
 
@@ -834,6 +862,9 @@ impl Compiler {
                 Ok(forms) => expanded_forms.extend(forms),
                 Err(errors) => diagnostics.extend(errors),
             }
+        }
+        if expected.is_some_and(|ns| self.loader.is_dependency(ns)) {
+            expanded_forms.iter_mut().for_each(|(form, _)| remove_exports(form));
         }
         for entry in &ENTRIES {
             let mut first: Option<Span> = None;

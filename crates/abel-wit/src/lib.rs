@@ -9,10 +9,11 @@ use abel_compiler::suspend::LIFT;
 use abel_compiler::wit::{ExportType, Import, Interface, Wit, WitSignature};
 use abel_compiler::{Class, Compiler, DefId, Export, State};
 use abel_syntax::Diagnostic;
-use std::path::Path;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use wit_component::{ComponentEncoder, DecodedWasm, StringEncoding, embed_component_metadata};
-use wit_parser::{Function, Mangling, Resolve, WorldId, WorldItem};
+use wit_parser::{Function, Mangling, PackageName, Resolve, WorldId, WorldItem};
 
 pub use describe::structure;
 
@@ -76,12 +77,66 @@ pub struct Component {
     pub known_hashes: bool,
 }
 
+/// A function of the same interface in both that has different types. Merging packages only
+/// compares names.
+fn difference(ours: &Resolve, others: &Resolve) -> Option<String> {
+    let known: HashSet<_> = ours.interfaces.iter().filter_map(|(id, _)| ours.id_of(id)).collect();
+    let shared = others.interfaces.iter().filter_map(|(id, interface)| {
+        Some((others.id_of(id).filter(|name| known.contains(name))?, interface))
+    });
+    let mut functions = shared.flat_map(|(module, interface)| {
+        interface.functions.values().map(move |function| Import {
+            module: module.clone(),
+            name: function.name.clone(),
+            suspends: function.kind.is_async(),
+        })
+    });
+    let differs = |import: &Import| {
+        // Merging reports one that is missing.
+        structure(ours, import).is_some_and(|own| Some(own) != structure(others, import))
+    };
+    functions.find(differs).map(|import| format!("{}#{}", import.module, import.name))
+}
+
+/// Checks that projects need the same versions of WIT packages. This one can have several, and
+/// then those are the ones that others can need.
+fn check_versions(
+    own: &[impl AsRef<Path>],
+    dependencies: &[(String, Vec<PathBuf>)],
+) -> Result<(), String> {
+    let names = |paths: &mut dyn Iterator<Item = &Path>| paths.flat_map(wasi::names).collect();
+    let own: Vec<PackageName> = names(&mut own.iter().map(AsRef::as_ref));
+    let mut known: Vec<_> =
+        own.iter().map(|package| ("this project".to_owned(), package.clone())).collect();
+    for (name, paths) in dependencies {
+        let project = format!("`{name}`");
+        let found: Vec<PackageName> = names(&mut paths.iter().map(PathBuf::as_path));
+        for package in found.into_iter().filter(|package| !own.contains(package)) {
+            let is_other = |(other, first): &&(String, PackageName)| {
+                *other != project
+                    && (&first.namespace, &first.name) == (&package.namespace, &package.name)
+                    && first.version != package.version
+            };
+            if let Some((other, first)) = known.iter().find(is_other) {
+                return Err(format!(
+                    "{other} and {project} need different versions of a WIT package: `{first}` \
+                     and `{package}`"
+                ));
+            }
+            known.push((project.clone(), package));
+        }
+    }
+    Ok(())
+}
+
 impl Packages {
-    /// Reads WIT packages, and the WIT of components, which are given with their names.
+    /// Reads WIT packages, those of other projects, which are given with their names, and in the
+    /// same way the WIT of components.
     /// The world can be left out if there is only one, or none at all. The packages of WASI are
     /// always there.
     pub fn load(
         packages: &[impl AsRef<Path>],
+        dependencies: &[(String, Vec<PathBuf>)],
         components: &[(String, Vec<u8>)],
         world: Option<&str>,
     ) -> Result<Self, String> {
@@ -93,6 +148,20 @@ impl Packages {
                 .push_path(path)
                 .map_err(|e| format!("reading {}: {e:?}", path.display()))?;
             ids.push(id);
+        }
+        check_versions(packages, dependencies)?;
+        for (name, paths) in dependencies.iter().filter(|(_, paths)| !paths.is_empty()) {
+            let mut other = wasi::before(paths);
+            for path in paths {
+                other.push_path(path).map_err(|e| format!("reading {}: {e:?}", path.display()))?;
+            }
+            let failed = |reason: String| {
+                format!("the WIT packages of `{name}` don't fit those of this project: {reason}")
+            };
+            if let Some(function) = difference(&resolve, &other) {
+                return Err(failed(format!("`{function}` has another type")));
+            }
+            resolve.merge(other).map_err(|e| failed(format!("{e:#}")))?;
         }
         wasi::after(&mut resolve);
         let has_world = ids.iter().any(|id| !resolve.packages[*id].worlds.is_empty());
