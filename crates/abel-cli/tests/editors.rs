@@ -34,7 +34,8 @@ fn files() -> Vec<PathBuf> {
 }
 
 fn is_installed(program: &str) -> bool {
-    let is_there = Command::new(program).arg("--version").output().is_ok();
+    let version = Command::new(program).arg("--version").output();
+    let is_there = version.is_ok_and(|output| output.status.success());
     if !is_there {
         eprintln!("skipped, because `{program}` isn't installed");
     }

@@ -1,0 +1,43 @@
+name: check
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: check-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      CARGO_TERM_COLOR: always
+      # Nothing here is built twice, so this would only make the cache larger.
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@v7
+      # The version is fixed, because new ones can have new lints.
+      - name: Install Rust
+        run: |
+          rustup toolchain install 1.99.0 --profile minimal \
+            --component clippy,rustfmt --target wasm32-unknown-unknown
+          rustup default 1.99.0
+      - uses: Swatinem/rust-cache@v2
+      # Tests that need these are skipped without them.
+      - name: Install Wasmtime
+        uses: bytecodealliance/actions/wasmtime/setup@v1
+        with:
+          version: "52.0.1"
+      - name: Install Emacs
+        run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends emacs-nox
+      - name: Install tree-sitter
+        run: |
+          curl -fsSL https://github.com/tree-sitter/tree-sitter/releases/download/v0.25.6/tree-sitter-linux-x64.gz |
+            gunzip > "$RUNNER_TEMP/tree-sitter"
+          sudo install "$RUNNER_TEMP/tree-sitter" /usr/local/bin/tree-sitter
+      - run: ./check.sh
