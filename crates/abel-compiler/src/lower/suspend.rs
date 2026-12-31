@@ -5,8 +5,7 @@
 //! and `own` makes sure that nothing else is on the stack there. `plan` then numbers these
 //! places and finds the locals to save at each. `emit::suspend` generates the code.
 
-use crate::ir::{Code, Expr, ExprKind, LoopId};
-use crate::own::locals_in;
+use crate::ir::{Code, Expr, ExprKind, LoopId, locals_in};
 use crate::state::State;
 use crate::{DefId, LocalId};
 use std::collections::{BTreeSet, HashMap};

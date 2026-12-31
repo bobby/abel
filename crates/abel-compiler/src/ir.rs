@@ -1,7 +1,7 @@
 //! Typed code: every expression has a concrete type and every name is resolved.
 //!
-//! `infer` produces it without regard to memory, and `own` then decides which uses move
-//! a value and where values are dropped.
+//! `infer` produces it without regard to memory. `lower` then decides which uses move a value
+//! and where values are dropped, among other things.
 
 use crate::modes::{Declared, Modes};
 use crate::op::Op;
@@ -9,7 +9,7 @@ use crate::types::Type;
 use crate::wit::Import;
 use crate::{DefId, LocalId};
 use abel_syntax::Span;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 /// The code of one definition. The first function is the definition itself (or a
@@ -223,4 +223,23 @@ impl Expr {
             | ExprKind::Matches(..) => {}
         }
     }
+}
+
+/// Finds the locals that an expression reads and those it binds.
+pub(crate) fn locals_in(expr: &Expr, used: &mut BTreeSet<LocalId>, bound: &mut BTreeSet<LocalId>) {
+    match &expr.kind {
+        ExprKind::Drop(locals, _) => used.extend(locals),
+        ExprKind::Local(local, _) => {
+            used.insert(*local);
+        }
+        ExprKind::Project(place) | ExprKind::Matches(place, _) => {
+            used.insert(place.local);
+        }
+        ExprKind::Let(local, ..) => {
+            bound.insert(*local);
+        }
+        ExprKind::Loop(l) => bound.extend(&l.params),
+        _ => {}
+    }
+    expr.parts(&mut |part| locals_in(part, used, bound));
 }

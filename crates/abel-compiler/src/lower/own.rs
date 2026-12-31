@@ -9,7 +9,7 @@
 //! nothing more.
 
 use crate::LocalId;
-use crate::ir::{Code, Expr, ExprKind, LoopId, Place, Use};
+use crate::ir::{Code, Expr, ExprKind, LoopId, Place, Use, locals_in};
 use crate::layout::Layouts;
 use std::collections::{BTreeSet, HashMap};
 
@@ -235,23 +235,4 @@ impl Pass<'_> {
             ExprKind::Import(..) => unreachable!("imports aren't compiled from source"),
         }
     }
-}
-
-/// Finds the locals that an expression reads and those it binds.
-pub(crate) fn locals_in(expr: &Expr, used: &mut Live, bound: &mut Live) {
-    match &expr.kind {
-        ExprKind::Drop(locals, _) => used.extend(locals),
-        ExprKind::Local(local, _) => {
-            used.insert(*local);
-        }
-        ExprKind::Project(place) | ExprKind::Matches(place, _) => {
-            used.insert(place.local);
-        }
-        ExprKind::Let(local, ..) => {
-            bound.insert(*local);
-        }
-        ExprKind::Loop(l) => bound.extend(&l.params),
-        _ => {}
-    }
-    expr.parts(&mut |part| locals_in(part, used, bound));
 }

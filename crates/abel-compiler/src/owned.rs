@@ -13,11 +13,10 @@
 //! argument can't be where this is only lent. A parameter that is a function and has no
 //! annotation gets such a requirement when the code around a call of it needs one.
 
-use crate::ir::{Callee, Code, Expr, ExprKind, LoopId, Place};
+use crate::ir::{Callee, Code, Expr, ExprKind, LoopId, Place, locals_in};
 use crate::layout::Layouts;
 use crate::modes::{Declared, Mark, Modes, Param};
 use crate::op::Op;
-use crate::own::locals_in;
 use crate::protocol::Part;
 use crate::resolve::DYNAMIC;
 use crate::state::{Def, DefKind, State, TypeKind};

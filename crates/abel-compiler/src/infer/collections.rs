@@ -190,7 +190,7 @@ impl<'a> Engine<'a> {
             }
         }
         let call = self.library_call(&name, args, ty, span);
-        super::let_all(bindings, call)
+        super::lower::let_all(bindings, call)
     }
 
     /// Calls a function of the library, whose types follow from those of its arguments and

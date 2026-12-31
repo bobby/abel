@@ -15,6 +15,7 @@ mod wit;
 
 use crate::ir::{Callee, Code, Expr, ExprKind, LoopId, Use};
 use crate::layout::Layouts;
+use crate::lower::Lowering;
 use crate::op::{Op, Unable};
 use crate::runtime::{self, Runtime};
 use crate::state::{DefKind, State};
@@ -277,7 +278,7 @@ pub fn session(state: &State, unit: &Unit, name: &str, free_slot: u32, options: 
     }
     let mut exports = Vec::new();
     if let Some((ty, code)) = &unit.entry {
-        emitter.entry = Some(code.clone());
+        emitter.lowering.entry = Some(code.clone());
         if code.functions[0].suspends {
             exports.push((EVAL.to_owned(), emitter.function(Key::StartOne(None))));
             exports.push((FINISH.to_owned(), emitter.function(Key::FinishOne(None))));
@@ -406,7 +407,7 @@ struct Emitter<'a> {
     /// are compiled this way, since nothing can wait while code is being compiled.
     direct: bool,
     name: String,
-    entry: Option<Arc<Code>>,
+    lowering: Lowering<'a>,
     types: Vec<(Vec<ValType>, Vec<ValType>)>,
     functions: Vec<Key>,
     /// Imported functions with their types.
@@ -474,7 +475,7 @@ impl<'a> Emitter<'a> {
             session,
             direct: false,
             name: String::new(),
-            entry: None,
+            lowering: Lowering::new(state),
             types: Vec::new(),
             functions: Vec::new(),
             imports: Vec::new(),
@@ -619,24 +620,10 @@ impl<'a> Emitter<'a> {
         flat.into_iter().zip(first..).map(|(ty, i)| (I::GlobalGet(i), ty)).collect()
     }
 
-    fn code(&self, id: DefId) -> &'a Arc<Code> {
-        match self.state.def(id).kind.as_ref().unwrap() {
-            DefKind::Function { code, .. } | DefKind::Value { code, .. } => code,
-            _ => unreachable!("other definitions have no code"),
-        }
-    }
-
-    /// The code of a definition, or of the entry.
-    fn owner_code(&self, owner: Option<DefId>) -> Arc<Code> {
-        match owner {
-            Some(id) => self.code(id).clone(),
-            None => self.entry.clone().unwrap(),
-        }
-    }
-
     /// The initial values of a component's globals that need no code to initialize.
     fn constant(&mut self, id: DefId) -> Option<Vec<ConstExpr>> {
-        let body = &self.code(id).functions[0].body;
+        let code = self.lowering.code(Some(id));
+        let body = &code.functions[0].body;
         if let ExprKind::String(text) = &body.kind {
             self.uses_memory = true;
             let address = match text.is_empty() {
@@ -985,7 +972,7 @@ impl<'a> Emitter<'a> {
                     Holder::Finally
                 }
                 Key::Wrapper(owner, Some(index), _)
-                    if self.owner_code(*owner).functions[*index].name.ends_with(RESTORE) =>
+                    if self.lowering.code(*owner).functions[*index].name.ends_with(RESTORE) =>
                 {
                     restores.push(slot);
                     continue;
@@ -1019,15 +1006,19 @@ impl<'a> Emitter<'a> {
         let helper = |what: &str, ty: &Type| format!("{what} {ty}");
         match key {
             Key::Def(id, i) => {
-                format!("{}/{}", self.state.def(*id).namespace, code(self.code(*id), *i))
+                format!(
+                    "{}/{}",
+                    self.state.def(*id).namespace,
+                    code(&self.lowering.code(Some(*id)), *i)
+                )
             }
             Key::Broken(id) => self.state.def(*id).name.clone(),
-            Key::Entry(i) => code(self.entry.as_ref().unwrap(), *i),
+            Key::Entry(i) => code(&self.lowering.code(None), *i),
             Key::Init | Key::DropAll(_) => "init".into(),
             Key::InitOne(id) => self.state.def(*id).name.clone(),
             Key::StartOne(owner) | Key::FinishOne(owner) => match owner {
                 Some(id) => self.state.def(*id).name.clone(),
-                None => code(self.entry.as_ref().unwrap(), 0),
+                None => code(&self.lowering.code(None), 0),
             },
             Key::MulOverflows { .. } => "mul-overflows".into(),
             Key::Runtime(function) => function.name().into(),
@@ -1048,12 +1039,12 @@ impl<'a> Emitter<'a> {
             Key::Hash(ty) => helper("hash", ty),
             Key::Wrapper(owner, local, _) => match (owner, local) {
                 (Some(id), None) => self.state.def(*id).name.clone(),
-                (owner, local) => code(&self.owner_code(*owner), local.unwrap()),
+                (owner, local) => code(&self.lowering.code(*owner), local.unwrap()),
             },
             Key::Export(id) => format!("export {}", self.state.def(*id).name),
             Key::Start(id) | Key::Done(id) | Key::Run(id) => self.state.def(*id).name.clone(),
-            Key::Resume(id, i) => format!("resume {}", code(&self.owner_code(*id), *i)),
-            Key::Cancel(id, i) => format!("cancel {}", code(&self.owner_code(*id), *i)),
+            Key::Resume(id, i) => format!("resume {}", code(&self.lowering.code(*id), *i)),
+            Key::Cancel(id, i) => format!("cancel {}", code(&self.lowering.code(*id), *i)),
             Key::DropArgs(ty, _) | Key::DropLent(ty, _) => helper("drop-args", ty),
             Key::DropResource(ty) => helper("drop", ty),
             Key::DropResult(ty) => helper("drop-result", ty),
@@ -1094,7 +1085,7 @@ impl<'a> Emitter<'a> {
             Key::Init => unreachable!("built by `finish`"),
             helper => return self.helper(&helper),
         };
-        let code = self.owner_code(owner);
+        let code = self.lowering.code(owner);
         if let Some(id) = owner
             && self.direct
             && self.state.is_async_import(id)
@@ -1294,7 +1285,7 @@ impl<'a> Emitter<'a> {
                 body.push(I::Br(body.depth - body.loops[id]));
             }
             ExprKind::Import(import, borrows) => {
-                let code = self.owner_code(body.owner);
+                let code = self.lowering.code(body.owner);
                 let params: Vec<_> = (code.functions[0].params.iter())
                     .map(|local| (body.names[local].clone(), body.types[local].clone()))
                     .collect();

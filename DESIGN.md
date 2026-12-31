@@ -1419,18 +1419,23 @@ Interceptors, as in Pedestal, and routing can be libraries on either level.
 
 ```text
 source → reader → macro expansion → name resolution → type and suspension inference
-  → typed IR → specialization → ownership → suspension lowering → Wasm → component
+  → typed IR → specialization → lowering (ownership → suspension) → Wasm → component
 ```
 
 - **Typed IR** has a concrete type for every expression. A generic function is kept as
   resolved source with its inferred type. Specializing it infers it again and fills in
-  the type variables, so later stages never see one.
+  the type variables, so later stages never see one. Inferring again is cheap: about 25 µs for
+  each copy, and 5 ms of the 140 ms that it takes to build the HTTP "hello" with its 182
+  copies. Keeping typed code with type variables in it would save less than that.
 - **Specialization** creates a copy for each combination of types. Only reachable code is
   specialized, which also removes dead code. A copy that needs ever larger types is an
   error. In a finished component, functions with the same code become one, also if they call
   each other. Most of those are copies for types with the same layout. Functions that can
   fail in different places stay separate, so that failures can be explained.
-- **Ownership** runs before suspension lowering, so saved frames have known owners.
+- **Lowering** starts from typed IR that knows nothing about memory, which is what a definition
+  keeps. It happens when a module is made, for what that module needs, so its passes can
+  look at the whole program. Ownership runs before suspension lowering, so saved frames have
+  known owners.
 - **Tail calls** use Wasm tail calls. `loop`/`recur` becomes a Wasm loop.
 
 Every stage keeps source spans. Diagnostics are part of the product: errors about

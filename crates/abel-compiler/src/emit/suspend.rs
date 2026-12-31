@@ -21,10 +21,10 @@ use super::wit::{Convert, export_module, tuple};
 use super::{Body, Emitter, Fault, Key, Trap};
 use crate::ir::{Await, Callee, Expr, ExprKind, Function};
 use crate::layout::align_to;
+use crate::lower::suspend::{first_point, points};
 use crate::op::Op;
 use crate::runtime::{FINISHED, Runtime};
 use crate::state::DefKind;
-use crate::suspend::{first_point, points};
 use crate::types::{Con, Type};
 use crate::wit::Import;
 use crate::{DefId, LocalId};
@@ -136,14 +136,16 @@ impl Emitter<'_> {
         match &self.state.def(id).kind {
             // A broken one has no code.
             Some(DefKind::Function { signature, .. }) => signature.suspends(),
-            _ => self.code(id).functions[0].suspends,
+            _ => self.lowering.code(Some(id)).functions[0].suspends,
         }
     }
 
     fn callee_suspends(&self, body: &Body, callee: Callee) -> bool {
         match callee {
             Callee::Def(id) => self.suspends(id),
-            Callee::Local(i) => !self.direct && self.owner_code(body.owner).functions[i].suspends,
+            Callee::Local(i) => {
+                !self.direct && self.lowering.code(body.owner).functions[i].suspends
+            }
         }
     }
 
@@ -156,7 +158,7 @@ impl Emitter<'_> {
     }
 
     fn frame_layout(&self, owner: Option<DefId>, index: usize) -> Option<Arc<Frame>> {
-        let code = self.owner_code(owner);
+        let code = self.lowering.code(owner);
         let mut all = Vec::new();
         points(&code.functions[index].body, &mut all);
         let result = all.iter().map(|wait| self.layouts().size_align(&wait.call.ty).0).max()?;
@@ -470,7 +472,7 @@ impl Emitter<'_> {
 
     /// Calls a function again that waited.
     pub(super) fn resume(&mut self, owner: Option<DefId>, index: usize) -> (u32, Body) {
-        let code = self.owner_code(owner);
+        let code = self.lowering.code(owner);
         let (ty, mut body) = self.new_function(vec![WORD], vec![WORD]);
         body.owner = owner;
         for local in &code.functions[index].params {
@@ -486,7 +488,7 @@ impl Emitter<'_> {
 
     /// What a function's frame holds at each place where it can wait.
     pub(super) fn saved(&self, owner: Option<DefId>, index: usize) -> Vec<(u32, Vec<(u32, Type)>)> {
-        let code = self.owner_code(owner);
+        let code = self.lowering.code(owner);
         let layout = self.frame_layout(owner, index).expect("it has a frame");
         let mut all = Vec::new();
         points(&code.functions[index].body, &mut all);
@@ -501,7 +503,7 @@ impl Emitter<'_> {
 
     /// Drops what a function saved when it waited.
     pub(super) fn cancel(&mut self, owner: Option<DefId>, index: usize) -> (u32, Body) {
-        let code = self.owner_code(owner);
+        let code = self.lowering.code(owner);
         let layout = self.frame_layout(owner, index).unwrap();
         let (ty, mut body) = self.new_function(vec![WORD], Vec::new());
         let mut all = Vec::new();
@@ -752,7 +754,7 @@ impl Emitter<'_> {
 
     /// The type of a value or of the expression being evaluated.
     fn type_of_one(&self, owner: Option<DefId>) -> Type {
-        self.owner_code(owner).functions[0].ret.clone()
+        self.lowering.code(owner).functions[0].ret.clone()
     }
 
     /// Starts something in a session that can wait. Returns what an export's callback does.
