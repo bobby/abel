@@ -3,7 +3,8 @@
 A small, statically typed Lisp that compiles to WebAssembly components. So far it has
 records, variants, strings, vectors, maps, sets, arrays, atoms, generic functions and
 types, protocols, macros, a core library, and calls to other components through WIT.
-[DESIGN.md](DESIGN.md) describes where it is going.
+[docs/guide.md](docs/guide.md) teaches it from the start, and [DESIGN.md](DESIGN.md) describes where
+it is going.
 
 ## Use
 
@@ -398,5 +399,8 @@ Rust and in Abel. `tests/diagnostics` holds expected error messages; accept chan
 with `UPDATE_EXPECTED=1 cargo test -p abel-session --test diagnostics`. `tests/performance` holds
 programs and what they are known to cost; if a change makes that better or worse on purpose, accept
 it with `UPDATE_EXPECTED=1 cargo test -p abel-session --test performance`.
+
+Every example in `docs/guide.md` is run too. `UPDATE_EXPECTED=1 cargo test -p abel-cli --test guide`
+writes what they print into it.
 
 Work is tracked as git issues. List them with `git issue ls`.

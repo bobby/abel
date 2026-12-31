@@ -1880,6 +1880,8 @@ checks need no import and work in any code.
 - **Async.** Tests cover cancellation at each suspension point, early return from
   `par`, and work that continues after an export returns.
 - **Diagnostics.** Error messages have expected-output tests.
+- **The guide.** All examples in `docs/guide.md` are run, and what it says they print must be
+  what they print.
 
 ## 12. Risks
 
