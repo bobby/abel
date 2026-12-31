@@ -58,7 +58,8 @@ impl State {
     fn holds_owned(&self, ty: &Type, seen: &mut HashSet<Type>) -> bool {
         let Type::Con(con, parts) = ty else { return false };
         match con {
-            Con::Fn | Con::String | Con::Suspension(_) => false,
+            // Nobody owns something through a weak reference.
+            Con::Fn | Con::String | Con::Weak | Con::Suspension(_) => false,
             Con::Named(_) if self.is_shared(ty) => false,
             Con::Named(named) => {
                 self.type_def(named.id).is_owned

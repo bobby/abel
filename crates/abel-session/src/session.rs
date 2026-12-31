@@ -103,6 +103,7 @@ pub struct Session {
     result: Option<Type>,
     /// Traps in tasks that no form waited for.
     failures: Vec<Diagnostic>,
+    warnings: Vec<Diagnostic>,
     /// The functions that stand for imports.
     imports: HashMap<Import, Func>,
     options: Options,
@@ -567,6 +568,7 @@ impl Session {
             restores: HashSet::new(),
             result: None,
             failures: Vec::new(),
+            warnings: Vec::new(),
             imports: HashMap::new(),
             options,
             sites: vec![Vec::new(); prelude::module_count()],
@@ -669,6 +671,13 @@ impl Session {
             (0, count) => Err(format!("{count} resources are still there")),
             (count, _) => Err(format!("{count} ends of streams or futures are still open")),
         }
+    }
+
+    /// Lists what is in memory, by type.
+    pub fn memory(&mut self) -> Result<heap::Memory, String> {
+        let roots = self.roots();
+        let heap = Heap { state: self.compiler.state(), holders: &self.holders, tags: &self.tags };
+        heap.report(self.memory.data(&self.store), &roots, self.root())
     }
 
     /// Bytes of memory that are set aside for values, whether in use or not.
@@ -822,6 +831,11 @@ impl Session {
         None
     }
 
+    /// What may be mistakes in the definitions since the last call.
+    pub fn take_warnings(&mut self) -> Vec<Diagnostic> {
+        std::mem::take(&mut self.warnings)
+    }
+
     /// The traps in tasks that no form waited for, since the last time.
     pub fn take_task_failures(&mut self) -> Vec<Diagnostic> {
         std::mem::take(&mut self.failures)
@@ -892,7 +906,10 @@ impl Session {
             false => self.execute(&unit),
         };
         match result {
-            Ok(value) => Ok((unit, value)),
+            Ok(value) => {
+                self.warnings.extend(unit.warnings.iter().cloned());
+                Ok((unit, value))
+            }
             Err(error) => {
                 let diagnostic = self.explain(&error);
                 let undo = self.compiler.restore(saved, &unit);

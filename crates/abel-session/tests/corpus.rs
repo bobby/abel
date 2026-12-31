@@ -165,6 +165,7 @@ fn component_results(cases: &[Case], program: &str, results: &mut [String]) {
             let reasons = [
                 "functions can't be",
                 "atoms can't be",
+                "weak references can't be",
                 "tasks can't be",
                 "buffers can't be",
                 "contains itself",

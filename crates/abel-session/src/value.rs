@@ -384,6 +384,7 @@ impl Reader<'_> {
             | Con::Result
             | Con::Tuple
             | Con::Atom
+            | Con::Weak
             | Con::Suspension(_) => unreachable!("`{ty}` has cases, or no values"),
         }
     }

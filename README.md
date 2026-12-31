@@ -181,6 +181,10 @@ copying, after which the compiler rejects any other use of it:
 At the REPL, tasks go on while you type, and `:repl/cancel` stops them. A `def` can hold a stream
 that later forms read.
 
+Atoms that refer to each other in a circle are never freed. The compiler warns of types that allow
+that, and `(weak atom)` makes a reference that doesn't keep its atom. `:repl/memory` lists what is
+in memory, what changed since `:repl/mark`, and circles.
+
 `def` in a file can't wait or call imports. `deflazy` can, since it computes its value when
 that is first needed:
 

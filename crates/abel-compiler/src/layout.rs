@@ -33,6 +33,15 @@ pub struct Cases {
 #[derive(Clone, Copy)]
 pub struct Layouts<'a> {
     pub state: &'a State,
+    /// Whether atoms have room for what their weak references share. It comes after the value,
+    /// so whoever looks only at that needn't know.
+    pub weak: bool,
+}
+
+/// What an atom and its weak references share: a block with the atom's address, or zero once
+/// the atom is gone. The type is `Weak` of nothing, which can't be written.
+pub fn weak_block() -> Type {
+    Type::new(Con::Weak, [])
 }
 
 /// The type that can hold either of two flat values.
@@ -50,7 +59,7 @@ pub fn align_to(offset: u32, align: u32) -> u32 {
 
 impl<'a> Layouts<'a> {
     pub fn new(state: &'a State) -> Self {
-        Self { state }
+        Self { state, weak: false }
     }
 
     /// The parts of a type made of fields.
@@ -92,7 +101,14 @@ impl<'a> Layouts<'a> {
             Con::Result => with_tag(vec![vec![plain(&parts[0])], vec![plain(&parts[1])]]),
             // A pointer to its value, or to `none` while `swap!` works on that.
             Con::Atom => {
-                let ty = Type::new(Con::Option, parts.iter().cloned());
+                let mut ty = Type::new(Con::Option, parts.iter().cloned());
+                if self.weak {
+                    ty = Type::new(Con::Tuple, [ty, Type::new(Con::Option, [weak_block()])]);
+                }
+                Some(Cases { tag: 0, cases: vec![vec![Slot { ty, boxed: true }]] })
+            }
+            Con::Weak => {
+                let ty = Prim::U32.into();
                 Some(Cases { tag: 0, cases: vec![vec![Slot { ty, boxed: true }]] })
             }
             Con::Fn | Con::Array | Con::String | Con::Suspension(_) => None,
@@ -119,7 +135,9 @@ impl<'a> Layouts<'a> {
             Con::Tuple | Con::Option | Con::Result => {
                 parts.iter().any(|part| self.contains(part, other, seen))
             }
-            Con::Fn | Con::Array | Con::String | Con::Atom | Con::Suspension(_) => false,
+            Con::Fn | Con::Array | Con::String | Con::Atom | Con::Weak | Con::Suspension(_) => {
+                false
+            }
         }
     }
 
@@ -148,8 +166,8 @@ impl<'a> Layouts<'a> {
             match con {
                 Con::Fn => return true,
                 // Atoms are compared by identity.
-                Con::Atom if or_atom => return true,
-                Con::Atom => {}
+                Con::Atom | Con::Weak if or_atom => return true,
+                Con::Atom | Con::Weak => {}
                 Con::Named(_) if !seen.insert(ty.clone()) => {}
                 Con::Named(_) => {
                     let cases = self.cases(&ty).unwrap().cases;
@@ -164,6 +182,17 @@ impl<'a> Layouts<'a> {
         false
     }
 
+    /// Where the block of an atom holds what its weak references share, if `ty` is the type of
+    /// such a block.
+    pub fn weak_offset(&self, ty: &Type) -> Option<u32> {
+        let Type::Con(Con::Tuple, parts) = ty else { return None };
+        let is_block = parts.get(1).is_some_and(|part| match part {
+            Type::Con(Con::Option, inner) => inner[0] == weak_block(),
+            _ => false,
+        });
+        is_block.then(|| self.offsets(&self.cases(ty).unwrap(), 0)[1])
+    }
+
     /// Whether the types that a type leads to grow without end.
     pub fn is_endless(&self, ty: &Type) -> bool {
         let (mut seen, mut open) = (HashSet::new(), vec![ty.clone()]);
@@ -176,14 +205,7 @@ impl<'a> Layouts<'a> {
             if let Some(kind) = self.state.type_kind(&ty)
                 && seen.insert(ty.clone())
             {
-                match &*kind {
-                    TypeKind::Record(fields) => open.extend(fields.iter().map(|f| f.ty.clone())),
-                    TypeKind::Variant(cases) => {
-                        open.extend(
-                            cases.iter().flat_map(|c| c.fields.iter().map(|f| f.ty.clone())),
-                        );
-                    }
-                }
+                open.extend(kind.field_types());
             }
         }
         false

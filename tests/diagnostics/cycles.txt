@@ -1,0 +1,31 @@
+warning: an atom in `friend` can refer to itself
+ --> cycles.abel:3:57
+3 | (defrecord Person [^string name ^(Atom (Option Person)) friend])
+  |                                                         ^^^^^^ this leads back to `Person`
+  = nothing frees values that refer to each other in a circle
+  = a `(Weak …)` in place of an `(Atom …)` doesn't keep what it refers to
+  = `(defrecord ^:cyclic Person …)` turns this warning off
+
+warning: an atom in `in` can refer to itself
+ --> cycles.abel:9:46
+9 | (defrecord Item [^s64 id ^(Vec (Atom Shape)) in])
+  |                                              ^^ the `(Atom Shape)` in this leads back to `Item`
+  = nothing frees values that refer to each other in a circle
+  = a `(Weak …)` in place of an `(Atom …)` doesn't keep what it refers to
+  = `(defrecord ^:cyclic Item …)` turns this warning off
+
+warning: an atom in `next` can refer to itself
+  --> cycles.abel:13:52
+13 | (defrecord Linked [^s64 id ^(Cell (Option Linked)) next])
+   |                                                    ^^^^ the `(Atom (Option Linked))` in this leads back to `Linked`
+   = nothing frees values that refer to each other in a circle
+   = a `(Weak …)` in place of an `(Atom …)` doesn't keep what it refers to
+   = `(defrecord ^:cyclic Linked …)` turns this warning off
+
+warning: an atom in `on-press` can refer to itself
+  --> cycles.abel:16:47
+16 | (defrecord Button [^(Atom (Fn [Button] unit)) on-press])
+   |                                               ^^^^^^^^ this leads back to `Button`
+   = nothing frees values that refer to each other in a circle
+   = a `(Weak …)` in place of an `(Atom …)` doesn't keep what it refers to
+   = `(defrecord ^:cyclic Button …)` turns this warning off

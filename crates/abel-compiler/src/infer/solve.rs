@@ -206,7 +206,7 @@ impl<'a> Engine<'a> {
             Shape::Con(Con::String, _) => Some(true),
             Shape::Con(con, parts) if is_any => match con {
                 Con::Fn => Some(false),
-                Con::Atom => Some(op != Op::Readable),
+                Con::Atom | Con::Weak => Some(op != Op::Readable),
                 Con::Named(named) if self.lacks(named, op) => Some(false),
                 Con::Named(_)
                 | Con::Option

@@ -35,6 +35,7 @@ const FILES: &[(&str, &str)] = &[
             include_str!("library/stream.abel"),
             include_str!("library/buffer.abel"),
             include_str!("library/share.abel"),
+            include_str!("library/weak.abel"),
             include_str!("library/io.abel")
         ),
     ),
@@ -432,6 +433,9 @@ impl State {
     pub fn unreadable(&self, ty: &Type) -> Option<Cow<'static, str>> {
         if self.resource(ty).is_some() {
             return Some(format!("#<{ty}>").into());
+        }
+        if let Type::Con(Con::Weak, _) = ty {
+            return Some("#<weak>".into());
         }
         if let Some(protocol) = self.dynamic_protocol(ty) {
             return Some(format!("#<dyn {}>", protocol.name).into());

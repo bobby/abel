@@ -2,6 +2,9 @@
 
 use super::*;
 
+/// The property of a type whose atoms may refer to themselves.
+const CYCLIC: &str = "cyclic";
+
 impl Compiler {
     pub(crate) fn case_conflict(
         &self,
@@ -152,6 +155,77 @@ impl Compiler {
             changed.clear();
         }
         Ok(changed)
+    }
+
+    /// Warns of atoms that could refer to themselves, because nothing frees them then. Each is
+    /// found where its type is written, or applied to its content.
+    pub(super) fn warn_of_cycles(&mut self, ids: &[DefId]) {
+        for id in ids {
+            let def = self.state.def(*id);
+            if self.state.is_library(*id) || has_mark(&def.form, CYCLIC) {
+                continue;
+            }
+            let ty = self.state.type_of_def(*id);
+            let fields: Vec<_> = match &self.state.type_def(ty.named().unwrap().id).kind {
+                TypeKind::Record(fields) => fields.iter().collect(),
+                TypeKind::Variant(cases) => cases.iter().flat_map(|case| &case.fields).collect(),
+            };
+            let head = head(&def.form).expect("it is a definition");
+            for field in fields {
+                let Some(atom) = self.atom_that_reaches(&field.ty, *id) else { continue };
+                let message = format!("an atom in `{}` can refer to itself", field.name);
+                let text = match atom == field.ty {
+                    true => format!("this leads back to `{ty}`"),
+                    false => format!("the `{atom}` in this leads back to `{ty}`"),
+                };
+                let warning = Diagnostic::at(field.span, message, text)
+                    .note("nothing frees values that refer to each other in a circle")
+                    .note("a `(Weak …)` in place of an `(Atom …)` doesn't keep what it refers to")
+                    .note(format!("`({head} ^:{CYCLIC} {} …)` turns this warning off", def.name))
+                    .warning();
+                self.unit.warnings.push(warning);
+            }
+        }
+    }
+
+    /// An atom in a type through which it leads to a definition.
+    fn atom_that_reaches(&self, ty: &Type, id: DefId) -> Option<Type> {
+        let (mut seen, mut open) = (HashSet::new(), vec![ty.clone()]);
+        while let Some(ty) = open.pop() {
+            let Type::Con(con, parts) = &ty else { continue };
+            if *con == Con::Weak || !seen.insert(ty.clone()) || !self.leads_to(&ty, id) {
+                continue;
+            }
+            if *con == Con::Atom {
+                return Some(ty);
+            }
+            open.extend(parts.iter().rev().cloned());
+            // Others are reported at their own definitions, unless this gives them the content.
+            if let Con::Named(named) = con
+                && !self.state.is_library(self.state.type_def(named.id).def)
+                && parts.iter().any(|part| self.leads_to(part, id))
+            {
+                open.extend(self.state.type_kind(&ty).iter().flat_map(|kind| kind.field_types()));
+            }
+        }
+        None
+    }
+
+    /// Whether values of a type can refer to those that a definition is for.
+    fn leads_to(&self, ty: &Type, id: DefId) -> bool {
+        let (mut seen, mut open) = (HashSet::new(), vec![ty.clone()]);
+        while let Some(ty) = open.pop() {
+            let Type::Con(con, parts) = &ty else { continue };
+            if ty.named().is_some_and(|named| self.state.type_def(named.id).def == id) {
+                return true;
+            }
+            if *con == Con::Weak || !seen.insert(ty.clone()) {
+                continue;
+            }
+            open.extend(parts.iter().cloned());
+            open.extend(self.state.type_kind(&ty).iter().flat_map(|kind| kind.field_types()));
+        }
+        false
     }
 
     pub(super) fn define_type(&mut self, id: DefId) -> Result<()> {

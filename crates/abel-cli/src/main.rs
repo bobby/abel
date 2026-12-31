@@ -331,9 +331,10 @@ impl Built {
         let mut compiler =
             Compiler::new(Box::new(Directory(directory)), Box::new(Packages::wasi()));
         compiler.macros = Box::new(MacroHost::new().map_err(plain)?);
-        compiler
+        let unit = compiler
             .load_file(&file.display().to_string(), &text)
             .map_err(|errors| render(&compiler, errors))?;
+        warn(&compiler.sources, unit.warnings);
         Self::finish(compiler, None, file.with_extension("wasm"))
     }
 
@@ -342,11 +343,19 @@ impl Built {
         let root = project.root.clone();
         let mut compiler = project.compiler().map_err(plain)?;
         for namespace in project.namespaces().map_err(plain)? {
-            compiler.require(&namespace).map_err(|errors| render(&compiler, errors))?;
+            let unit = compiler.require(&namespace).map_err(|errors| render(&compiler, errors))?;
+            warn(&compiler.sources, unit.warnings);
         }
         let name = root.file_name().unwrap_or("program".as_ref());
         let output = root.join("target").join(name).with_added_extension("wasm");
         Self::finish(compiler, Some(project), output)
+    }
+}
+
+/// Shows what may be mistakes in code that can run.
+fn warn(sources: &Sources, warnings: Vec<abel_syntax::Diagnostic>) {
+    for warning in warnings {
+        eprintln!("{}", warning.render(sources, use_color(std::io::stderr())));
     }
 }
 

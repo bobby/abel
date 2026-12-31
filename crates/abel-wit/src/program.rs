@@ -60,6 +60,9 @@ impl Types<'_> {
                 return Err("functions can't be passed between components".into());
             }
             Con::Atom => return Err("atoms can't be passed between components".into()),
+            Con::Weak => {
+                return Err("weak references can't be passed between components".into());
+            }
             Con::Array => format!("list<{}>", self.item(&parts[0])?),
             Con::Option => format!("option<{}>", self.show(&parts[0])?),
             Con::Tuple => self.tuple(parts)?,

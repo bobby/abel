@@ -74,6 +74,8 @@ pub struct Unit {
     pub last: Option<DefId>,
     /// Functions that no longer type-check.
     pub broken: Vec<DefId>,
+    /// What may be a mistake in the definitions.
+    pub warnings: Vec<Diagnostic>,
     /// Globals whose values were replaced, with the types of those values.
     pub replaced: Vec<(u32, Type)>,
 }
@@ -388,10 +390,11 @@ impl Compiler {
                 let id = c.declare(scope, form, true)?;
                 c.unit.defined = Some(id);
                 let changed = match c.state.def(id).class {
-                    Class::Type => match c.define_types(&[id])?[..] {
-                        [] => Vec::new(),
-                        _ => vec![id],
-                    },
+                    Class::Type => {
+                        let changed = c.define_types(&[id])?;
+                        c.warn_of_cycles(&[id]);
+                        changed
+                    }
                     _ => c.compile(&[id], false)?,
                 };
                 let errors = c.check_macros(&[id]);

@@ -48,7 +48,7 @@ impl Emitter<'_> {
         };
         // What refers to memory must still be there.
         for (arg, slots) in args.iter().zip(&slots) {
-            if matches!(arg.ty, Type::Con(Con::String | Con::Array | Con::Atom, _)) {
+            if matches!(arg.ty, Type::Con(Con::String | Con::Array | Con::Atom | Con::Weak, _)) {
                 self.check(body, slots[0].0.clone());
             }
         }
@@ -403,6 +403,36 @@ impl Emitter<'_> {
             }
             Op::AtomGet | Op::AtomTake | Op::AtomPut | Op::AtomReset | Op::AtomCompare => {
                 self.atom_op(body, op, &slots, args, span);
+            }
+            Op::Weak => {
+                let cases = self.layouts().cases(&args[0].ty).unwrap();
+                let offset = self.layouts().weak_offset(&cases.cases[0][0].ty);
+                let offset = offset.expect("atoms have room for it if anything uses this");
+                let [atom, shared] = [(); 2].map(|()| body.temp(ValType::I32));
+                word(body, &slots[0][0]);
+                body.extend([I::LocalTee(atom), I::I32Load8U(mem(offset, 0)), I::I32Eqz]);
+                body.push(I::If(BlockType::Empty));
+                let tag = self.tag(&crate::layout::weak_block());
+                body.extend([I::I32Const(4), I::I32Const(tag)]);
+                self.runtime_call(body, "alloc");
+                body.extend([I::LocalTee(shared), I::LocalGet(atom), store_word(0)]);
+                body.extend([I::LocalGet(atom), I::LocalGet(shared), store_word(offset + 4)]);
+                body.extend([I::LocalGet(atom), I::I32Const(1), I::I32Store8(mem(offset, 0))]);
+                body.extend([I::End, I::LocalGet(atom), load_word(offset + 4)]);
+                body.extend([I::LocalTee(shared), I::LocalGet(shared)]);
+                self.counted_call(body, "retain");
+                body.free_word(atom);
+                body.free_word(shared);
+            }
+            Op::WeakTarget => {
+                let atom = body.temp(ValType::I32);
+                word(body, &slots[0][0]);
+                body.extend([load_word(0), I::LocalTee(atom), I::If(BlockType::Empty)]);
+                body.push(I::LocalGet(atom));
+                self.counted_call(body, "retain");
+                body.extend([I::End, I::LocalGet(atom), I::I32Const(0), I::I32Ne]);
+                body.push(I::LocalGet(atom));
+                body.free_word(atom);
             }
             Op::Replace(held) => {
                 let held = self.global(held);

@@ -299,6 +299,8 @@ pub enum Con {
     String,
     /// A mutable reference.
     Atom,
+    /// A reference to an atom that doesn't keep it.
+    Weak,
 }
 
 /// How a part is written that says that a function may suspend.
@@ -350,6 +352,7 @@ impl Con {
             (Con::Array, _) => "Array",
             (Con::String, _) => "string",
             (Con::Atom, _) => "Atom",
+            (Con::Weak, _) => "Weak",
         };
         match parts {
             [] => name.to_owned(),

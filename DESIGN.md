@@ -637,6 +637,7 @@ kind of value isn't finished until it follows all of them.
 | Records, flags, variants, `Option`, `Result`, tuples | Source | If their parts do | If their parts do |
 | `Vec`, `Map`, `Set`, `Array` | Source | If their parts do | If their parts do |
 | Atoms | `(atom 1)` | No, it would be another one | By identity |
+| Weak references | `#<weak>` | No | By the atom's identity |
 | Tasks | `#<task>` | No | By identity |
 | Ends of streams and futures | `#<reader>`, `#<writer>`, `#<future>`, `#<promise>` | No | By identity |
 | Buffers | `#<buffer>` | No | By identity |
@@ -646,8 +647,7 @@ kind of value isn't finished until it follows all of them.
 | `Dyn` | Their protocol, such as `#<dyn Show>` | No | No |
 
 Atoms are the one exception to rule 2: their text is source, but makes another atom.
-Kinds of values that are planned, such as weak references, get a row here when they
-are designed.
+Kinds of values that are planned get a row here when they are designed.
 
 To keep these rules, the compiler's decisions about them name every type constructor and have
 no default, so adding one doesn't compile until each is made. Tests in
@@ -813,6 +813,28 @@ Strict immutable data can't form cycles; atoms can. A cycle leaks. The compiler
 warns when an atom's type could reach itself, including through a function type,
 and `Weak` references break cycles. REPL and test sessions can report live
 allocations by type.
+
+`(weak atom)` is a `(Weak a)`, and `(upgrade reference)` gives the atom, or `none` once it is
+gone. As values are dropped after their last use, an atom that only a local refers to is gone
+after that local's last use, which can be before the end of its scope. Only atoms can be
+referred to weakly, because nothing else can be part of a cycle or has an identity.
+
+An atom and its weak references share a counted block that holds the atom's address. The atom
+makes it when the first weak reference is needed and clears it when it is freed. After a trap,
+the repair of the heap does that. This takes two words in each atom, which a component only
+has if something in it calls `weak`. In sessions they are always there, because later
+definitions can ask for them.
+
+The warning is given at the type through which the atom leads back to itself. It isn't given
+if a `Weak` is on the way. `(defrecord ^:cyclic Node …)` turns it off for that type. Closures can
+form cycles that no type shows, so those are left to the reports of live memory. Warnings
+never stop a build, and only definitions of the program itself get them.
+
+`:repl/memory` lists what is in a session's memory by type, with resources and the ends of
+streams apart, and what changed since `:repl/mark`. It also finds values that refer to each
+other in circles, whether something still uses them or nothing does. It follows references
+from the session's definitions and tasks, as leak checks do. What these don't reach has no
+known type, so there any word that is a block's address counts as a reference.
 
 ### 4.6 Layout
 

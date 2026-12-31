@@ -17,8 +17,12 @@ fn diagnostics() {
         let name = path.file_name().unwrap().to_str().unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         let mut compiler = Compiler::new(Box::new(NoLoader), Box::new(NoWit));
-        let errors = compiler.load_file(name, &text).err().expect("the file has errors");
-        let found = Error::Compile(errors).render(&compiler.sources, false);
+        let found = match compiler.load_file(name, &text) {
+            Ok(unit) => unit.warnings,
+            Err(errors) => errors,
+        };
+        assert!(!found.is_empty(), "{name} has neither errors nor warnings");
+        let found = Error::Compile(found).render(&compiler.sources, false);
         let expected = path.with_extension("txt");
         if std::env::var_os("UPDATE_EXPECTED").is_some() {
             std::fs::write(&expected, &found).unwrap();

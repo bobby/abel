@@ -337,7 +337,7 @@ error: the test `leaks` leaves memory that nothing can use
   --> test/shop/core-test.abel:18:10
 18 | (deftest leaks
    |          ^^^^^
-   = 1 x leaked `(Option (Option Node))`
+   = 1 x leaked `(Atom (Option Node))`
    = values that refer to each other in a cycle are never freed
 
 ok     shop.core-test/last
@@ -855,4 +855,38 @@ fn a_world_without_a_seed() {
     assert!(note.contains("`import wasi:random/insecure-seed@0.3.0;`"), "{note}");
     let import = "import wasi:random/insecure-seed@0.3.0;";
     assert_eq!(build(&format!("{import} export f: func(s: string) -> s64;")), "");
+}
+
+#[test]
+fn memory_at_the_prompt() {
+    let project = Project::empty();
+    let input = "(defrecord Node [^s64 id ^(Atom (Option Node)) next])
+:repl/mark
+(def kept [(str \"a\" 1)])
+(let [next (atom (none))] (reset! next (some (->Node 1 next))) ())
+:repl/memory";
+    let text = stdout(project.abel_with(&["repl"], input));
+    assert!(text.contains("warning: an atom in `next` can refer to itself"), "{text}");
+    let report = text.split("`:repl/memory` will show what changes from now on.\n").nth(1);
+    let report = report.unwrap_or_else(|| panic!("{text}"));
+    let has = |ty: &str, change: &str| {
+        let line = report.lines().find(|line| line.ends_with(&format!("  {ty}")));
+        line.is_some_and(|line| line.split_whitespace().nth(2) == Some(change))
+    };
+    assert!(has("(Atom (Option Node))", "+1") && has("string", "+1"), "{report}");
+    assert!(report.contains("1 circle of references lost, through `(Atom (Option Node))`"));
+
+    project.write(
+        "a.abel",
+        "(defrecord ^:cyclic A [^(Atom (Option A)) a]) (defn ^:export main [] (println \"a\"))",
+    );
+    let output = project.abel(&["run", "a.abel"]);
+    assert_eq!(String::from_utf8(output.stderr).unwrap(), "");
+    project.write(
+        "a.abel",
+        "(defrecord A [^(Atom (Option A)) a]) (defn ^:export main [] (println \"a\"))",
+    );
+    let output = project.abel(&["run", "a.abel"]);
+    assert_eq!(String::from_utf8(output.stdout).unwrap(), "a\n");
+    assert!(String::from_utf8(output.stderr).unwrap().contains("turns this warning off"));
 }

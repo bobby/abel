@@ -233,10 +233,11 @@ impl Emitter<'_> {
             }
             Convert::Take | Convert::Borrow => {
                 self.convert(body, (0, 0), resource, how);
-                let held = Type::new(Con::Option, [resource.clone()]);
-                let new = self.function(Key::Box(held));
+                let atom = Type::new(Con::Atom, [resource.clone()]);
+                let held = self.layouts().cases(&atom).unwrap().cases[0][0].ty.clone();
                 body.extend([I::LocalGet(0), I::I32Const(1), I::LocalGet(0), load(0)]);
-                body.extend([I::Call(new), super::suspend::store(0)]);
+                self.push_box(body, &held);
+                body.push(super::suspend::store(0));
             }
             Convert::Give | Convert::Lend | Convert::Given => {
                 body.extend([I::LocalGet(0), load(0), I::LocalSet(atom)]);

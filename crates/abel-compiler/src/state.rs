@@ -90,6 +90,17 @@ pub enum TypeKind {
     Variant(Vec<Case>),
 }
 
+impl TypeKind {
+    /// The types of all fields, in every case.
+    pub fn field_types(&self) -> impl Iterator<Item = Type> {
+        let (fields, cases) = match self {
+            TypeKind::Record(fields) => (&fields[..], &[][..]),
+            TypeKind::Variant(cases) => (&[][..], &cases[..]),
+        };
+        fields.iter().chain(cases.iter().flat_map(|case| &case.fields)).map(|f| f.ty.clone())
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Field {
     pub name: String,
@@ -448,6 +459,7 @@ impl State {
             Con::Result => ["ok", "err"][case].into(),
             Con::Tuple => "tuple".into(),
             Con::Atom => "atom".into(),
+            Con::Weak => "weak".into(),
             _ => panic!("{con:?} has no cases"),
         }
     }
@@ -512,7 +524,7 @@ impl State {
             },
             Con::Option | Con::Result => 2,
             Con::Tuple => 1,
-            Con::Fn | Con::Array | Con::String | Con::Atom | Con::Suspension(_) => 0,
+            Con::Fn | Con::Array | Con::String | Con::Atom | Con::Weak | Con::Suspension(_) => 0,
         }
     }
 

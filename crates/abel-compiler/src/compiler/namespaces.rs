@@ -171,6 +171,7 @@ impl Compiler {
         // Nothing that uses a broken type or protocol can be checked.
         let mut result = self.define_types(&types).map(|_| ());
         if result.is_ok() {
+            self.warn_of_cycles(&types);
             result = self.define_protocols(&protocols, false).map(|_| ());
         }
         let mut unimplemented = Vec::new();

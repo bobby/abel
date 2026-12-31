@@ -78,7 +78,8 @@ impl State {
             }
             Type::Con(Con::Tuple, parts) => Head::Tuple(parts.len()),
             Type::Con(
-                con @ (Con::Option | Con::Result | Con::Array | Con::String | Con::Atom),
+                con
+                @ (Con::Option | Con::Result | Con::Array | Con::String | Con::Atom | Con::Weak),
                 _,
             ) => Head::Other(con.clone()),
             Type::Var(_) | Type::Con(..) => return None,

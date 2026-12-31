@@ -1,7 +1,8 @@
 //! The interactive session.
 
-use crate::{Access, Result, hints, plain, use_color};
+use crate::{Access, Result, hints, plain, use_color, warn};
 use abel_compiler::NoLoader;
+use abel_session::heap::{Memory, Usage};
 use abel_session::{Evaluated, Project, Session};
 use abel_syntax::{Kind, Sources, read_all, read_one};
 use abel_wit::Packages;
@@ -9,6 +10,8 @@ use rustyline::error::ReadlineError;
 use rustyline::history::DefaultHistory;
 use rustyline::validate::{ValidationContext, ValidationResult, Validator};
 use rustyline::{Completer, Editor, Helper, Highlighter, Hinter};
+use std::collections::BTreeMap;
+use std::fmt::Write;
 use std::io::{IsTerminal, Read};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -20,6 +23,8 @@ Type an expression or a definition to evaluate it.
   (ns user (:require [shop.pricing :as p]))   use a namespace of the project
   :repl/cancel                                cancel all tasks that `spawn` started
   :repl/help                                  show this
+  :repl/mark                                  remember what is in memory now
+  :repl/memory                                list what is in memory, and changes since then
   :repl/quit                                  leave, as Ctrl-D does
 
 Ctrl-C clears the line, or stops a running evaluation. Tasks go on while you type, and
@@ -55,6 +60,8 @@ fn open_session(color: bool) -> Result<Session> {
             eprintln!("{}", error.render(&session.compiler.sources, color));
         }
     }
+    let warnings = session.take_warnings();
+    warn(&session.compiler.sources, warnings);
     Ok(session)
 }
 
@@ -77,7 +84,7 @@ pub fn run(access: &Access) -> Result<ExitCode> {
     if !interactive {
         let mut text = String::new();
         std::io::stdin().read_to_string(&mut text).map_err(plain)?;
-        let mut ok = evaluate(&mut session, "stdin", &text, color) != Some(false);
+        let mut ok = evaluate(&mut session, "stdin", &text, color, &mut None) != Some(false);
         // As in a component, tasks can take longer than the code that starts them.
         session.run_tasks(&AtomicBool::new(false));
         session.cancel_tasks();
@@ -85,6 +92,7 @@ pub fn run(access: &Access) -> Result<ExitCode> {
         return Ok(if ok { ExitCode::SUCCESS } else { ExitCode::FAILURE });
     }
 
+    let mut mark = None;
     println!("Abel {}. Type :repl/help for help.", env!("CARGO_PKG_VERSION"));
     let mut editor = Editor::<Unfinished, DefaultHistory>::new().map_err(plain)?;
     editor.set_helper(Some(Unfinished));
@@ -100,7 +108,7 @@ pub fn run(access: &Access) -> Result<ExitCode> {
             Ok(text) if text.trim().is_empty() => {}
             Ok(text) => {
                 let _ = editor.add_history_entry(&text);
-                if evaluate(&mut session, "repl", &text, color).is_none() {
+                if evaluate(&mut session, "repl", &text, color, &mut mark).is_none() {
                     break;
                 }
             }
@@ -160,8 +168,14 @@ fn history_file() -> Option<PathBuf> {
 }
 
 /// Evaluates each form and prints its result. Returns whether all of them worked, or
-/// `None` if one asked to leave.
-fn evaluate(session: &mut Session, name: &str, text: &str, color: bool) -> Option<bool> {
+/// `None` if one asked to leave. `mark` is what was in memory when that was last remembered.
+fn evaluate(
+    session: &mut Session,
+    name: &str,
+    text: &str,
+    color: bool,
+    mark: &mut Option<Memory>,
+) -> Option<bool> {
     let file = session.compiler.sources.add(name, text);
     let (mut offset, mut ok) = (0, true);
     loop {
@@ -182,6 +196,14 @@ fn evaluate(session: &mut Session, name: &str, text: &str, color: bool) -> Optio
             match &*keyword.name {
                 "quit" => return None,
                 "help" => println!("{HELP}"),
+                "mark" | "memory" => match session.memory() {
+                    Ok(memory) if &*keyword.name == "mark" => {
+                        *mark = Some(memory);
+                        println!("`:repl/memory` will show what changes from now on.");
+                    }
+                    Ok(memory) => print!("{}", describe_memory(&memory, mark.as_ref())),
+                    Err(error) => println!("{}", plain(error)),
+                },
                 "cancel" if session.has_tasks() => {
                     session.cancel_tasks();
                     println!("All tasks are cancelled.");
@@ -194,7 +216,12 @@ fn evaluate(session: &mut Session, name: &str, text: &str, color: bool) -> Optio
         let result = session.eval(&form);
         ok &= !show_failures(session, color);
         match result {
-            Ok(evaluated) => print(session, &evaluated, color),
+            Ok(evaluated) => {
+                print(session, &evaluated, color);
+                for warning in session.take_warnings() {
+                    println!("\n{}", warning.render(&session.compiler.sources, color));
+                }
+            }
             Err(error) => {
                 ok = false;
                 println!("{}", error.render(&session.compiler.sources, color));
@@ -221,4 +248,56 @@ fn print(session: &Session, evaluated: &Evaluated, color: bool) {
             println!("{}", diagnostic.render(&session.compiler.sources, color));
         }
     }
+}
+
+/// Lists what is in memory, the largest first, with what changed since `mark`.
+fn describe_memory(memory: &Memory, mark: Option<&Memory>) -> String {
+    let mut out = String::new();
+    let heading = if mark.is_some() { "since mark" } else { "" };
+    let mut list = |title: &str,
+                    now: &BTreeMap<String, Usage>,
+                    before: Option<&BTreeMap<String, Usage>>| {
+        let mut rows: Vec<(&String, Usage)> = now.iter().map(|(ty, usage)| (ty, *usage)).collect();
+        let gone = before.into_iter().flatten().filter(|(ty, _)| !now.contains_key(*ty));
+        rows.extend(gone.map(|(ty, _)| (ty, Usage::default())));
+        rows.sort_by_key(|(_, usage)| std::cmp::Reverse(usage.bytes));
+        if rows.is_empty() {
+            return;
+        }
+        writeln!(out, "{:>10} {:>10} {heading:>10}  {title}", "count", "bytes").unwrap();
+        for (ty, usage) in rows {
+            let old = before.map(|all| all.get(ty).map_or(0, |usage| usage.count));
+            let change = match old.map(|old| usage.count as i64 - old as i64) {
+                None | Some(0) => String::new(),
+                Some(change) => format!("{change:+}"),
+            };
+            let Usage { count, bytes } = usage;
+            writeln!(out, "{count:>10} {bytes:>10} {change:>10}  {ty}").unwrap();
+        }
+    };
+    list("values", &memory.values, mark.map(|mark| &mark.values));
+    list("resources and streams", &memory.handles, mark.map(|mark| &mark.handles));
+    if out.is_empty() {
+        out.push_str("There is nothing in memory.\n");
+    }
+    let count = |count: usize, what: &str| match count {
+        1 => format!("1 {what}"),
+        _ => format!("{count} {what}s"),
+    };
+    let Usage { count: lost, bytes } = memory.lost;
+    if lost > 0 {
+        let lost = count(lost, "value");
+        let what = format!("Nothing refers to {lost} with {bytes} bytes, and nothing frees them");
+        writeln!(out, "\n{what}.").unwrap();
+    }
+    for circles in &memory.circles {
+        let types: Vec<_> = circles.types.iter().map(|ty| format!("`{ty}`")).collect();
+        let state = if circles.in_use { "in use" } else { "lost" };
+        let number = count(circles.count, "circle");
+        writeln!(out, "{number} of references {state}, through {}", types.join(", ")).unwrap();
+    }
+    if !memory.circles.is_empty() {
+        out.push_str("A `Weak` reference in each would let it be freed.\n");
+    }
+    out
 }

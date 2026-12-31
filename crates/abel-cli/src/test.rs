@@ -2,6 +2,7 @@
 
 use crate::{
     Access, Directory, Result, hints, open_project, plain, read_source, source_root, use_color,
+    warn,
 };
 use abel_session::Session;
 use abel_wit::Packages;
@@ -57,7 +58,11 @@ fn load(file: Option<&Path>) -> Result<Session> {
         let directory = Directory(source_root(file, &text));
         let mut session = Session::new(Box::new(directory), Packages::wasi()).map_err(error)?;
         return match session.load_file(&file.display().to_string(), &text) {
-            Ok(()) => Ok(session),
+            Ok(()) => {
+                let warnings = session.take_warnings();
+                warn(&session.compiler.sources, warnings);
+                Ok(session)
+            }
             Err(error) => Err(error.render(&session.compiler.sources, color)),
         };
     }
@@ -76,5 +81,7 @@ fn load(file: Option<&Path>) -> Result<Session> {
             }
         }
     }
+    let warnings = session.take_warnings();
+    warn(&session.compiler.sources, warnings);
     if errors.is_empty() { Ok(session) } else { Err(errors.join("\n")) }
 }

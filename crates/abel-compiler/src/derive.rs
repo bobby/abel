@@ -188,7 +188,7 @@ impl Builder<'_> {
             Type::Con(Con::Named(_) | Con::Option | Con::Result | Con::Tuple, _) => {
                 self.write_cases(ty, value)
             }
-            Type::Con(Con::Array | Con::Suspension(_), _) | Type::Var(_) => {
+            Type::Con(Con::Array | Con::Weak | Con::Suspension(_), _) | Type::Var(_) => {
                 unreachable!("`{ty}` is handled before, or has no values")
             }
         }
@@ -267,7 +267,7 @@ impl Builder<'_> {
         match ty {
             Type::Prim(prim) => self.read_scalar(*prim, given),
             Type::Con(Con::String, _) => self.call("read-text", vec![given]),
-            Type::Con(Con::Fn | Con::Atom, _) => unreachable!("inference rejects it"),
+            Type::Con(Con::Fn | Con::Atom | Con::Weak, _) => unreachable!("inference rejects it"),
             Type::Con(Con::Named(_) | Con::Option | Con::Result | Con::Tuple, _) => {
                 self.read_cases(ty, given)
             }

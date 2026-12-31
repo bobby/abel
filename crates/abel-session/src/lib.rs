@@ -3,6 +3,7 @@
 mod bridge;
 mod caller;
 mod calls;
+mod circles;
 mod component;
 mod flow;
 pub mod heap;

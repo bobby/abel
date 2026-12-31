@@ -1,0 +1,53 @@
+;;; Weak references
+
+(let [a (atom 1) w (weak a)]
+  (match (upgrade w) (some b) (tuple (= a b) (swap! b inc) @a) (none) (tuple false 0 0)))
+;=> (tuple true 2 2) : (Tuple bool s64 s64)
+
+(let [w (weak (atom 1))] (upgrade w))
+;=> (none) : (Option (Atom s64))
+
+(let [w (weak (atom (str "a" "b")))] (match (upgrade w) (some a) @a (none) "gone"))
+;=> "gone" : string
+
+; What it found is kept.
+(let [found (let [a (atom [1 2]) found (upgrade (weak a))] (swap! a conj 0) found)]
+  (match found (some a) (swap! a conj 3) (none) []))
+;=> [1 2 0 3] : (Vec s64)
+
+; All those of an atom are the same.
+(let [a (atom 1) b (atom 1)]
+  (tuple (= (weak a) (weak a)) (= (weak a) (weak b)) (= (hash (weak a)) (hash (weak a)))
+         (count (conj #{(weak a)} (weak b) (weak a)))))
+;=> (tuple true false true 2) : (Tuple bool bool bool s64)
+
+(weak (atom 1))
+;=> #<weak> : (Weak s64)
+(pr-str [(weak (atom "a"))])
+;=> "[#<weak>]" : string
+(let [^(Result (Weak s64) ReadError) r (read-string "#<weak>")] 1)
+;=> error: `(Weak s64)` can't be made from text, because it contains a function, an atom or a task
+(weak 1)
+;=> error: expected `(Atom _)`, found a number
+
+; Closures can hold them.
+(let [a (atom 1) w (weak a) f (fn [] (match (upgrade w) (some b) (tuple true @b) (none) (tuple false 0)))]
+  (tuple (f) (do (reset! a 5) (f)) @a))
+;=> (tuple (tuple true 1) (tuple true 5) 5) : (Tuple (Tuple bool s64) (Tuple bool s64) s64)
+
+; A tree whose nodes know their parents.
+(defrecord Node [^string name ^(Option (Weak (Vec Node))) above ^(Atom (Vec Node)) below])
+(defn node ^Node [^string name] (->Node name (none) (atom [])))
+(defn add-node ^Node [^Node parent ^Node child]
+  (let [child (assoc child :above (some (weak (:below parent))))]
+    (swap! (:below parent) conj child)
+    child))
+(let [root (node "root") child (add-node root (node "a")) _ (add-node root (node "b"))]
+  (match (:above child)
+    (some above) (match (upgrade above) (some all) (tuple (count @all) (:name root)) (none) (tuple -1 ""))
+    (none) (tuple -2 "")))
+;=> (tuple 2 "root") : (Tuple s64 string)
+
+; A value is kept until its last use, not until the end of its scope.
+(let [a (atom 1) w (weak a) n @a] (tuple n (upgrade w)))
+;=> (tuple 1 (none)) : (Tuple s64 (Option (Atom s64)))

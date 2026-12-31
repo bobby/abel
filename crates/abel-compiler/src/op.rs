@@ -131,6 +131,10 @@ pub enum Op {
     AtomReset,
     /// Replaces the value if it is identical to the second operand.
     AtomCompare,
+    /// A weak reference to an atom.
+    Weak,
+    /// The atom of such a reference, unless it is gone.
+    WeakTarget,
     /// Traps if the operand is false.
     Assert,
     /// Traps for a reason that the library finds.
@@ -264,6 +268,7 @@ pub enum Scheme {
     Array(&'static Scheme),
     Option(&'static Scheme),
     Atom(&'static Scheme),
+    Weak(&'static Scheme),
     Pair(&'static Scheme, &'static Scheme),
     /// A function without parameters that may suspend, that can't, or either.
     Thunk(&'static Scheme, Option<bool>),
@@ -454,6 +459,8 @@ pub const BUILTINS: &[(&str, Builtin)] = {
 /// Operations that only the library can name.
 const INTERNAL: &[(&str, Builtin)] = &[
     ("chunks", Builtin::Exact(Op::Chunks, 1)),
+    ("weak-reference", Builtin::Exact(Op::Weak, 1)),
+    ("weak-target", Builtin::Exact(Op::WeakTarget, 1)),
     ("array-get", Builtin::Exact(Op::ArrayGet, 2)),
     ("array-count", Builtin::Exact(Op::ArrayCount, 1)),
     ("array-nth", Builtin::Exact(Op::ArrayNth, 2)),
@@ -591,6 +598,9 @@ impl Op {
         if let Op::AtomGet | Op::AtomTake | Op::AtomPut | Op::AtomReset | Op::AtomCompare = self {
             return operand == 0 || (self == Op::AtomCompare && operand == 1);
         }
+        if let Op::Weak | Op::WeakTarget = self {
+            return true;
+        }
         if self == Op::ArrayConcat {
             // The first grows in place if nothing else refers to it.
             return operand == 1;
@@ -665,6 +675,7 @@ impl Op {
         const BYTES: Scheme = Array(&Prim(crate::types::Prim::U8));
         const ARRAY: Scheme = Array(&Any);
         const ATOM: Scheme = Atom(&Any);
+        const WEAK: Scheme = Weak(&Any);
         const UNIT: Scheme = Prim(crate::types::Prim::Unit);
         const BOOL: Scheme = Prim(crate::types::Prim::Bool);
         const TASK: Scheme = Prim(crate::types::Prim::U32);
@@ -721,6 +732,8 @@ impl Op {
             Op::Empty => (&[Collection(Collections::ANY)], Collection(Collections::ANY)),
             Op::Chunks => (&[Collection(Collections::ANY)], Library("Chunks", &Item)),
             Op::Atom => (&[Any], ATOM),
+            Op::Weak => (&[ATOM], WEAK),
+            Op::WeakTarget => (&[WEAK], Option(&ATOM)),
             Op::AtomGet | Op::AtomTake => (&[ATOM], Any),
             Op::AtomPut | Op::AtomReset => (&[ATOM, Any], Any),
             Op::AtomCompare => (&[ATOM, Any, Any], Prim(crate::types::Prim::Bool)),
