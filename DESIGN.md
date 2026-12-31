@@ -639,7 +639,7 @@ Counts are not atomic because an instance never runs Abel code in parallel.
 
 ### 4.2 Inferred ownership
 
-Programmers don't write lifetimes or borrow annotations. A pass over the typed
+Programmers write no lifetimes, and don't need to say what is borrowed. A pass over the typed
 intermediate representation:
 
 1. Decides whether each parameter is **borrowed** or **consumed**.
@@ -670,9 +670,9 @@ is a compile error, which shows where that happened.
 - A function takes over an argument if it gives it away in turn: by returning it, putting
   it into another value or passing it to something that takes it over. Otherwise the
   function only borrows it, and its caller can go on using it. This is inferred. It isn't
-  part of the function's type, so when a session redefines a function that borrowed an
+  part of the function's type yet, so when a session redefines a function that borrowed an
   argument as one that takes it over, callers that rely on that are reported as broken.
-  A call through a function value takes over all of its arguments.
+  A call through a function value takes over all of its arguments. The next section changes both.
 - `let` gives a value another name. A `match` or a field access can take a part out,
   after which the other parts can still be used.
 - A value that is given away in a loop must be new each time, or be what `recur` passes on.
@@ -689,14 +689,61 @@ is a compile error, which shows where that happened.
   `(http/fields.get @shared "accept")`. Giving that away is an error. It is dropped with the
   last reference.
 
-### 4.4 Cycles
+### 4.4 Ownership in types
+
+This is designed, and not implemented yet.
+
+Whether a function takes over or borrows an argument with one owner becomes part of its type.
+Where there is a body, that is inferred, as now. Where there is none, the type has to say it:
+
+```clojure
+(defn each-line [^(Fn [@http/fields string] unit) f ^http/fields headers] ...)
+
+(defprotocol Store
+  (put ^unit [^@Self store ^string key ^string value])  ; borrows the store
+  (finish ^unit [store]))                               ; takes it over
+```
+
+- In a type, **`@T` is a `T` that is only borrowed**, like `@shared` in code. It can be written for
+  a parameter in a `Fn` type, a method or a `defn`, and nowhere else: a result, a field or a type
+  argument always owns what it has. A plain `T` in a `Fn` type or a method is taken over, which is
+  what a call through a function value does today. For a `T` without a single owner, `@` means
+  nothing and is allowed, so generic code can use it: `(Fn [@a] b)`.
+- **A function that borrows fits where one that takes over is expected**, but not the other way
+  round. This costs nothing at run time, because a function holds a reference of its own to what
+  it borrows, so all calls work the same way (section 4.2).
+- **In a `defn`, `^@T` is a promise.** Giving the parameter away is then an error in that function,
+  and not in those that call it. Without it, a public function is inferred like any other, and
+  its type shows the result: `name-of : (Fn [@item] string)`. Whoever maintains a library sees a
+  change there, and can fix it with an annotation. `^:takes` before the name promises the opposite.
+- A function that calls its parameter gets a requirement if it needs one: `(defn twice [f x] (f x)
+  (f x))` works for an `x` with one owner if `f` borrows it. This is inferred together with
+  what the function takes over, by the same pass. Its type shows it as `(Fn [(Fn [@a] b) a] b)`.
+- An implementation of a method may borrow what the method takes over. If it gives away what the
+  method borrows, that is an error in the implementation, with the declaration as a second place.
+- WIT says the same with `borrow<T>` and `own<T>`, so imports and exports need no annotations.
+- An error names both places: where the callback is given and what gives its argument away, or
+  where the value is used again and which parameter took it.
+- There are no lifetimes. A borrowed value can't be returned, stored or captured by a function
+  value that stays, which is the present rule for every borrowed parameter. A type such as
+  "borrowed from this argument" isn't planned; `share` is the way out.
+
+The modes aren't part of type inference. Types are equal if they differ only in these, and the pass
+that checks owners compares them afterwards. This keeps inference as it is, and errors about
+owners separate from those about types.
+
+Requiring an annotation on every public function was considered. It would make types with one
+owner the only ones that need annotations, and most functions only borrow. As code from other
+projects is compiled from source, a change that breaks a caller is always found when compiling.
+
+### 4.5 Cycles
 
 Strict immutable data can't form cycles; atoms can. A cycle leaks. The compiler
 warns when an atom's type could reach itself, including through a function type,
 and `Weak` references break cycles. REPL and test sessions can report live
 allocations by type.
 
-### 4.5 Layout
+### 4.6 Layout
 
 - Counted objects have a header of two words before the payload: the size class with a
   number for the type, and the count. Pointers refer to the payload. A count of zero
