@@ -1,74 +1,74 @@
 size scalars 157
-size http 65825
+size http 65234
 calls instructions 744269
 calls alloc 0
 calls retain 0
 calls release 0
 calls naive retain 0
 calls naive release 0
-reduce-once instructions 1313731
+reduce-once instructions 1267720
 reduce-once alloc 0
-reduce-once retain 11878
-reduce-once release 1879
+reduce-once retain 10939
+reduce-once release 940
 reduce-once naive retain 13131
 reduce-once naive release 3132
-pipeline instructions 3718111
+pipeline instructions 3672100
 pipeline alloc 6
-pipeline retain 56882
-pipeline release 31891
+pipeline retain 55943
+pipeline release 30952
 pipeline naive retain 58135
 pipeline naive release 33144
-eager instructions 6687951
+eager instructions 5819615
 eager alloc 3404
-eager retain 55085
-eager release 31441
+eager retain 37345
+eager release 13701
 eager naive retain 58220
 eager naive release 34576
-vector-updates instructions 5142905
+vector-updates instructions 4525813
 vector-updates alloc 1368
-vector-updates retain 33151
-vector-updates release 31602
+vector-updates retain 20529
+vector-updates release 18980
 vector-updates naive retain 37894
 vector-updates naive release 36345
-map-updates instructions 15636897
+map-updates instructions 12983183
 map-updates alloc 2818
-map-updates retain 89113
-map-updates release 99550
+map-updates retain 33773
+map-updates release 44210
 map-updates naive retain 85872
 map-updates naive release 96309
-shared-versions instructions 1366939
+shared-versions instructions 1283126
 shared-versions alloc 277
-shared-versions retain 13548
-shared-versions release 3882
+shared-versions retain 11809
+shared-versions release 2143
 shared-versions naive retain 15299
 shared-versions naive release 5633
-atoms instructions 1082111
+atoms instructions 983152
 atoms alloc 457
-atoms retain 8031
-atoms release 8192
+atoms retain 6002
+atoms release 6163
 atoms naive retain 8031
 atoms naive release 8192
-sorted instructions 2652936
+sorted instructions 2543293
 sorted alloc 673
-sorted retain 12791
-sorted release 3642
+sorted retain 10534
+sorted release 1385
 sorted naive retain 14056
 sorted naive release 4907
-records instructions 1155733
+records instructions 685733
 records alloc 2
-records retain 15000
-records release 15003
+records retain 5000
+records release 5003
 records naive retain 15000
 records naive release 15003
-trees instructions 10170173
+trees instructions 6986305
 trees alloc 25687
-trees retain 45053
-trees release 69261
-trees naive retain 94057
-trees naive release 118265
-words instructions 6268862
+trees retain 3128
+trees release 27336
+trees naive retain 72661
+trees naive release 96869
+words instructions 5685140
 words alloc 3735
-words retain 26595
-words release 30339
+words retain 14589
+words release 18333
 words naive retain 41580
 words naive release 45325

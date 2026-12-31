@@ -690,6 +690,15 @@ changes, which also decides it for functions that call each other. Consumed are:
   caller would still have to drop something. Tail calls that can't lead back to the same
   function may become ordinary calls.
 
+A value that is taken apart at its last use gives its parts away, so nothing is counted for
+`(match tree (node left x right) (node (insert left y) x right))` as long as nobody else has the
+tree. Its parts that live in a block of their own are read from there, and if nothing else refers
+to the block, it is freed. The next block of the same size gets that memory, which costs a few
+instructions more than writing to the block directly, but works no matter which code comes between.
+Records are not in blocks at all, so `assoc` only changes locals. Arrays, and with them vectors,
+maps and sets, check the count of each block that an update leads to, and write to it if it is
+one. `swap!` takes the value out of the atom while its function runs, so that this works there too.
+
 A component is analyzed as a whole. In a session any definition can be replaced, so only
 local functions borrow there, and definitions consume all that they are given. A function
 value consumes its arguments as well: if its function borrows them, a small wrapper drops them.
@@ -702,9 +711,9 @@ Drop code is generated per layout. Dropping long structures must not recurse
 without a bound, so recursive layouts use a work list: blocks that are waiting to be
 freed are linked to each other.
 
-Borrowing can be turned off with an option of the compiler, so tests can compare the results and
-the costs. For the programs in `tests/performance`, it saves 18% of all changes of reference
-counts, and up to half of them where trees are only read.
+Borrowing and taking parts can be turned off with an option of the compiler, so tests can compare
+the results and the costs. For the programs in `tests/performance`, they save half of all changes
+of reference counts, and 96% of the increments where trees are read and rebuilt.
 
 ### 4.3 Owned values
 
@@ -1686,7 +1695,7 @@ On the author's Mac (M3 Pro), on 2026-12-31:
 | `abel repl` to prompt, warm | 66 ms | Yes |
 | Evaluate `(+ 1 2)` | 2.8 ms | Yes |
 | Core module for three scalar functions | 157 bytes | Yes |
-| HTTP "hello" core module | 66 KB | No |
+| HTTP "hello" core module | 65 KB | No |
 
 The first run of a new binary takes about a second, because the system checks it. In the HTTP
 "hello", streams of bytes take about 13 KB, WASI's two types of futures 12 KB and maps with

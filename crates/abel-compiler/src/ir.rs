@@ -144,6 +144,16 @@ pub struct Place {
     pub last: bool,
     /// Whether the part is only looked at while the local keeps it.
     pub borrowed: bool,
+    /// Whether the part leaves the local, whose last use comes soon after.
+    pub taken: bool,
+    /// At the last use, the paths of the parts that were taken before.
+    pub gone: Vec<Vec<(usize, usize)>>,
+}
+
+impl Place {
+    pub fn new(local: LocalId, path: Vec<(usize, usize)>) -> Self {
+        Self { local, path, last: false, borrowed: false, taken: false, gone: Vec::new() }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -210,6 +220,49 @@ impl Expr {
                 visit(&l.body);
             }
             ExprKind::Await(wait) => visit(&wait.call),
+            ExprKind::Return(value) | ExprKind::Drop(_, value) => visit(value),
+            ExprKind::Unit
+            | ExprKind::Bool(_)
+            | ExprKind::Char(_)
+            | ExprKind::Int(_)
+            | ExprKind::Float(_)
+            | ExprKind::String(_)
+            | ExprKind::Local(..)
+            | ExprKind::Value(..)
+            | ExprKind::Import(..)
+            | ExprKind::Project(_)
+            | ExprKind::Matches(..) => {}
+        }
+    }
+
+    /// The same as `parts`, to change them.
+    pub fn parts_mut(&mut self, visit: &mut dyn FnMut(&mut Expr)) {
+        match &mut self.kind {
+            ExprKind::Op(_, all)
+            | ExprKind::Call(_, all)
+            | ExprKind::CallValue(all)
+            | ExprKind::Closure(_, all)
+            | ExprKind::Make(_, all)
+            | ExprKind::Array(all)
+            | ExprKind::Recur(_, _, all) => all.iter_mut().for_each(visit),
+            ExprKind::Let(_, value, body) => {
+                visit(value);
+                visit(body);
+            }
+            ExprKind::Do(first, last) => {
+                first.iter_mut().for_each(&mut *visit);
+                visit(last);
+            }
+            ExprKind::If(condition, then, other) => {
+                visit(condition);
+                visit(then);
+                visit(other);
+            }
+            ExprKind::Loop(l) => {
+                l.values.iter_mut().for_each(&mut *visit);
+                visit(&mut l.body);
+            }
+            ExprKind::Await(wait) => visit(&mut wait.call),
             ExprKind::Return(value) | ExprKind::Drop(_, value) => visit(value),
             ExprKind::Unit
             | ExprKind::Bool(_)

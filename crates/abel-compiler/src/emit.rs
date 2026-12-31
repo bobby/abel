@@ -339,6 +339,8 @@ enum Key {
     Box(Type),
     /// Gives up a reference to a block that holds a value.
     DropBox(Type),
+    /// Takes the value out of a box, which is freed if nothing else refers to it.
+    OpenBox(Type),
     /// Gives up a reference to a function's environment.
     DropEnv,
     /// Frees an environment with these types of values.
@@ -1038,6 +1040,7 @@ impl<'a> Emitter<'a> {
             Key::Drop(ty) | Key::Release(ty) | Key::DropArray(ty) => helper("drop", ty),
             Key::Box(ty) => helper("box", ty),
             Key::DropBox(ty) => helper("drop-box", ty),
+            Key::OpenBox(ty) => helper("open-box", ty),
             Key::DropEnv | Key::DropCaptures(_) => "drop-function".into(),
             Key::DropGuard(_) => "on-drop".into(),
             Key::RetainItems(ty) => helper("retain-items", ty),

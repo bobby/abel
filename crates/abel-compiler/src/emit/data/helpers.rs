@@ -300,6 +300,21 @@ impl Emitter<'_> {
                 });
                 (index, body)
             }
+            Key::OpenBox(ty) => {
+                let flat = self.flat(ty);
+                let (index, mut body) = self.new_function(vec![word], flat.clone());
+                self.load(&mut body, &At::Memory(0, 0), ty);
+                let value = body.pop(&flat);
+                body.push(I::LocalGet(0));
+                self.counted_call(&mut body, "release");
+                body.extend([I::If(BlockType::Empty), I::LocalGet(0)]);
+                self.counted_call(&mut body, "free");
+                body.push(I::Else);
+                self.retain(&mut body, &value, ty);
+                body.push(I::End);
+                body.push_slots(&value, &flat);
+                (index, body)
+            }
             Key::DropResource(ty) => {
                 let (index, mut body) = self.new_function(vec![word], Vec::new());
                 self.counted_drop(&mut body, key, |this, body| this.drop_resource(body, ty));

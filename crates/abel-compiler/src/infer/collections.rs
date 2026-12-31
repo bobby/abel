@@ -171,8 +171,7 @@ impl<'a> Engine<'a> {
             bindings.push((local, std::mem::replace(arg, read)));
         }
         // The size is a vector's first field.
-        let place =
-            Place { local: bindings[0].0, path: vec![(0, 0)], last: false, borrowed: false };
+        let place = Place::new(bindings[0].0, vec![(0, 0)]);
         let size = ir::Expr::new(Prim::U32.into(), span, ir::ExprKind::Project(place));
         let count = ir::ExprKind::Op(Op::Convert(Prim::S64), vec![size]);
         let count = ir::Expr::new(index.clone(), span, count);

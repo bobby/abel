@@ -8,6 +8,9 @@
 //! that are still needed own a value at any point. Tail calls and early returns need
 //! nothing more.
 //!
+//! Where a value is taken apart at its last use, its parts move out of it. A box that nothing else
+//! refers to is then only freed, and the next box of that size gets its memory.
+//!
 //! Locals that `borrow` found to be borrowed own nothing. What a call only borrows is dropped after
 //! it, if it isn't needed any more.
 
@@ -25,6 +28,8 @@ type Live = BTreeSet<LocalId>;
 pub(super) struct Lent<'a> {
     pub state: &'a State,
     pub session: bool,
+    /// Whether to leave out everything that only saves work.
+    pub naive: bool,
     /// The locals that don't own their values.
     pub locals: HashSet<LocalId>,
     /// Whether a function borrows a parameter.
@@ -51,6 +56,9 @@ pub fn own<'a>(code: &mut Code, lent: impl Fn(usize) -> Lent<'a>) {
         pass.spill(&mut function.body);
         let mut live = Live::new();
         pass.expr(&mut function.body, &mut live);
+        if !pass.lent.naive {
+            pass.take_parts(&mut function.body);
+        }
         let unused = pass.counted(&function.params).filter(|p| !live.contains(p)).collect();
         drop_first(unused, &mut function.body);
         debug_assert!(live.iter().all(|l| function.params.contains(l)), "{live:?}");
@@ -84,6 +92,36 @@ fn lend(expr: &mut Expr) {
         }
         ExprKind::Loop(l) => lend(&mut l.body),
         _ => {}
+    }
+}
+
+/// Visits values that are evaluated directly one after another and only name something: those of
+/// locals, and then the arguments of what follows, which it returns.
+fn parts_taken<'e>(expr: &'e mut Expr, visit: &mut impl FnMut(&mut Expr)) -> &'e mut Expr {
+    let is_name = |value: &Expr| value.is_settled() || matches!(value.kind, ExprKind::Project(_));
+    let is_step = match &expr.kind {
+        ExprKind::Let(_, value, _) => is_name(value),
+        ExprKind::Drop(..) => true,
+        _ => false,
+    };
+    if !is_step {
+        if let ExprKind::Make(_, args)
+        | ExprKind::Array(args)
+        | ExprKind::Call(_, args)
+        | ExprKind::Closure(_, args)
+        | ExprKind::Recur(_, _, args) = &mut expr.kind
+        {
+            args.iter_mut().take_while(|arg| is_name(arg)).for_each(visit);
+        }
+        return expr;
+    }
+    match &mut expr.kind {
+        ExprKind::Let(_, value, body) => {
+            visit(value);
+            parts_taken(body, visit)
+        }
+        ExprKind::Drop(_, body) => parts_taken(body, visit),
+        _ => unreachable!(),
     }
 }
 
@@ -213,6 +251,62 @@ impl Pass<'_> {
         if self.lent.locals.contains(&local) {
             lend(value);
         }
+    }
+
+    /// Where locals get parts of a value one after another and that isn't needed afterwards, each
+    /// of them takes its part, instead of sharing it with a value that is about to be dropped.
+    fn take_parts(&self, expr: &mut Expr) {
+        let mut places = Vec::new();
+        parts_taken(expr, &mut |value| {
+            places.push(match &value.kind {
+                ExprKind::Project(place) => place.clone(),
+                ExprKind::Local(local, _) => Place::new(*local, Vec::new()),
+                _ => return,
+            });
+        });
+        for index in 0..places.len() {
+            let place = &places[index];
+            let same = |other: &&Place| other.local == place.local;
+            let later: Vec<_> = places[index + 1..].iter().filter(same).collect();
+            let is_apart = |other: &&Place| {
+                !other.path.starts_with(&place.path) && !place.path.starts_with(&other.path)
+            };
+            let can = !place.last
+                && !place.borrowed
+                && self.is_owner(place.local)
+                && later.last().is_some_and(|last| last.last)
+                && later.iter().all(is_apart)
+                && !self.is_in_box(place);
+            places[index].taken = can;
+        }
+        for index in 0..places.len() {
+            if places[index].last {
+                let local = places[index].local;
+                let taken = places[..index].iter().filter(|p| p.taken && p.local == local);
+                places[index].gone = taken.map(|p| p.path.clone()).collect();
+            }
+        }
+        let mut places = places.into_iter();
+        let rest = parts_taken(expr, &mut |value| match &mut value.kind {
+            ExprKind::Project(place) => *place = places.next().unwrap(),
+            ExprKind::Local(..) => _ = places.next(),
+            _ => {}
+        });
+        rest.parts_mut(&mut |part| self.take_parts(part));
+    }
+
+    /// Whether a box holds more than the part.
+    fn is_in_box(&self, place: &Place) -> bool {
+        let mut ty = self.code_locals[place.local.0 as usize].clone();
+        for (step, (case, index)) in place.path.iter().enumerate() {
+            let mut cases = self.layouts.cases(&ty).unwrap();
+            let slot = cases.cases[*case].swap_remove(*index);
+            if slot.boxed && step + 1 < place.path.len() {
+                return true;
+            }
+            ty = slot.ty;
+        }
+        false
     }
 
     fn place(&self, place: &mut Place, live: &mut Live) {

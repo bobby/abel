@@ -146,6 +146,7 @@ impl<'a> Lowering<'a> {
         own(&mut code, |index| Lent {
             state: self.state,
             session: self.program.is_none(),
+            naive: self.naive,
             locals: borrowed.locals((owner, index)),
             by: &by,
         });

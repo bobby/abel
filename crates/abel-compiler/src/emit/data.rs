@@ -462,23 +462,13 @@ impl Emitter<'_> {
         let mut temps = Vec::new();
         // The box that holds the part, once that is reached.
         let mut owner: Option<(u32, Type)> = None;
-        for (case, index) in &place.path {
+        for (step, (case, index)) in place.path.iter().enumerate() {
             let cases = self.layouts().cases(&current).unwrap();
             if place.last && owner.is_none() {
                 // Nothing else needs the fields next to it.
                 let At::Slots(slots) = &at else { unreachable!() };
-                for (other, slot) in cases.cases[*case].iter().enumerate() {
-                    if other == *index {
-                        continue;
-                    }
-                    let part = self.part(slots, &cases, (*case, other));
-                    if slot.boxed {
-                        body.push_slots(&part, &[ValType::I32]);
-                        self.call(body, Key::DropBox(slot.ty.clone()));
-                    } else {
-                        self.drop(body, &part, &slot.ty);
-                    }
-                }
+                let above = &place.path[..step];
+                self.drop_fields(body, slots, &cases, (*case, Some(*index)), above, &place.gone);
             }
             let slot = cases.cases[*case][*index].clone();
             at = self.field(body, &at, &cases, (*case, *index), &mut temps);
@@ -488,7 +478,19 @@ impl Emitter<'_> {
             current = slot.ty;
         }
         debug_assert_eq!(current, *ty);
+        if let (true, Some((address, whole)), At::Memory(at, 0)) =
+            (place.last || place.taken, &owner, &at)
+            && address == at
+            && whole == ty
+        {
+            body.push(I::LocalGet(*address));
+            self.call(body, Key::OpenBox(ty.clone()));
+            return temps.into_iter().for_each(|temp| body.free_word(temp));
+        }
         self.load(body, &at, ty);
+        if place.taken {
+            return debug_assert!(temps.is_empty(), "parts of boxes can't be taken");
+        }
         if self.layouts().is_counted(ty) && !place.borrowed && (owner.is_some() || !place.last) {
             let types = self.flat(ty);
             let value = body.pop(&types);
@@ -501,6 +503,34 @@ impl Emitter<'_> {
             self.call(body, Key::DropBox(ty));
         }
         temps.into_iter().for_each(|temp| body.free_word(temp));
+    }
+
+    /// Drops the fields of a value, at the path `above`, except one and those that are gone.
+    fn drop_fields(
+        &mut self,
+        body: &mut Body,
+        slots: &Slots,
+        cases: &Cases,
+        (case, except): (usize, Option<usize>),
+        above: &[(usize, usize)],
+        gone: &[Vec<(usize, usize)>],
+    ) {
+        for (index, slot) in cases.cases[case].iter().enumerate() {
+            let path = [above, &[(case, index)]].concat();
+            if except == Some(index) || gone.contains(&path) {
+                continue;
+            }
+            let part = self.part(slots, cases, (case, index));
+            if slot.boxed {
+                body.push_slots(&part, &[ValType::I32]);
+                self.call(body, Key::DropBox(slot.ty.clone()));
+            } else if let Some(inner) = gone.iter().find(|gone| gone.starts_with(&path)) {
+                let cases = self.layouts().cases(&slot.ty).unwrap();
+                self.drop_fields(body, &part, &cases, (inner[path.len()].0, None), &path, gone);
+            } else {
+                self.drop(body, &part, &slot.ty);
+            }
+        }
     }
 
     /// Pushes whether part of a local's value matches a pattern.

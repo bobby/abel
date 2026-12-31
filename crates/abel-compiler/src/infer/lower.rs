@@ -13,7 +13,7 @@ pub(super) fn let_all(bindings: Vec<(LocalId, ir::Expr)>, body: ir::Expr) -> ir:
 /// Whether a flag is there, in a local with a value of flags.
 pub(super) fn flag(local: LocalId, bits: Prim, index: usize, span: Span) -> ir::Expr {
     let ty = Type::from(bits);
-    let place = ir::Place { local, path: vec![(0, 0)], last: false, borrowed: false };
+    let place = ir::Place::new(local, vec![(0, 0)]);
     let all = ir::Expr::new(ty.clone(), span, ir::ExprKind::Project(place));
     let mask = ir::Expr::new(ty.clone(), span, ir::ExprKind::Int(1 << index));
     let bit = ir::Expr::new(ty.clone(), span, ir::ExprKind::Op(Op::BitAnd, vec![all, mask]));
@@ -392,8 +392,7 @@ impl<'a> Engine<'a> {
                 if let Some(bits) = this.state.flags(record) {
                     return flag(local, bits, index, span);
                 }
-                let place =
-                    ir::Place { local, path: vec![(0, index)], last: false, borrowed: false };
+                let place = ir::Place::new(local, vec![(0, index)]);
                 ir::Expr::new(ty.clone(), span, ir::ExprKind::Project(place))
             }),
             ExprKind::Update(map, updates) if self.is_map(&ty) => {
@@ -426,12 +425,7 @@ impl<'a> Engine<'a> {
                             if let Some(bits) = state.flags(&ty) {
                                 return flag(local, bits, i, span);
                             }
-                            let place = ir::Place {
-                                local,
-                                path: vec![(0, i)],
-                                last: false,
-                                borrowed: false,
-                            };
+                            let place = ir::Place::new(local, vec![(0, i)]);
                             let kind = ir::ExprKind::Project(place);
                             ir::Expr::new(fields[i].ty.clone(), span, kind)
                         })
@@ -451,8 +445,7 @@ impl<'a> Engine<'a> {
                 let Type::Con(con, parts) = &value_ty else { unreachable!() };
                 let is_option = *con == Con::Option;
                 let project = |case: usize, part: &Type| {
-                    let place =
-                        ir::Place { local, path: vec![(case, 0)], last: false, borrowed: false };
+                    let place = ir::Place::new(local, vec![(case, 0)]);
                     ir::Expr::new(part.clone(), span, ir::ExprKind::Project(place))
                 };
                 let failure = match convert {
@@ -466,7 +459,7 @@ impl<'a> Engine<'a> {
                 let failure = ir::ExprKind::Make(!is_option as usize, failure);
                 let failure = this.leave(this.function, span, failure);
                 let success = is_option as usize;
-                let place = ir::Place { local, path: Vec::new(), last: false, borrowed: false };
+                let place = ir::Place::new(local, Vec::new());
                 let test = ir::ExprKind::Matches(place, ir::Pattern::Case(success, Vec::new()));
                 let kind = ir::ExprKind::If(
                     Box::new(ir::Expr::new(Prim::Bool.into(), span, test)),
@@ -483,7 +476,7 @@ impl<'a> Engine<'a> {
                 let Type::Con(_, parts) = this.locals[local.0 as usize].clone() else {
                     unreachable!()
                 };
-                let place = |path| ir::Place { local, path, last: false, borrowed: false };
+                let place = |path| ir::Place::new(local, path);
                 let project = |case: usize| {
                     let kind = ir::ExprKind::Project(place(vec![(case, 0)]));
                     ir::Expr::new(parts[case].clone(), span, kind)
@@ -579,7 +572,7 @@ impl<'a> Engine<'a> {
         self.diagnostics.extend(matching::check(layouts, &value_ty, &patterns, span));
         let mut result = lowered.pop().unwrap().2;
         while let Some((pattern, pattern_span, body)) = lowered.pop() {
-            let place = ir::Place { local, path: Vec::new(), last: false, borrowed: false };
+            let place = ir::Place::new(local, Vec::new());
             let test = ir::ExprKind::Matches(place, pattern);
             let test = ir::Expr::new(Prim::Bool.into(), pattern_span, test);
             let kind = ir::ExprKind::If(Box::new(test), Box::new(body), Box::new(result));
@@ -604,8 +597,7 @@ impl<'a> Engine<'a> {
                 let value = match path.is_empty() {
                     true => self.read(local, pattern.span),
                     false => {
-                        let place =
-                            ir::Place { local, path: path.clone(), last: false, borrowed: false };
+                        let place = ir::Place::new(local, path.clone());
                         ir::Expr::new(ty.clone(), pattern.span, ir::ExprKind::Project(place))
                     }
                 };

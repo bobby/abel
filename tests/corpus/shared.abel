@@ -27,3 +27,33 @@
 ;=> 6 : s64
 (map (fn [s] (:id @s)) [(share (->Token 7))])
 ;=> [7] : (Vec s64)
+
+; Taking a value apart moves its parts out only if nothing else has it.
+(defvariant Branch (tip) (fork [^Branch left ^string text ^Branch right]))
+
+(defn mark [^Branch b]
+  (match b (tip) b (fork left text right) (fork (mark left) (str text "!") (mark right))))
+(let [small (fork (tip) (str "a" "") (tip))
+      big (fork small (str "b" "") small)
+      marked (mark big)]
+  (tuple small big (= marked (mark big)) (mark marked)))
+;=> (tuple (fork (tip) "a" (tip)) (fork (fork (tip) "a" (tip)) "b" (fork (tip) "a" (tip))) true (fork (fork (tip) "a!!" (tip)) "b!!" (fork (tip) "a!!" (tip)))) : (Tuple Branch Branch bool Branch)
+
+; One part is used twice, and another not at all.
+(let [b (fork (fork (tip) (str "x" "y") (tip)) (str "z" "") (tip))]
+  (match b (fork left text right) (tuple left left) (tip) (tuple b b)))
+;=> (tuple (fork (tip) "xy" (tip)) (fork (tip) "xy" (tip))) : (Tuple Branch Branch)
+
+(defrecord Inner [^string a ^string b])
+(defrecord Outer [^Inner inner ^string c ^(Array s64) d])
+(let [o (->Outer (->Inner (str "a" "1") (str "b" "1")) (str "c" "1") (array 1 2))
+      changed (assoc o :d (conj (:d o) 3))]
+  (match changed
+    {:inner {:b b} :d d} (tuple o b (conj d 4))))
+;=> (tuple (->Outer (->Inner "a1" "b1") "c1" (array 1 2)) "b1" (array 1 2 3 4)) : (Tuple Outer string (Array s64))
+
+; An atom gives its value away while a function changes it, and gives it to others as it was.
+(let [a (atom {"k" [1]}) before (deref a)]
+  (swap! a (fn [m] (assoc m "k" (conj (get m "k" []) 2) "l" [3])))
+  (tuple before (get (deref a) "k") (count (deref a))))
+;=> (tuple {"k" [1]} (some [1 2]) 2) : (Tuple (Map string (Vec s64)) (Option (Vec s64)) s64)
