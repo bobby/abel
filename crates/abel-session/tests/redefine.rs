@@ -55,6 +55,20 @@ const DEFINITIONS: &[&[&str]] = &[
     &["(defn a [] (show 1))", "(defn a [] (mark (->Item \"i\")))", "(defn a [] (help true))"],
     &["(defn b [] (show (some-box 1)))", "(defn b [] (show (some-box (->Item \"i\"))))"],
     &["(defn c [] (mark (some-box \"s\")))", "(defn c [] (show (->Item \"i\")))"],
+    &[
+        "(defrecord Held [^(Dyn Show) any])",
+        "(defrecord Held [^(Vec (Dyn Show)) all ^(Dyn Show) any])",
+    ],
+    &[
+        "(defn held [] (->Held (dyn Show (->Item \"i\"))))",
+        "(defn held [] (->Held (dyn Show (some-box 1))))",
+        "(defn held [] (->Held [(dyn Show 1)] (dyn Show (dyn Show \"s\"))))",
+    ],
+    &[
+        "(defn d [] (show (:any (held))))",
+        "(defn d [] (str (mark (dyn Show (->Box (dyn Show 1)))) (show (:any (held)))))",
+        "(defn d [] (map (fn [s] (show s)) (:all (held))))",
+    ],
 ];
 
 struct Random(u64);
@@ -101,7 +115,7 @@ fn sessions_agree_with_new_ones() {
             }
             let mut new = session();
             let is_fit = new.load_file("current", &current.join("\n")).is_ok();
-            for call in ["(a)", "(b)", "(c)"] {
+            for call in ["(a)", "(b)", "(c)", "(d)"] {
                 let result = eval(&mut old, call);
                 if is_fit {
                     let expected = eval(&mut new, call);

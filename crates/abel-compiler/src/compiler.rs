@@ -692,8 +692,14 @@ impl Compiler {
                 let id = c.declare(scope, form, true)?;
                 c.unit.defined = Some(id);
                 let new = c.methods(id);
-                if c.define_protocols(&[id])? || old != new {
+                if c.define_protocols(&[id], true)? || old != new {
+                    let methods = c.implement_dynamics(&[id])?;
+                    c.compile(&methods, false)?;
                     let mut changed = vec![id];
+                    let is_its_type =
+                        |def: &Def| matches!(def.part, Some(Part::Dynamic(p)) if p == id);
+                    let types = c.state.defs().filter(|(_, def)| is_its_type(def));
+                    changed.extend(types.map(|(id, _)| id));
                     changed.extend(old.into_values().chain(new.into_values()));
                     c.recheck_dependents(&changed, &[])?;
                 }
@@ -932,10 +938,11 @@ impl Compiler {
         // Nothing that uses a broken type or protocol can be checked.
         let mut result = self.define_types(&types).map(|_| ());
         if result.is_ok() {
-            result = self.define_protocols(&protocols).map(|_| ());
+            result = self.define_protocols(&protocols, false).map(|_| ());
         }
         let mut unimplemented = Vec::new();
         if result.is_ok() && !has_broken_type {
+            others.extend(self.implement_dynamics(&protocols)?);
             for (form, scope) in implementations {
                 match self.extend(scope, form, false) {
                     Ok(extended) => others.extend(extended.methods),
@@ -1456,7 +1463,7 @@ impl Compiler {
     }
 
     /// If the newest type repeats the previous definition of its name, goes back to that.
-    fn keep_same_type(&mut self, id: DefId) -> bool {
+    pub(crate) fn keep_same_type(&mut self, id: DefId) -> bool {
         let Some(DefKind::Type(new_id)) = self.state.def(id).kind else { unreachable!() };
         let is_older = |ty: &&TypeId| self.state.type_def(**ty).def == id;
         let ids: Vec<_> = (0..new_id.0).map(TypeId).collect();
@@ -1746,7 +1753,14 @@ impl Compiler {
                 unreachable!("only generic functions are specialized")
             };
             let (deps, form, span) = (def.deps.clone(), def.form.clone(), def.span);
-            let broken = def.broken.clone();
+            let (mut broken, mut is_unfit) = (def.broken.clone(), false);
+            if recheck && broken.is_none() && !self.state.fits(generic, &args) {
+                // What asked for it is broken, and must ask again once it no longer is.
+                let message = format!("`{}` doesn't work for these types", def.name);
+                let diagnostics = Arc::new(vec![Diagnostic::at(span, message, "")]);
+                broken = Some(Broken { diagnostics });
+                is_unfit = true;
+            }
             let result = match &broken {
                 Some(_) => Ok((Output::broken(generic.specialize(&args)), Vec::new())),
                 None if self.state.is_derived(origin) => {
@@ -1755,6 +1769,9 @@ impl Compiler {
                 }
                 None => specialize(&self.state, group, *index, &args),
             };
+            if is_unfit {
+                self.state.instances.remove(&(origin, args.clone()));
+            }
             let def = self.state.def_mut(id);
             (def.deps, def.form, def.span) = (deps, form, span);
             match result {
@@ -1996,6 +2013,10 @@ impl Compiler {
         let dependents = affected.into_iter().filter(|id| !changed.contains(id) && !is_done(id));
         let (types, dependents): (Vec<_>, Vec<_>) =
             dependents.partition(|id| self.state.def(*id).class == Class::Type);
+        // Other types can mention those of dynamic values, which follow from protocols.
+        let is_dynamic = |id: &DefId| matches!(self.state.def(*id).part, Some(Part::Dynamic(_)));
+        let (dynamic, types): (Vec<_>, Vec<_>) = types.into_iter().partition(is_dynamic);
+        dynamic.iter().for_each(|id| self.renew_dynamic(*id));
         for id in &types {
             let def = self.state.def(*id);
             let (form, ns) = (def.form.clone(), def.namespace.clone());
@@ -2012,7 +2033,7 @@ impl Compiler {
         }
         let (protocols, mut dependents): (Vec<_>, Vec<_>) =
             dependents.into_iter().partition(|id| self.state.def(*id).class == Class::Protocol);
-        self.define_protocols(&protocols)?;
+        self.define_protocols(&protocols, false)?;
         dependents.retain(|id| !matches!(self.state.def(*id).part, Some(Part::Method(_))));
         self.stale = dependents.iter().copied().collect();
         for step in self.before_expansion(&dependents) {

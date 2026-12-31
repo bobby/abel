@@ -1,0 +1,88 @@
+; Values whose implementation of a protocol is found at run time
+(defprotocol Shape
+  "Something with a size."
+  (area ^f64 [shape])
+  (scaled ^string [shape ^f64 by ^string unit]))
+(defrecord Square [^f64 side])
+(defrecord Circle [^f64 radius ^string name])
+(extend Shape Square
+  (area [s] (* (:side s) (:side s)))
+  (scaled [s by unit] (str (* by (:side s)) unit)))
+(extend Shape Circle
+  (area [c] (* 3.0 (* (:radius c) (:radius c))))
+  (scaled [c by unit] (str (:name c) " " (* by (:radius c)) unit)))
+(extend Shape s64 (area [n] 0.0) (scaled [n by unit] (str n unit)))
+
+(def shapes [(dyn Shape (->Square 2.0)) (dyn Shape (->Circle 1.0 (str "ci" "rcle"))) (dyn Shape 7)])
+(map area shapes)
+;=> [4.0 3.0 0.0] : (Vec f64)
+(map (fn [s] (scaled s 2.0 "m")) shapes)
+;=> ["4.0m" "circle 2.0m" "7m"] : (Vec string)
+(defn total ^f64 [^(Vec (Dyn Shape)) all] (reduce (fn [^f64 sum s] (+ sum (area s))) 0.0 all))
+(total shapes)
+;=> 7.0 : f64
+; Generic functions can use them too.
+(defn describe [s] (str (area s) "/" (scaled s 1.0 "x")))
+[(describe (->Square 3.0)) (describe (dyn Shape (->Square 3.0)))]
+;=> ["9.0/3.0x" "9.0/3.0x"] : (Vec string)
+(area (dyn Shape (dyn Shape (->Square 2.0))))
+;=> 4.0 : f64
+
+; In other types, and in the protocol itself
+(defrecord Drawing [^string title ^(Array (Dyn Shape)) parts])
+(let [d (->Drawing "d" (array (dyn Shape 1) (dyn Shape (->Square 1.0))))]
+  (map area (:parts d)))
+;=> [0.0 1.0] : (Vec f64)
+(defprotocol Node (sum ^s64 [node]) (joined ^s64 [node ^(Dyn Node) other]))
+(defrecord Pair [^(Dyn Node) left ^(Dyn Node) right])
+(extend Node s64 (sum [n] n) (joined [n other] (+ n (sum other))))
+(extend Node Pair
+  (sum [p] (+ (sum (:left p)) (sum (:right p))))
+  (joined [p other] (+ (sum p) (sum other))))
+(let [a (dyn Node 1) p (dyn Node (->Pair a (dyn Node (->Pair a (dyn Node 5)))))]
+  [(sum p) (joined p a) (joined 2 p)])
+;=> [7 8 9] : (Vec s64)
+(defn option-of ^(Option (Dyn Node)) [n] (if (> n 0) (some (dyn Node n)) (none)))
+[(match (option-of 3) (some n) (sum n) (none) 0) (match (option-of 0) (some n) (sum n) (none) 0)]
+;=> [3 0] : (Vec s64)
+; Generic implementations
+(extend Node (Option a) (sum [o] (match o (some x) (sum x) (none) 0)) (joined [o other] (sum other)))
+(sum (dyn Node (some (->Pair (dyn Node 1) (dyn Node (some 2))))))
+;=> 3 : s64
+
+; State, and methods that suspend
+(defprotocol Counter (bump! ^s64 [self]) (slowly ^(~> s64) [self]))
+(defrecord Cell [^(Atom s64) n])
+(extend Counter Cell
+  (bump! [c] (swap! (:n c) inc))
+  (slowly [c] (do (join (spawn (swap! (:n c) inc))) @(:n c))))
+(extend Counter s64 (bump! [n] n) (slowly [n] n))
+(let [a (atom 0) c (dyn Counter (->Cell a))] [(bump! c) (bump! c) @a])
+;=> [1 2 2] : (Vec s64)
+(let [a (atom 5)] [(slowly (dyn Counter (->Cell a))) (slowly (dyn Counter 1)) @a])
+;=> [6 1 6] : (Vec s64)
+
+; They print as what they are, and can't be compared or read.
+(dyn Shape 7)
+;=> #<dyn Shape> : (Dyn Shape)
+(str (dyn Shape 7) [(dyn Node 1)])
+;=> "#<dyn Shape>[#<dyn Node>]" : string
+(= (dyn Shape 7) (dyn Shape 7))
+;=> error: `(Dyn Shape)` can't be compared, because it can have a value of any type
+(hash (dyn Shape 7))
+;=> error: `(Dyn Shape)` can't be compared, because it can have a value of any type
+(= [(dyn Shape 7)] [])
+;=> error: `(Vec (Dyn Shape))` can't be compared, because it contains a function
+(fn [^string text] (let [^(Result (Dyn Shape) ReadError) s (read-string text)] s))
+;=> error: `(Dyn Shape)` can't be made from text, because it contains a function, an atom or a task
+
+; Values with one owner
+(defrecord ^:owned Token [^s64 id])
+(defprotocol Look (look ^s64 [^:borrow self]) (compare-to ^s64 [self ^:borrow ^Token t]))
+(defrecord Held [^(Shared Token) token])
+(extend Look Held
+  (look [h] (:id @(:token h)))
+  (compare-to [h t] (- (:id @(:token h)) (:id t))))
+(let [h (dyn Look (->Held (share (->Token 7)))) t (->Token 2)]
+  [(look h) (compare-to h t) (compare-to h t)])
+;=> [7 5 5] : (Vec s64)

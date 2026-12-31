@@ -223,6 +223,7 @@ fn component_results(cases: &[Case], program: &str, results: &mut [String]) {
                 "contains itself",
                 "no `unit` values",
                 "is empty",
+                "it holds functions",
                 "use an `Array`",
             ];
             assert!(reasons.iter().any(|reason| message.contains(reason)), "{message}");

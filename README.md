@@ -190,6 +190,14 @@ Protocols are implemented for types, and calls are resolved when compiling:
 (show (some "tea"))  ;=> "tea"
 ```
 
+`dyn` makes values of different types fit in one collection. Calls then find the
+implementation when the program runs:
+
+```clojure
+(def shown [(dyn Show "tea") (dyn Show (some "milk"))])  ; a (Vec (Dyn Show))
+(map show shown)  ;=> ["tea" "milk"]
+```
+
 Macros are written as in Clojure, but return a `Result`, so that they can reject their
 arguments. They run while a program is compiled, without access to anything outside:
 

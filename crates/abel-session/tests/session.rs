@@ -657,6 +657,49 @@ fn protocols_can_be_redefined() {
 }
 
 #[test]
+fn dynamic_values_follow_their_protocol() {
+    let s = &mut session(&[]);
+    eval(s, SHOW);
+    eval(s, "(def all [(dyn Show 1) (dyn Show (->Item \"i\"))])");
+    eval(s, "(defn go [] (map show all))");
+    eval(s, "(defrecord Held [^(Dyn Show) any])");
+    eval(s, "(defn held [] (show (:any (->Held (dyn Show 1)))))");
+    let before = eval(s, "(go)");
+    // The same definition changes nothing, and another implementation is used at once.
+    assert!(broken(s, "(defprotocol Show (show ^string [self]))").is_empty());
+    assert_eq!(eval(s, "(go)"), before);
+    assert!(broken(s, "(extend Show s64 (show [self] \"new\"))").is_empty());
+    assert_eq!(eval(s, "[(show (nth all 0)) (held)]"), "[\"new\" \"new\"] : (Vec string)");
+    // With another method, values from before no longer fit.
+    let names = broken(s, "(defprotocol Show (show ^string [self]) (size ^s64 [self]))");
+    assert!(names.contains(&"go".to_owned()), "{names:?}");
+    eval(s, "(extend Show s64 (show [self] \"n\") (size [self] self))");
+    assert_eq!(eval(s, "[(held) (str (size (dyn Show 5)))]"), "[\"n\" \"5\"] : (Vec string)");
+    assert!(eval(s, "all").ends_with(": (Vec old (Dyn Show))"));
+    // A protocol can't lose its dynamic values while a type has them, but functions break.
+    let text = "(defprotocol Show (show ^string [self ^Self other]))";
+    assert!(fail(s, text).contains("`show` needs another `Self`, `other`"));
+    assert_eq!(eval(s, "(held)"), "\"n\" : string");
+    eval(s, "(defrecord Held [^s64 any])");
+    let names = broken(s, text);
+    assert!(names.contains(&"held".to_owned()), "{names:?}");
+    assert!(fail(s, "(dyn Show 1)").contains("`show` needs another `Self`, `other`"));
+}
+
+#[test]
+fn callers_need_not_fit_a_new_implementation() {
+    let s = &mut session(&[]);
+    eval(s, "(defprotocol Show (show ^string [self])) (defrecord Box [^a in])");
+    eval(s, "(extend Show (Box a) (show [self] \"box\"))");
+    eval(s, "(defn go [] (show (->Box (fn [] 1))))");
+    assert_eq!(eval(s, "(go)"), "\"box\" : string");
+    let text = "(extend Show (Box a) (show [self] (if (= self self) \"=\" \"\")))";
+    assert_eq!(broken(s, text), ["go"]);
+    assert!(broken(s, "(extend Show (Box a) (show [self] \"b\"))").is_empty());
+    assert_eq!(eval(s, "(go)"), "\"b\" : string");
+}
+
+#[test]
 fn callers_follow_generic_implementations() {
     let s = &mut session(&[]);
     eval(s, SHOW);

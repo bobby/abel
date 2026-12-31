@@ -41,6 +41,14 @@ pub struct Declared {
     pub modes: Option<Modes>,
 }
 
+impl Declared {
+    /// What it says about a parameter of a function value.
+    pub(crate) fn param(&self) -> Param {
+        let borrows = matches!(self.mark, Some((Mark::Borrow, _)));
+        Param { borrows, modes: self.modes.clone().unwrap_or_default() }
+    }
+}
+
 /// What the functions in a value of some type borrow.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub enum Modes {

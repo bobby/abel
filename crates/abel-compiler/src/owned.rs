@@ -19,6 +19,7 @@ use crate::modes::{Declared, Mark, Modes, Param};
 use crate::op::Op;
 use crate::own::locals_in;
 use crate::protocol::Part;
+use crate::resolve::DYNAMIC;
 use crate::state::{Def, DefKind, State, TypeKind};
 use crate::types::{Con, Type};
 use crate::{DefId, LocalId};
@@ -87,10 +88,6 @@ impl State {
     pub fn show_function(&self, id: DefId) -> String {
         let def = self.def(id);
         let known = &def.ownership;
-        let written = |declared: &Declared| Param {
-            borrows: matches!(declared.mark, Some((Mark::Borrow, _))),
-            modes: declared.modes.clone().unwrap_or_default(),
-        };
         match def.kind() {
             DefKind::Function { signature, .. } => {
                 let modes = Checker::new(self).function_modes(known, &signature.ty(), 0);
@@ -103,7 +100,7 @@ impl State {
                     let function = &body.functions[0];
                     let params = function.params.iter().map(|param| {
                         let local = &body.locals[param.0 as usize];
-                        written(&local.declared().unwrap_or_default())
+                        local.declared().unwrap_or_default().param()
                     });
                     let ret = function.ret.as_ref().map(|ret| ret.modes.clone());
                     Modes::function(params.collect(), ret.unwrap_or_default())
@@ -111,7 +108,7 @@ impl State {
                 generic.show(&modes)
             }
             DefKind::Method { generic, declared, ret_modes, .. } => {
-                let params = declared.iter().map(written).collect();
+                let params = declared.iter().map(Declared::param).collect();
                 generic.show(&Modes::function(params, ret_modes.clone()))
             }
             _ => unreachable!("it isn't a function"),
@@ -859,6 +856,16 @@ impl Walk<'_, '_> {
                 Some(false) => {
                     self.take(place, capture.span, &"a task takes it over here".into());
                 }
+                None if self.is_dynamic(capture) => {
+                    let ty = self.checker.state.show_type(&capture.ty);
+                    let message = format!("a `{ty}` can't be in a `Dyn`");
+                    let diagnostic = Diagnostic::at(capture.span, message, "")
+                        .note("it has one owner, but a `Dyn` can have several")
+                        .note(format!(
+                            "a record with a `(Shared {ty})` can implement the protocol instead"
+                        ));
+                    self.report(diagnostic);
+                }
                 None => {
                     let name = self.name(place.0);
                     let message = format!("a function value can't hold {name}");
@@ -872,6 +879,12 @@ impl Walk<'_, '_> {
                 }
             }
         }
+    }
+
+    /// Whether a value is what `dyn` was given.
+    fn is_dynamic(&self, capture: &Expr) -> bool {
+        let ExprKind::Local(local, _) = &capture.kind else { return false };
+        self.code.names.get(local.0 as usize).is_some_and(|name| name == DYNAMIC)
     }
 
     fn misuse(&mut self, id: DefId, span: Span) {

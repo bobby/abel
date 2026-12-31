@@ -7,7 +7,7 @@ use crate::library::{CORE, is_bundled};
 use crate::modes::{Declared, Mark, Modes, mark, no_mark};
 use crate::op::{Builtin, Maker, Op, Printed, builtin, internal};
 use crate::quote::core_name;
-use crate::state::{Class, Field, Scope, State, TypeKind};
+use crate::state::{Class, DefKind, Dynamic, Field, Scope, State, TypeKind};
 use crate::types::{Con, Prim, Type};
 use crate::{DefId, LocalId};
 use abel_syntax::{Diagnostic, Form, Kind, Span, Symbol};
@@ -405,12 +405,22 @@ fn parse_marked(
     }
     if let Some([head, args @ ..]) = form.list() {
         let mut defined = None;
+        let is_dynamic = head.symbol().and_then(core_name) == Some("Dyn");
         if let Some(symbol) = head.symbol()
             && let Some(id) = state.lookup_visible(scope, symbol, head.span)?
             && state.def(id).class == Class::Type
         {
             deps.insert(id);
             defined = Some(state.type_of_def(id));
+        }
+        if is_dynamic && defined.is_none() {
+            let [protocol] = args else {
+                let message = format!("`Dyn` needs 1 protocol, found {}", args.len());
+                return Err(Diagnostic::at(form.span, message, "such as `(Dyn Show)`"));
+            };
+            let (protocol, id) = dynamic_type(state, scope, protocol)?;
+            deps.extend([protocol, id]);
+            return Ok(state.type_of_def(id));
         }
         let mut parse = |form: &Form| parse_part(state, scope, form, deps, vars, own);
         let (con, arity) = match head.symbol().and_then(core_name) {
@@ -452,14 +462,38 @@ fn parse_marked(
     Err(unknown_type(form, form))
 }
 
+/// The name of a value that `dyn` puts into functions. It can't be written.
+pub(crate) const DYNAMIC: &str = "(dyn)";
+
+/// Finds a protocol, and the type of its dynamic values.
+fn dynamic_type(state: &State, scope: Scope, form: &Form) -> Result<(DefId, DefId), Diagnostic> {
+    let Some(symbol) = form.symbol() else {
+        let label = format!("this is {}", form.describe());
+        return Err(Diagnostic::at(form.span, "expected a protocol", label));
+    };
+    let Some(protocol) = state.lookup_visible(scope, symbol, form.span)? else {
+        let message = format!("unknown protocol `{symbol}`");
+        return Err(Diagnostic::at(form.span, message, ""));
+    };
+    match state.dynamics.get(&protocol) {
+        Some(Dynamic::Type(id)) => Ok((protocol, *id)),
+        Some(Dynamic::Unable(span, reason)) => {
+            let message = format!("`{symbol}` can't be used with `Dyn`");
+            Err(Diagnostic::at(form.span, message, "").label(*span, reason.clone()).note(
+                "which method is called is only known when the program runs, but not its types",
+            ))
+        }
+        None => Err(Diagnostic::at(form.span, format!("`{symbol}` isn't a protocol"), "")
+            .label(state.def(protocol).span, "defined here")),
+    }
+}
+
 fn unknown_type(form: &Form, head: &Form) -> Diagnostic {
     let diagnostic = Diagnostic::at(form.span, format!("unknown type `{form}`"), "");
     match head.name() {
         Some("~>") => Diagnostic::at(form.span, "`~>` marks the result of a function", "")
             .note("such as `(defn f ^(~> s64) [x] ...)` or `(Fn [s64] (~> s64))`"),
-        Some("Dyn") => {
-            Diagnostic::at(form.span, format!("the type `{form}` isn't supported yet"), "")
-        }
+        Some("Dyn") => diagnostic.note("`Dyn` is applied to a protocol, as in `(Dyn Show)`"),
         Some(SELF) => diagnostic.note("`Self` is only for the methods of a protocol"),
         Some("int" | "long" | "i64") => {
             diagnostic.note("Abel's integers are named as in WIT, such as `s64`")
@@ -1790,6 +1824,9 @@ impl<'a> Resolver<'a> {
             let body = self.body(args, form.span, target);
             return ExprKind::Steady(Box::new(body), head.span, ATOMIC_IS_STEADY);
         }
+        if let Builtin::Dyn = builtin {
+            return self.dynamic(form, args);
+        }
         if let Builtin::WithRedefs = builtin {
             return self.with_redefs(form, args);
         }
@@ -1903,6 +1940,7 @@ impl<'a> Resolver<'a> {
                 Builtin::Make(_)
                 | Builtin::Swap
                 | Builtin::Assert
+                | Builtin::Dyn
                 | Builtin::WithRedefs
                 | Builtin::Atomic
                 | Builtin::Spawn
@@ -2246,6 +2284,51 @@ impl<'a> Resolver<'a> {
         let put = op(self, Op::AtomPut, Some(call));
         let put = self.new_expr(form.span, put);
         ExprKind::Let(all, Box::new(put))
+    }
+
+    /// Resolves `(dyn Protocol value)`, which makes a record of functions that hold the value.
+    fn dynamic(&mut self, form: &Form, args: &[Form]) -> ExprKind {
+        let [protocol, value] = args else {
+            let message = format!("`dyn` needs a protocol and a value, found {}", args.len());
+            return self.report(Diagnostic::at(form.span, message, "such as `(dyn Show item)`"));
+        };
+        let value = self.expr(value, None);
+        let found = dynamic_type(self.state, self.names(), protocol);
+        let (protocol, id) = match found {
+            Ok(found) => found,
+            Err(diagnostic) => return self.report(diagnostic),
+        };
+        self.deps.extend([protocol, id]);
+        let Some(DefKind::Protocol { methods }) = &self.state.def(protocol).kind else {
+            unreachable!("it has a type for its values")
+        };
+        let local = self.new_local(DYNAMIC, value.span, None);
+        let methods = methods.values().map(|method| self.method_of(*method, local, form.span));
+        let methods = methods.collect();
+        let make = ExprKind::Make(Maker::Case(id, 0), "dyn".into(), methods);
+        let make = self.new_expr(form.span, make);
+        ExprKind::Let(vec![(local, value)], Box::new(make))
+    }
+
+    /// A function that calls a method with a value and its own parameters.
+    fn method_of(&mut self, method: DefId, value: LocalId, span: Span) -> Expr {
+        self.deps.insert(method);
+        let user = *self.active.last().unwrap();
+        let index = self.functions.len();
+        self.functions.push(None);
+        self.captures.push(Default::default());
+        self.active.push(index);
+        self.capture(value);
+        let count = self.state.arity(method) - 1;
+        let params: Vec<_> = (0..count).map(|_| self.new_local("", span, None)).collect();
+        let args = [value].into_iter().chain(params.iter().copied());
+        let args: Vec<_> = args.map(|arg| self.new_expr(span, ExprKind::Local(arg))).collect();
+        let body = self.new_expr(span, ExprKind::CallDef(method, args));
+        self.active.pop();
+        let name = self.state.def(method).name.clone();
+        self.functions[index] = Some(Lambda::outermost(&name, params, body, span));
+        self.captures[user].1.insert(index);
+        self.new_expr(span, ExprKind::LocalFunction(index))
     }
 
     /// Resolves `(with-redefs [import function ...] body...)`. The functions are evaluated

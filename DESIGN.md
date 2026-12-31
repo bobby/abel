@@ -254,8 +254,7 @@ specialized for each concrete layout it is used with.
 ```
 
 An implementation must live with its protocol or its type, so there is at most one
-per pair. `(Dyn Show)` is an explicit dynamically dispatched value. A protocol method
-that may suspend must say so in its declaration, with `(~> r)`.
+per pair. A protocol method that may suspend must say so in its declaration, with `(~> r)`.
 
 - The first parameter of a method has the type that implements the protocol. Other
   parameters and the result need types, in which `Self` is that type and single letters
@@ -269,7 +268,32 @@ that may suspend must say so in its declaration, with `(~> r)`.
 - An error about a missing implementation shows the calls that need it, down to the
   method.
 
-Which implementation a call uses depends on types, so the compiler finds out what
+`(dyn Show x)` makes a `(Dyn Show)`, a value of which only the protocol is known. So one
+collection can hold values of different types, and a call finds the implementation when the
+program runs:
+
+```clojure
+(def shown [(dyn Show 1) (dyn Show (->Item "tea" 2))])
+(map show shown)
+```
+
+- Nothing becomes a `Dyn` by itself, because the call through it costs more and the value
+  is copied to the heap.
+- A `(Dyn Show)` implements `Show` itself, so generic code works with it as with any other
+  type. It implements no other protocol unless `extend` says so. To have several, a protocol
+  can have the methods of all.
+- It is made of one function for each method, which hold the value. So suspension, memory and
+  the tags of section 4.4 work as they do for functions, and a method takes no more to call
+  than a function value.
+- A protocol has no `Dyn` if a call would need a type that isn't known: if `Self` is in
+  another place than the first parameter, or if a method has a type variable of its own. The
+  error shows the method.
+- Something with one owner can't be in a `Dyn`, since that can be copied. A record with a
+  `Shared` can.
+- In a session, a new implementation is used by the values that exist. If the protocol
+  itself changes, they keep their old type, like those of a redefined record.
+
+Which implementation other calls use depends on types, so the compiler finds out what
 implementations need only after it has inferred all types. This works because a protocol
 never decides a type. For the same reason, the order in which values are initialized
 follows compiled code, and not names.
@@ -615,10 +639,11 @@ kind of value isn't finished until it follows all of them.
 | Resources | Their type, such as `#<http/request>` | No | By identity |
 | `Shared` | `#<shared>` | No | By identity |
 | Functions | `#<function>` | No | No |
+| `Dyn` | Their protocol, such as `#<dyn Show>` | No | No |
 
 Atoms are the one exception to rule 2: their text is source, but makes another atom.
-Kinds of values that are planned, such as weak references and `Dyn`, get a row here when
-they are designed.
+Kinds of values that are planned, such as weak references, get a row here when they
+are designed.
 
 To keep these rules, the compiler's decisions about them name every type constructor and have
 no default, so adding one doesn't compile until each is made. Tests in

@@ -1274,7 +1274,10 @@ impl<'a> Engine<'a> {
                     return true;
                 }
                 let found = match &shape {
-                    Shape::Con(Con::Named(named), args) if !self.is_hidden(named) => {
+                    // Only code that the compiler wrote has names of such fields.
+                    Shape::Con(Con::Named(named), args)
+                        if name.starts_with('(') || !self.is_hidden(named) =>
+                    {
                         let def = self.state.type_def(named.id);
                         match &def.kind {
                             TypeKind::Record(fields) => Some((named.clone(), fields, args.clone())),
@@ -1329,7 +1332,13 @@ impl<'a> Engine<'a> {
                              atom or a task"
                         ),
                         _ if op.is_equality() => {
-                            format!("{found} can't be compared, because it contains a function")
+                            let is_dynamic = matches!(self.shape(ty), Shape::Con(Con::Named(n), _)
+                                if self.state.is_dynamic(n.id));
+                            let why = match is_dynamic {
+                                true => "it can have a value of any type",
+                                false => "it contains a function",
+                            };
+                            format!("{found} can't be compared, because {why}")
                         }
                         _ => format!("expected a number, character or string, found {found}"),
                     };

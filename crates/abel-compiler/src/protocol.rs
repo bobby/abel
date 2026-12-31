@@ -13,13 +13,15 @@ use crate::DefId;
 use crate::compiler::{Compiler, Result, def_name, export_mark, head, one};
 use crate::infer::{Input, Output};
 use crate::layout::Layouts;
+use crate::library::CORE;
 use crate::modes::{Declared, Mark, Modes, mark, no_mark};
 use crate::op::Op;
 use crate::resolve::{
     Body, Resolver, SPECIAL, annotation_form, fn_syntax, parse_type, suspending_result,
+    type_variables,
 };
-use crate::state::{Class, Def, DefKind, Scope, State};
-use crate::types::{Con, Generic, Limits, Mask, Need, Prim, ProtocolName, Signature, Type};
+use crate::state::{Class, Def, DefKind, Dynamic, Field, Scope, State, TypeDef, TypeKind};
+use crate::types::{Con, Generic, Limits, Mask, Need, Prim, ProtocolName, Signature, Type, TypeId};
 use abel_syntax::{Diagnostic, Form, Kind, Span, Symbol};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -29,6 +31,8 @@ use std::sync::Arc;
 pub(crate) enum Part {
     /// A protocol's method.
     Method(DefId),
+    /// The type of a protocol's dynamic values.
+    Dynamic(DefId),
     /// The protocol, and the type that implements it as it was written.
     Implementation(DefId, Arc<Form>),
 }
@@ -150,6 +154,19 @@ impl State {
             }
         }
         Ok(())
+    }
+
+    /// Whether types can stand for the variables of a compiled function.
+    pub(crate) fn fits(&self, generic: &Generic, args: &[Type]) -> bool {
+        let none = &mut BTreeSet::new();
+        generic.vars.iter().zip(args).all(|(limits, arg)| {
+            let abilities = limits.clone().abilities().map(|(needed, op)| (*needed, op));
+            abilities.into_iter().all(|(needed, op)| !needed || self.compare(arg, op, none))
+        }) && generic.needs.iter().all(|need| {
+            let Type::Var(index) = need.ty else { return true };
+            let need = Need { ty: args[index as usize].clone(), ..need.clone() };
+            self.reduce(&need, &[], &mut Reduced::default()).is_ok()
+        })
     }
 
     /// Whether values of a type can be compared, or made from text, given that those of the
@@ -358,39 +375,143 @@ impl Compiler {
             self.state.def_mut(*id).deps.clear();
         }
         self.state.def_mut(protocol).kind = Some(DefKind::Protocol { methods });
+        self.declare_dynamic(protocol, forms);
         Ok(())
     }
 
-    /// Reads the types of the methods of declared protocols. Returns whether any changed.
-    pub(crate) fn define_protocols(&mut self, ids: &[DefId]) -> Result<bool> {
+    /// Makes the type of a protocol's dynamic values, or remembers why there is none.
+    fn declare_dynamic(&mut self, protocol: DefId, forms: &[Form]) {
+        if let Some((span, reason)) = forms.iter().find_map(not_dynamic) {
+            self.state.dynamics.insert(protocol, Dynamic::Unable(span, reason));
+            return;
+        }
+        let id = match self.state.dynamics.get(&protocol) {
+            Some(Dynamic::Type(id)) => *id,
+            _ => {
+                let def = self.state.def(protocol);
+                let (name, form) = (format!("(Dyn {})", def.name), (*def.form).clone());
+                let def = Def {
+                    deps: [protocol].into(),
+                    part: Some(Part::Dynamic(protocol)),
+                    ..Def::new(&def.namespace, &name, def.span, form, Class::Type)
+                };
+                self.state.defs.push(def.into());
+                DefId(self.state.defs.len() as u32 - 1)
+            }
+        };
+        self.state.dynamics.insert(protocol, Dynamic::Type(id));
+        self.renew_dynamic(id);
+    }
+
+    /// Gives dynamic values a new type, whose functions `define_protocols` adds.
+    pub(crate) fn renew_dynamic(&mut self, id: DefId) {
+        let new = TypeDef {
+            name: self.state.def(id).name.clone(),
+            def: id,
+            params: 0,
+            is_owned: false,
+            resource: None,
+            exported: None,
+            is_flags: false,
+            kind: TypeKind::Record(Vec::new()),
+        };
+        self.state.def_mut(id).kind = Some(DefKind::Type(TypeId(self.state.types.len() as u32)));
+        self.state.types.push(Arc::new(new));
+    }
+
+    /// Implements protocols for their own dynamic values. Returns the methods, which must then
+    /// be compiled.
+    pub(crate) fn implement_dynamics(&mut self, protocols: &[DefId]) -> Result<Vec<DefId>> {
+        let mut all = Vec::new();
+        for protocol in protocols {
+            let Some(Dynamic::Type(_)) = self.state.dynamics.get(protocol) else { continue };
+            let def = self.state.def(*protocol);
+            let (ns, name, span) = (def.namespace.clone(), def.name.clone(), def.span);
+            let make = |kind| Form::new(kind, span);
+            let symbol = |name: &str| make(Kind::Symbol(Symbol::plain(name)));
+            let dynamic = Symbol { namespace: Some(CORE.into()), name: "Dyn".into() };
+            let dynamic = make(Kind::List(vec![make(Kind::Symbol(dynamic)), symbol(&name)]));
+            let mut form = vec![symbol("extend"), symbol(&name), dynamic];
+            for (method, id) in self.state.protocol_methods(*protocol).unwrap() {
+                // These names can't be written in source.
+                let params: Vec<_> =
+                    (0..self.state.arity(*id)).map(|i| symbol(&format!("({i})"))).collect();
+                let field = make(Kind::Keyword(Symbol::plain(&field_name(method))));
+                let mut call = vec![make(Kind::List(vec![field, params[0].clone()]))];
+                call.extend(params[1..].iter().cloned());
+                let params = make(Kind::Vector(params));
+                form.push(make(Kind::List(vec![symbol(method), params, make(Kind::List(call))])));
+            }
+            let scope = Scope { ns: &ns, expanded: false };
+            all.extend(self.extend(scope, &make(Kind::List(form)), true).map_err(one)?.methods);
+            self.unit.extended = None;
+        }
+        Ok(all)
+    }
+
+    /// Reads the types of the methods of declared protocols. Returns whether any changed. If
+    /// nothing else was compiled since a protocol was declared again, `may_keep` lets the type
+    /// of its dynamic values stay the same.
+    pub(crate) fn define_protocols(&mut self, ids: &[DefId], may_keep: bool) -> Result<bool> {
         let (mut diagnostics, mut changed) = (Vec::new(), false);
         for protocol in ids {
             let methods = self.state.protocol_methods(*protocol).unwrap().clone();
             let mut all_deps = BTreeSet::new();
-            for id in methods.values() {
-                match self.method_type(*protocol, *id, &mut all_deps) {
-                    Ok((generic, declared, ret_modes)) => {
-                        let what = |all: &[Declared]| {
-                            let mark = |one: &Declared| one.mark.map(|(mark, _)| mark);
-                            all.iter().map(|one| (mark(one), one.modes.clone())).collect::<Vec<_>>()
-                        };
-                        let kind = &mut self.state.def_mut(*id).kind;
-                        changed |= match kind {
-                            Some(DefKind::Method {
-                                generic: old,
-                                declared: was,
-                                ret_modes: ret,
-                                ..
-                            }) => {
-                                *old != generic || what(was) != what(&declared) || *ret != ret_modes
-                            }
-                            _ => true,
-                        };
-                        let (declared, protocol) = (declared.into(), *protocol);
-                        *kind = Some(DefKind::Method { generic, declared, ret_modes, protocol });
+            let mut read = |this: &Self| {
+                let all =
+                    methods.values().map(|id| this.method_type(*protocol, *id, &mut all_deps));
+                let mut found = Vec::new();
+                for method in all {
+                    match method {
+                        Ok(method) => found.push(method),
+                        Err(diagnostic) => diagnostics.push(diagnostic),
                     }
-                    Err(diagnostic) => diagnostics.push(diagnostic),
                 }
+                found
+            };
+            let mut found = read(self);
+            if found.len() < methods.len() {
+                continue;
+            }
+            if let Some(Dynamic::Type(id)) = self.state.dynamics.get(protocol) {
+                let id = *id;
+                let fields = methods.keys().zip(&found).map(|(name, (generic, declared, ret))| {
+                    let Signature { params, ret: result, suspension } = &generic.signature;
+                    let parts = params[1..].iter().chain([result, suspension]).cloned();
+                    let params = declared[1..].iter().map(Declared::param).collect();
+                    let modes = Modes::function(params, ret.clone());
+                    let ty = Type::new(Con::Fn, parts);
+                    Field {
+                        name: field_name(name),
+                        ty,
+                        modes,
+                        span: self.state.def(*protocol).span,
+                    }
+                });
+                let kind = TypeKind::Record(fields.collect());
+                let ty = self.state.type_of_def(id).named().unwrap().id;
+                Arc::make_mut(&mut self.state.types[ty.0 as usize]).kind = kind;
+                if may_keep && self.keep_same_type(id) {
+                    // They can mention this type.
+                    found = read(self);
+                } else {
+                    changed = true;
+                }
+            }
+            for (id, (generic, declared, ret_modes)) in methods.values().zip(found) {
+                let what = |all: &[Declared]| {
+                    let mark = |one: &Declared| one.mark.map(|(mark, _)| mark);
+                    all.iter().map(|one| (mark(one), one.modes.clone())).collect::<Vec<_>>()
+                };
+                let kind = &mut self.state.def_mut(*id).kind;
+                changed |= match kind {
+                    Some(DefKind::Method {
+                        generic: old, declared: was, ret_modes: ret, ..
+                    }) => *old != generic || what(was) != what(&declared) || *ret != ret_modes,
+                    _ => true,
+                };
+                let (declared, protocol) = (declared.into(), *protocol);
+                *kind = Some(DefKind::Method { generic, declared, ret_modes, protocol });
             }
             self.state.def_mut(*protocol).deps = all_deps;
         }
@@ -852,6 +973,41 @@ impl Compiler {
             return Some(diagnostic);
         }
         None
+    }
+}
+
+/// The name of the function for a method in a dynamic value. No program can write it.
+fn field_name(method: &str) -> String {
+    format!("({method})")
+}
+
+/// Why a protocol with a method has no dynamic values, if that is so: calls need types that
+/// aren't known.
+fn not_dynamic(form: &Form) -> Option<(Span, String)> {
+    let MethodSyntax { name, span, params } = method_syntax(form).ok()?;
+    let Kind::Vector(forms) = &params.kind else { unreachable!() };
+    for form in forms.iter().skip(1).chain([params]) {
+        let Ok(Some(ty)) = annotation_form(form) else { continue };
+        if mentions_self(ty) {
+            let place = match std::ptr::eq(form, params) {
+                true => "returns a `Self`".to_owned(),
+                false => format!("needs another `Self`, `{}`", form.name().unwrap_or("_")),
+            };
+            return Some((span, format!("`{name}` {place}")));
+        }
+        let mut vars = Vec::new();
+        type_variables(ty, &mut vars);
+        if let Some((var, _)) = vars.first() {
+            return Some((span, format!("`{name}` works with any type `{var}`")));
+        }
+    }
+    None
+}
+
+fn mentions_self(form: &Form) -> bool {
+    match &form.kind {
+        Kind::List(parts) | Kind::Vector(parts) => parts.iter().any(mentions_self),
+        _ => form.name() == Some(crate::resolve::SELF),
     }
 }
 

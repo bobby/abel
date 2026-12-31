@@ -116,3 +116,6 @@
   (finish ^s64 [self]))
 (extend Store Token (peek [self] (shut self)) (finish [self] (show self)))
 (defn finishes-twice [^Token t] (+ (finish t) (finish t)))
+
+; Dynamic values
+(defn dynamic [^Token t] (dyn Store t))

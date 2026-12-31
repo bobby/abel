@@ -1,0 +1,89 @@
+error: `Copy` can't be used with `Dyn`
+ --> dynamic.abel:8:21
+5 | (defprotocol Copy (copy ^(Option Self) [self]))
+  |                    ---- `copy` returns a `Self`
+  ...
+8 | (defn copies [^(Dyn Copy) c] ())
+  |                     ^^^^
+  = which method is called is only known when the program runs, but not its types
+
+error: `Any` can't be used with `Dyn`
+ --> dynamic.abel:9:19
+6 | (defprotocol Any (put ^s64 [self ^(Array a) items]))
+  |                   --- `put` works with any type `a`
+  ...
+9 | (defn puts [^(Dyn Any) c] ())
+  |                   ^^^
+  = which method is called is only known when the program runs, but not its types
+
+error: `Same` can't be used with `Dyn`
+  --> dynamic.abel:10:20
+ 4 | (defprotocol Same (is-same ^bool [self ^Self other]))
+   |                    ------- `is-same` needs another `Self`, `other`
+   ...
+10 | (defn same [] (dyn Same 1))
+   |                    ^^^^
+   = which method is called is only known when the program runs, but not its types
+
+error: `show` isn't a protocol
+  --> dynamic.abel:11:26
+ 3 | (defprotocol Show (show ^string [self]))
+   |                    ---- defined here
+   ...
+11 | (defn no-protocol [^(Dyn show) c] ())
+   |                          ^^^^
+
+error: unknown protocol `Shw`
+  --> dynamic.abel:12:22
+12 | (defn unknown [^(Dyn Shw) c] ())
+   |                      ^^^
+
+error: `Dyn` needs 1 protocol, found 2
+  --> dynamic.abel:13:18
+13 | (defn too-many [^(Dyn Show Same) c] ())
+   |                  ^^^^^^^^^^^^^^^ such as `(Dyn Show)`
+
+error: unknown type `Dyn`
+  --> dynamic.abel:14:15
+14 | (defn alone [^Dyn c] ())
+   |               ^^^
+   = `Dyn` is applied to a protocol, as in `(Dyn Show)`
+
+error: `bool` doesn't implement `Show`
+  --> dynamic.abel:15:18
+15 | (defn missing [] (dyn Show true))
+   |                  ^^^^^^^^^^^^^^^ `show` is a method of `Show`
+
+error: `dyn` needs a protocol and a value, found 1
+  --> dynamic.abel:16:19
+16 | (defn no-value [] (dyn Show))
+   |                   ^^^^^^^^^^ such as `(dyn Show item)`
+
+error: expected a protocol
+  --> dynamic.abel:17:26
+17 | (defn not-a-name [] (dyn 1 2))
+   |                          ^ this is an integer
+
+error: expected `(Dyn Show)`, found a number
+  --> dynamic.abel:18:36
+18 | (defn plain [] (let [^(Dyn Show) s 1] (show s)))
+   |                       ---------- declared `(Dyn Show)` here
+   |                                    ^ this is a number
+
+error: `dyn` can't be used as a value
+  --> dynamic.abel:19:19
+19 | (defn as-value [] dyn)
+   |                   ^^^
+   = it takes any number of arguments; use `fn` to choose one
+
+error: expected a record, found `(Dyn Show)`
+  --> dynamic.abel:20:40
+20 | (defn as-record [^(Dyn Show) s] (:show s))
+   |                                  ----- this names a field of a record
+   |                                        ^ this is `(Dyn Show)`
+
+error: `(Dyn Show)` can't be compared, because it can have a value of any type
+  --> dynamic.abel:21:35
+21 | (defn compares [^(Dyn Show) a] (= a a))
+   |                                 - `=` compares its arguments
+   |                                   ^ this is `(Dyn Show)`
