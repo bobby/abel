@@ -230,6 +230,20 @@ fn a_macro_can_make_definitions() {
 }
 
 #[test]
+fn a_macro_can_defer() {
+    let s = &mut session(&[]);
+    eval(s, "(defmacro bracket [before after & body] (ok `(do ~before (defer ~after) ~@body)))");
+    eval(s, "(def ^(Atom (Vec s64)) log (atom []))");
+    eval(
+        s,
+        "(defn go [] (bracket (swap! log conj 1) (swap! log conj 3) (swap! log conj 2) \"x\"))",
+    );
+    assert_eq!(eval(s, "(tuple (go) @log)"), "(tuple \"x\" [1 2 3]) : (Tuple string (Vec s64))");
+    // A form at the prompt isn't a function.
+    assert!(fail(s, "(do (defer (reset! log [])) 1)").contains("`defer` can't be used here"));
+}
+
+#[test]
 fn errors_in_expanded_code_point_to_the_use() {
     let s = &mut session(&[]);
     eval(s, "(defmacro plus [a b] (ok `(+ ~a ~b)))\n\n");

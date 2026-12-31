@@ -1,0 +1,77 @@
+; Cleanup when a function ends
+(def ^(Atom (Vec string)) log (atom []))
+(defn note! [text] (swap! log conj text) ())
+(defn take! [] (let [all @log] (reset! log []) all))
+
+(defn simple [x] (note! "start") (defer (note! "end")) (note! "body") (* x 2))
+[(tuple (simple 2) (take!))]
+;=> [(tuple 4 ["start" "body" "end"])] : (Vec (Tuple s64 (Vec string)))
+; The last one first
+(defn several [] (defer (note! "a")) (note! "1") (defer (note! "b") (note! "c")) (note! "2") 5)
+(tuple (several) (take!))
+;=> (tuple 5 ["1" "2" "b" "c" "a"]) : (Tuple s64 (Vec string))
+; `?` returns early, from inside and after
+(defn early ^(Result s64 string) [^(Result s64 string) r]
+  (defer (note! "end"))
+  (let [n (? r)] (defer (note! (str "had " n))) (note! "ok") (ok (+ n (? r)))))
+(tuple (early (ok 2)) (early (err "no")) (take!))
+;=> (tuple (ok 4) (err "no") ["ok" "had 2" "end" "end"]) : (Tuple (Result s64 string) (Result s64 string) (Vec string))
+; At the end of other forms
+(defn branches [n]
+  (note! "in")
+  (if (> n 0)
+    (do (defer (note! "pos")) (note! "+") "p")
+    (let [text (str "n" n)] (defer (note! text)) (match n 0 "zero" _ "neg"))))
+(tuple (branches 1) (branches 0) (branches -1) (take!))
+;=> (tuple "p" "zero" "neg" ["in" "+" "pos" "in" "n0" "in" "n-1"]) : (Tuple string string string (Vec string))
+(defn when-end [c] (when c (defer (note! "end")) (note! "body") 3))
+(do (when-end true) (when-end false) (take!))
+;=> ["body" "end"] : (Vec string)
+; A loop can be in it, or have one after it
+(defn in-loop [n]
+  (loop [i 0] (if (< i n) (do (note! (str i)) (recur (inc i))) (do (defer (note! "out")) (note! "last") i))))
+(tuple (in-loop 2) (take!))
+;=> (tuple 2 ["0" "1" "last" "out"]) : (Tuple s64 (Vec string))
+(defn around-loop [n] (defer (note! "out")) (loop [i 0] (if (< i n) (recur (inc i)) i)))
+(tuple (around-loop 3) (take!))
+;=> (tuple 3 ["out"]) : (Tuple s64 (Vec string))
+; In functions and tasks
+(let [f (fn [x] (defer (note! "f")) (str x "!"))] (tuple (map f [1 2]) (take!)))
+;=> (tuple ["1!" "2!"] ["f" "f"]) : (Tuple (Vec string) (Vec string))
+(let [t (spawn (defer (note! "task")) (note! "in") 1)] (note! "after") (tuple (join t) (take!)))
+;=> (tuple 1 ["in" "task" "after"]) : (Tuple s64 (Vec string))
+; Results are converted like those of other bodies.
+(defn wide ^f64 [^s32 n] (defer (note! "w")) n)
+(tuple (wide (s32 3)) (take!))
+;=> (tuple 3.0 ["w"]) : (Tuple f64 (Vec string))
+(defn literal ^u8 [] (defer (note! "w")) 7)
+(tuple (literal) (take!))
+;=> (tuple 7 ["w"]) : (Tuple u8 (Vec string))
+; Values with one owner
+(defrecord ^:owned Token [^s64 id])
+(defn close [^:take ^Token t] (note! (str "closed " (:id t))))
+(defn show [^Token t] (:id t))
+(defn uses [n] (let [t (->Token n)] (defer (close t)) (+ (show t) (show t))))
+(tuple (uses 4) (take!))
+;=> (tuple 8 ["closed 4"]) : (Tuple s64 (Vec string))
+(defn borrows [t] (defer (note! (str "had " (show t)))) (show t))
+(let [t (->Token 5)] (tuple (borrows t) (show t) (take!)))
+;=> (tuple 5 5 ["had 5"]) : (Tuple s64 s64 (Vec string))
+
+; Where it can't be
+(defn bad [] (do (defer (note! "x")) 1) 2)
+;=> error: `defer` can't be used here
+(defn bad [] (str (do (defer (note! "x")) 1)))
+;=> error: `defer` can't be used here
+(defn bad [] (defer (note! "x")))
+;=> error: nothing follows this `defer`
+(defn bad [] (defer) 1)
+;=> error: `defer` needs something to do
+(defn bad [n] (defer (note! "x")) (if (> n 0) (recur (dec n)) n))
+;=> error: `recur` can't go back over a `defer`
+(defn bad ^(Result s64 string) [^(Result s64 string) r] (defer (? r)) r)
+;=> error: `?` can't be used in `defer`
+(defn bad [t] (defer (join t)) 1)
+;=> error: `defer` can't suspend, but it calls `join`, which may
+(defn bad [] (let [t (->Token 1)] (defer (close t)) (close t)))
+;=> error: `t` is used after it was given away

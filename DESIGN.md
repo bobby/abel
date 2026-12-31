@@ -904,7 +904,32 @@ Cancellation arrives only at suspension points. The task's live values are dropp
 which releases memory and handles; pending reads, writes and calls are cancelled
 first. `with-redefs` puts back what it replaced.
 
-A task can't run code of its own when it is cancelled (section 13).
+`(defer cleanup...)` runs code of the program's own when the function or task that it is in
+ends: after its result is known, when `?` returns early, or when the task is cancelled. It is
+for what no value stands for, such as a change to an atom that must be undone:
+
+```clojure
+(defn with-turn ^(~> string) [url]
+  (swap! active inc)
+  (defer (swap! active dec))
+  (fetch url))
+```
+
+- **It covers what follows it in the body.** So it must be where the rest of the body is the
+  last thing that the function does: in the function's own body, or in a `let`, `do`, `when`,
+  `if` or `match` at its end. Anywhere else it is an error, since it would seem to run at the
+  end of the inner form. `recur` can't leave what it covers.
+- **Several run in the opposite order**, the last one first.
+- **It can't suspend**, which is checked like the body of `atomic`: a cancelled task has no
+  time to wait. `?` can't leave it, because the function already has a result.
+- What it names is kept until then. If it takes over a value with one owner, the rest of the
+  body can only borrow that.
+- A trap ends a component's instance, so nothing is cleaned up. In a session, a trap ends a
+  task or form as if it was cancelled, so this runs, but only for functions that may suspend:
+  the others keep no record of what they must do.
+- A form at the prompt isn't a function, so it can't have one.
+
+Memory, handles and pending calls need no `defer`: they belong to values, which are dropped.
 
 ### 5.5 Streams and futures
 
@@ -1716,10 +1741,8 @@ checks need no import and work in any code.
 
 ## 13. Deferred
 
-- `defer`, or another way to run code when a task is cancelled. Memory, handles and pending
-  calls are released without it, and cleanup that waits, such as flushing a stream, couldn't
-  use it. What is missing is undoing a change to an atom. Cleanup that belongs to a value may
-  turn out better.
+- Cleanup that waits, such as flushing a stream when a task is cancelled, and cleanup that
+  belongs to a value and runs when that is dropped.
 - Named scopes, for starting a task in an outer scope.
 - A limit for `pmap`.
 - Anonymous records, for data that doesn't deserve a named type. Reconsider after M3.

@@ -2257,7 +2257,7 @@ impl<'a> Engine<'a> {
                 let args = args.into_iter().map(|arg| self.text_of(arg)).collect();
                 ir::ExprKind::Op(Op::Str, args)
             }
-            ExprKind::Op(op, _, _, args) if op.waits() => {
+            ExprKind::Op(op, name, _, args) if op.waits() => {
                 let mut args = self.lower_all(args);
                 let suspends = args.first().is_none_or(|function| function.ty.suspends());
                 match (op, suspends) {
@@ -2278,8 +2278,24 @@ impl<'a> Engine<'a> {
                         // Nothing can cancel it.
                         let [last, first] = [args.pop(), args.pop()].map(Option::unwrap);
                         let call = |function: ir::Expr, ty: Type| {
-                            ir::Expr::new(ty, span, ir::ExprKind::CallValue(vec![function]))
+                            let call = match function.kind {
+                                ir::ExprKind::Closure(callee, held) if name == "defer" => {
+                                    ir::ExprKind::Call(callee, held)
+                                }
+                                _ => ir::ExprKind::CallValue(vec![function]),
+                            };
+                            ir::Expr::new(ty, span, call)
                         };
+                        if name == "defer" {
+                            // Called directly, they can use values with one owner.
+                            let result = self.new_local(&ty);
+                            let then = vec![call(last, Type::UNIT)];
+                            let value = Box::new(self.read(result, span));
+                            let end =
+                                ir::Expr::new(ty.clone(), span, ir::ExprKind::Do(then, value));
+                            let bindings = vec![(result, call(first, ty))];
+                            return let_all(bindings, end);
+                        }
                         let locals = [&first, &last].map(|value| self.new_local(&value.ty));
                         let result = self.new_local(&ty);
                         let then = vec![call(self.read(locals[1], span), Type::UNIT)];

@@ -124,6 +124,16 @@ its body doesn't wait:
 (atomic (reset! from 0) (swap! to + amount))  ; an error if anything here may suspend
 ```
 
+`defer` runs something when its function ends, also if `?` returns early or the task is
+cancelled while it waits:
+
+```clojure
+(defn with-turn [url]
+  (swap! active inc)
+  (defer (swap! active dec))
+  (load url))
+```
+
 `spawn` starts a task that goes on while the program does something else, and `join` waits for
 its result. A task belongs to a scope, and leaving `with-scope` cancels what is still running:
 

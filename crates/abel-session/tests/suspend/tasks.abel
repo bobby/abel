@@ -149,6 +149,41 @@
 (defn many-at-once []
   (str (pmap (fn [x] (let [k (str "p" x)] (str k (source/fetch k)))) [1 2 3])))
 
+(def active (atom 0))
+
+;; What it does to an atom is undone, however it ends.
+(defn undoes ^(~> (Result string string)) [key]
+  (swap! active inc)
+  (log/note "begin")
+  (defer (swap! active dec) (log/note (str "end " @active)))
+  (let [kept (str key 1)
+        a (source/fetch kept)
+        t (spawn
+            (swap! active inc)
+            (log/note "begin")
+            (defer (swap! active dec) (log/note (str "end " @active)))
+            (ok (? (checked a))))]
+    (swap! active inc)
+    (log/note "begin")
+    (defer (log/note (str "end " @active)))
+    (defer (swap! active dec))
+    (let [b (source/fetch key)]
+      (ok (str a (? (join t)) b)))))
+
+(defrecord ^:owned Turn [^string key])
+(defn end-turn [^:take ^Turn turn]
+  (swap! active dec)
+  (log/note (str "end " @active " " (:key turn))))
+
+;; The cleanup takes over what the rest borrows.
+(defn takes-turns [key]
+  (let [turn (->Turn (str key 1))]
+    (swap! active inc)
+    (log/note "begin")
+    (defer (end-turn turn))
+    (let [a (source/fetch (:key turn))]
+      (str a (source/fetch (:key turn))))))
+
 (defn ^:export run [n]
   (cond
     (= n 0) (both "a" "b")
@@ -171,4 +206,7 @@
     (= n 17) (text (one-fails "a" "bad"))
     (= n 18) (text (one-fails "bad" "bad"))
     (= n 19) (many-at-once)
+    (= n 20) (text (undoes "u"))
+    (= n 21) (text (undoes "bad"))
+    (= n 22) (takes-turns "o")
     :else "?"))

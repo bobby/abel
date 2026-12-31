@@ -35,6 +35,7 @@ pub const SPECIAL: &[&str] = &[
     "do",
     "loop",
     "recur",
+    "defer",
     "and",
     "or",
     "cond",
@@ -48,9 +49,6 @@ pub const SPECIAL: &[&str] = &[
     "unquote",
     "unquote-splicing",
 ];
-
-/// Forms in the design that aren't implemented yet.
-const PLANNED: &[&str] = &["defer"];
 
 #[derive(Clone, Debug)]
 pub struct Annotation {
@@ -224,12 +222,17 @@ enum Binding {
 struct Target {
     id: LoopId,
     params: Vec<LocalId>,
+    /// Whether the function ends after what is in this position, if it isn't repeated.
+    ends: bool,
+    /// Whether `defer` must run something before.
+    is_deferred: bool,
 }
 
 /// Why what is in `Steady` can't suspend.
 const SWAP_IS_STEADY: &str = "`swap!` needs a function that can't suspend";
 /// This one is about each call in it, not about one function.
 pub(crate) const ATOMIC_IS_STEADY: &str = "`atomic` needs a body that can't suspend";
+pub(crate) const DEFER_IS_STEADY: &str = "`defer` needs cleanup that can't suspend";
 
 /// The parts of a function form after its name.
 pub struct FnSyntax<'f> {
@@ -796,8 +799,8 @@ impl<'a> Resolver<'a> {
         }
         let ret = self.result_annotation(syntax.params);
         self.loops += 1;
-        let target = Target { id: self.loops - 1, params: params.clone() };
-        let id = target.id;
+        let (id, is_deferred) = (self.loops - 1, false);
+        let target = Target { id, params: params.clone(), ends: true, is_deferred };
         let mut body = self.body(syntax.body, syntax.params.span, Some(&target));
         if self.used_loops.contains(&id) {
             body = self.new_expr(
@@ -868,6 +871,9 @@ impl<'a> Resolver<'a> {
 
     /// A sequence of expressions whose last one is the result.
     fn body(&mut self, forms: &[Form], span: Span, target: Option<&Target>) -> Expr {
+        if let Some(expr) = self.deferring(forms, span, target, Self::body) {
+            return expr;
+        }
         let Some((last, rest)) = forms.split_last() else {
             return self.new_expr(span, ExprKind::Unit);
         };
@@ -877,6 +883,67 @@ impl<'a> Resolver<'a> {
         let first = rest.iter().map(|form| self.expr(form, None)).collect();
         let last = self.expr(last, target);
         self.new_expr(forms[0].span.to(last.span), ExprKind::Do(first, Box::new(last)))
+    }
+
+    /// Resolves a body with a `defer` at the end of a function. What follows that is a function
+    /// of its own, which `?` can leave.
+    fn deferring(
+        &mut self,
+        forms: &[Form],
+        span: Span,
+        target: Option<&Target>,
+        body: fn(&mut Self, &[Form], Span, Option<&Target>) -> Expr,
+    ) -> Option<Expr> {
+        let target = target.filter(|target| target.ends)?;
+        let is_defer = |form: &Form| {
+            let head = form.list().and_then(|parts| parts.first());
+            head.and_then(Form::symbol).and_then(core_name) == Some("defer")
+        };
+        let index = forms.iter().position(is_defer)?;
+        let (form, rest) = (&forms[index], &forms[index + 1..]);
+        let (head, cleanup) = form.list().unwrap().split_first().unwrap();
+        let first: Vec<_> = forms[..index].iter().map(|form| self.expr(form, None)).collect();
+        let problem = match (cleanup, rest) {
+            ([], _) => {
+                Some(("`defer` needs something to do", "such as `(defer (reset! busy false))`"))
+            }
+            (_, []) => Some((
+                "nothing follows this `defer`",
+                "it runs when what follows it in the body has ended",
+            )),
+            _ => None,
+        };
+        if let Some((message, note)) = problem {
+            self.diagnostics.push(Diagnostic::at(form.span, message, "").note(note));
+            return Some(self.new_expr(form.span, ExprKind::Error));
+        }
+        let target = Target { is_deferred: true, ..target.clone() };
+        let (rest, is_left) =
+            self.inner("defer", span, |this| body(this, rest, span, Some(&target)));
+        let (cleanup, leaves) = self.inner("defer", form.span, |this| {
+            let body = this.body(cleanup, form.span, None);
+            let body = ExprKind::Steady(Box::new(body), head.span, DEFER_IS_STEADY);
+            let body = this.new_expr(form.span, body);
+            let unit = this.new_expr(form.span, ExprKind::Unit);
+            this.new_expr(form.span, ExprKind::Do(vec![body], Box::new(unit)))
+        });
+        if leaves {
+            let message = "`?` can't be used in `defer`";
+            let diagnostic = Diagnostic::at(form.span, message, "")
+                .note("the function already has its result when this runs");
+            self.diagnostics.push(diagnostic);
+        }
+        let functions =
+            [rest, cleanup].map(|index| self.new_expr(form.span, ExprKind::LocalFunction(index)));
+        let call = ExprKind::Op(Op::Finally, "defer".into(), form.span, functions.into());
+        let mut last = self.new_expr(form.span, call);
+        if is_left {
+            last = self.new_expr(form.span, ExprKind::Left(Box::new(last)));
+        }
+        if first.is_empty() {
+            return Some(last);
+        }
+        Some(self.new_expr(span, ExprKind::Do(first, Box::new(last))))
     }
 
     /// Resolves an expression that isn't in tail position.
@@ -1129,8 +1196,6 @@ impl<'a> Resolver<'a> {
         if name == "nil" {
             diagnostic = Diagnostic::at(form.span, "Abel has no `nil`", "")
                 .note("a function with nothing to return ends with `()`");
-        } else if PLANNED.contains(&name) {
-            diagnostic = Diagnostic::at(form.span, format!("`{name}` isn't supported yet"), "");
         } else if self.together.iter().any(|other| other == name) {
             diagnostic = diagnostic
                 .note("`par` evaluates its values at the same time, so they can't use each other")
@@ -1730,7 +1795,8 @@ impl<'a> Resolver<'a> {
                     self.loops += 1;
                     let id = self.loops - 1;
                     let params: Vec<_> = bindings.iter().map(|(local, _)| *local).collect();
-                    let target = Target { id, params: params.clone() };
+                    let ends = target.is_some_and(|target| target.ends);
+                    let target = Target { id, params: params.clone(), ends, is_deferred: false };
                     let body = self.body(body, form.span, Some(&target));
                     ExprKind::Loop(id, params, bindings, Box::new(body))
                 };
@@ -1749,6 +1815,13 @@ impl<'a> Resolver<'a> {
                         .note("`recur` must be the last thing a `loop` or function does"),
                     );
                 };
+                if target.is_deferred {
+                    let message = "`recur` can't go back over a `defer`";
+                    return self
+                        .report(Diagnostic::at(form.span, message, "").note(
+                            "each round would need its own cleanup: call a function with it",
+                        ));
+                }
                 if target.params.len() != args.len() {
                     let message = format!(
                         "`recur` needs {}, found {}",
@@ -1760,6 +1833,11 @@ impl<'a> Resolver<'a> {
                 self.used_loops.insert(target.id);
                 ExprKind::Recur(target.id, target.params.clone(), args)
             }
+            "defer" => self
+                .report(Diagnostic::at(form.span, "`defer` can't be used here", "").note(
+                "it is for the body of a function, where what follows it is the last thing that \
+                     the function does",
+            )),
             "fn" => {
                 let Some(index) = self.fn_form(form, "fn") else { return ExprKind::Error };
                 let user = *self.active.last().unwrap();
@@ -1782,6 +1860,9 @@ impl<'a> Resolver<'a> {
 
     /// A body evaluated for its effects.
     fn then_unit(&mut self, body: &[Form], span: Span, target: Option<&Target>) -> Expr {
+        if let Some(expr) = self.deferring(body, span, target, Self::then_unit) {
+            return expr;
+        }
         // What has no value can stay in tail position.
         if body.last().is_some_and(has_no_value) {
             return self.body(body, span, target);
