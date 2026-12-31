@@ -86,3 +86,105 @@
 ;=> "t1/1t2/2" : string
 (let [t (token 1)] (try-join (spawn (close t))))
 ;=> (some (->Token 1 "t1")) : (Option Token)
+
+; Function values that only borrow, and those that take over
+(defn look-twice ^string [^(Fn [^:borrow Token] string) f ^Token t] (str (f t) (f t)))
+(look-twice show (token 1))
+;=> "t1/1t1/1" : string
+(look-twice (fn [t] (:name t)) (token 2))
+;=> "t2t2" : string
+(defn hand-over [^(Fn [Token] Token) f ^Token t] (show (f t)))
+(hand-over close (token 3))
+;=> "t3/3" : string
+; One that borrows fits where one that takes over is expected.
+(defn use-up ^string [^(Fn [Token] string) f ^Token t] (f t))
+(use-up show (token 3))
+;=> "t3/3" : string
+
+; What an unannotated parameter must do is inferred, and only if it is necessary.
+(defn apply-twice [f x] (tuple (f x) (f x)))
+(apply-twice show (token 4))
+;=> (tuple "t4/4" "t4/4") : (Tuple string string)
+(apply-twice (fn [t] (:id t)) (token 4))
+;=> (tuple 4 4) : (Tuple s64 s64)
+(apply-twice inc 1)
+;=> (tuple 2 2) : (Tuple s64 s64)
+(defn apply-once [f x] (f x))
+[(apply-once show (token 5)) (show (apply-once close (token 5)))]
+;=> ["t5/5" "t5/5"] : (Vec string)
+(defn apply-more [f x] (tuple (apply-twice f x) (f x)))
+(apply-more show (token 6))
+;=> (tuple (tuple "t6/6" "t6/6") "t6/6") : (Tuple (Tuple string string) string)
+(defn repeat-look [f x n] (loop [i 0 all []] (if (= i n) all (recur (inc i) (conj all (f x))))))
+(repeat-look show (token 7) 3)
+;=> ["t7/7" "t7/7" "t7/7"] : (Vec string)
+(let [t (token 8) g show] [(g t) (g t)])
+;=> ["t8/8" "t8/8"] : (Vec string)
+(let [g (fn [f t] (str (f t) (f t)))] (g show (token 8)))
+;=> "t8/8t8/8" : string
+(defn inside [f ^Token t] (let [g (fn [u] (str (f u) (f u)))] (str (g t) (g t))))
+(inside show (token 1))
+;=> "t1/1t1/1t1/1t1/1" : string
+
+; Functions in other values
+(defrecord Viewer [^(Fn [^:borrow Token] string) view])
+(defn view-twice [^Viewer v ^Token t] (str ((:view v) t) ((:view v) t)))
+(view-twice (->Viewer show) (token 9))
+;=> "t9/9t9/9" : string
+(defn maybe-view ^string [^(Option (Fn [^:borrow Token] string)) f ^Token t]
+  (match f (some f) (str (f t) (f t)) (none) (show t)))
+[(maybe-view (some show) (token 1)) (maybe-view (none) (token 1))]
+;=> ["t1/1t1/1" "t1/1"] : (Vec string)
+(defn viewer ^(Fn [^:borrow Token] string) [short?] (if short? (fn [t] (:name t)) show))
+(let [t (token 2) f (viewer true) g (viewer false)] [(f t) (f t) (g t) (show t)])
+;=> ["t2" "t2" "t2/2" "t2/2"] : (Vec string)
+(defn viewer-too [short?] (if short? (fn [^Token t] (str (:name t) ".")) (fn [t] (:name t))))
+(let [t (token 2) f (viewer-too true)] [(f t) (f t)])
+;=> ["t2." "t2."] : (Vec string)
+(defn give-looker [] (let [pick (fn [] show) g (fn [t] (str ((pick) t) ((pick) t)))] g))
+(let [t (token 2)] [((give-looker) t) (show t)])
+;=> ["t2/2t2/2" "t2/2"] : (Vec string)
+(def viewing show)
+(let [t (token 3)] [(viewing t) (viewing t)])
+;=> ["t3/3" "t3/3"] : (Vec string)
+(defrecord Holder [^a held])
+(defn hold-look ^string [^(Holder (Fn [^:borrow Token] string)) h ^Token t]
+  (str ((:held h) t) ((:held h) t)))
+(hold-look (->Holder show) (token 4))
+;=> "t4/4t4/4" : string
+; A function that needs one that borrows
+(defn run-it ^string [^(Fn [(Fn [^:borrow Token] string) Token] string) run] (run show (token 5)))
+(run-it look-twice)
+;=> "t5/5t5/5" : string
+
+; Promises of functions, and what types show
+(defn borrows [^:borrow ^Token t] (:id t))
+(let [t (token 1)] (+ (borrows t) (borrows t)))
+;=> 2 : s64
+(defn takes-anyway [^:take ^Token t] (:id t))
+(takes-anyway (token 1))
+;=> 1 : s64
+show
+;=> #<function> : (Fn [^:borrow Token] string)
+close
+;=> #<function> : (Fn [Token] Token)
+look-twice
+;=> #<function> : (Fn [(Fn [^:borrow Token] string) ^:borrow Token] string)
+
+; Methods
+(defprotocol Store
+  (peek ^s64 [^:borrow self])
+  (finish ^s64 [self])
+  (merge-in ^Self [self ^:borrow ^Self other]))
+(extend Store Token
+  (peek [self] (:id self))
+  (finish [self] (:id self))
+  (merge-in [self other] (->Token (+ (:id self) (:id other)) "m")))
+(extend Store s64 (peek [self] self) (finish [self] self) (merge-in [self other] (+ self other)))
+(defn all-of [s] (+ (peek s) (+ (peek s) (finish s))))
+[(all-of (token 2)) (all-of 3)]
+;=> [6 9] : (Vec s64)
+(let [a (token 1) b (token 2) c (merge-in a b)] [(peek b) (peek c) (peek c)])
+;=> [2 3 3] : (Vec s64)
+(look-twice (fn [t] (str (peek t))) (token 1))
+;=> "11" : string

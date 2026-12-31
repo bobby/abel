@@ -7,6 +7,7 @@
 use crate::compiler::{Compiler, one};
 use crate::infer::Request;
 use crate::ir::{Code, Expr, ExprKind, Function};
+use crate::modes::Modes;
 use crate::owned::Ownership;
 use crate::state::{Case, Class, Def, DefKind, Export, Field, Namespace, State, TypeDef, TypeKind};
 use crate::types::{Con, Prim, Signature, Type, TypeId};
@@ -240,16 +241,27 @@ impl Compiler {
                     resource = Some(module.into());
                     // Only the compiler sees this. The number is gone once it is given away.
                     let ty = Type::new(Con::Atom, [Prim::U32.into()]);
-                    TypeKind::Record(vec![Field { name: "handle".into(), ty, span: at }])
+                    TypeKind::Record(vec![Field {
+                        name: "handle".into(),
+                        ty,
+                        modes: Modes::Plain,
+                        span: at,
+                    }])
                 }
                 ItemKind::Flags(names) => {
                     let ty = Type::from(Prim::Bool);
-                    let field = |name| Field { name, ty: ty.clone(), span: at };
+                    let field =
+                        |name| Field { name, ty: ty.clone(), modes: Modes::Plain, span: at };
                     TypeKind::Record(names.into_iter().map(field).collect())
                 }
                 ItemKind::Record(fields) => {
                     let field = |(name, ty): (String, WitType)| {
-                        self.wit_type(&ty, span).map(|ty| Field { name, ty, span: at })
+                        self.wit_type(&ty, span).map(|ty| Field {
+                            name,
+                            ty,
+                            modes: Modes::Plain,
+                            span: at,
+                        })
                     };
                     TypeKind::Record(fields.into_iter().map(field).collect::<Result<_, _>>()?)
                 }
@@ -262,7 +274,12 @@ impl Compiler {
                         let field = |ty: &WitType| {
                             let ty = self.wit_type(ty, span)?;
                             // WIT has no name for it.
-                            Ok::<_, Vec<Diagnostic>>(Field { name: "value".into(), ty, span: at })
+                            Ok::<_, Vec<Diagnostic>>(Field {
+                                name: "value".into(),
+                                ty,
+                                modes: Modes::Plain,
+                                span: at,
+                            })
                         };
                         let fields = ty.iter().map(field).collect::<Result<_, _>>()?;
                         Ok::<_, Vec<Diagnostic>>(Case { name, fields, span: at })
@@ -299,7 +316,7 @@ impl Compiler {
                     }
                     let owned = signature.params.iter().zip(&borrows);
                     let takes = owned.map(|(ty, borrows)| self.state.is_owned(ty) && !borrows);
-                    let ownership = Ownership { takes: takes.collect(), misuse: None };
+                    let ownership = Ownership { takes: takes.collect(), ..Ownership::default() };
                     let kind = DefKind::Function {
                         slot: self.slots(),
                         code: Arc::new(import_code(import, borrows, &signature, at)),
@@ -370,10 +387,11 @@ impl Compiler {
             captures: 0,
             params: Vec::new(),
             ret: ty.clone(),
+            ret_modes: None,
             suspends: false,
             body: Expr::new(ty.clone(), span, ExprKind::Make(0, Vec::new())),
         };
-        let code = Arc::new(Code { functions: vec![none], locals: Vec::new(), names: Vec::new() });
+        let code = Arc::new(Code::of(none, Vec::new()));
         let kind = DefKind::Value { ty, global: self.new_global(), code, order: 0 };
         let form = Form::new(Kind::Vector(Vec::new()), span);
         let def = Def { kind: Some(kind), ..Def::new(&namespace, &name, span, form, Class::Value) };
@@ -584,8 +602,9 @@ fn import_code(import: Import, borrows: Vec<bool>, signature: &Signature, span: 
         captures: 0,
         params: (0..signature.params.len() as u32).map(LocalId).collect(),
         ret: ret.clone(),
+        ret_modes: None,
         suspends: import.suspends,
         body: Expr::new(ret, span, ExprKind::Import(Arc::new(import), borrows.into())),
     };
-    Code { functions: vec![function], locals: signature.params.clone(), names: Vec::new() }
+    Code::of(function, signature.params.clone())
 }

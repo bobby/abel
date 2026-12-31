@@ -92,3 +92,27 @@
 (defn gives-shared [^(Shared Token) s] (close @s))
 (defn returns-shared [^(Shared Token) s] (let [t @s] (fn [] (show t))))
 (defn shares-late [^Token t] (let [s (share t)] (str (show @s) (show t))))
+
+; What function values do with their arguments
+(defn views ^s64 [^(Fn [^:borrow Token] s64) f ^Token t] (+ (f t) (f t)))
+(defn gives-taker [] (views shut (->Token 1)))
+(defn gives-closure [] (views (fn [t] (shut t)) (->Token 1)))
+(defn passes-on [^(Fn [Token] s64) f] (views f (->Token 1)))
+(defn infers [f x] (+ (f x) (f x)))
+(defn gives-inferred [] (infers shut (->Token 1)))
+(defn borrows [^:borrow ^Token t] (shut t))
+(defn takes [^:take ^Token t] (show t))
+(defn uses-after [^Token t] (+ (takes t) (show t)))
+(defrecord Viewer [^(Fn [^:borrow Token] s64) view])
+(defn holds-taker [] (->Viewer shut))
+(defn needs-more [^(Fn [(Fn [Token] s64) Token] s64) run] (run shut (->Token 1)))
+(defn gives-views [] (needs-more views))
+(defn returns-taker ^(Fn [^:borrow Token] s64) [] shut)
+(def viewing ^(Fn [^:borrow Token] s64) shut)
+
+; Methods
+(defprotocol Store
+  (peek ^s64 [^:borrow self])
+  (finish ^s64 [self]))
+(extend Store Token (peek [self] (shut self)) (finish [self] (show self)))
+(defn finishes-twice [^Token t] (+ (finish t) (finish t)))

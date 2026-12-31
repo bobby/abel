@@ -191,7 +191,7 @@ fn module_results(cases: &[Case], compiler: &Compiler, results: &mut [String]) {
         }
         let memory = instance.get_memory(&mut store, emit::MEMORY);
         let value = Value::read(state, "user", ret, &flat, memory.map_or(&[], |m| m.data(&store)));
-        results[i] = format!("{value} : {}", value.shown_type());
+        results[i] = format!("{value} : {}", state.show_result(id));
         if let Some(release) = instance.get_func(&mut store, &format!("release-{name}")) {
             release.call(&mut store, &flat, &mut []).unwrap();
         }

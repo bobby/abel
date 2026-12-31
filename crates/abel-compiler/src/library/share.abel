@@ -5,9 +5,9 @@
   dropped with the last of them."
   [^(Atom a) value])
 
-(defn ^:trusted ^:takes share
+(defn ^:trusted share
   "Makes a `Shared` of a value that has one owner. `@shared` borrows what is in it."
-  ^(Shared a) [^a value]
+  ^(Shared a) [^:take ^a value]
   (->Shared (atom value)))
 
 (defn ^:private ^:trusted shared-value ^a [^(Shared a) shared] @(:value shared))

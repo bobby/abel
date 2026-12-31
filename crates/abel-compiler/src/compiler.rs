@@ -7,6 +7,7 @@ use crate::infer::{Inferred, Input, Output, Request, Solved, infer, specialize};
 use crate::ir::{self, Code};
 use crate::layout::Layouts;
 use crate::library::{BUNDLED, CLI, HTTP, LAST, Library, always_visible};
+use crate::modes::{Modes, no_mark};
 use crate::owned::{Checker, OWNED, has_mark};
 use crate::protocol::{Extended, Part, check_methods, method_names};
 use crate::resolve::{
@@ -58,6 +59,8 @@ pub struct Unit {
     pub values: Vec<DefId>,
     /// An expression to evaluate, as a function with no parameters.
     pub entry: Option<(Type, Arc<Code>)>,
+    /// What is known about functions in its value.
+    pub entry_modes: Modes,
     /// The definition that holds the value of such an expression instead, if it is kept.
     pub last: Option<DefId>,
     /// Functions that no longer type-check.
@@ -395,6 +398,7 @@ fn def_syntax(form: &Form) -> std::result::Result<DefSyntax<'_>, Diagnostic> {
             .note(format!("write `{name}`; its type variables are those that its parts use")));
     }
     let name = def_name(name_form)?;
+    no_mark(name_form)?;
     if is_type && is_type_variable(name) {
         let message = format!("`{name}` can't name a type");
         return Err(Diagnostic::at(name_form.span, message, "")
@@ -624,10 +628,10 @@ impl Compiler {
             captures: 0,
             params: Vec::new(),
             ret: ret.clone(),
+            ret_modes: None,
             body: ir::Expr::new(ret.clone(), def.span, call),
         };
-        let code =
-            Arc::new(ir::Code { functions: vec![function], locals: Vec::new(), names: Vec::new() });
+        let code = Arc::new(ir::Code::of(function, Vec::new()));
         self.change(|c| {
             c.unit.entry = Some((ret, code));
             Ok(())
@@ -1409,7 +1413,12 @@ impl Compiler {
                     diagnostics.push(diagnostic);
                     Type::UNIT
                 });
-                fields.push(Field { name: name.to_owned(), ty, span: form.span });
+                if let Err(diagnostic) = no_mark(form) {
+                    diagnostics.push(diagnostic);
+                }
+                let modes = annotation_form(form).ok().flatten().map(Modes::read);
+                let (name, modes) = (name.to_owned(), modes.unwrap_or_default());
+                fields.push(Field { name, ty, modes, span: form.span });
             }
             fields
         };
@@ -1474,6 +1483,7 @@ impl Compiler {
             old.len() == new.len()
                 && (old.iter().zip(new))
                     .all(|(o, n)| o.name == n.name && o.ty == rename(&n.ty, new_id, old_id))
+                && old.iter().zip(new).all(|(o, n)| o.modes == n.modes)
         };
         let same = match (&self.state.type_def(old_id).kind, &self.state.type_def(new_id).kind) {
             _ if params != self.state.type_def(old_id).params => false,
@@ -1800,7 +1810,9 @@ impl Compiler {
             }
         }
         if let Some((_, code)) = &self.unit.entry {
-            diagnostics.extend(Checker::new(&self.state).entry(code));
+            let (modes, mistakes) = Checker::new(&self.state).entry(code);
+            self.unit.entry_modes = modes;
+            diagnostics.extend(mistakes);
         }
         if diagnostics.is_empty() {
             return Ok(changed);

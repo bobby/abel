@@ -2,6 +2,7 @@ use crate::DefId;
 use crate::infer::Input;
 use crate::ir::Code;
 use crate::library::{CLI, HTTP, always_visible};
+use crate::modes::{Declared, Modes};
 use crate::protocol::{Head, Implementation, Part};
 use crate::types::{Con, Generic, Named, Prim, Signature, Type, TypeId};
 use crate::wit::Import;
@@ -66,6 +67,8 @@ pub enum TypeKind {
 pub struct Field {
     pub name: String,
     pub ty: Type,
+    /// What the type says about which arguments functions borrow.
+    pub modes: Modes,
     pub span: Span,
 }
 
@@ -284,6 +287,10 @@ pub enum DefKind {
     /// A protocol's method. The first variable is the type that implements the protocol.
     Method {
         generic: Generic,
+        /// What was written about each parameter and the result. Those without a mark are
+        /// taken over.
+        declared: Arc<[Declared]>,
+        ret_modes: Modes,
         protocol: DefId,
     },
 }

@@ -4,6 +4,7 @@
 use crate::expand::{Expander, Expansion, endless, explain_expansion};
 use crate::ir::LoopId;
 use crate::library::{CORE, is_bundled};
+use crate::modes::{Declared, Mark, Modes, mark, no_mark};
 use crate::op::{Builtin, Maker, Op, Printed, builtin, internal};
 use crate::quote::core_name;
 use crate::state::{Class, Field, Scope, State, TypeKind};
@@ -57,6 +58,8 @@ pub struct Annotation {
     pub span: Span,
     /// For a function's result, whether `~>` says that the function may suspend.
     pub suspends: bool,
+    /// What it says about which arguments functions borrow.
+    pub modes: Modes,
 }
 
 #[derive(Debug)]
@@ -64,6 +67,8 @@ pub struct Local {
     pub name: String,
     pub span: Span,
     pub annotation: Option<Annotation>,
+    /// For a parameter, whether it is borrowed or taken over, if that was written.
+    pub mark: Option<(Mark, Span)>,
     /// The local function that binds it, or zero for the definition itself.
     owner: usize,
 }
@@ -71,7 +76,13 @@ pub struct Local {
 impl Local {
     /// A local of the definition itself that the source doesn't name.
     pub(crate) fn hidden(span: Span) -> Self {
-        Self { name: String::new(), span, annotation: None, owner: 0 }
+        Self { name: String::new(), span, annotation: None, mark: None, owner: 0 }
+    }
+
+    /// What was written about who owns its value.
+    pub(crate) fn declared(&self) -> Option<Declared> {
+        let modes = self.annotation.as_ref().map(|annotation| annotation.modes.clone());
+        (modes.is_some() || self.mark.is_some()).then_some(Declared { mark: self.mark, modes })
     }
 }
 
@@ -109,6 +120,9 @@ pub struct Body {
     pub deps: BTreeSet<DefId>,
     /// The type variables that annotations use, with where each was first.
     pub vars: Vec<(String, Span)>,
+    /// For the implementation of a method, what the protocol says about its parameters and
+    /// its result.
+    pub(crate) method: Option<(Arc<[Declared]>, Modes)>,
     pub(crate) expansions: Vec<Expansion>,
 }
 
@@ -326,6 +340,19 @@ pub fn parse_part(
     vars: &mut Vars,
     own: Option<DefId>,
 ) -> Result<Type, Diagnostic> {
+    no_mark(form)?;
+    parse_marked(state, scope, form, deps, vars, own)
+}
+
+/// Reads the type of a parameter in a function's type, which can have a mark.
+fn parse_marked(
+    state: &State,
+    scope: Scope,
+    form: &Form,
+    deps: &mut BTreeSet<DefId>,
+    vars: &mut Vars,
+    own: Option<DefId>,
+) -> Result<Type, Diagnostic> {
     if let Some(name) = form.name().filter(|name| is_type_variable(name)) {
         let known = vars.iter().position(|(known, _)| known == name);
         let index = known.unwrap_or_else(|| {
@@ -385,7 +412,7 @@ pub fn parse_part(
             deps.insert(id);
             defined = Some(state.type_of_def(id));
         }
-        let parse = |form: &Form| parse_part(state, scope, form, deps, vars, own);
+        let mut parse = |form: &Form| parse_part(state, scope, form, deps, vars, own);
         let (con, arity) = match head.symbol().and_then(core_name) {
             _ if let Some(Type::Con(con, params)) = &defined => (con.clone(), params.len()),
             Some("Fn") => {
@@ -397,10 +424,14 @@ pub fn parse_part(
                         example,
                     ));
                 };
+                no_mark(ret)?;
                 let suspends = suspending_result(ret);
-                let ret = suspends.unwrap_or(ret);
-                let parts: Result<Vec<_>, _> = params.iter().chain([ret]).map(parse).collect();
-                let mut parts = parts?;
+                let mut parts = Vec::new();
+                for param in params {
+                    mark(param)?;
+                    parts.push(parse_marked(state, scope, param, deps, vars, own)?);
+                }
+                parts.push(parse_part(state, scope, suspends.unwrap_or(ret), deps, vars, own)?);
                 parts.push(Type::suspension(suspends.is_some()));
                 return Ok(Type::new(Con::Fn, parts));
             }
@@ -416,7 +447,7 @@ pub fn parse_part(
                 format!("`{}` needs {}, found {}", shown(head), count(arity, "type"), args.len());
             return Err(Diagnostic::at(form.span, message, ""));
         }
-        return Ok(Type::new(con, args.iter().map(parse).collect::<Result<Vec<_>, _>>()?));
+        return Ok(Type::new(con, args.iter().map(&mut parse).collect::<Result<Vec<_>, _>>()?));
     }
     Err(unknown_type(form, form))
 }
@@ -604,6 +635,7 @@ impl<'a> Resolver<'a> {
             exprs: self.exprs,
             deps: self.deps,
             vars: self.vars,
+            method: None,
             expansions: self.expansions,
         })
     }
@@ -625,7 +657,7 @@ impl<'a> Resolver<'a> {
         annotation: Option<Annotation>,
     ) -> LocalId {
         let owner = *self.active.last().unwrap();
-        self.locals.push(Local { name: name.to_owned(), span, annotation, owner });
+        self.locals.push(Local { name: name.to_owned(), span, annotation, mark: None, owner });
         LocalId(self.locals.len() as u32 - 1)
     }
 
@@ -649,7 +681,15 @@ impl<'a> Resolver<'a> {
         None
     }
 
+    /// Reads the annotation of something that isn't a parameter.
     fn annotation(&mut self, form: &Form) -> Option<Annotation> {
+        if let Err(diagnostic) = no_mark(form) {
+            self.diagnostics.push(diagnostic);
+        }
+        self.type_of(form)
+    }
+
+    fn type_of(&mut self, form: &Form) -> Option<Annotation> {
         match annotation_form(form) {
             Ok(ty) => self.parse_type(ty?),
             Err(diagnostic) => {
@@ -661,7 +701,10 @@ impl<'a> Resolver<'a> {
 
     fn parse_type(&mut self, form: &Form) -> Option<Annotation> {
         match parse_type(self.state, self.names(), form, &mut self.deps, &mut self.vars) {
-            Ok(ty) => Some(Annotation { ty, span: form.span, suspends: false }),
+            Ok(ty) => {
+                let modes = Modes::read(form);
+                Some(Annotation { ty, span: form.span, suspends: false, modes })
+            }
             Err(diagnostic) => {
                 self.diagnostics.push(diagnostic);
                 None
@@ -674,6 +717,9 @@ impl<'a> Resolver<'a> {
         if let Ok(Some(form)) = annotation_form(params)
             && let Some(result) = suspending_result(form)
         {
+            if let Err(diagnostic) = no_mark(form).and_then(|()| no_mark(params)) {
+                self.diagnostics.push(diagnostic);
+            }
             let annotation = self.parse_type(result)?;
             return Some(Annotation { span: form.span, suspends: true, ..annotation });
         }
@@ -693,7 +739,13 @@ impl<'a> Resolver<'a> {
         let Kind::Vector(names) = &syntax.params.kind else { unreachable!() };
         let mut params = Vec::new();
         for form in names {
-            let annotation = self.annotation(form);
+            let annotation = self.type_of(form);
+            let mark = mark(form).unwrap_or_else(|diagnostic| {
+                self.diagnostics.push(diagnostic);
+                None
+            });
+            let in_library = self.state.is_library_file(form.span);
+            let mark = mark.filter(|(mark, _)| in_library || *mark != Mark::TakeOwned);
             let Some(name) = self.binding_name(form) else { continue };
             if let Some(first) =
                 params.iter().map(|p: &LocalId| &self.locals[p.0 as usize]).find(|l| l.name == name)
@@ -704,6 +756,7 @@ impl<'a> Resolver<'a> {
                 self.diagnostics.push(diagnostic);
             }
             let local = self.new_local(name, form.span, annotation);
+            self.locals[local.0 as usize].mark = mark;
             self.scope.push((name.to_owned(), Binding::Local(local)));
             params.push(local);
         }
@@ -1622,6 +1675,9 @@ impl<'a> Resolver<'a> {
                         continue;
                     };
                     if is_fn && name == "let" {
+                        if let Err(diagnostic) = no_mark(binding) {
+                            self.diagnostics.push(diagnostic);
+                        }
                         if let Some(index) = self.fn_form(value, local_name) {
                             self.scope.push((local_name.to_owned(), Binding::Lambda(index)));
                         }

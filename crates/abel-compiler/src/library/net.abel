@@ -198,7 +198,7 @@
 
 (defprotocol Socket
   "A connection, a server or a UDP socket."
-  (local-address ^(Result wasi/ip-socket-address wasi/error-code) [socket]
+  (local-address ^(Result wasi/ip-socket-address wasi/error-code) [^:borrow socket]
     "Its address on this computer."))
 
 (extend Socket Connection

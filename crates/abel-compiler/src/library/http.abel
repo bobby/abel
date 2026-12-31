@@ -41,9 +41,9 @@
 
 (defprotocol Message
   "A request or a response."
-  (headers-of ^(Map string (Vec string)) [message] "All headers.")
+  (headers-of ^(Map string (Vec string)) [^:borrow message] "All headers.")
   (with-headers ^Self [message ^(Map string (Vec string)) headers] "Replaces all headers.")
-  (body-of ^Body [message] "The body.")
+  (body-of ^Body [^:borrow message] "The body.")
   (with-body ^Self [message ^Body body] "Replaces the body."))
 
 (extend Message Request

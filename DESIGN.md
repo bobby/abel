@@ -669,10 +669,9 @@ is a compile error, which shows where that happened.
 - A record, variant or tuple containing an owned value is itself owned.
 - A function takes over an argument if it gives it away in turn: by returning it, putting
   it into another value or passing it to something that takes it over. Otherwise the
-  function only borrows it, and its caller can go on using it. This is inferred. It isn't
-  part of the function's type yet, so when a session redefines a function that borrowed an
-  argument as one that takes it over, callers that rely on that are reported as broken.
-  A call through a function value takes over all of its arguments. The next section changes both.
+  function only borrows it, and its caller can go on using it. This is inferred. When a
+  session redefines a function that borrowed an argument as one that takes it over, callers
+  that rely on that are reported as broken. The next section is about how types say this.
 - `let` gives a value another name. A `match` or a field access can take a part out,
   after which the other parts can still be used.
 - A value that is given away in a loop must be new each time, or be what `recur` passes on.
@@ -691,10 +690,8 @@ is a compile error, which shows where that happened.
 
 ### 4.4 Ownership in types
 
-This is designed, and not implemented yet.
-
-Whether a function takes over or borrows an argument with one owner becomes part of its type.
-Where there is a body, that is inferred, as now. Where there is none, the type has to say it:
+Whether a function takes over or borrows an argument with one owner is shown with its type.
+Where there is a body, that is inferred. Where there is none, the type has to say it:
 
 ```clojure
 (defn each-line [^(Fn [^:borrow http/fields string] unit) f ^http/fields headers] ...)
@@ -709,7 +706,7 @@ Where there is a body, that is inferred, as now. Where there is none, the type h
 - **`^:borrow` marks a parameter that is only borrowed.** It is a tag beside the type and not part
   of it, and can be written for a parameter in a `Fn` type, a method or a `defn`, and nowhere
   else: a result, a field or a type argument always owns what it has. A plain `T` in a `Fn` type
-  or a method is taken over, which is what a call through a function value does today. For a `T`
+  or a method is taken over, unless a body says more. For a `T`
   without a single owner, the tag means nothing and is allowed, so generic code can use it:
   `(Fn [^:borrow a] b)`.
 - **A function that borrows fits where one that takes over is expected**, but not the other way
@@ -721,14 +718,19 @@ Where there is a body, that is inferred, as now. Where there is none, the type h
   a library sees a change there, and can fix it with an annotation.
 - **`^:take` marks a parameter that is taken over**, even if the body only borrows it. It goes on
   the parameter too, as others of the same function may differ. In a `Fn` type or a method it is
-  allowed, but says what holds anyway. It replaces `^:takes` before a function's name, which is
-  for all parameters at once.
+  allowed, but says what holds anyway.
 - A function that calls its parameter gets a requirement if it needs one:
   `(defn twice [f x] (f x) (f x))` works for an `x` with one owner if `f` borrows it. This is
-  inferred together with what the function takes over, by the same pass. Its type shows it as
-  `(Fn [(Fn [^:borrow a] b) a] b)`.
+  inferred together with what the function takes over, by the same pass. If the types are
+  known, the function's type shows it: `(Fn [(Fn [^:borrow Token] s64) ^:borrow Token] s64)`. For
+  a function that works with any types, this depends on those it is used with, so its type shows
+  only what was written.
 - An implementation of a method may borrow what the method takes over. If it gives away what the
   method borrows, that is an error in the implementation, with the declaration as a second place.
+- What is known about a function value stays with it in locals, records, options, results,
+  tuples and what functions return. If it goes through a collection, an atom or a type
+  variable, it counts as one that takes over its arguments. A record with an annotated field
+  keeps it there.
 - WIT says the same with `borrow<T>` and `own<T>`, so imports and exports need no annotations.
 - An error names both places: where the callback is given and what gives its argument away, or
   where the value is used again and which parameter took it.

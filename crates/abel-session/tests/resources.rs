@@ -55,7 +55,7 @@ fn build_with(wit: &str, world: &str, text: &str) -> Result<Vec<u8>, String> {
     }
 }
 
-const EXPECTED: [&str; 44] = [
+const EXPECTED: [&str; 45] = [
     "a",
     "1b0",
     "2a+ab0",
@@ -100,6 +100,7 @@ const EXPECTED: [&str; 44] = [
     "abc0",
     "abfalse0",
     "00",
+    "aaaaaabb0",
 ];
 
 #[test]

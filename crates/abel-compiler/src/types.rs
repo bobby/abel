@@ -1,4 +1,5 @@
 use crate::DefId;
+use crate::modes::{Modes, write_modes};
 use crate::op::Op;
 use abel_syntax::Span;
 use std::fmt;
@@ -570,6 +571,13 @@ impl Generic {
 /// Writes the function's type, followed by what limits its variables.
 impl fmt::Display for Generic {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.show(&Modes::Plain))
+    }
+}
+
+impl Generic {
+    /// Writes the function's type with what it borrows, followed by what limits its variables.
+    pub(crate) fn show(&self, modes: &Modes) -> String {
         // Name only those that are shown.
         let mut names = 0..;
         let mut name = |index| match self.is_used(index) {
@@ -577,7 +585,8 @@ impl fmt::Display for Generic {
             false => Type::Var(index),
         };
         let names: Vec<_> = (0..self.vars.len() as u32).map(&mut name).collect();
-        self.specialize(&names).fmt(f)?;
+        let ty = self.specialize(&names).ty();
+        let mut shown = write_modes(&ty, modes, &|ty| ty.to_string());
         let mut limits = Vec::new();
         for (var, name) in self.vars.iter().zip(&names) {
             limits.extend(var.mask.map(|mask| format!("{name} is {mask}")));
@@ -609,11 +618,11 @@ impl fmt::Display for Generic {
             format!("{} implements `{}`", need.ty.substitute(&names), need.protocol.name)
         }));
         if !limits.is_empty() {
-            write!(f, ", where {}", limits.join(" and "))?;
+            shown += &format!(", where {}", limits.join(" and "));
         }
-        match self.signature.suspension {
-            Type::Var(_) => f.write_str(", which suspends if a function it is given does"),
-            _ => Ok(()),
+        if let Type::Var(_) = self.signature.suspension {
+            shown += ", which suspends if a function it is given does";
         }
+        shown
     }
 }

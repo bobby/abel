@@ -13,9 +13,10 @@ use crate::DefId;
 use crate::compiler::{Compiler, Result, def_name, export_mark, head, one};
 use crate::infer::{Input, Output};
 use crate::layout::Layouts;
+use crate::modes::{Declared, Mark, Modes, mark, no_mark};
 use crate::op::Op;
 use crate::resolve::{
-    Resolver, SPECIAL, annotation_form, fn_syntax, parse_type, suspending_result,
+    Body, Resolver, SPECIAL, annotation_form, fn_syntax, parse_type, suspending_result,
 };
 use crate::state::{Class, Def, DefKind, Scope, State};
 use crate::types::{Con, Generic, Limits, Mask, Need, Prim, ProtocolName, Signature, Type};
@@ -368,10 +369,25 @@ impl Compiler {
             let mut all_deps = BTreeSet::new();
             for id in methods.values() {
                 match self.method_type(*protocol, *id, &mut all_deps) {
-                    Ok(generic) => {
+                    Ok((generic, declared, ret_modes)) => {
+                        let what = |all: &[Declared]| {
+                            let mark = |one: &Declared| one.mark.map(|(mark, _)| mark);
+                            all.iter().map(|one| (mark(one), one.modes.clone())).collect::<Vec<_>>()
+                        };
                         let kind = &mut self.state.def_mut(*id).kind;
-                        changed |= !matches!(kind, Some(DefKind::Method { generic: old, .. }) if *old == generic);
-                        *kind = Some(DefKind::Method { generic, protocol: *protocol });
+                        changed |= match kind {
+                            Some(DefKind::Method {
+                                generic: old,
+                                declared: was,
+                                ret_modes: ret,
+                                ..
+                            }) => {
+                                *old != generic || what(was) != what(&declared) || *ret != ret_modes
+                            }
+                            _ => true,
+                        };
+                        let (declared, protocol) = (declared.into(), *protocol);
+                        *kind = Some(DefKind::Method { generic, declared, ret_modes, protocol });
                     }
                     Err(diagnostic) => diagnostics.push(diagnostic),
                 }
@@ -386,18 +402,21 @@ impl Compiler {
         protocol: DefId,
         id: DefId,
         deps: &mut BTreeSet<DefId>,
-    ) -> std::result::Result<Generic, Diagnostic> {
+    ) -> std::result::Result<(Generic, Vec<Declared>, Modes), Diagnostic> {
         let def = self.state.def(id);
         let MethodSyntax { name, span, params } = method_syntax(&def.form)?;
         let mut vars = method_vars(span);
         let mut parse = |form: &Form| parse_type(&self.state, def.scope(), form, deps, &mut vars);
         let Kind::Vector(forms) = &params.kind else { unreachable!() };
-        let mut types = Vec::new();
+        let (mut types, mut declared) = (Vec::new(), Vec::new());
         for (index, form) in forms.iter().enumerate() {
             let Some(name) = form.name().filter(|name| !SPECIAL.contains(name) && *name != "&")
             else {
                 return Err(Diagnostic::at(form.span, "expected a parameter's name", ""));
             };
+            let mark = mark(form)?.filter(|(mark, _)| *mark != Mark::TakeOwned);
+            let modes = annotation_form(form)?.map(Modes::read).unwrap_or_default();
+            declared.push(Declared { mark, modes: Some(modes) });
             types.push(match (index, annotation_form(form)?) {
                 (0, None) => Type::Var(0),
                 (0, Some(ty)) => {
@@ -421,12 +440,16 @@ impl Compiler {
             return Err(Diagnostic::at(params.span, format!("`{name}` needs a result type"), "")
                 .note(format!("such as `({name} ^string {params})`")));
         };
+        no_mark(params)?;
+        no_mark(result)?;
         let suspends = suspending_result(result);
         let ret = parse(suspends.unwrap_or(result))?;
+        let ret_modes = Modes::read(suspends.unwrap_or(result));
         let signature = Signature::new(types, ret, suspends.is_some());
         let name = ProtocolName { id: protocol, name: self.state.def(protocol).name.clone() };
         let need = Need { protocol: Arc::new(name), ty: Type::Var(0), why: Vec::new() };
-        Ok(Generic { vars: vec![Limits::default(); vars.len()], signature, needs: vec![need] })
+        let vars = vec![Limits::default(); vars.len()];
+        Ok((Generic { vars, signature, needs: vec![need] }, declared, ret_modes))
     }
 
     /// Records an implementation, whose methods must then be compiled.
@@ -684,6 +707,7 @@ impl Compiler {
         let resolver = Resolver::new(&self.state, def.scope(), self.expander());
         let mut body = resolver.implementation(&def.name, &syntax, vars)?;
         body.deps.extend(deps);
+        self.apply_method(*method, &mut body).map_err(one)?;
         Ok(Input {
             id: Some(id),
             name: def.name.clone(),
@@ -692,6 +716,26 @@ impl Compiler {
             concrete: total == 0,
             implementation: Some(params),
         })
+    }
+
+    /// Gives an implementation what the protocol's method says about its parameters.
+    fn apply_method(&self, method: DefId, body: &mut Body) -> std::result::Result<(), Diagnostic> {
+        let Some(DefKind::Method { declared, ret_modes, .. }) = &self.state.def(method).kind else {
+            unreachable!("protocols are defined first")
+        };
+        for (param, declared) in body.functions[0].params.iter().zip(&**declared) {
+            let local = &body.locals[param.0 as usize];
+            if let (Some((Mark::Borrow, borrowed)), Some((Mark::Take, taken))) =
+                (declared.mark, local.mark)
+            {
+                let message = format!("the protocol says that `{}` is only borrowed", local.name);
+                return Err(
+                    Diagnostic::at(taken, message, "remove this").label(borrowed, "declared here")
+                );
+            }
+        }
+        body.method = Some((declared.clone(), ret_modes.clone()));
+        Ok(())
     }
 
     /// The type variables of a method besides the implementing type.

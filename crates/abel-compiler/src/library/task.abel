@@ -46,9 +46,9 @@
   (let [scope (scope-open)]
     (finally body (fn [] (scope-close scope)))))
 
-(defn ^:trusted ^:takes-owned try-join
+(defn ^:trusted try-join
   "Waits until a task is done and returns its result, or `none` if it was cancelled."
-  ^(~> (Option a)) [^(Task a) task]
+  ^(~> (Option a)) [^:take-owned ^(Task a) task]
   (let [state (:state task)]
     (loop []
       (match (deref state)

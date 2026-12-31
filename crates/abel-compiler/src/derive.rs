@@ -59,6 +59,7 @@ impl State {
                 locals: builder.locals,
                 exprs: builder.exprs,
                 deps: builder.deps,
+                method: None,
                 vars: Vec::new(),
                 expansions: Vec::new(),
             },

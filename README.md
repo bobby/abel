@@ -315,6 +315,14 @@ last use. `share` lets several others use it:
   (map (fn [h] (accepts-all? @h)) both))
 ```
 
+A function value takes over what it is called with, unless its type says `^:borrow`:
+
+```clojure
+(defn check-twice [^(Fn [^:borrow http/fields] bool) f ^http/fields headers]
+  (and (f headers) (f headers)))
+(check-twice accepts-all? (http/->fields))
+```
+
 A program can also implement a resource. With a WIT world that exports one, `^:export` marks the
 type and its functions, which have the same names as those of an imported resource:
 

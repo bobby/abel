@@ -1,0 +1,40 @@
+error: this has `^:borrow` already
+ --> modes.abel:4:29
+4 | (defn both-marks [^:borrow ^:take ^Token t] (:id t))
+  |                    -------
+  |                             ^^^^^ remove one of them
+
+error: `^:borrow` is only for parameters
+ --> modes.abel:5:18
+5 | (defn on-result ^:borrow ^s64 [^Token t] (:id t))
+  |                  ^^^^^^^ remove this
+  = such as `(defn f [^:borrow item] ...)` or `(Fn [^:borrow a] b)`
+  = anything else always owns what it has
+
+error: `^:borrow` is only for parameters
+ --> modes.abel:6:32
+6 | (defn in-result [^(Fn [Token] ^:borrow Token) f] f)
+  |                                ^^^^^^^ remove this
+  = such as `(defn f [^:borrow item] ...)` or `(Fn [^:borrow a] b)`
+  = anything else always owns what it has
+
+error: `^:borrow` is only for parameters
+ --> modes.abel:7:30
+7 | (defn in-argument [^(Option ^:borrow Token) t] t)
+  |                              ^^^^^^^ remove this
+  = such as `(defn f [^:borrow item] ...)` or `(Fn [^:borrow a] b)`
+  = anything else always owns what it has
+
+error: `^:borrow` is only for parameters
+ --> modes.abel:8:34
+8 | (defn on-local [^Token t] (let [^:borrow u t] (:id u)))
+  |                                  ^^^^^^^ remove this
+  = such as `(defn f [^:borrow item] ...)` or `(Fn [^:borrow a] b)`
+  = anything else always owns what it has
+
+error: the protocol says that `self` is only borrowed
+  --> modes.abel:10:29
+ 9 | (defprotocol Store (peek ^s64 [^:borrow self]))
+   |                                 ------- declared here
+10 | (extend Store Token (peek [^:take self] (:id self)))
+   |                             ^^^^^ remove this

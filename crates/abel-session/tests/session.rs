@@ -806,10 +806,32 @@ fn callers_are_checked_when_a_function_keeps_what_it_borrowed() {
     assert_eq!(eval(s, "(f)"), "8 : s64");
     assert_eq!(broken(s, "(defrecord ^:owned Token [^s64 id])"), ["f"]);
 
+    // The same for function values, and for what a protocol says.
+    assert!(broken(s, "(defn look [^Token t] (* 2 (:id t)))").is_empty());
+    eval(s, "(defn twice [f x] (+ (f x) (f x)))");
+    eval(s, "(defn h ^s64 [] (twice look (->Token 3)))");
+    assert_eq!(eval(s, "(h)"), "12 : s64");
+    assert_eq!(broken(s, keeps), ["f", "h"]);
+    let error = fail(s, "(h)");
+    assert!(error.contains("`look` takes over an argument that is only lent to it"), "{error}");
+    assert!(broken(s, "(defn twice [f x] (+ 1 (f x)))").is_empty());
+    assert_eq!(eval(s, "(h)"), "4 : s64");
+    eval(s, "(defprotocol Peek (peek ^s64 [^:borrow self]))");
+    eval(s, "(extend Peek Token (peek [self] (:id self)))");
+    eval(s, "(defn i ^s64 [^Token t] (+ (peek t) (peek t)))");
+    assert_eq!(broken(s, "(defprotocol Peek (peek ^s64 [self]))"), ["i"]);
+    assert!(broken(s, "(defprotocol Peek (peek ^s64 [^:borrow self]))").is_empty());
+    assert_eq!(eval(s, "(i (->Token 4))"), "8 : s64");
+    eval(s, "(defrecord Viewer [^(Fn [^:borrow Token] s64) view])");
+    eval(s, "(defn j ^s64 [^Viewer v ^Token t] (+ ((:view v) t) ((:view v) t)))");
+    assert_eq!(broken(s, "(defrecord Viewer [^(Fn [Token] s64) view])"), ["j"]);
+    assert!(broken(s, "(defn look [^Token t] (* 2 (:id t)))").is_empty());
+
     // What a session holds can be looked at, but not given away.
     eval(s, "(def t (->Token 9))");
     assert_eq!(eval(s, "t"), "(->Token 9) : Token");
     assert_eq!(eval(s, "(:id t)"), "9 : s64");
+    eval(s, keeps);
     let error = fail(s, "(pass t)");
     assert!(error.contains("`t` can't be given away"), "{error}");
 }

@@ -112,6 +112,11 @@ impl Value {
         Self { ty: ty.clone(), shown_type: state.show_type(ty), data }
     }
 
+    /// Says more about the type, such as what functions borrow.
+    pub(crate) fn with_type(self, shown_type: String) -> Self {
+        Self { shown_type, ..self }
+    }
+
     pub fn shown_type(&self) -> &str {
         &self.shown_type
     }

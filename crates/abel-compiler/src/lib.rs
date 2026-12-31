@@ -16,6 +16,7 @@ pub mod ir;
 pub mod layout;
 mod library;
 mod matching;
+pub mod modes;
 mod op;
 mod order;
 mod own;

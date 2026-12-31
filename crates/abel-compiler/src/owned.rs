@@ -6,14 +6,20 @@
 //! the order in which it runs and keeps track of what has been given away.
 //!
 //! A function takes over an argument if it gives it away in turn, and otherwise only
-//! borrows it. Programs don't say which: `Checker::settle` finds out, starting with the
-//! assumption that everything is borrowed.
+//! borrows it. `Checker::settle` finds out which, starting with the assumption that
+//! everything is borrowed, unless the program says so with `^:borrow` or `^:take`.
+//!
+//! Function values are compared with what is expected where they go: one that takes over an
+//! argument can't be where this is only lent. A parameter that is a function and has no
+//! annotation gets such a requirement when the code around a call of it needs one.
 
 use crate::ir::{Callee, Code, Expr, ExprKind, LoopId, Place};
 use crate::layout::Layouts;
+use crate::modes::{Declared, Mark, Modes, Param};
 use crate::op::Op;
 use crate::own::locals_in;
-use crate::state::{Def, DefKind, State};
+use crate::protocol::Part;
+use crate::state::{Def, DefKind, State, TypeKind};
 use crate::types::{Con, Type};
 use crate::{DefId, LocalId};
 use abel_syntax::{Diagnostic, Kind, Span};
@@ -25,11 +31,6 @@ use std::sync::Arc;
 pub(crate) const OWNED: &str = "owned";
 /// The mark of a library function that does with owned values what others can't.
 const TRUSTED: &str = "trusted";
-/// The mark of such a function that takes over its arguments.
-const TAKES: &str = "takes";
-
-/// The same if the type of an argument is applied to one whose values have one owner.
-const TAKES_OWNED: &str = "takes-owned";
 
 /// The library function that borrows what a `Shared` holds.
 pub(crate) const SHARED_VALUE: &str = "shared-value";
@@ -82,6 +83,56 @@ impl State {
         self.def(id).ownership.takes(index)
     }
 
+    /// Writes the type of a function with what it borrows.
+    pub fn show_function(&self, id: DefId) -> String {
+        let def = self.def(id);
+        let known = &def.ownership;
+        let written = |declared: &Declared| Param {
+            borrows: matches!(declared.mark, Some((Mark::Borrow, _))),
+            modes: declared.modes.clone().unwrap_or_default(),
+        };
+        match def.kind() {
+            DefKind::Function { signature, .. } => {
+                let modes = Checker::new(self).function_modes(known, &signature.ty(), 0);
+                self.show_modes(&signature.ty(), &modes)
+            }
+            // What it does depends on the types it is used with, so show what was written.
+            DefKind::Generic { generic, group, index } => {
+                let body = group.get(*index).map(|input| &input.body);
+                let modes = body.map_or(Modes::Plain, |body| {
+                    let function = &body.functions[0];
+                    let params = function.params.iter().map(|param| {
+                        let local = &body.locals[param.0 as usize];
+                        written(&local.declared().unwrap_or_default())
+                    });
+                    let ret = function.ret.as_ref().map(|ret| ret.modes.clone());
+                    Modes::function(params.collect(), ret.unwrap_or_default())
+                });
+                generic.show(&modes)
+            }
+            DefKind::Method { generic, declared, ret_modes, .. } => {
+                let params = declared.iter().map(written).collect();
+                generic.show(&Modes::function(params, ret_modes.clone()))
+            }
+            _ => unreachable!("it isn't a function"),
+        }
+    }
+
+    /// Writes the type of a function's result.
+    pub fn show_result(&self, id: DefId) -> String {
+        self.show_modes(&self.signature(id).ret, &self.def(id).ownership.ret)
+    }
+
+    /// Writes the type of a definition's value.
+    pub fn show_value(&self, id: DefId) -> String {
+        let def = self.def(id);
+        let ty = def.value_type().expect("it is a value");
+        match def.is_lazy() {
+            true => self.show_type(ty),
+            false => self.show_modes(ty, &def.ownership.ret),
+        }
+    }
+
     fn is_lazy_type(&self, ty: &Type) -> bool {
         self.is_library_type(ty, "Lazy")
     }
@@ -108,6 +159,10 @@ impl State {
 pub(crate) struct Ownership {
     /// Which arguments it takes over, if any.
     pub takes: Vec<bool>,
+    /// What functions among its arguments must only borrow, if any.
+    pub needs: Vec<Modes>,
+    /// What is known about functions in its result, or in the value of a definition.
+    pub ret: Modes,
     /// Why a library function can't be used for its types.
     pub misuse: Option<Arc<str>>,
 }
@@ -117,10 +172,17 @@ impl Ownership {
         self.takes.get(index).copied().unwrap_or(false)
     }
 
+    fn needs(&self, index: usize) -> Modes {
+        self.needs.get(index).cloned().unwrap_or_default()
+    }
+
     /// Makes one that takes nothing equal to one that was never set.
     pub fn normal(mut self) -> Self {
         if !self.takes.contains(&true) {
             self.takes.clear();
+        }
+        if self.needs.iter().all(|modes| *modes == Modes::Plain) {
+            self.needs.clear();
         }
         self
     }
@@ -141,8 +203,36 @@ type Path = (Root, Vec<(usize, usize)>);
 #[derive(Clone, Debug)]
 struct Gone {
     span: Span,
+    how: How,
+}
+
+/// How a value is given away.
+#[derive(Clone, Debug)]
+struct How {
     /// Says so in a message.
-    how: String,
+    text: String,
+    /// The parameter that it is an argument of, with its position there. If necessary, that
+    /// function is required to borrow it.
+    asks: Option<(LocalId, usize)>,
+    note: Option<String>,
+}
+
+impl From<&str> for How {
+    fn from(text: &str) -> Self {
+        text.to_owned().into()
+    }
+}
+
+impl From<String> for How {
+    fn from(text: String) -> Self {
+        Self { text, asks: None, note: None }
+    }
+}
+
+/// How a function value doesn't fit where it goes.
+struct Clash {
+    /// The argument that it takes over, unless the problem is one of a function in it.
+    takes: Option<usize>,
 }
 
 /// What has been given away, or nothing in code that isn't reached.
@@ -152,23 +242,38 @@ type Flow = Option<BTreeMap<Path, Gone>>;
 #[derive(Clone, Copy)]
 enum Want<'a> {
     Look,
-    Take(&'a str),
+    Take(&'a How),
 }
+
+/// How often what functions return is looked at again.
+const MAX_ROUNDS: usize = 8;
 
 /// What is wrong in a definition.
 type Mistakes = (DefId, Vec<Diagnostic>);
 
 const GIVEN: &str = "given away here";
+const AGAIN: &str = "the loop takes it over here";
 
 pub(crate) struct Checker<'a> {
     state: &'a State,
     known: HashMap<DefId, Ownership>,
+    /// Whether functions in results are no longer looked at, so that nothing is known about
+    /// them without an annotation.
+    is_plain: bool,
     owned: RefCell<HashMap<Type, bool>>,
+    /// Types whose values have functions in them.
+    functions: RefCell<HashMap<Type, bool>>,
 }
 
 impl<'a> Checker<'a> {
     pub fn new(state: &'a State) -> Self {
-        Self { state, known: HashMap::new(), owned: RefCell::default() }
+        Self {
+            state,
+            known: HashMap::new(),
+            is_plain: false,
+            owned: RefCell::default(),
+            functions: RefCell::default(),
+        }
     }
 
     /// Finds out what functions do with their arguments. Returns those for which that is new,
@@ -177,18 +282,44 @@ impl<'a> Checker<'a> {
         let codes: Vec<_> =
             ids.iter().filter_map(|id| Some((*id, code(self.state.def(*id))?))).collect();
         self.known.extend(codes.iter().map(|(id, _)| (*id, Ownership::default())));
+        let mut rounds = 0;
         loop {
-            let mut is_done = true;
+            let (mut is_done, mut results) = (true, Vec::new());
             for (id, code) in &codes {
-                let (new, _) = self.function(Some(*id), code);
-                if self.known[id] != new {
-                    self.known.insert(*id, new);
-                    is_done = false;
+                let (mut new, _) = self.function(Some(*id), code);
+                let old = &self.known[id];
+                if old.ret != new.ret {
+                    results.push((*id, std::mem::replace(&mut new.ret, old.ret.clone())));
+                }
+                if *old == new {
+                    continue;
+                }
+                is_done = false;
+                let starts_over = old.needs != new.needs;
+                self.known.insert(*id, new);
+                if starts_over {
+                    self.start_over();
                 }
             }
-            if is_done {
+            if !is_done {
+                continue;
+            }
+            // What functions return follows from what they take over, and that in turn from
+            // what others return. It ends sooner or later, but not for all that can be written.
+            if results.is_empty() || self.is_plain {
                 break;
             }
+            rounds += 1;
+            self.is_plain = rounds > MAX_ROUNDS;
+            for (id, ret) in results {
+                let is_annotated = || {
+                    let code = &codes.iter().find(|(other, _)| *other == id).unwrap().1;
+                    code.functions[0].ret_modes.is_some()
+                };
+                let is_kept = !self.is_plain || is_annotated();
+                self.known.get_mut(&id).unwrap().ret = if is_kept { ret } else { Modes::Plain };
+            }
+            self.start_over();
         }
         let mut mistakes = Vec::new();
         for (id, code) in &codes {
@@ -202,8 +333,101 @@ impl<'a> Checker<'a> {
     }
 
     /// The mistakes in an expression's code.
-    pub fn entry(&self, code: &Code) -> Vec<Diagnostic> {
-        self.function(None, code).1
+    pub fn entry(&self, code: &Code) -> (Modes, Vec<Diagnostic>) {
+        let (known, mistakes) = self.function(None, code);
+        (known.ret, mistakes)
+    }
+
+    fn has_function(&self, ty: &Type) -> bool {
+        if matches!(ty, Type::Prim(_)) {
+            return false;
+        }
+        if let Some(known) = self.functions.borrow().get(ty) {
+            return *known;
+        }
+        // Those in an atom don't matter to the layouts.
+        let in_parts =
+            matches!(ty, Type::Con(_, parts) if parts.iter().any(|part| self.has_function(part)));
+        let has = in_parts || Layouts::new(self.state).has_function(ty);
+        self.functions.borrow_mut().insert(ty.clone(), has);
+        has
+    }
+
+    /// Whether functions of which something is known can be where others are expected.
+    fn compare(&self, ty: &Type, given: &Modes, expected: &Modes) -> Result<(), Clash> {
+        let Type::Con(con, parts) = ty else { return Ok(()) };
+        if given == expected {
+            return Ok(());
+        }
+        let inner = |_| Clash { takes: None };
+        match (con, &**parts) {
+            (Con::Fn, [params @ .., ret, _]) => {
+                for (index, ty) in params.iter().enumerate() {
+                    let (given, expected) = (given.param(index), expected.param(index));
+                    if expected.borrows && !given.borrows && self.is_owned(ty) {
+                        return Err(Clash { takes: Some(index) });
+                    }
+                    // What calls it can pass anything that fits what is expected.
+                    self.compare(ty, &expected.modes, &given.modes).map_err(inner)?;
+                }
+                self.compare(ret, &given.ret(), &expected.ret()).map_err(inner)
+            }
+            _ => {
+                let is_fixed = matches!(con, Con::Option | Con::Result | Con::Tuple | Con::Array);
+                for (index, ty) in parts.iter().enumerate() {
+                    let (given, expected) = (given.part(index), expected.part(index));
+                    self.compare(ty, &given, &expected).map_err(inner)?;
+                    if !is_fixed {
+                        // Something could put another function there.
+                        self.compare(ty, &expected, &given).map_err(inner)?;
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// What is known about the function that replaces an import, as an option.
+    fn replaced(&self, held: DefId, ty: &Type) -> Modes {
+        let Some(import) = self.state.replaced_import(held) else { return Modes::Plain };
+        let Type::Con(Con::Option, parts) = ty else { unreachable!() };
+        Modes::parts(vec![self.function_modes(self.known(import), &parts[0], 0)])
+    }
+
+    /// What is known about a function as a value, whose first arguments it has already.
+    fn function_modes(&self, known: &Ownership, ty: &Type, captures: usize) -> Modes {
+        let Type::Con(Con::Fn, parts) = ty else { unreachable!() };
+        let params = parts[..parts.len() - 2].iter().enumerate().map(|(index, ty)| {
+            let index = index + captures;
+            let borrows = self.is_owned(ty) && !known.takes(index);
+            Param { borrows, modes: known.needs(index) }
+        });
+        Modes::function(params.collect(), known.ret.clone())
+    }
+
+    /// Requires what is expected of a function, in addition to what is already.
+    fn require(&self, ty: &Type, old: &Modes, expected: &Modes) -> Modes {
+        let Type::Con(con, parts) = ty else { return Modes::Plain };
+        if let (Con::Fn, [params @ .., ret, _]) = (con, &**parts) {
+            let params = params.iter().enumerate().map(|(index, ty)| {
+                let (old, expected) = (old.param(index), expected.param(index));
+                let borrows = old.borrows || (expected.borrows && self.is_owned(ty));
+                Param { borrows, modes: old.modes }
+            });
+            return Modes::function(
+                params.collect(),
+                self.require(ret, &old.ret(), &expected.ret()),
+            );
+        }
+        let parts = parts.iter().enumerate();
+        Modes::parts(
+            parts.map(|(i, ty)| self.require(ty, &old.part(i), &expected.part(i))).collect(),
+        )
+    }
+
+    /// Forgets what is taken over. Once something else is known to be borrowed, less may be.
+    fn start_over(&mut self) {
+        self.known.values_mut().for_each(|known| known.takes.clear());
     }
 
     fn known(&self, id: DefId) -> &Ownership {
@@ -233,38 +457,50 @@ impl<'a> Checker<'a> {
             trusted: is_marked(TRUSTED)
                 || id.is_some_and(|id| self.state.is_derived(self.state.origin(id))),
             is_value: def.is_some_and(|def| def.class == crate::state::Class::Value),
+            is_method: def.is_some_and(|def| matches!(def.part, Some(Part::Implementation(..)))),
             lent: def.map_or(&[], |def| &def.borrows),
-            local: vec![Vec::new(); code.functions.len()],
+            local: vec![Ownership::default(); code.functions.len()],
+            why: HashMap::new(),
+            results: vec![Modes::Plain; code.functions.len()],
+            is_plain: self.is_plain,
             index: 0,
             flow: None,
             aliases: HashMap::new(),
+            modes: HashMap::new(),
+            functions: HashMap::new(),
+            asked: false,
             loops: HashMap::new(),
             found: BTreeMap::new(),
         };
+        if let Some(id) = id {
+            walk.local[0].needs = self.known(id).needs.clone();
+        }
         // A function's own local functions can call each other too.
+        let mut rounds = 0;
         loop {
             let before = walk.local.clone();
             walk.found.clear();
             for index in (0..code.functions.len()).rev() {
                 walk.function(index, shows && index == 0);
             }
-            if walk.local == before {
-                break;
+            let is_settled = walk.local == before;
+            if std::mem::take(&mut walk.asked) {
+                walk.start_over();
+            } else if is_settled {
+                let same = walk.local.iter().zip(&walk.results).all(|(l, ret)| l.ret == *ret);
+                if same {
+                    break;
+                }
+                rounds += 1;
+                walk.is_plain |= rounds > MAX_ROUNDS;
+                for (local, ret) in walk.local.iter_mut().zip(&walk.results) {
+                    local.ret = ret.clone();
+                }
+                walk.start_over();
             }
         }
-        let mut takes = walk.local.swap_remove(0);
+        let Ownership { takes, needs, ret, .. } = walk.local.swap_remove(0);
         let mut found: Vec<_> = walk.found.into_values().collect();
-        if is_marked(TAKES) {
-            let owned = |l: &LocalId| self.is_owned(&code.locals[l.0 as usize]);
-            takes = code.functions[0].params.iter().map(owned).collect();
-        }
-        if is_marked(TAKES_OWNED) {
-            let holds_owned = |l: &LocalId| match &code.locals[l.0 as usize] {
-                Type::Con(_, parts) => parts.iter().any(|part| self.is_owned(part)),
-                Type::Prim(_) | Type::Var(_) => false,
-            };
-            takes = code.functions[0].params.iter().map(holds_owned).collect();
-        }
         let mut misuse = None;
         if let Some(def) = def
             && let Some(instance) = &def.instance
@@ -281,7 +517,7 @@ impl<'a> Checker<'a> {
                 found = found.into_iter().map(|error| error.note(note.clone())).collect();
             }
         }
-        (Ownership { takes, misuse }.normal(), found)
+        (Ownership { takes, needs, ret, misuse }.normal(), found)
     }
 }
 
@@ -300,14 +536,28 @@ struct Walk<'a, 'b> {
     code: &'b Code,
     trusted: bool,
     is_value: bool,
+    /// Whether it implements a protocol's method.
+    is_method: bool,
     /// Which parameters a WIT world only lends the definition.
     lent: &'b [bool],
-    /// Which parameters each of the definition's functions takes over.
-    local: Vec<Vec<bool>>,
+    /// What each of the definition's functions does with its parameters.
+    local: Vec<Ownership>,
+    /// Where these functions give a parameter away.
+    why: HashMap<(usize, usize), Span>,
+    /// What the last pass found out about functions in the results of each.
+    results: Vec<Modes>,
+    /// Whether that isn't looked at any more.
+    is_plain: bool,
     index: usize,
     flow: Flow,
     /// Locals that are other names for something.
     aliases: HashMap<LocalId, Path>,
+    /// What is known about functions in locals.
+    modes: HashMap<LocalId, Modes>,
+    /// Locals that are parameters whose functions can still be required to borrow.
+    functions: HashMap<LocalId, LocalId>,
+    /// Whether something new was required.
+    asked: bool,
     /// For each loop, the locals that are new each time, and what was gone before it.
     loops: HashMap<LoopId, (BTreeSet<LocalId>, BTreeSet<Path>)>,
     /// Mistakes by where they are.
@@ -315,32 +565,79 @@ struct Walk<'a, 'b> {
 }
 
 impl Walk<'_, '_> {
+    fn start_over(&mut self) {
+        self.local.iter_mut().for_each(|local| local.takes.clear());
+    }
+
     fn function(&mut self, index: usize, shows: bool) {
         let function = &self.code.functions[index];
         self.index = index;
-        self.local[index].resize(function.params.len(), false);
+        self.local[index].takes.resize(function.params.len(), false);
+        self.local[index].needs.resize(function.params.len(), Modes::Plain);
         self.flow = Some(BTreeMap::new());
         self.aliases.clear();
         self.loops.clear();
+        self.modes.clear();
+        self.functions.clear();
         if let ExprKind::Import(_, borrows) = &function.body.kind {
             let owned = |l: &LocalId| self.is_owned(&self.code.locals[l.0 as usize]);
             let params = function.params.iter().zip(&**borrows);
-            self.local[index] = params.map(|(l, borrows)| owned(l) && !borrows).collect();
+            self.local[index].takes = params.map(|(l, borrows)| owned(l) && !borrows).collect();
             return;
         }
-        for param in &function.params {
-            self.sharing(&self.code.locals[param.0 as usize], function.body.span);
+        for (position, param) in function.params.iter().enumerate() {
+            let ty = &self.code.locals[param.0 as usize];
+            self.sharing(ty, function.body.span);
+            if !self.checker.has_function(ty) {
+                continue;
+            }
+            // Where a function is created, what it captures is compared with what it needs.
+            let declared = self.code.declared.get(param).and_then(|d| d.modes.clone());
+            match declared.filter(|_| position >= function.captures) {
+                Some(modes) => self.local[index].needs[position] = modes,
+                None => {
+                    self.functions.insert(*param, *param);
+                }
+            }
+            self.modes.insert(*param, self.local[index].needs[position].clone());
         }
+        let is_value = self.is_value && index == 0;
         // What is only shown stays where it is.
+        let how = if is_value { "defined as this" } else { "returned here" }.into();
         let want = match function.body.kind {
             ExprKind::Value(_) if shows => Want::Look,
-            _ => Want::Take(if self.is_value && index == 0 {
-                "defined as this"
-            } else {
-                "returned here"
-            }),
+            _ => Want::Take(&how),
         };
         self.expr(&function.body, want);
+        if self.checker.has_function(&function.ret) {
+            self.results[index] = match &function.ret_modes {
+                None if !self.is_plain => self.modes_of(&function.body),
+                modes => {
+                    let modes = modes.clone().unwrap_or_default();
+                    self.fits(&function.body, &modes, None);
+                    modes
+                }
+            };
+        }
+        for (position, param) in function.params.iter().enumerate().skip(function.captures) {
+            let ty = &self.code.locals[param.0 as usize];
+            let takes = match self.mark(*param) {
+                // Those that call a method only know what the protocol says.
+                None if self.is_method && index == 0 => self.is_owned(ty),
+                None => continue,
+                Some((Mark::Borrow, _)) => false,
+                Some((Mark::Take, _)) => self.is_owned(ty),
+                Some((Mark::TakeOwned, _)) => match ty {
+                    Type::Con(_, parts) => parts.iter().any(|part| self.is_owned(part)),
+                    Type::Prim(_) | Type::Var(_) => false,
+                },
+            };
+            self.local[index].takes[position] = takes;
+        }
+    }
+
+    fn mark(&self, local: LocalId) -> Option<(Mark, Span)> {
+        self.code.declared.get(&local)?.mark
     }
 
     fn is_owned(&self, ty: &Type) -> bool {
@@ -403,44 +700,95 @@ impl Walk<'_, '_> {
             other == root && (path.starts_with(gone) || (whole && gone.starts_with(path)))
         };
         let Some(place) = gone.keys().find(overlaps) else { return };
-        let (part, Gone { span: at, how }) = (place.1.len() > path.len(), &gone[place]);
+        let (part, Gone { span: at, how }) = (place.1.len() > path.len(), gone[place].clone());
+        if self.ask(&how) {
+            return;
+        }
         let name = self.name(*root);
         let what = if part { format!("a part of {name}") } else { name };
         let diagnostic =
             Diagnostic::at(span, format!("{what} is used after it was given away"), "used here")
-                .label(*at, how.clone())
+                .label(at, how.text)
                 .note("it has one owner at a time, and that is no longer this code");
-        self.report(diagnostic);
+        self.report(with_note(diagnostic, how.note));
     }
 
-    fn take(&mut self, place: Path, span: Span, how: &str) {
+    /// Requires the parameter that would take over a value to borrow it instead, if there is
+    /// one that can still be required to.
+    fn ask(&mut self, how: &How) -> bool {
+        let Some((param, index)) = how.asks.filter(|_| !self.trusted) else { return false };
+        let mut params = vec![Param::default(); index + 1];
+        params[index].borrows = true;
+        self.require(param, &Modes::function(params, Modes::Plain));
+        true
+    }
+
+    fn require(&mut self, param: LocalId, expected: &Modes) {
+        let ty = &self.code.locals[param.0 as usize];
+        let params = &self.code.functions[self.index].params;
+        let position = params.iter().position(|p| *p == param).expect("it is a parameter");
+        let needs = &mut self.local[self.index].needs[position];
+        let new = self.checker.require(ty, needs, expected);
+        if *needs != new {
+            *needs = new.clone();
+            self.modes.insert(param, new);
+            self.asked = true;
+        }
+    }
+
+    fn take(&mut self, place: Path, span: Span, how: &How) {
         self.look(&place, span, true);
+        let is_param = |local| self.code.functions[self.index].params.contains(&local);
+        let borrowed = match place.0 {
+            Root::Local(local) if is_param(local) => match self.mark(local) {
+                Some((Mark::Borrow, span)) => Some(Some(span)),
+                _ => None,
+            },
+            Root::Local(_) => None,
+            Root::Global(_) | Root::Shared => Some(None),
+        };
+        if borrowed.is_some() && self.ask(how) {
+            return;
+        }
+        let note = how.note.clone();
+        if let Some(Some(borrowed)) = borrowed {
+            let message = format!("{} can't be given away", self.name(place.0));
+            let diagnostic = Diagnostic::at(span, message, how.text.clone())
+                .label(borrowed, "this says that it is only borrowed");
+            return self.report(with_note(diagnostic, note));
+        }
         if let Root::Global(_) = place.0 {
             let message = format!("{} can't be given away", self.name(place.0));
-            let diagnostic = Diagnostic::at(span, message, how)
+            let diagnostic = Diagnostic::at(span, message, how.text.clone())
                 .note("the value of a `def` stays there, so that others can use it later");
-            return self.report(diagnostic);
+            return self.report(with_note(diagnostic, note));
         }
         if let Root::Shared = place.0 {
-            let diagnostic = Diagnostic::at(span, "a shared value can't be given away", how)
-                .note("`@` only borrows it, because others can still use it");
-            return self.report(diagnostic);
+            let diagnostic =
+                Diagnostic::at(span, "a shared value can't be given away", how.text.clone())
+                    .note("`@` only borrows it, because others can still use it");
+            return self.report(with_note(diagnostic, note));
         }
         if let Root::Local(local) = place.0
             && let Some(index) =
                 self.code.functions[self.index].params.iter().position(|p| *p == local)
             && self.flow.is_some()
         {
-            self.local[self.index][index] = true;
-            if self.index == 0 && self.lent.get(index) == Some(&true) {
+            let is_lent = self.index == 0 && self.lent.get(index) == Some(&true);
+            if is_lent && self.ask(how) {
+                return;
+            }
+            self.local[self.index].takes[index] = true;
+            self.why.entry((self.index, index)).or_insert(span);
+            if is_lent {
                 let message = format!("{} can't be given away", self.name(place.0));
-                let diagnostic = Diagnostic::at(span, message, how)
+                let diagnostic = Diagnostic::at(span, message, how.text.clone())
                     .note("the WIT world only lends it: there, the parameter is a `borrow`");
                 self.report(diagnostic);
             }
         }
         if let Some(gone) = &mut self.flow {
-            gone.entry(place).or_insert(Gone { span, how: how.to_owned() });
+            gone.entry(place).or_insert(Gone { span, how: how.clone() });
         }
     }
 
@@ -472,7 +820,7 @@ impl Walk<'_, '_> {
     }
 
     /// Evaluates the parts of a call. What it borrows must still be there when it begins.
-    fn operands(&mut self, all: &[Expr], want: &dyn Fn(usize) -> Option<String>) {
+    fn operands(&mut self, all: &[Expr], want: &dyn Fn(usize) -> Option<How>) {
         let mut borrowed = Vec::new();
         for (index, expr) in all.iter().enumerate() {
             match want(index) {
@@ -491,20 +839,26 @@ impl Walk<'_, '_> {
     /// Creates a function value. If it is only run once, it can hold owned values.
     fn closure(&mut self, expr: &Expr, once: Option<bool>) {
         let ExprKind::Closure(callee, captures) = &expr.kind else {
-            return self.expr(expr, Want::Take(GIVEN));
+            return self.expr(expr, Want::Take(&GIVEN.into()));
         };
         if let Callee::Def(id) = callee {
             return self.misuse(*id, expr.span);
         }
         let Callee::Local(index) = *callee else { unreachable!() };
         for (position, capture) in captures.iter().enumerate() {
+            if self.checker.has_function(&capture.ty) {
+                let needs = self.local[index].needs(position);
+                self.fits(capture, &needs, None);
+            }
             let Some(place) = self.named(capture) else { continue };
-            let takes = self.local[index].get(position).copied().unwrap_or(false);
+            let takes = self.local[index].takes(position);
             match once {
                 _ if self.trusted => self.look(&place, capture.span, true),
                 Some(true) if !takes => self.look(&place, capture.span, true),
-                Some(true) => self.take(place, capture.span, GIVEN),
-                Some(false) => self.take(place, capture.span, "a task takes it over here"),
+                Some(true) => self.take(place, capture.span, &GIVEN.into()),
+                Some(false) => {
+                    self.take(place, capture.span, &"a task takes it over here".into());
+                }
                 None => {
                     let name = self.name(place.0);
                     let message = format!("a function value can't hold {name}");
@@ -527,6 +881,192 @@ impl Walk<'_, '_> {
         }
     }
 
+    /// The parameter that an expression names, if it has functions that can still be required
+    /// to borrow.
+    fn parameter(&self, expr: &Expr) -> Option<LocalId> {
+        let ExprKind::Local(local, _) = &expr.kind else { return None };
+        self.functions.get(local).copied()
+    }
+
+    /// What is known about functions in the value of an expression whose parts were checked.
+    fn modes_of(&mut self, expr: &Expr) -> Modes {
+        if !self.checker.has_function(&expr.ty) {
+            return Modes::Plain;
+        }
+        match &expr.kind {
+            ExprKind::Local(local, _) => self.modes.get(local).cloned().unwrap_or_default(),
+            ExprKind::Project(place) => self.modes_at(place),
+            ExprKind::Value(id) => self.checker.known(*id).ret.clone(),
+            ExprKind::Closure(callee, captures) => {
+                self.checker.function_modes(&self.known(*callee), &expr.ty, captures.len())
+            }
+            ExprKind::Call(callee, _) => self.known(*callee).ret,
+            ExprKind::CallValue(all) => self.modes_of(&all[0]).ret(),
+            ExprKind::Op(Op::Replace(held), _) => self.checker.replaced(*held, &expr.ty),
+            ExprKind::Await(wait) => self.modes_of(&wait.call),
+            ExprKind::Let(_, _, value) | ExprKind::Do(_, value) | ExprKind::Drop(_, value) => {
+                self.modes_of(value)
+            }
+            ExprKind::If(_, then, other) => {
+                let (then_modes, other_modes) = (self.modes_of(then), self.modes_of(other));
+                match () {
+                    _ if matches!(then.kind, ExprKind::Return(_) | ExprKind::Recur(..)) => {
+                        other_modes
+                    }
+                    _ if matches!(other.kind, ExprKind::Return(_) | ExprKind::Recur(..)) => {
+                        then_modes
+                    }
+                    _ if then_modes == other_modes => then_modes,
+                    _ => {
+                        self.fits(expr, &Modes::Plain, None);
+                        Modes::Plain
+                    }
+                }
+            }
+            ExprKind::Make(case, all) => {
+                let Type::Con(con, parts) = &expr.ty else { unreachable!() };
+                let mut known = vec![Modes::Plain; parts.len()];
+                match con {
+                    Con::Option | Con::Result | Con::Tuple => {
+                        for (index, value) in all.iter().enumerate() {
+                            known[part_of(con, *case, index)] = self.modes_of(value);
+                        }
+                    }
+                    _ => self.fits(expr, &Modes::Plain, None),
+                }
+                Modes::parts(known)
+            }
+            _ => {
+                self.fits(expr, &Modes::Plain, None);
+                Modes::Plain
+            }
+        }
+    }
+
+    fn known(&self, callee: Callee) -> Ownership {
+        match callee {
+            Callee::Def(id) => self.checker.known(id).clone(),
+            Callee::Local(index) => self.local[index].clone(),
+        }
+    }
+
+    /// What is known about functions in a part of a local.
+    fn modes_at(&self, place: &Place) -> Modes {
+        let state = self.checker.state;
+        let mut ty = self.code.locals[place.local.0 as usize].clone();
+        let mut modes = self.modes.get(&place.local).cloned().unwrap_or_default();
+        for (case, index) in &place.path {
+            modes = self.field(&ty, *case, *index, &modes);
+            let cases = Layouts::new(state).cases(&ty).expect("it has parts").cases;
+            ty = cases[*case][*index].ty.clone();
+        }
+        modes
+    }
+
+    /// What is known about functions in a field, given what is about the whole value.
+    fn field(&self, ty: &Type, case: usize, index: usize, whole: &Modes) -> Modes {
+        let Type::Con(con, _) = ty else { unreachable!() };
+        let Con::Named(named) = con else { return whole.part(part_of(con, case, index)) };
+        let fields = match &self.checker.state.type_def(named.id).kind {
+            TypeKind::Record(fields) => fields,
+            TypeKind::Variant(cases) => &cases[case].fields,
+        };
+        fields[index].modes.substitute(&fields[index].ty, whole)
+    }
+
+    /// Checks that functions in a value do what is expected where it goes. `place` is where
+    /// that was declared, with what it is.
+    fn fits(&mut self, expr: &Expr, expected: &Modes, place: Option<(Span, &str)>) {
+        if !self.checker.has_function(&expr.ty) {
+            return;
+        }
+        match &expr.kind {
+            ExprKind::Let(_, _, value) | ExprKind::Do(_, value) | ExprKind::Drop(_, value) => {
+                self.fits(value, expected, place);
+            }
+            ExprKind::If(_, then, other) => {
+                self.fits(then, expected, place);
+                self.fits(other, expected, place);
+            }
+            ExprKind::Loop(l) => self.fits(&l.body, expected, place),
+            // These have no value here.
+            ExprKind::Return(_) | ExprKind::Recur(..) => {}
+            ExprKind::Make(case, all) => {
+                for (index, value) in all.iter().enumerate() {
+                    let expected = self.field(&expr.ty, *case, index, expected);
+                    self.fits(value, &expected, place);
+                }
+            }
+            ExprKind::Array(all) => {
+                all.iter().for_each(|value| self.fits(value, &expected.part(0), place));
+            }
+            // What an operation is given was compared with nothing being known.
+            ExprKind::Op(..) if *expected == Modes::Plain => {}
+            _ => {
+                let mut given = self.modes_of(expr);
+                let Err(clash) = self.checker.compare(&expr.ty, &given, expected) else { return };
+                if let Some(param) = self.parameter(expr).filter(|_| !self.trusted) {
+                    self.require(param, expected);
+                    given = self.modes_of(expr);
+                    if self.checker.compare(&expr.ty, &given, expected).is_ok() {
+                        return;
+                    }
+                }
+                self.clash(expr, &given, expected, clash, place);
+            }
+        }
+    }
+
+    fn clash(
+        &mut self,
+        expr: &Expr,
+        given: &Modes,
+        expected: &Modes,
+        clash: Clash,
+        place: Option<(Span, &str)>,
+    ) {
+        let state = self.checker.state;
+        let name = match &expr.kind {
+            ExprKind::Closure(Callee::Def(id), _) => format!("`{}`", state.def(*id).name),
+            ExprKind::Local(local, _) => match self.name(Root::Local(*local)) {
+                name if name == "this value" => "this function".into(),
+                name => name,
+            },
+            _ => "this function".into(),
+        };
+        let [shown, wanted] = [given, expected].map(|modes| state.show_modes(&expr.ty, modes));
+        let mut diagnostic = match clash.takes {
+            Some(index) => {
+                let message = format!("{name} takes over an argument that is only lent to it");
+                let mut diagnostic = Diagnostic::at(expr.span, message, "given here");
+                if let ExprKind::Closure(callee, captures) = &expr.kind {
+                    let index = index + captures.len();
+                    let why = match *callee {
+                        Callee::Local(local) => self.why.get(&(local, index)).copied(),
+                        Callee::Def(id) => state.def(id).param_spans.get(index).copied(),
+                    };
+                    if let Some(why) = why {
+                        let label = match callee {
+                            Callee::Local(_) => "given away here",
+                            Callee::Def(_) => "this is taken over",
+                        };
+                        diagnostic = diagnostic.label(why, label);
+                    }
+                }
+                diagnostic
+            }
+            None => {
+                let message = format!("{name} doesn't fit, because of what functions borrow");
+                Diagnostic::at(expr.span, message, "given here")
+            }
+        };
+        if let Some((span, label)) = place {
+            let label = if clash.takes.is_some() { label } else { "declared here" };
+            diagnostic = diagnostic.label(span, label);
+        }
+        self.report(diagnostic.note(format!("expected `{wanted}`, found `{shown}`")));
+    }
+
     fn expr(&mut self, expr: &Expr, want: Want) {
         self.sharing(&expr.ty, expr.span);
         if let Some(shared) = self.shared(expr) {
@@ -545,11 +1085,15 @@ impl Walk<'_, '_> {
             }
             ExprKind::Op(op, all) => {
                 self.operands(all, &|index| (!op.borrows(index)).then(|| GIVEN.into()));
+                let expected = match op {
+                    // What replaces an import must do the same with its arguments.
+                    Op::Replace(held) => self.checker.replaced(*held, &all[0].ty),
+                    _ => Modes::Plain,
+                };
+                all.iter().for_each(|part| self.fits(part, &expected, None));
             }
             ExprKind::Call(callee, all) => self.call(*callee, all, expr.span),
-            ExprKind::CallValue(all) => self.operands(all, &|index| {
-                (index > 0).then(|| "a function that isn't known takes it over here".into())
-            }),
+            ExprKind::CallValue(all) => self.call_value(all),
             ExprKind::Closure(..) => self.closure(expr, None),
             ExprKind::Make(_, all) | ExprKind::Array(all) => {
                 self.operands(all, &|_| Some("put into another value here".into()));
@@ -566,9 +1110,24 @@ impl Walk<'_, '_> {
                         self.aliases.insert(*local, place);
                     }
                     None => {
-                        self.expr(value, Want::Take(GIVEN));
+                        self.expr(value, Want::Take(&GIVEN.into()));
                         self.forget(&BTreeSet::from([*local]));
                     }
+                }
+                if self.checker.has_function(&value.ty) {
+                    let modes = match self.code.declared.get(local) {
+                        Some(Declared { modes: Some(modes), .. }) => {
+                            self.fits(value, modes, None);
+                            modes.clone()
+                        }
+                        _ => {
+                            if let Some(param) = self.parameter(value) {
+                                self.functions.insert(*local, param);
+                            }
+                            self.modes_of(value)
+                        }
+                    };
+                    self.modes.insert(*local, modes);
                 }
                 self.expr(body, want);
             }
@@ -602,7 +1161,16 @@ impl Walk<'_, '_> {
                             self.look(&place, value.span, true);
                             self.aliases.insert(*param, place);
                         }
-                        _ => self.expr(value, Want::Take("the loop takes it over here")),
+                        _ => self.expr(value, Want::Take(&AGAIN.into())),
+                    }
+                    if self.checker.has_function(&value.ty) {
+                        let modes = match self.code.declared.get(param) {
+                            Some(Declared { modes: Some(modes), .. }) => modes.clone(),
+                            _ if kept.contains(param) => self.modes_of(value),
+                            _ => Modes::Plain,
+                        };
+                        self.fits(value, &modes, None);
+                        self.modes.insert(*param, modes);
                     }
                 }
                 let (mut used, mut new) = (BTreeSet::new(), BTreeSet::new());
@@ -622,10 +1190,12 @@ impl Walk<'_, '_> {
                             self.look(&place, value.span, true);
                         }
                         _ => {
-                            self.expr(value, Want::Take("the loop takes it over here"));
+                            self.expr(value, Want::Take(&AGAIN.into()));
                             again.insert(*param);
                         }
                     }
+                    let modes = self.modes.get(param).cloned().unwrap_or_default();
+                    self.fits(value, &modes, None);
                 }
                 let (new, before) = &self.loops[id];
                 let is_lost = |(path, _): &(&Path, &Gone)| match path.0 {
@@ -638,16 +1208,21 @@ impl Walk<'_, '_> {
                     && self.found.len() == mistakes
                 {
                     let message = format!("{} is given away in a loop", self.name(path.0));
-                    let diagnostic = Diagnostic::at(gone.span, message, gone.how.clone())
-                        .label(expr.span, "the loop repeats here")
-                        .note("it would no longer be there the next time");
-                    self.report(diagnostic);
+                    let Gone { span, how } = gone.clone();
+                    if !self.ask(&how) {
+                        let diagnostic = Diagnostic::at(span, message, how.text)
+                            .label(expr.span, "the loop repeats here")
+                            .note("it would no longer be there the next time");
+                        self.report(with_note(diagnostic, how.note));
+                    }
                 }
                 self.flow = None;
             }
             ExprKind::Await(wait) => self.expr(&wait.call, want),
             ExprKind::Return(value) => {
-                self.expr(value, Want::Take("returned here"));
+                self.expr(value, Want::Take(&"returned here".into()));
+                let modes = self.local[self.index].ret.clone();
+                self.fits(value, &modes, None);
                 self.flow = None;
             }
             ExprKind::Drop(_, value) => self.expr(value, want),
@@ -663,6 +1238,33 @@ impl Walk<'_, '_> {
         }
     }
 
+    fn call_value(&mut self, all: &[Expr]) {
+        let modes = self.modes_of(&all[0]);
+        let param = self.parameter(&all[0]);
+        let how = |index: usize| {
+            let ty = &all[index].ty;
+            if index == 0 || modes.param(index - 1).borrows || !self.checker.is_owned(ty) {
+                return None;
+            }
+            // Say how its type would have to be.
+            let mut params = vec![Param::default(); index];
+            params[index - 1].borrows = true;
+            let borrows = Modes::function(params, Modes::Plain);
+            let borrows = self.checker.require(&all[0].ty, &modes, &borrows);
+            let ty = self.checker.state.show_modes(&all[0].ty, &borrows);
+            Some(How {
+                text: "a function that isn't known takes it over here".into(),
+                asks: param.map(|param| (param, index - 1)),
+                note: Some(format!("a function that only borrows it has the type `{ty}`")),
+            })
+        };
+        let hows: Vec<_> = (0..all.len()).map(how).collect();
+        self.operands(all, &|index| hows[index].clone());
+        for (index, value) in all.iter().enumerate().skip(1) {
+            self.fits(value, &modes.param(index - 1).modes, None);
+        }
+    }
+
     /// Locals get new values.
     fn forget(&mut self, locals: &BTreeSet<LocalId>) {
         if let Some(flow) = &mut self.flow {
@@ -674,10 +1276,12 @@ impl Walk<'_, '_> {
         let state = self.checker.state;
         let Callee::Def(id) = callee else {
             let Callee::Local(index) = callee else { unreachable!() };
-            let takes = self.local[index].clone();
-            return self.operands(all, &|i| {
-                takes.get(i).is_some_and(|takes| *takes).then(|| GIVEN.into())
-            });
+            let known = self.local[index].clone();
+            self.operands(all, &|i| known.takes(i).then(|| GIVEN.into()));
+            for (i, value) in all.iter().enumerate() {
+                self.fits(value, &known.needs(i), None);
+            }
+            return;
         };
         let origin = state.origin(id);
         if state.core_def("lazy-value") == Some(origin) {
@@ -700,13 +1304,37 @@ impl Walk<'_, '_> {
                 _ => self.expr(part, Want::Look),
             });
         }
-        let known = self.checker.known(id);
-        let name = &state.def(id).name;
+        let checker = self.checker;
+        let known = checker.known(id);
+        let Def { name, param_spans, .. } = state.def(id);
         let mistakes = self.found.len();
-        self.operands(all, &|i| known.takes(i).then(|| format!("`{name}` takes it over here")));
+        self.operands(all, &|i| {
+            known.takes(i).then(|| format!("`{name}` takes it over here").into())
+        });
+        let label = format!("what `{name}` gives to this is only lent");
+        for (i, value) in all.iter().enumerate() {
+            let place = param_spans.get(i).map(|span| (*span, &*label));
+            self.fits(value, &known.needs(i), place);
+        }
         if self.found.len() == mistakes {
             self.misuse(id, span);
         }
+    }
+}
+
+/// Which argument of a type that isn't defined the type of a field is.
+fn part_of(con: &Con, case: usize, index: usize) -> usize {
+    match con {
+        Con::Result => case,
+        Con::Tuple => index,
+        _ => 0,
+    }
+}
+
+fn with_note(diagnostic: Diagnostic, note: Option<String>) -> Diagnostic {
+    match note {
+        Some(note) => diagnostic.note(note),
+        None => diagnostic,
     }
 }
 
