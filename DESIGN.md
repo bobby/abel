@@ -697,28 +697,36 @@ Whether a function takes over or borrows an argument with one owner becomes part
 Where there is a body, that is inferred, as now. Where there is none, the type has to say it:
 
 ```clojure
-(defn each-line [^(Fn [@http/fields string] unit) f ^http/fields headers] ...)
+(defn each-line [^(Fn [^:borrow http/fields string] unit) f ^http/fields headers] ...)
+
+(defn copy-into ^unit [^:borrow ^Source from ^:take ^Sink to] ...)
 
 (defprotocol Store
-  (put ^unit [^@Self store ^string key ^string value])  ; borrows the store
-  (finish ^unit [store]))                               ; takes it over
+  (put ^unit [^:borrow ^Self store ^string key ^string value])  ; borrows the store
+  (finish ^unit [store]))                                       ; takes it over
 ```
 
-- In a type, **`@T` is a `T` that is only borrowed**, like `@shared` in code. It can be written for
-  a parameter in a `Fn` type, a method or a `defn`, and nowhere else: a result, a field or a type
-  argument always owns what it has. A plain `T` in a `Fn` type or a method is taken over, which is
-  what a call through a function value does today. For a `T` without a single owner, `@` means
-  nothing and is allowed, so generic code can use it: `(Fn [@a] b)`.
+- **`^:borrow` marks a parameter that is only borrowed.** It is a tag beside the type and not part
+  of it, and can be written for a parameter in a `Fn` type, a method or a `defn`, and nowhere
+  else: a result, a field or a type argument always owns what it has. A plain `T` in a `Fn` type
+  or a method is taken over, which is what a call through a function value does today. For a `T`
+  without a single owner, the tag means nothing and is allowed, so generic code can use it:
+  `(Fn [^:borrow a] b)`.
 - **A function that borrows fits where one that takes over is expected**, but not the other way
   round. This costs nothing at run time, because a function holds a reference of its own to what
   it borrows, so all calls work the same way (section 4.2).
-- **In a `defn`, `^@T` is a promise.** Giving the parameter away is then an error in that function,
-  and not in those that call it. Without it, a public function is inferred like any other, and
-  its type shows the result: `name-of : (Fn [@item] string)`. Whoever maintains a library sees a
-  change there, and can fix it with an annotation. `^:takes` before the name promises the opposite.
-- A function that calls its parameter gets a requirement if it needs one: `(defn twice [f x] (f x)
-  (f x))` works for an `x` with one owner if `f` borrows it. This is inferred together with
-  what the function takes over, by the same pass. Its type shows it as `(Fn [(Fn [@a] b) a] b)`.
+- **In a `defn`, `^:borrow` is a promise.** Giving the parameter away is then an error in that
+  function, and not in those that call it. Without it, a public function is inferred like any
+  other, and its type shows the result: `name-of : (Fn [^:borrow item] string)`. Whoever maintains
+  a library sees a change there, and can fix it with an annotation.
+- **`^:take` marks a parameter that is taken over**, even if the body only borrows it. It goes on
+  the parameter too, as others of the same function may differ. In a `Fn` type or a method it is
+  allowed, but says what holds anyway. It replaces `^:takes` before a function's name, which is
+  for all parameters at once.
+- A function that calls its parameter gets a requirement if it needs one:
+  `(defn twice [f x] (f x) (f x))` works for an `x` with one owner if `f` borrows it. This is
+  inferred together with what the function takes over, by the same pass. Its type shows it as
+  `(Fn [(Fn [^:borrow a] b) a] b)`.
 - An implementation of a method may borrow what the method takes over. If it gives away what the
   method borrows, that is an error in the implementation, with the declaration as a second place.
 - WIT says the same with `borrow<T>` and `own<T>`, so imports and exports need no annotations.
@@ -731,6 +739,12 @@ Where there is a body, that is inferred, as now. Where there is none, the type h
 The modes aren't part of type inference. Types are equal if they differ only in these, and the pass
 that checks owners compares them afterwards. This keeps inference as it is, and errors about
 owners separate from those about types.
+
+Both are keywords because `^name` is always a type: `^borrow` would be a type variable. `^:name`
+is a property, like `^:export`.
+
+Writing `@T` for a borrowed `T` was considered. `@` dereferences, which is something code does to a
+value, and a type would have used it to say how an argument is passed.
 
 Requiring an annotation on every public function was considered. It would make types with one
 owner the only ones that need annotations, and most functions only borrow. As code from other
