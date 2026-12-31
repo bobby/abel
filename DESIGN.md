@@ -1061,7 +1061,9 @@ drops what each has saved.
 What to save needs no analysis of its own. Once ownership is decided, the locals that the
 rest of a function mentions are exactly those that still have a value. A call that may
 suspend counts as an early return for this: what comes before it in the same expression
-gets a local first, so that nothing is on the stack.
+gets a local first, so that nothing is on the stack. All places in a function share the code
+that saves and loads locals. That moves some that a place doesn't need, but the code for each
+place would be long: a stream alone consists of ten values.
 
 A function value is called in one of the two ways, according to its type. A function that
 can't suspend, used where one may, gets a small wrapper.
@@ -1460,9 +1462,9 @@ source → reader → macro expansion → name resolution → type and suspensio
   fail in different places stay separate, so that failures can be explained.
 - **Known functions** are followed from where they are made to where they are called, in components
   only. Calls of them are direct, a function that is given some is copied for them, and small code
-  takes the place of a call. Code usually gets smaller, because the copies replace the functions
-  that they are made from, and function values with what they capture disappear: the programs in
-  `tests/performance` need 1.7% less. Copies stop when those for one definition, or for the whole
+  takes the place of a call, as does that of any size if there is only one call. Code usually gets
+  smaller, because the copies replace the functions that they are made from, and function values
+  with what they capture disappear. Copies stop when those for one definition, or for the whole
   program, reach a limit, and calls go through function values from there on. Functions that wait
   aren't copied. Failures in copies of the library's code are still explained with the
   program's own.
@@ -1471,6 +1473,13 @@ source → reader → macro expansion → name resolution → type and suspensio
   look at the whole program. Ownership runs before suspension lowering, so saved frames have
   known owners.
 - **Tail calls** use Wasm tail calls. `loop`/`recur` becomes a Wasm loop.
+- **Wasm locals** are cheap to ask for: the code generator gives each value, and each step of an
+  operation, locals of its own. In components, a last pass over each function removes copies and
+  values that nothing reads, and lets locals share a number if they are never needed at the same
+  time. As a value can consist of many locals, this matters: without it the HTTP "hello" is about
+  a quarter larger. Sessions skip it, because compiling must be fast there.
+- **Order.** Functions that are called from most places get the smallest numbers, which makes
+  those calls shorter.
 
 Every stage keeps source spans. Diagnostics are part of the product: errors about
 types, ownership or suspension must name the user's expression and explain the cause,
@@ -1626,7 +1635,7 @@ can disagree with the real one, so every test runs through both (section 11).
 |---|---|
 | `abel repl` | Start a session, loading the project if there is one |
 | `abel run <file or component>` | Build if needed, then run the function marked `^:main`, with the arguments after `--`. `--invoke 'add(1, 2)'` calls another function |
-| `abel build` | Produce a component |
+| `abel build` | Produce a component. `--sizes` shows which namespaces and definitions its code comes from |
 | `abel check` | Type-check only |
 | `abel test` | Run the tests of a project or file in a session. `--filter` chooses them by name |
 
@@ -1702,12 +1711,13 @@ On the author's Mac (M3 Pro), on 2026-12-31:
 |---|---|---|
 | `abel repl` to prompt, warm | 66 ms | Yes |
 | Evaluate `(+ 1 2)` | 2.8 ms | Yes |
-| Core module for three scalar functions | 157 bytes | Yes |
-| HTTP "hello" core module | 65 KB | No |
+| Core module for three scalar functions | 145 bytes | Yes |
+| HTTP "hello" core module | 49.9 KB | Yes |
 
 The first run of a new binary takes about a second, because the system checks it. In the HTTP
-"hello", streams of bytes take about 13 KB, WASI's two types of futures 12 KB and maps with
-strings as keys 6 KB; the rest is spread over many functions.
+"hello", `abel build --sizes` attributes 9.4 KB to the two functions of the library that let the
+host read streams and futures, 7 KB to moving and dropping values, 4.4 KB to `serve` and 4 KB to
+the runtime. Types, imports and other parts that aren't code take 5 KB.
 
 For context, on the same computer `suss -e '(+ 1 2)'` took about 5 s warm and 33 s on its first
 run, and the installed Wasmtime CLI ran an empty core module in about 17 ms.

@@ -78,6 +78,9 @@ pub(super) struct Waiting {
     parent: u32,
     frame: u32,
     resume: u32,
+    /// A local for what the function returns while it waits, and the block to leave then.
+    leaf: u32,
+    exit: u32,
     /// `None` if the function has nothing to do after a call that may suspend.
     layout: Option<Arc<Frame>>,
     /// The functions in the table for `RESUME` and `CANCEL`.
@@ -192,18 +195,48 @@ impl Emitter<'_> {
         }
         let owner = body.owner;
         let layout = self.frame_layout(owner, index);
-        let (mut resume, mut slots) = (0, [I::Nop, I::Nop]);
-        if layout.is_some() {
+        let (mut resume, mut leaf, mut slots) = (0, 0, [I::Nop, I::Nop]);
+        if let Some(layout) = &layout {
             slots =
                 [Key::Resume(owner, index), Key::Cancel(owner, index)].map(|k| self.table_slot(k));
             resume = body.new_local(WORD);
+            leaf = body.new_local(WORD);
+            // All places where the function waits share the code that loads and saves its
+            // locals, so that also does this for those that aren't needed at the place.
+            for (local, ty, _) in &layout.saved {
+                if !body.names.contains_key(local) {
+                    let flat = self.flat(ty);
+                    let slots = flat.iter().map(|ty| (I::LocalGet(body.new_local(*ty)), *ty));
+                    let slots = slots.collect();
+                    body.names.insert(*local, slots);
+                    body.types.insert(*local, ty.clone());
+                }
+            }
             body.extend([I::LocalGet(frame), I::If(BlockType::Empty)]);
-            body.extend([I::LocalGet(frame), load(POINT), I::LocalSet(resume), I::End]);
+            body.extend([I::LocalGet(frame), load(POINT), I::LocalSet(resume)]);
+            for (local, ty, offset) in &layout.saved {
+                self.load(body, &At::Memory(frame, *offset), ty);
+                for (get, _) in body.names[local].clone().iter().rev() {
+                    let I::LocalGet(slot) = get else { unreachable!("each has its own locals") };
+                    body.push(I::LocalSet(*slot));
+                }
+            }
+            body.extend([I::End, I::Block(BlockType::Empty)]);
         }
         let name = self.function_name(&self.key(body, Callee::Local(index)));
-        body.waiting = Some(Waiting { name, parent, frame, resume, layout, slots });
+        let exit = body.depth;
+        body.waiting = Some(Waiting { name, parent, frame, resume, leaf, exit, layout, slots });
         self.expr(body, &function.body, true);
         self.leave(body, &function.ret);
+        let layout = body.waiting.as_ref().and_then(|waiting| waiting.layout.clone());
+        if let Some(layout) = layout {
+            body.extend([I::Return, I::End]);
+            for (local, ty, offset) in &layout.saved {
+                let slots = body.names[local].clone();
+                self.store(body, (frame, *offset), &slots, ty);
+            }
+            body.push(I::LocalGet(leaf));
+        }
     }
 
     /// Hands the value on the stack to the caller, leaving what the function returns then.
@@ -240,7 +273,7 @@ impl Emitter<'_> {
             return self.expr(body, &wait.call, tail);
         }
         let waiting = body.waiting.clone().expect("only such functions call others");
-        let Waiting { parent, frame, resume, .. } = waiting;
+        let Waiting { parent, frame, resume, leaf, exit, .. } = waiting;
         let ty = &wait.call.ty;
         let Some(point) = wait.point else {
             // The callee returns to this function's caller.
@@ -267,26 +300,10 @@ impl Emitter<'_> {
             body.sites.push((body.instructions.len() + 1, Some(wait.call.span), Trap::Inside));
         }
         self.enter(body, call, false);
-        let leaf = body.temp(WORD);
         body.extend([I::LocalTee(leaf), I::If(BlockType::Empty)]);
-        for local in &wait.kept {
-            let (_, ty, offset) = layout.find(*local);
-            let slots = body.names[local].clone();
-            self.store(body, (frame, *offset), &slots, ty);
-        }
         body.extend([I::LocalGet(frame), I::I32Const(point as i32), store(POINT)]);
-        body.extend([I::LocalGet(leaf), I::Return, I::End, I::Else]);
-        body.free.push((WORD, leaf));
-        body.extend([I::I32Const(0), I::LocalSet(resume)]);
-        for local in &wait.kept {
-            let (_, ty, offset) = layout.find(*local);
-            self.load(body, &At::Memory(frame, *offset), ty);
-            for (get, _) in body.names[local].clone().iter().rev() {
-                let I::LocalGet(slot) = get else { unreachable!("each has its own locals") };
-                body.push(I::LocalSet(*slot));
-            }
-        }
-        body.push(I::End);
+        body.push(I::Br(body.depth - exit));
+        body.extend([I::End, I::Else, I::I32Const(0), I::LocalSet(resume), I::End]);
         self.load(body, &At::Memory(frame, RESULT), ty);
     }
 

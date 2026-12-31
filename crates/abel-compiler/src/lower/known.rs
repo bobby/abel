@@ -10,22 +10,26 @@
 //! - A small function that returns a function takes the place of its call, so that the result
 //!   is known as well.
 //!
+//! A function that is only called in one place also takes the place of that call, whatever it is
+//! given, unless it leaves early. That saves passing its arguments, and a frame if it waits.
+//!
 //! What is copied becomes a local function of the definition that needs it, and `emit` leaves
 //! only one of those that are the same. Limits keep the code small: for what takes the place of one
 //! call, for all that does in one function, for all copies in a definition, and for all copies in a
 //! program.
 //!
-//! Functions that wait are called as before, and in sessions, where any function can be replaced
+//! Functions that wait aren't copied for others, and in sessions, where any function can be replaced
 //! and compiling must be quick, nothing is copied.
 
 use super::Owner;
 use super::own::bind_all;
-use crate::LocalId;
-use crate::ir::{Callee, Code, Expr, ExprKind, Function, Place, Use};
+use crate::ir::{Callee, Code, Expr, ExprKind, Function, Loop, LoopId, Place, Use, locals_in};
+use crate::layout::Layouts;
 use crate::state::State;
 use crate::types::{Con, Type};
+use crate::{DefId, LocalId};
 use abel_syntax::Span;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 /// The most parts that code can have to take the place of a call.
@@ -40,7 +44,7 @@ const MOST_NESTED: usize = 24;
 const LATER: usize = 1 << 30;
 
 /// Where a function comes from: a definition or the entry, and an index into its functions.
-type Origin = (Owner, usize);
+pub(super) type Origin = (Owner, usize);
 
 /// A function value that is known: where its function comes from and what it captured.
 struct Known {
@@ -60,18 +64,42 @@ struct Frame {
     owner: Owner,
     /// The new locals.
     locals: HashMap<LocalId, LocalId>,
+    /// The new names of loops.
+    loops: HashMap<LoopId, LoopId>,
     /// What to blame for failures, instead of the code itself.
     span: Option<Span>,
+}
+
+/// When a function's code takes the place of a call.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Replace {
+    /// If it is small and is given known functions.
+    Known,
+    /// If it is small.
+    Small,
+    /// This is its only call.
+    Always,
+}
+
+impl Frame {
+    fn new(owner: Owner, span: Option<Span>) -> Self {
+        Self { owner, locals: HashMap::new(), loops: HashMap::new(), span }
+    }
 }
 
 type Bindings = Vec<(LocalId, Expr)>;
 
 struct Pass<'a> {
     state: &'a State,
+    /// The functions that are called in one place.
+    once: &'a HashSet<Origin>,
+    loops: LoopId,
     typed: &'a dyn Fn(Owner) -> &'a Arc<Code>,
     functions: Vec<Option<Function>>,
     locals: Vec<Type>,
     copies: HashMap<(Origin, Vec<Option<Shape>>), usize>,
+    /// How many copies each function has.
+    counts: HashMap<Origin, usize>,
     /// Copies whose code is still to be made.
     open: Vec<(usize, Origin, Vec<Option<Shape>>)>,
     known: HashMap<LocalId, Known>,
@@ -101,6 +129,7 @@ pub(super) fn specialize<'a>(
     state: &'a State,
     typed: &'a dyn Fn(Owner) -> &'a Arc<Code>,
     owner: Owner,
+    once: &'a HashSet<Origin>,
     budget: &mut usize,
 ) -> Arc<Code> {
     let code = typed(owner);
@@ -109,10 +138,13 @@ pub(super) fn specialize<'a>(
     }
     let mut pass = Pass {
         state,
+        once,
+        loops: 0,
         typed,
         functions: Vec::new(),
         locals: Vec::new(),
         copies: HashMap::new(),
+        counts: HashMap::new(),
         open: Vec::new(),
         known: HashMap::new(),
         values: Vec::new(),
@@ -135,6 +167,59 @@ pub(super) fn specialize<'a>(
         names: Vec::new(),
         declared: Default::default(),
     })
+}
+
+/// Finds the functions that only one place in some code calls, and that aren't values.
+pub(super) fn called_once<'a>(
+    all: impl Iterator<Item = (Owner, &'a Arc<Code>)>,
+) -> HashSet<Origin> {
+    fn count(expr: &Expr, owner: Owner, all: &mut HashMap<Origin, usize>) {
+        let found = match &expr.kind {
+            ExprKind::Call(callee, _) => Some((callee, 1)),
+            ExprKind::Closure(callee, _) => Some((callee, 2)),
+            _ => None,
+        };
+        if let Some((callee, times)) = found {
+            *all.entry(origin(*callee, owner)).or_default() += times;
+        }
+        expr.parts(&mut |part| count(part, owner, all));
+    }
+    let mut counts = HashMap::new();
+    for (owner, code) in all {
+        code.functions.iter().for_each(|function| count(&function.body, owner, &mut counts));
+    }
+    counts.into_iter().filter(|(_, count)| *count == 1).map(|(origin, _)| origin).collect()
+}
+
+/// Leaves out versions of a generic function for types that look the same to it. `emit` makes one
+/// function of those, which it can't if each takes the place of a call. Small ones may do so: a few
+/// of them are no longer than the calls and one function.
+pub(super) fn leave_shared<'a>(
+    state: &State,
+    all: impl Iterator<Item = (Owner, &'a Arc<Code>)>,
+    once: &mut HashSet<Origin>,
+) {
+    let mut versions = HashMap::<_, Vec<DefId>>::new();
+    for (owner, code) in all {
+        if let Some(id) = owner
+            && let Some(instance) = &state.def(id).instance
+            && !fits(&code.functions[0].body)
+        {
+            let args: Vec<_> =
+                instance.args.iter().map(|ty| Layouts::new(state).flat(ty)).collect();
+            versions.entry((instance.generic, args)).or_default().push(id);
+        }
+    }
+    for id in versions.into_values().filter(|ids| ids.len() > 1).flatten() {
+        once.remove(&(Some(id), 0));
+    }
+}
+
+fn origin(callee: Callee, owner: Owner) -> Origin {
+    match callee {
+        Callee::Local(index) => (owner, index),
+        Callee::Def(id) => (Some(id), 0),
+    }
 }
 
 fn is_function(ty: &Type) -> bool {
@@ -170,6 +255,13 @@ fn fits(expr: &Expr) -> bool {
     size(expr, SMALL) <= SMALL && is_plain(expr)
 }
 
+/// Whether code stays in its function, so that it can be a part of another.
+fn stays(expr: &Expr) -> bool {
+    let mut all = !matches!(expr.kind, ExprKind::Return(_) | ExprKind::Import(..));
+    expr.parts(&mut |part| all = all && stays(part));
+    all
+}
+
 impl<'a> Pass<'a> {
     fn new_local(&mut self, ty: &Type) -> LocalId {
         self.locals.push(ty.clone());
@@ -194,6 +286,7 @@ impl<'a> Pass<'a> {
         if let Some(index) = self.copies.get(&(origin, shapes.clone())) {
             return *index;
         }
+        *self.counts.entry(origin).or_default() += 1;
         let index = self.functions.len();
         self.functions.push(None);
         self.copies.insert((origin, shapes.clone()), index);
@@ -208,7 +301,7 @@ impl<'a> Pass<'a> {
         self.replaced = 0;
         self.is_library = self.is_library(origin.0);
         self.span = function.body.span;
-        let mut frame = Frame { owner: origin.0, locals: HashMap::new(), span: None };
+        let mut frame = Frame::new(origin.0, None);
         let (mut params, mut bindings) = (Vec::new(), Vec::new());
         for (param, shape) in function.params.iter().zip(shapes) {
             let ty = &code.locals[param.0 as usize];
@@ -308,10 +401,7 @@ impl<'a> Pass<'a> {
     }
 
     fn origin(&self, callee: Callee, frame: &Frame) -> Origin {
-        match callee {
-            Callee::Local(index) => (frame.owner, index),
-            Callee::Def(id) => (Some(id), 0),
-        }
+        origin(callee, frame.owner)
     }
 
     /// How to call a function without knowing anything about its arguments.
@@ -340,6 +430,9 @@ impl<'a> Pass<'a> {
                 let captures = self.all(captures, frame);
                 return self.closure(&expr.ty, span, self.origin(*callee, frame), captures);
             }
+            ExprKind::Await(wait) if self.replaces(&wait.call, frame) => {
+                return self.expr(&wait.call, frame);
+            }
             ExprKind::Await(wait) => {
                 // The call stays as it is.
                 let mut wait = wait.clone();
@@ -365,6 +458,9 @@ impl<'a> Pass<'a> {
             }
             ExprKind::Loop(l) => {
                 let mut l = l.clone();
+                self.loops += 1;
+                frame.loops.insert(l.id, self.loops);
+                l.id = self.loops;
                 // Without values, these are the function's parameters. Values can refer to the
                 // locals before them.
                 let mut values = l.values.iter_mut();
@@ -381,7 +477,11 @@ impl<'a> Pass<'a> {
             }
             ExprKind::Recur(id, params, args) => {
                 let args = self.all(args, frame);
-                ExprKind::Recur(*id, params.iter().map(|p| frame.locals[p]).collect(), args)
+                ExprKind::Recur(
+                    frame.loops[id],
+                    params.iter().map(|p| frame.locals[p]).collect(),
+                    args,
+                )
             }
             _ => {
                 let mut new = expr.clone();
@@ -425,13 +525,19 @@ impl<'a> Pass<'a> {
             ExprKind::Call(callee, args) => {
                 let origin = self.origin(*callee, frame);
                 let is_special = is_function(&expr.ty) || args.iter().any(|a| is_function(&a.ty));
-                if !is_special || self.copied > self.most_copied {
+                let is_only_call = self.is_only_call(origin);
+                if !(is_special || is_only_call) {
                     let args = self.all(args, frame);
                     let kind = ExprKind::Call(self.callee(origin), args);
                     return Expr::new(expr.ty.clone(), span, kind);
                 }
                 let args = self.names(args, frame, bindings);
-                self.call(origin, args, (&expr.ty, span), is_function(&expr.ty), bindings)
+                let replace = match is_only_call {
+                    true => Replace::Always,
+                    false if is_function(&expr.ty) => Replace::Small,
+                    false => Replace::Known,
+                };
+                self.call(origin, args, (&expr.ty, span), replace, bindings)
             }
             ExprKind::CallValue(parts) => {
                 let function = self.value(&parts[0], frame, bindings);
@@ -442,7 +548,7 @@ impl<'a> Pass<'a> {
                 };
                 let (origin, mut args) = (known.origin, known.captures.clone());
                 args.extend(self.names(&parts[1..], frame, bindings));
-                self.call(origin, args, (&expr.ty, span), true, bindings)
+                self.call(origin, args, (&expr.ty, span), Replace::Small, bindings)
             }
             _ => self.expr(expr, frame),
         }
@@ -467,14 +573,36 @@ impl<'a> Pass<'a> {
         all
     }
 
-    /// Calls a function with arguments that only name something. `replace` says whether its
-    /// code should take the place of the call, if it can.
+    /// Whether a call is the only one of a function whose code can take its place.
+    fn replaces(&self, call: &Expr, frame: &Frame) -> bool {
+        match call.kind {
+            ExprKind::Call(callee, _) => self.is_only_call(self.origin(callee, frame)),
+            _ => false,
+        }
+    }
+
+    fn is_only_call(&self, origin: Origin) -> bool {
+        self.once.contains(&origin)
+            // If the calling function has several copies, it isn't.
+            && self.inside.iter().all(|inside| self.counts.get(inside).is_none_or(|n| *n == 1))
+            && self.has_room(origin)
+            && stays(&self.function(origin).body)
+    }
+
+    /// Whether the code of a function could take the place of a call here.
+    fn has_room(&self, origin: Origin) -> bool {
+        self.replaced <= MOST_REPLACED
+            && self.inside.len() < MOST_NESTED
+            && !self.inside.contains(&origin)
+    }
+
+    /// Calls a function with arguments that only name something.
     fn call(
         &mut self,
         origin: Origin,
         args: Vec<Expr>,
         (ty, span): (&Type, Span),
-        replace: bool,
+        replace: Replace,
         bindings: &mut Bindings,
     ) -> Expr {
         let function = self.function(origin);
@@ -482,22 +610,43 @@ impl<'a> Pass<'a> {
         let can_copy = !function.suspends
             && !matches!(function.body.kind, ExprKind::Import(..))
             && self.copied <= self.most_copied;
-        if can_copy
-            && (replace || is_known)
-            && self.replaced <= MOST_REPLACED
-            && self.inside.len() < MOST_NESTED
-            && !self.inside.contains(&origin)
-            && fits(&function.body)
-        {
-            let size = size(&function.body, SMALL);
+        let is_small = can_copy
+            && (replace == Replace::Small || is_known)
+            && self.has_room(origin)
+            && fits(&function.body);
+        if replace == Replace::Always || is_small {
+            let size = size(&function.body, MOST_REPLACED);
             self.replaced += size;
-            self.copied += size;
+            if replace != Replace::Always {
+                self.copied += size;
+            }
             let is_blamed = self.is_library(origin.0) && !self.is_library;
-            let mut frame =
-                Frame { owner: origin.0, locals: HashMap::new(), span: is_blamed.then_some(span) };
+            let mut frame = Frame::new(origin.0, is_blamed.then_some(span));
+            if let ExprKind::Loop(l) = &function.body.kind
+                && l.values.is_empty()
+            {
+                // Its parameters become those of an ordinary loop.
+                for (param, arg) in function.params.iter().zip(&args) {
+                    let new = self.new_local(&arg.ty);
+                    frame.locals.insert(*param, new);
+                }
+                self.loops += 1;
+                let id = self.loops;
+                frame.loops.insert(l.id, id);
+                let params = l.params.iter().map(|param| frame.locals[param]).collect();
+                self.inside.push(origin);
+                let body = Box::new(self.expr(&l.body, &mut frame));
+                self.inside.pop();
+                let l = Loop { id, params, values: args, body };
+                return Expr::new(ty.clone(), span, ExprKind::Loop(l));
+            }
+            let mut used = BTreeSet::new();
+            locals_in(&function.body, &mut used, &mut BTreeSet::new());
             for (param, arg) in function.params.iter().zip(args) {
                 let local = match arg.kind {
-                    ExprKind::Local(local, _) => local,
+                    // One that isn't used must be dropped here. Until then, it can keep something
+                    // open.
+                    ExprKind::Local(local, _) if used.contains(param) => local,
                     _ => {
                         let local = self.new_local(&arg.ty);
                         bindings.push((local, arg));
@@ -536,12 +685,14 @@ impl<'a> Pass<'a> {
     }
 }
 
-/// Leaves out values that nothing uses. Takes the locals that are used after the expression.
+/// Leaves out constants and function values that nothing uses. Others can be the last use of a
+/// local, which decides when that is dropped. Takes the locals that are used after the expression.
 fn prune(expr: &mut Expr, used: &mut HashSet<LocalId>) {
     if let ExprKind::Let(local, value, body) = &mut expr.kind {
         prune(body, used);
-        let has_no_effect = matches!(value.kind, ExprKind::Closure(..) | ExprKind::Project(_));
-        if used.contains(local) || !(has_no_effect || value.is_settled()) {
+        let is_constant = value.is_settled() && !matches!(value.kind, ExprKind::Local(..));
+        let is_closure = matches!(value.kind, ExprKind::Closure(..));
+        if used.contains(local) || !(is_constant || is_closure) {
             return prune(value, used);
         }
         *expr = std::mem::replace(body, Expr::new(Type::UNIT, value.span, ExprKind::Unit));

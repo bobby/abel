@@ -17,6 +17,7 @@ types, protocols, macros, a core library, and calls to other components through 
 cargo install --path crates/abel-cli
 abel run fact.abel --invoke 'fact(20)'   # 2432902008176640000
 abel build fact.abel                     # writes the component fact.wasm
+abel build fact.abel --sizes             # also shows what makes it large
 abel check fact.abel                     # only reports errors
 abel test fact.abel                      # runs the tests in it
 abel repl                                # evaluates forms as you type them

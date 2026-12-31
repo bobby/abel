@@ -11,6 +11,7 @@ mod data;
 mod scalar;
 mod share;
 mod suspend;
+mod tidy;
 mod wit;
 
 use crate::ir::{Callee, Code, Expr, ExprKind, LoopId, Use};
@@ -77,9 +78,24 @@ pub struct Site {
     pub trap: Trap,
 }
 
+/// A function of a module, to explain the module's size.
+#[derive(Clone, Debug)]
+pub struct Part {
+    /// The namespace that its code comes from, or `None` if the compiler made it.
+    pub namespace: Option<String>,
+    /// The definition that it is part of, or what it does.
+    pub origin: String,
+    /// Its name, with its types if they say which version of a function it is.
+    pub name: String,
+    /// Bytes of its code.
+    pub size: usize,
+}
+
 #[derive(Debug, Default)]
 pub struct Output {
     pub wasm: Vec<u8>,
+    /// The module's functions, unless it is for a session.
+    pub parts: Vec<Part>,
     pub sites: Vec<Site>,
     /// Where a component's memory starts to be used for blocks.
     pub heap_start: u32,
@@ -465,6 +481,8 @@ struct Body {
     owner: Option<DefId>,
     /// Whether it came from the library.
     is_library: bool,
+    /// Whether its locals are put in order at the end, so that each can be used for one thing.
+    is_tidied: bool,
     /// Set for a function that may suspend.
     waiting: Option<suspend::Waiting>,
     params: u32,
@@ -482,6 +500,11 @@ struct Body {
 }
 
 impl<'a> Emitter<'a> {
+    /// Whether functions are made shorter at the end. That takes time that a session doesn't have.
+    fn tidies(&self) -> bool {
+        !self.session && !self.options.naive
+    }
+
     fn new(state: &'a State, session: bool, options: Options) -> Self {
         Self {
             state,
@@ -537,7 +560,7 @@ impl<'a> Emitter<'a> {
 
     /// Starts a function, returning its type as well.
     fn new_function(&mut self, params: Vec<ValType>, results: Vec<ValType>) -> (u32, Body) {
-        let mut body = Body::new(None);
+        let mut body = Body::new(None, self.tidies());
         body.params = params.len() as u32;
         (self.type_index(params, results), body)
     }
@@ -809,6 +832,11 @@ impl<'a> Emitter<'a> {
         mut exports: Vec<(String, u32)>,
         slots: &[(u32, u32)],
     ) -> Output {
+        if self.tidies() {
+            for (ty, body) in &mut bodies {
+                body.tidy(&self.types[*ty as usize].0);
+            }
+        }
         if !self.session && !self.options.checked {
             bodies = self.share(bodies, &mut exports);
         }
@@ -892,10 +920,15 @@ impl<'a> Emitter<'a> {
         let mut functions = FunctionSection::new();
         let mut code = CodeSection::new();
         let mut sites = Vec::new();
+        let mut parts = Vec::new();
         for (index, (ty, body)) in bodies.into_iter().enumerate() {
             functions.function(ty);
             let index = function_index(index as u32);
-            code.function(&body.encode(index, &mut sites, global_index, function_index));
+            let function = body.encode(index, &mut sites, global_index, function_index);
+            if !self.session {
+                parts.push(function.byte_len());
+            }
+            code.function(&function);
         }
         module.section(&functions);
         if !self.session && self.uses_table {
@@ -932,13 +965,11 @@ impl<'a> Emitter<'a> {
         let all_slots: Vec<_> = slots.iter().copied().chain(own_slots).collect();
         if !all_slots.is_empty() {
             let mut elements = ElementSection::new();
-            for (slot, function) in &all_slots {
-                let offset = ConstExpr::i32_const(*slot as i32);
-                elements.active(
-                    None,
-                    &offset,
-                    Elements::Functions((&[function_index(*function)][..]).into()),
-                );
+            // Slots that follow each other are filled together.
+            for slots in all_slots.chunk_by(|a, b| a.0 + 1 == b.0) {
+                let offset = ConstExpr::i32_const(slots[0].0 as i32);
+                let functions: Vec<_> = slots.iter().map(|(_, f)| function_index(*f)).collect();
+                elements.active(None, &offset, Elements::Functions(functions.into()));
             }
             module.section(&elements);
         }
@@ -995,10 +1026,13 @@ impl<'a> Emitter<'a> {
             };
             holders.push((slot, holder));
         }
+        let parts = self.functions.iter().zip(parts);
+        let parts = parts.map(|(key, size)| self.describe(key, size)).collect();
         let heap_start = runtime::heap_start(self.data.len() as u32);
         let hashes = self.hashes();
         Output {
             hashes,
+            parts,
             wasm,
             sites,
             heap_start,
@@ -1013,6 +1047,53 @@ impl<'a> Emitter<'a> {
             old: self.old,
             steps: self.steps,
         }
+    }
+
+    /// Says where a function comes from.
+    fn describe(&self, key: &Key, size: usize) -> Part {
+        let name = self.function_name(key);
+        let made = |what: &str| (None, what.to_owned());
+        let (namespace, origin) = match key {
+            Key::Def(id, _)
+            | Key::Broken(id)
+            | Key::InitOne(id)
+            | Key::StartOne(Some(id))
+            | Key::FinishOne(Some(id))
+            | Key::Resume(Some(id), _)
+            | Key::Cancel(Some(id), _) => {
+                let def = self.state.def(self.state.origin(*id));
+                (Some(def.namespace.clone()), def.name.clone())
+            }
+            Key::Export(_)
+            | Key::Start(_)
+            | Key::Done(_)
+            | Key::Run(_)
+            | Key::DropArgs(..)
+            | Key::DropLent(..)
+            | Key::TakeResult(_)
+            | Key::Convert(..)
+            | Key::DropResult(_)
+            | Key::PostReturn(_) => made("calls between components"),
+            Key::Wrapper(..) | Key::DropEnv | Key::DropCaptures(_) | Key::DropGuard(_) => {
+                made("function values")
+            }
+            Key::Runtime(_) => made("runtime"),
+            Key::Equal(..) | Key::EqualEntries(..) | Key::Hash(_) => made("comparing and hashing"),
+            Key::RetainItems(_) | Key::Conj(_) | Key::Append(_) | Key::Unique(_) => made("arrays"),
+            Key::Load(_)
+            | Key::Store(_)
+            | Key::Retain(_)
+            | Key::Drop(_)
+            | Key::Release(_)
+            | Key::Box(_)
+            | Key::DropBox(_)
+            | Key::OpenBox(_)
+            | Key::DropArray(_)
+            | Key::DropResource(_)
+            | Key::DropAll(_) => made("moving and dropping values"),
+            _ => made("other"),
+        };
+        Part { namespace, origin, name, size }
     }
 
     fn function_name(&self, key: &Key) -> String {
@@ -1158,7 +1239,7 @@ impl<'a> Emitter<'a> {
     fn runtime(&mut self, function: Runtime) -> (u32, Body) {
         let source = function.source();
         let ty = self.type_index(source.params.clone(), source.results.clone());
-        let mut body = Body::new(None);
+        let mut body = Body::new(None, self.tidies());
         body.params = source.params.len() as u32;
         body.locals = source.locals.clone();
         let mut uses_table = false;
@@ -1351,8 +1432,11 @@ impl<'a> Emitter<'a> {
     /// Moves the value on the stack to a local.
     fn bind(&mut self, body: &mut Body, local: LocalId, ty: &Type) {
         let flat = self.flat(ty);
-        let slots: data::Slots =
-            flat.iter().map(|ty| (I::LocalGet(body.new_local(*ty)), *ty)).collect();
+        // A function that waits has locals for what it saves from the start.
+        let slots: data::Slots = match body.names.get(&local) {
+            Some(slots) => slots.clone(),
+            None => flat.iter().map(|ty| (I::LocalGet(body.new_local(*ty)), *ty)).collect(),
+        };
         for (get, _) in slots.iter().rev() {
             let I::LocalGet(index) = get else { unreachable!() };
             body.push(I::LocalSet(*index));
@@ -1470,9 +1554,10 @@ fn constant(expr: &Expr) -> Option<ConstExpr> {
 }
 
 impl Body {
-    fn new(owner: Option<DefId>) -> Self {
+    fn new(owner: Option<DefId>, is_tidied: bool) -> Self {
         Self {
             owner,
+            is_tidied,
             is_library: false,
             waiting: None,
             params: 0,
@@ -1517,8 +1602,8 @@ impl Body {
     /// A local for use within one operation.
     fn temp(&mut self, ty: ValType) -> u32 {
         match self.free.iter().position(|(t, _)| *t == ty) {
-            Some(i) => self.free.swap_remove(i).1,
-            None => self.new_local(ty),
+            Some(i) if !self.is_tidied => self.free.swap_remove(i).1,
+            _ => self.new_local(ty),
         }
     }
 

@@ -261,6 +261,10 @@ impl Emitter<'_> {
                 let flat = self.flat(ty);
                 let (index, mut body) = self.new_function(flat.clone(), Vec::new());
                 let cases = self.layouts().cases(ty).unwrap();
+                if cases.tag == 0 {
+                    self.count_fields(&mut body, &parameters(&flat, 0), &cases, 0, drop);
+                    return (index, body);
+                }
                 let slots = parameters(&flat[1..], 1);
                 let is_counted = |this: &Self, case| this.is_case_counted(&cases, case);
                 self.each_case(&mut body, 0, &cases, is_counted, |this, body, case| {

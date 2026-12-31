@@ -78,9 +78,15 @@ impl<'a> Lowering<'a> {
         if !naive {
             let mut found = HashSet::new();
             let reachable = roots.iter().flat_map(|id| state.reachable(*id));
-            let reachable =
-                reachable.filter(|id| found.insert(*id) && state.def(*id).kind.is_some());
-            let mut budget = known::budget(reachable.map(|id| typed(state, None, Some(id))));
+            let reachable: Vec<_> = reachable
+                .filter(|id| found.insert(*id) && state.def(*id).kind.is_some())
+                .map(|id| (Some(id), typed(state, None, Some(id))))
+                .collect();
+            let mut budget = known::budget(reachable.iter().map(|(_, code)| *code));
+            let mut once = known::called_once(reachable.iter().copied());
+            known::leave_shared(state, reachable.iter().copied(), &mut once);
+            // These are also called from outside.
+            roots.iter().for_each(|id| _ = once.remove(&(Some(*id), 0)));
             let (mut seen, mut open) =
                 (roots.iter().copied().collect::<HashSet<_>>(), roots.clone());
             while let Some(id) = open.pop() {
@@ -91,6 +97,7 @@ impl<'a> Lowering<'a> {
                     state,
                     &|owner| typed(state, None, owner),
                     Some(id),
+                    &once,
                     &mut budget,
                 );
                 let mut used = Vec::new();

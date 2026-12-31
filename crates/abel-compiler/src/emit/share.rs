@@ -97,7 +97,27 @@ impl Emitter<'_> {
                 break;
             }
         }
-        // Classes are numbered in the order of their first functions.
+        // Classes are numbered in the order of their first functions. Calls of functions with small
+        // numbers are shorter, so those that are called from most places come first.
+        let mut calls = vec![0; count];
+        let mut is_known = vec![false; count];
+        for (class, (_, body)) in classes.iter().zip(&bodies) {
+            if std::mem::replace(&mut is_known[*class], true) {
+                continue;
+            }
+            for instruction in &body.instructions {
+                if let I::Call(index) | I::ReturnCall(index) = instruction
+                    && *index < own
+                {
+                    calls[classes[*index as usize]] += 1;
+                }
+            }
+        }
+        let mut order: Vec<usize> = (0..count).collect();
+        order.sort_by_key(|class| std::cmp::Reverse(calls[*class]));
+        let mut numbers = vec![0; count];
+        order.iter().enumerate().for_each(|(number, class)| numbers[*class] = number);
+        classes.iter_mut().for_each(|class| *class = numbers[*class]);
         let new = |index: u32| classes[index as usize] as u32;
         let mut table = Vec::new();
         let mut new_slots: HashMap<u32, u32> = HashMap::new();
@@ -109,10 +129,9 @@ impl Emitter<'_> {
                 })
             })
             .collect();
-        let mut kept = Vec::with_capacity(count);
-        let mut functions = Vec::with_capacity(count);
+        let mut kept: Vec<Option<_>> = (0..count).map(|_| None).collect();
         for (index, (ty, mut body)) in bodies.into_iter().enumerate() {
-            if classes[index] != kept.len() {
+            if kept[classes[index]].is_some() {
                 continue;
             }
             for instruction in &mut body.instructions {
@@ -122,8 +141,7 @@ impl Emitter<'_> {
                     _ => {}
                 }
             }
-            kept.push((ty, body));
-            functions.push(self.functions[index].clone());
+            kept[classes[index]] = Some(((ty, body), self.functions[index].clone()));
         }
         for (_, index) in exports {
             *index = new(*index);
@@ -131,6 +149,7 @@ impl Emitter<'_> {
         for index in self.index.values_mut() {
             *index = classes[*index as usize] as u32;
         }
+        let (kept, functions) = kept.into_iter().flatten().unzip();
         self.functions = functions;
         self.table = table;
         kept

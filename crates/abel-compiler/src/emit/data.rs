@@ -92,6 +92,9 @@ fn is_array(ty: &Type) -> Option<&Type> {
 
 /// The first number of a type. Smaller ones are reserved.
 const FIRST_TAG: i32 = 8;
+/// From how many references on a function counts all those of a value. Others are counted where
+/// they are.
+const MANY: usize = 4;
 
 impl Body {
     /// Moves the value on the stack to locals that stay reserved until they are freed.
@@ -371,14 +374,27 @@ impl Emitter<'_> {
             }
             return;
         };
-        if cases.tag == 0 {
+        if cases.tag == 0 && (self.session || self.counted_parts(ty) < MANY) {
             return self.count_fields(body, slots, &cases, 0, drop);
         }
         body.push_slots(slots, &self.flat(ty));
         self.call(body, if drop { Key::Drop(ty.clone()) } else { Key::Retain(ty.clone()) });
     }
 
-    fn count_fields(
+    /// How many references a value of one case holds at most.
+    fn counted_parts(&self, ty: &Type) -> usize {
+        if !self.layouts().is_counted(ty) {
+            return 0;
+        }
+        match self.layouts().cases(ty) {
+            Some(cases) if cases.tag == 0 => (cases.cases[0].iter())
+                .map(|slot| if slot.boxed { 1 } else { self.counted_parts(&slot.ty) })
+                .sum(),
+            _ => 1,
+        }
+    }
+
+    pub(super) fn count_fields(
         &mut self,
         body: &mut Body,
         mut slots: &[(I<'static>, ValType)],

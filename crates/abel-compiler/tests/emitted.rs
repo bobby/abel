@@ -51,7 +51,8 @@ fn scalars_need_no_memory() {
          (defn add [^Point a ^Point b] (->Point (+ (:x a) (:x b)) (+ (:y a) (:y b))))
          (defn main ^s64 [^s64 n] (:x (add (->Point n 1) (->Point 2 3))))",
     );
-    assert_eq!(found.functions, 2);
+    // `add` takes the place of its only call.
+    assert_eq!(found.functions, 1);
     assert!(found.sections.is_empty(), "{:?}", found.sections);
 }
 
@@ -71,8 +72,10 @@ fn equal_functions_are_shared() {
         compile(&text("(:b (last-of [(->B n) (->B 3)] 0))")),
         compile(&text("(if (last-of [true false] 0) 1 2)")),
     );
-    assert_eq!(same.functions, equal.functions);
-    assert!(other.functions > equal.functions, "{} {}", other.functions, equal.functions);
+    // Small ones can take the place of calls instead, so the numbers of functions can differ.
+    println!("same: {}, equal: {}, other: {}", same.size, equal.size, other.size);
+    assert!(equal.size < same.size + same.size / 20);
+    assert!(other.size > same.size + same.size / 5);
 }
 
 #[test]
@@ -84,7 +87,8 @@ fn known_functions_are_called_directly() {
                  down (fn down ^s64 [^s64 i] (if (zero? i) (add i) (down (dec i))))]
              (helper (add (down n)))))",
     );
-    assert_eq!((found.functions, found.indirect_calls), (4, 0));
+    // Only what is called twice, or calls itself, is a function of its own.
+    assert_eq!((found.functions, found.indirect_calls), (3, 0));
     assert!(found.sections.is_empty(), "{:?}", found.sections);
     // Also one that is given to another function, even if functions make it.
     let twice = "(defn twice ^s64 [^(Fn [s64] s64) f ^s64 x] (f (f x)))";
@@ -158,8 +162,8 @@ fn what_is_only_looked_at_is_not_counted() {
     assert_eq!(program("(tuple chain chain)"), [true, true]);
 }
 
-/// Each type that a generic function is used with adds one function, and types that only
-/// unused code needs add none.
+/// Each type that a generic function is used with adds one function, if there are several calls,
+/// and types that only unused code needs add none.
 #[test]
 fn only_reachable_specializations_are_emitted() {
     let text = |main: &str| {
@@ -173,8 +177,9 @@ fn only_reachable_specializations_are_emitted() {
     };
     let functions = |main: &str| compile(&text(main)).functions;
     assert_eq!(functions("n"), 1);
-    assert_eq!(functions("(id n)"), 2);
+    assert_eq!(functions("(id n)"), 1);
+    assert_eq!(functions("(+ (id n) (id n))"), 2);
     assert_eq!(functions("(twice (twice n))"), 3);
-    assert_eq!(functions("(if (twice true) (twice n) (id 1))"), 5);
+    assert_eq!(functions("(if (= (twice true) (twice false)) (twice (twice n)) (id 1))"), 5);
     assert!(compile(&text("(twice n)")).sections.is_empty());
 }

@@ -1,6 +1,7 @@
 //! The `abel` command.
 
 mod repl;
+mod sizes;
 mod test;
 
 use abel_compiler::{Compiler, Loader};
@@ -48,6 +49,9 @@ enum Command {
         /// Where to write the component
         #[arg(short, long, value_name = "FILE")]
         output: Option<PathBuf>,
+        /// Show what makes the component large
+        #[arg(long)]
+        sizes: bool,
         /// Import what the project's `:components` implement, instead of including them
         #[arg(long)]
         no_components: bool,
@@ -161,7 +165,7 @@ fn run(command: Command) -> Result<ExitCode> {
             program.host.grants.args = arguments(file.as_deref(), args);
             return start(&program, invoke.as_deref(), source, &built.compiler.sources);
         }
-        Command::Build { file, output, no_components } => {
+        Command::Build { file, output, sizes, no_components } => {
             let built = Built::new(file.as_deref())?;
             let output = output.unwrap_or(built.output);
             if let Some(directory) = output.parent() {
@@ -186,6 +190,10 @@ fn run(command: Command) -> Result<ExitCode> {
                 bytes.len(),
                 built.component.core_size
             );
+            if sizes {
+                let component = &built.component;
+                print!("{}", sizes::report(&component.parts, component.core_size));
+            }
             if built.component.known_hashes {
                 eprintln!(
                     "note: whoever chooses the keys of its maps can make them slow; the world \
