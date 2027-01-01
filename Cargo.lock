@@ -104,6 +104,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "adapters"
+version = "0.1.0"
+dependencies = [
+ "abel-compiler",
+ "abel-wit",
+ "m0",
+ "tokio",
+ "wac-graph",
+ "wasm-encoder 0.258.0",
+ "wasmtime",
+ "wit-component 0.258.0",
+ "wit-parser 0.258.0",
+]
+
+[[package]]
 name = "addr2line"
 version = "0.26.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1167,6 +1182,19 @@ checksum = "cb68373c0d6620ef8105e855e7745e18b0d00d3bdb07fb532e434244cdb9a714"
 dependencies = [
  "icu_normalizer",
  "icu_properties",
+]
+
+[[package]]
+name = "images"
+version = "0.1.0"
+dependencies = [
+ "abel-compiler",
+ "abel-session",
+ "abel-syntax",
+ "abel-wit",
+ "wasm-encoder 0.258.0",
+ "wasmparser 0.258.0",
+ "wasmtime",
 ]
 
 [[package]]

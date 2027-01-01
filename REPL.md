@@ -1,7 +1,7 @@
 # REPL design: sessions as event logs
 
-Status: proposal, 2027-01-01. Nothing here is built. Once it is accepted, the decisions move to
-section 8 of [DESIGN.md](DESIGN.md), which describes what exists.
+Status: in progress, 2027-01-01. Section 12 says which steps are done. What is built is described in
+sections 7 and 8 of [DESIGN.md](DESIGN.md).
 
 ## 1. Summary
 
@@ -276,9 +276,10 @@ An image is enough to make a runtime that goes on from a position:
 - the memory, up to the end of what was handed out
 - all globals of the session
 - the **private globals of each module**. String literals keep their addresses there. They aren't
-  exported now, and an image that lacked them would leak or share wrongly, so session modules must
-  export them
-- which module filled each slot of the table last
+  exported now, and a copy that lacked them would make its literals again, as blocks that stay. So
+  session modules must export them
+- the modules in order and the size of the table. Instantiating them in order fills its slots again
+- the root context, and what the host learned from patches for its checks of memory
 - the current namespace, `*1` and the compiler's revision
 
 Restoring makes a new store, instantiates the modules of the log in order without running their
@@ -293,9 +294,10 @@ can be told before a fork.
 
 ### 7.2 When images are made
 
-Before each form while memory is small, and otherwise every so many forms or seconds. The first limit
-to try is 4 MB, which should take less than a millisecond to copy. Measurements decide. None is made
-while code runs.
+Before each form while memory is small, and otherwise every so many forms or seconds. The prototype in
+`prototypes/images` took 0.25 ms to make an image of 13.5 MB and 0.8 ms to restore it, so the first
+limit to try is 16 MB. How many images are kept is limited by their size. None is made while code
+runs.
 
 ### 7.3 Forks
 
@@ -400,34 +402,30 @@ But the same addresses aren't needed. Pointers can be **moved** while bytes are 
 ### 10.2 One copy that moves pointers
 
 The host gets a single operation that knows layouts but not values: copy a value from one memory to
-another, and correct the pointers in it. An adapter's functions all have the same type:
+another, and correct the pointers in it. An adapter's functions all have one type if they are async,
+and another if not:
 
 ```wit
 interface adapter {
-  /// Where something in `bytes` must be changed once its address is known.
-  record passed {
-    /// The core values of the arguments, as the session's code passed them.
-    flat: list<u64>,
-    /// All blocks that they refer to, one after another.
-    bytes: list<u8>,
-    /// Places in `flat` and in `bytes` with an offset into `bytes`.
-    flat-pointers: list<u32>,
-    pointers: list<u32>,
-  }
-  call: async func(ticket: u32, function: u32, args: passed) -> result<u32>;
+  /// `passed` has the core values of the arguments, as the session's code passed them, then all
+  /// blocks that they refer to, and then the places of addresses in all that: `count` of them, from
+  /// `pointers` on. `finished` is how many results were copied since the last call.
+  call0: async func(ticket: u32, passed: list<u64>, pointers: u32, count: u32, finished: u32) -> u64;
+  call1: func(passed: list<u64>, pointers: u32, count: u32, finished: u32) -> u64;
   /// All of the adapter's memory, which the host reads without copying it.
   memory: func() -> list<u8>;
-  /// Gives up a result.
-  done: func(at: u32);
 }
 ```
 
-1. The host walks the arguments in session memory, and copies their blocks into `bytes`.
-2. The adapter adds the address at which `bytes` arrived to each pointer, and calls the real import.
+1. The host walks the arguments in session memory, and copies their blocks into `passed`.
+2. The adapter adds the address at which `passed` arrived to each pointer, and calls the real import.
    **Wasmtime lifts and lowers**, and checks strings, characters and cases as it does for any component.
-3. The result is in the adapter's memory. The host walks it there, through the list that `memory`
-   returned, with the same operation in the other direction. It allocates each block in the session with
-   its tag, and gives up the original.
+3. The result is in the adapter's memory. The answer is its address, with the size of memory in the
+   upper half. The host walks it there, through the list that `memory` returned, with the same
+   operation in the other direction. It allocates each block in the session with its tag.
+4. The next call says that the result was copied, and the adapter's memory is free again once nothing
+   is open. A call just for that would take as long as a small call itself: 16 µs, most of them for
+   the way into the store.
 
 A test with Wasmtime 52.0.1 showed that such a list stays a view: it sees later writes, also after
 memory has grown, but keeps its old length, so the host asks for it again then. Results are therefore
@@ -441,15 +439,17 @@ What this changes:
 - The adapter is `caller.rs` with a different entrance. Its cancellation and `stop` stay.
 - A chunk of a stream is a copy of the same kind, so bytes no longer become one `Val` each.
 
-**This may not save many lines.** The gain that is certain is that less code can disagree with
-Wasmtime. Whether it is also faster and shorter is what the prototype must show.
+The prototype needed about half the lines, before what 10.5 lists is added.
 
 ### 10.3 Resources and streams
 
-A handle means nothing in another component, so its number can't be copied. Handles go beside the
-bytes, in a list for each type with the places where they belong, and the adapter writes its own
-numbers there. For results, the host finds the numbers during its walk and asks the adapter to hand
-those handles over. What a call borrows is dropped by the adapter before it returns, as now.
+The adapter itself has the session's resources and its ends of streams. So a handle is a number that is
+copied like any other, and nothing has to be handed over. A function that borrows a resource gets it
+from the adapter directly, so nothing must be dropped after the call either. The prototype showed
+this for resources and for streams of bytes.
+
+A handle still means nothing in another adapter, and none after the components were started again. So
+the walk translates handles between the session's numbers and the adapter's.
 
 ### 10.4 Generations
 
@@ -461,20 +461,25 @@ This is also the answer to making **a new component for each form**. Components 
 would need a copy of all values, and atoms and closures would stop being the same. Forms stay core
 modules in one memory. The component that grows with each form is the shadow.
 
-### 10.5 The prototype decides
+### 10.5 What the prototype showed
 
-`prototypes/adapter` passes strings, nested lists, variants and results through sync and async calls.
-It goes on only if all of these hold:
+`prototypes/adapters` passes strings, nested lists, variants and results through sync and async calls,
+next to the code of now. **The bridge is replaced in R7**, because all conditions held:
 
 - Random values come back the same as through a built component.
-- A call with small arguments takes at most as long as now.
-- Bytes in streams are at least three times as fast as the 30 MB/s of M4.11.
-- Two async calls at a time, one of them cancelled, leak nothing in any memory.
-- The host can read the adapter's memory while other calls are open. So far that is tested only for
-  calls that aren't async.
-- What replaces `bridge.rs` and the changed part of `caller.rs` isn't longer than what it replaces.
+- A call with small arguments takes as long as now, and one with 1000 records a fifth of that.
+- Bytes in streams pass at 900 MB/s or more, without the session's own code. The condition was 90.
+- Two async calls at a time, one of them cancelled, leave nothing in any memory.
+- The host can read the adapter's memory while other calls are open.
+- It has about half the lines of what it replaces.
 
-If not, the bridge stays, and the findings go into DESIGN.md 8.3. Nothing else here depends on it.
+R7 must still solve these, which `FINDINGS.md` there explains:
+
+- the numbers of handles after the components were started again, and dropping what a call that never
+  started was given
+- functions of the host, which may be missing, so that not all can be in one adapter
+- memory while a call stays open for long
+- futures, and functions that belong to a world
 
 ## 11. Interfaces
 
@@ -594,14 +599,14 @@ Each can be merged by itself and leaves `abel repl` working.
 
 | | Step | Done when |
 |---|---|---|
-| R0 | Prototypes: adapters (10.5), and an image that is restored in a new store | The findings are written down, with a decision for each |
+| R0 (done) | Prototypes: adapters (10.5), and an image that is restored in a new store | The findings are written down, with a decision for each. Both go on |
 | R1 (done) | The patch, with commit and abort | The runtime doesn't name `State` or `Compiler`. All tests pass, and the times of 10.2 in DESIGN.md hold |
 | R2 (done) | The engine. Terminal and editors use it | There is one evaluation loop. The tests of protocol 1 pass unchanged |
 | R3 | The log, subscriptions, `--log` | A client that reconnects misses nothing. A process that is killed leaves a log that can be read |
 | R4 | The shadow, `:repl/build` | The time to evaluate a form is the same with and without it |
 | R5 | Images, forks, undo | The corpus gives the same results if each session is restored from an image after every form |
 | R6 | MCP | An agent can evaluate, fork and undo, and the engine didn't change for it |
-| R7 | Adapters, if R0 says so | `bridge.rs` no longer converts values. The corpus and random types pass |
+| R7 | Adapters | `bridge.rs` no longer converts values. The corpus and random types pass |
 | R8 | Journal and replay | A session with HTTP and timers replays offline with the same log |
 
 R4, R5 and R6 need R3 and not each other. Forking in R6 needs R5, and can come later. R7 only needs R0.

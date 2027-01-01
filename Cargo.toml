@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/*", "examples/embedding", "prototypes/m0"]
+members = ["crates/*", "examples/embedding", "prototypes/*"]
 # Zed compiles this one.
 exclude = ["editors/zed", "examples/embedding/store"]
 

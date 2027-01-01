@@ -1,0 +1,20 @@
+[package]
+name = "images"
+description = "Prototype R0: copying a session to another store"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+abel-compiler.workspace = true
+abel-session.workspace = true
+abel-syntax.workspace = true
+abel-wit.workspace = true
+wasm-encoder.workspace = true
+wasmparser.workspace = true
+wasmtime.workspace = true
+
+[lints]
+workspace = true
