@@ -13,7 +13,6 @@ use crate::DefId;
 use crate::compiler::{Compiler, Result, def_name, export_mark, head, implementations, one};
 use crate::infer::{Input, Output};
 use crate::layout::Layouts;
-use crate::library::CORE;
 use crate::modes::{Declared, Mark, Modes, mark, no_mark};
 use crate::op::Op;
 use crate::resolve::{
@@ -392,7 +391,7 @@ impl Compiler {
             Some(Dynamic::Type(id)) => *id,
             _ => {
                 let def = self.state.def(protocol);
-                let (name, form) = (format!("(Dyn {})", def.name), (*def.form).clone());
+                let (name, form) = (def.name.clone(), (*def.form).clone());
                 let def = Def {
                     deps: [protocol].into(),
                     part: Some(Part::Dynamic(protocol)),
@@ -432,9 +431,7 @@ impl Compiler {
             let (ns, name, span) = (def.namespace.clone(), def.name.clone(), def.span);
             let make = |kind| Form::new(kind, span);
             let symbol = |name: &str| make(Kind::Symbol(Symbol::plain(name)));
-            let dynamic = Symbol { namespace: Some(CORE.into()), name: "Dyn".into() };
-            let dynamic = make(Kind::List(vec![make(Kind::Symbol(dynamic)), symbol(&name)]));
-            let mut form = vec![symbol("extend"), symbol(&name), dynamic];
+            let mut form = vec![symbol("extend"), symbol(&name), symbol(&name)];
             for (method, id) in self.state.protocol_methods(*protocol).unwrap() {
                 // These names can't be written in source.
                 let params: Vec<_> =

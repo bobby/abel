@@ -707,7 +707,7 @@ fn dynamic_values_follow_their_protocol() {
     eval(s, SHOW);
     eval(s, "(def all [(dyn Show 1) (dyn Show (->Item \"i\"))])");
     eval(s, "(defn go [] (map show all))");
-    eval(s, "(defrecord Held [^(Dyn Show) any])");
+    eval(s, "(defrecord Held [^Show any])");
     eval(s, "(defn held [] (show (:any (->Held (dyn Show 1)))))");
     let before = eval(s, "(go)");
     // The same definition changes nothing, and another implementation is used at once.
@@ -720,7 +720,7 @@ fn dynamic_values_follow_their_protocol() {
     assert!(names.contains(&"go".to_owned()), "{names:?}");
     eval(s, "(extend Show s64 (show [self] \"n\") (size [self] self))");
     assert_eq!(eval(s, "[(held) (str (size (dyn Show 5)))]"), "[\"n\" \"5\"] : (Vec string)");
-    assert!(eval(s, "all").ends_with(": (Vec old (Dyn Show))"));
+    assert!(eval(s, "all").ends_with(": (Vec old Show)"));
     // A protocol can't lose its dynamic values while a type has them, but functions break.
     let text = "(defprotocol Show (show ^string [self ^Self other]))";
     assert!(fail(s, text).contains("`show` needs another `Self`, `other`"));
@@ -922,4 +922,21 @@ fn callers_are_checked_when_a_function_keeps_what_it_borrowed() {
     eval(s, keeps);
     let error = fail(s, "(pass t)");
     assert!(error.contains("`t` can't be given away"), "{error}");
+}
+
+/// The type of dynamic values can come from other namespaces, and from macros.
+#[test]
+fn a_protocol_is_a_type_elsewhere() {
+    let s = &mut session(&[(
+        "shapes",
+        "(ns shapes) (defprotocol Shape (area ^s64 [self])) (extend Shape s64 (area [n] n)) (defmacro by-area [name] (ok `(defn ~name ^s64 [^Shape ~'s] (area ~'s))))",
+    )]);
+    eval(s, "(ns app (:require [shapes :as sh :refer [Shape]]))");
+    assert_eq!(
+        eval(s, "(defn a [^sh/Shape s ^(Option Shape) o] (sh/area s))"),
+        "a : (Fn [Shape (Option Shape)] s64)"
+    );
+    assert_eq!(eval(s, "(a (dyn sh/Shape 5) (none))"), "5 : s64");
+    assert_eq!(eval(s, "(sh/by-area b) (b (dyn Shape 6))"), "6 : s64");
+    assert!(fail(s, "(defrecord Shape [^s64 x])").contains("`Shape` is already"));
 }

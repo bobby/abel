@@ -111,6 +111,11 @@ pub(super) fn parse_marked(
                 }
                 return Ok(ty);
             }
+            if state.def(id).class == Class::Protocol {
+                let (protocol, id) = dynamic_type(state, scope, form)?;
+                deps.extend([protocol, id]);
+                return Ok(state.type_of_def(id));
+            }
             let message = format!("`{symbol}` isn't a type");
             return Err(
                 Diagnostic::at(form.span, message, "").label(state.def(id).span, "defined here")
@@ -135,22 +140,20 @@ pub(super) fn parse_marked(
     }
     if let Some([head, args @ ..]) = form.list() {
         let mut defined = None;
-        let is_dynamic = head.symbol().and_then(core_name) == Some("Dyn");
         if let Some(symbol) = head.symbol()
             && let Some(id) = state.lookup_visible(scope, symbol, head.span)?
-            && state.def(id).class == Class::Type
         {
-            deps.insert(id);
-            defined = Some(state.type_of_def(id));
-        }
-        if is_dynamic && defined.is_none() {
-            let [protocol] = args else {
-                let message = format!("`Dyn` needs 1 protocol, found {}", args.len());
-                return Err(Diagnostic::at(form.span, message, "such as `(Dyn Show)`"));
-            };
-            let (protocol, id) = dynamic_type(state, scope, protocol)?;
-            deps.extend([protocol, id]);
-            return Ok(state.type_of_def(id));
+            match state.def(id).class {
+                Class::Type => {
+                    deps.insert(id);
+                    defined = Some(state.type_of_def(id));
+                }
+                Class::Protocol => {
+                    let message = format!("the type of the protocol `{symbol}` has no arguments");
+                    return Err(Diagnostic::at(form.span, message, format!("write `{symbol}`")));
+                }
+                _ => {}
+            }
         }
         let mut parse = |form: &Form| parse_part(state, scope, form, deps, vars, own);
         let (con, arity) = match head.symbol().and_then(core_name) {
@@ -213,7 +216,7 @@ pub(super) fn dynamic_type(
     match state.dynamics.get(&protocol) {
         Some(Dynamic::Type(id)) => Ok((protocol, *id)),
         Some(Dynamic::Unable(span, reason)) => {
-            let message = format!("`{symbol}` can't be used with `Dyn`");
+            let message = format!("`{symbol}` can't have dynamic values");
             Err(Diagnostic::at(form.span, message, "").label(*span, reason.clone()).note(
                 "which method is called is only known when the program runs, but not its types",
             ))
@@ -228,7 +231,7 @@ pub(super) fn unknown_type(form: &Form, head: &Form) -> Diagnostic {
     match head.name() {
         Some("~>") => Diagnostic::at(form.span, "`~>` marks the result of a function", "")
             .note("such as `(defn f ^(~> s64) [x] ...)` or `(Fn [s64] (~> s64))`"),
-        Some("Dyn") => diagnostic.note("`Dyn` is applied to a protocol, as in `(Dyn Show)`"),
+        Some("Dyn") => diagnostic.note("a protocol's name is the type of its dynamic values"),
         Some(SELF) => diagnostic.note("`Self` is only for the methods of a protocol"),
         Some("int" | "long" | "i64") => {
             diagnostic.note("Abel's integers are named as in WIT, such as `s64`")

@@ -857,9 +857,9 @@ impl Walk<'_, '_> {
                 }
                 None if self.is_dynamic(capture) => {
                     let ty = self.checker.state.show_type(&capture.ty);
-                    let message = format!("a `{ty}` can't be in a `Dyn`");
+                    let message = format!("a `{ty}` can't be a dynamic value");
                     let diagnostic = Diagnostic::at(capture.span, message, "")
-                        .note("it has one owner, but a `Dyn` can have several")
+                        .note("it has one owner, but a dynamic value can have several")
                         .note(format!(
                             "a record with a `(Shared {ty})` can implement the protocol instead"
                         ));

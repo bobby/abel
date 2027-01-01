@@ -70,10 +70,7 @@ const DEFINITIONS: &[&[&str]] = &[
     &["(defn a [] (show 1))", "(defn a [] (mark (->Item \"i\")))", "(defn a [] (help true))"],
     &["(defn b [] (show (some-box 1)))", "(defn b [] (show (some-box (->Item \"i\"))))"],
     &["(defn c [] (mark (some-box \"s\")))", "(defn c [] (show (->Item \"i\")))"],
-    &[
-        "(defrecord Held [^(Dyn Show) any])",
-        "(defrecord Held [^(Vec (Dyn Show)) all ^(Dyn Show) any])",
-    ],
+    &["(defrecord Held [^Show any])", "(defrecord Held [^(Vec Show) all ^Show any])"],
     &[
         "(defn held [] (->Held (dyn Show (->Item \"i\"))))",
         "(defn held [] (->Held (dyn Show (some-box 1))))",

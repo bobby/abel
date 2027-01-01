@@ -56,7 +56,7 @@ pub(crate) struct Asleep {
     pub needs: BTreeSet<String>,
 }
 
-/// The type `(Dyn P)`.
+/// The type of a protocol's dynamic values, which has its name.
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) enum Dynamic {
     /// A hidden record with a function for each method.

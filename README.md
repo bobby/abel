@@ -210,11 +210,11 @@ Protocols are implemented for types, and calls are resolved when compiling:
   (show [self] (:name self)))
 ```
 
-`dyn` makes values of different types fit in one collection. Calls then find the
-implementation when the program runs:
+`dyn` makes values of different types fit in one collection. Their type is the protocol's name,
+and calls find the implementation when the program runs:
 
 ```clojure
-(def shown [(dyn Show "tea") (dyn Show (some "milk"))])  ; a (Vec (Dyn Show))
+(def shown [(dyn Show "tea") (dyn Show (some "milk"))])  ; a (Vec Show)
 (map show shown)  ;=> ["tea" "milk"]
 ```
 

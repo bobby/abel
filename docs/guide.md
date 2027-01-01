@@ -903,7 +903,7 @@ a time. `spawn`, `par` and `select` take the place of `future`, `pmap` and `alt!
 waits needs no `go` around it.
 
 **Protocols are for types that are known when compiling.** To mix several in one collection, wrap each
-in `dyn`:
+in `dyn`. The type of such a value is the protocol's name:
 
 ```clojure repl
 user=> (defprotocol Area (area ^f64 [self]))
@@ -916,7 +916,13 @@ user=> (defrecord Circle [^f64 radius]
 ; Circle : type
 user=> (map area [(dyn Area (->Square 2.0)) (dyn Area (->Circle 1.0))])
 [4.0 3.0]
+user=> (defn total [^(Vec Area) all] (reduce + 0.0 (map area all)))
+; total : (Fn [(Vec Area)] f64)
 ```
+
+So `[^Area a]` is a parameter for values whose type is only known when the program runs. Without a
+type, a parameter takes any type that has what the function calls, and nothing is wrapped. That is
+the usual way.
 
 **Macros return a `Result`.** Then they can reject what they are given with a message of their own.
 They see syntax, with its place in the source, instead of lists:
