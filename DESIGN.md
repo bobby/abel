@@ -10,7 +10,7 @@ components. It uses bare WebAssembly with linear memory: no WasmGC and no large
 runtime. It can import and export any WIT world, and it has a REPL that starts
 quickly.
 
-Its sibling, [Suss](../suss), brings Clojure's semantics to WasmGC. Abel borrows
+Its sibling, [Suss](https://github.com/bobby/suss), brings Clojure's semantics to WasmGC. Abel borrows
 Clojure's surface and its approach to state, but not its dynamic typing, and it
 does not promise Clojure compatibility.
 

@@ -874,8 +874,10 @@ ok     shop.core-test/prices
 
 ## Differences from Clojure
 
-Most of what you know works: the syntax, `let`, `loop`, `->`, `for`, transducers, atoms, macros, and
-the names in the core library. This is what doesn't.
+The syntax is the same, and so are `let`, `loop`, `->`, `for`, `#(...)`, transducers, atoms and macros.
+Many functions have the names that you know. But types change how programs are written, and some of
+what is common in Clojure isn't there at all. This is what differs. If you write a name that only
+Clojure has, the message says what to use instead.
 
 **Types are checked before anything runs.** You can use most code from a tutorial without writing a
 type, but a vector can't hold a number and a string. Use a record for things that belong together, a
@@ -915,7 +917,9 @@ user=> (let [(tuple n text) (tuple 1 "one")] (str text n))
 "one1"
 ```
 
-**There are no exceptions.** Functions that can fail return a `Result`, and `?` passes failures on.
+**There are no exceptions.** There is no `try`, `throw` or `ex-info`. Functions that can fail return a
+`Result`, and `?` passes failures on. A mistake in the program, such as an index that is too large,
+stops it, and nothing can catch that.
 
 **Numbers don't grow.** `s64` is what Clojure's `long` is, and there are no ratios or big integers.
 `/` always gives a decimal number. An `s64` must be converted for that, because a large one would be
@@ -952,7 +956,20 @@ user=> (into [] (comp (map inc) (filter even?) (take 2)) (range 1000000))
 **`^` always gives a type or a property.** `^string name` is checked, and isn't a hint. `^:private` and
 the like are as in Clojure, but one that Abel doesn't know is an error. A function's result type goes before its parameters.
 
-**A function has one parameter vector.** There are no functions with several arities.
+**A function has one parameter vector, and its length is fixed.** There are no functions with several
+arities, no `& rest` and no `apply`. Only macros take any number of forms. Give a function a vector
+instead.
+
+**`require` is only for `ns`.** What a file needs is at its start:
+`(ns my.app (:require [abel.time :as time]))`. There is no `(require ...)`, `:use` or `:import`.
+
+**There are no multimethods.** A `defvariant` with `match` takes their place if all cases are known, and
+a protocol if others can add some.
+
+**There are no regular expressions.** `abel.string` can split, search and replace plain text.
+
+**Keywords are mostly for fields and keys.** `(:name item)` works, but a keyword isn't a function that
+can be passed on: write `(map #(:name %) items)`.
 
 **`binding` needs no conveyance.** It works as in Clojure, and every task starts with what is bound
 where it is started. There is no `set!`, so put an atom in the definition if it must change.
