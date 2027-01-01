@@ -13,6 +13,7 @@ use crate::DefId;
 use crate::compiler::{Compiler, Result, def_name, export_mark, head, implementations, one};
 use crate::infer::{Input, Output};
 use crate::layout::Layouts;
+use crate::library::CORE;
 use crate::modes::{Declared, Mark, Modes, mark, no_mark};
 use crate::op::Op;
 use crate::resolve::{
@@ -33,6 +34,8 @@ pub(crate) enum Part {
     Method(DefId),
     /// The type of a protocol's dynamic values.
     Dynamic(DefId),
+    /// The function that makes a protocol's dynamic values where they are expected.
+    Maker(DefId),
     /// The protocol, and the type that implements it as it was written.
     Implementation(DefId, Arc<Form>),
 }
@@ -69,7 +72,7 @@ struct Reduced {
 }
 
 impl State {
-    fn type_head(&self, ty: &Type) -> Option<Head> {
+    pub(crate) fn type_head(&self, ty: &Type) -> Option<Head> {
         Some(match ty {
             Type::Prim(prim) => Head::Prim(*prim),
             Type::Con(Con::Named(named), _) if self.is_current(named.id) => {
@@ -383,12 +386,17 @@ impl Compiler {
 
     /// Makes the type of a protocol's dynamic values, or remembers why there is none.
     fn declare_dynamic(&mut self, protocol: DefId, forms: &[Form]) {
+        let old = self.state.dynamics.get(&protocol).cloned();
         if let Some((span, reason)) = forms.iter().find_map(not_dynamic) {
+            if let Some(Dynamic::Type(_, maker)) = old {
+                // Nothing new can call it.
+                self.state.def_mut(maker).deps.clear();
+            }
             self.state.dynamics.insert(protocol, Dynamic::Unable(span, reason));
             return;
         }
-        let id = match self.state.dynamics.get(&protocol) {
-            Some(Dynamic::Type(id)) => *id,
+        let (id, maker) = match old {
+            Some(Dynamic::Type(id, maker)) => (id, maker),
             _ => {
                 let def = self.state.def(protocol);
                 let (name, form) = (def.name.clone(), (*def.form).clone());
@@ -398,11 +406,33 @@ impl Compiler {
                     ..Def::new(&def.namespace, &name, def.span, form, Class::Type)
                 };
                 self.state.defs.push(def.into());
-                DefId(self.state.defs.len() as u32 - 1)
+                let id = DefId(self.state.defs.len() as u32 - 1);
+                let maker = self.maker(protocol);
+                self.state.defs.push(maker.into());
+                (id, DefId(id.0 + 1))
             }
         };
-        self.state.dynamics.insert(protocol, Dynamic::Type(id));
+        self.state.dynamics.insert(protocol, Dynamic::Type(id, maker));
         self.renew_dynamic(id);
+    }
+
+    /// `(defn f [x] (dyn Protocol x))`, with names that can't be written in source.
+    fn maker(&self, protocol: DefId) -> Def {
+        let def = self.state.def(protocol);
+        let make = |kind| Form::new(kind, def.span);
+        let symbol = |name: &str| make(Kind::Symbol(Symbol::plain(name)));
+        let core = |name: &str| {
+            make(Kind::Symbol(Symbol { namespace: Some(CORE.into()), name: name.into() }))
+        };
+        let (name, value) = (format!("(dyn {})", def.name), symbol("(value)"));
+        let body = vec![core("dyn"), symbol(&def.name), value.clone()];
+        let params = make(Kind::Vector(vec![value]));
+        let form = vec![symbol("defn"), symbol(&name), params, make(Kind::List(body))];
+        Def {
+            param_spans: vec![def.span],
+            part: Some(Part::Maker(protocol)),
+            ..Def::new(&def.namespace, &name, def.span, make(Kind::List(form)), Class::Function)
+        }
     }
 
     /// Gives dynamic values a new type, whose functions `define_protocols` adds.
@@ -421,12 +451,15 @@ impl Compiler {
         self.state.types.push(Arc::new(new));
     }
 
-    /// Implements protocols for their own dynamic values. Returns the methods, which must then
-    /// be compiled.
+    /// Implements protocols for their own dynamic values. Returns the methods and what makes
+    /// such values, which must then be compiled.
     pub(crate) fn implement_dynamics(&mut self, protocols: &[DefId]) -> Result<Vec<DefId>> {
         let mut all = Vec::new();
         for protocol in protocols {
-            let Some(Dynamic::Type(_)) = self.state.dynamics.get(protocol) else { continue };
+            let Some(Dynamic::Type(_, maker)) = self.state.dynamics.get(protocol) else {
+                continue;
+            };
+            all.push(*maker);
             let def = self.state.def(*protocol);
             let (ns, name, span) = (def.namespace.clone(), def.name.clone(), def.span);
             let make = |kind| Form::new(kind, span);
@@ -473,7 +506,7 @@ impl Compiler {
             if found.len() < methods.len() {
                 continue;
             }
-            if let Some(Dynamic::Type(id)) = self.state.dynamics.get(protocol) {
+            if let Some(Dynamic::Type(id, _)) = self.state.dynamics.get(protocol) {
                 let id = *id;
                 let fields = methods.keys().zip(&found).map(|(name, (generic, declared, ret))| {
                     let Signature { params, ret: result, suspension } = &generic.signature;

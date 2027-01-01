@@ -448,7 +448,7 @@ impl Compiler {
                 resolver.at_prompt = c.at_prompt;
                 let mut body = resolver.value("result", None, form)?;
                 c.expansions.append(&mut body.expansions);
-                let deps = body.deps.clone();
+                let mut deps = body.deps.clone();
                 let input = Input {
                     id: None,
                     name: "result".into(),
@@ -457,7 +457,8 @@ impl Compiler {
                     concrete: true,
                     implementation: None,
                 };
-                let Solved { mut all, requests, needs } = infer(&c.state, &[input])?;
+                let Solved { mut all, requests, needs, hidden } = infer(&c.state, &[input])?;
+                deps.extend(hidden.into_iter().map(|(_, id)| id));
                 let errors = c.check_needs(&needs);
                 if !errors.is_empty() {
                     return Err(errors);

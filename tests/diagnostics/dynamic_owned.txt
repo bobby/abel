@@ -1,0 +1,6 @@
+error: a `Token` can't be a dynamic value
+ --> dynamic_owned.abel:6:21
+6 | (defn owned [] (one (->Token 1)))
+  |                     ^^^^^^^^^^^
+  = it has one owner, but a dynamic value can have several
+  = a record with a `(Shared Token)` can implement the protocol instead

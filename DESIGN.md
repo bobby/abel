@@ -302,13 +302,13 @@ per pair. A protocol method that may suspend must say so in its declaration, wit
   method.
 
 The name of a protocol is also a type. `^Show x` is a dynamic value, of which only the protocol is
-known, and `(dyn Show y)` makes one. So one
-collection can hold values of different types, and a call finds the implementation when the
-program runs:
+known. So one collection can hold values of different types, and a call finds the implementation
+when the program runs. A value becomes dynamic where a protocol was written as its type:
 
 ```clojure
-(def shown [(dyn Show 1) (dyn Show (->Item "tea" 2))])
-(map show shown)
+(defrecord Menu [^string title ^(Vec Show) entries])
+(def menu (->Menu "today" [1 (->Item "tea" 2)]))
+(map show (:entries menu))
 ```
 
 - `^Show` is not a limit on a type variable. `(defn describe [^Show x] ...)` is one function that
@@ -317,8 +317,21 @@ program runs:
   write `dyn` in the type to tell these apart. Abel doesn't, because it writes no limits.
 - This used to be written `(Dyn Show)`. The shorter name says the same, and is what other
   languages with interfaces do. A type and a protocol in one namespace can't share a name anyway.
-- Nothing becomes a dynamic value by itself, because the call through it costs more and the value
-  is copied to the heap.
+- This is the rule that numbers have (section 3.2): a place whose type is known converts what is
+  put there. Such places are arguments, fields, results, and bindings with an annotation. The
+  type is passed on to what gives the value: the branches of `if` and `match`, the last
+  expression of `let` and `do`, and the parts of a literal or a constructor, such as
+  `[(->Square 2.0) (->Circle 1.0)]` for a `(Vec Shape)`. The order of expressions doesn't matter.
+- Only the value itself is converted. A `(Vec Square)` that exists is never a `(Vec Shape)`, since
+  that would copy all of it, and a function for one isn't a function for the other. The errors
+  show what to write instead.
+- Without a type that was written, nothing becomes dynamic. `[(->Square 2.0) (->Circle 1.0)]`
+  alone is an error, which suggests the annotation if the types share a protocol. `(dyn Show x)`
+  makes a dynamic value where no type is expected. `(get shapes k (->Square 1.0))` needs it too,
+  because the type of the default is a type variable that `shapes` decides.
+- Before, only `dyn` made dynamic values, because a call through one costs more and the value is
+  copied to the heap. But that cost appears only where somebody wrote a protocol as a type, and
+  writing it again at each value said nothing new.
 - The type `Show` implements the protocol `Show` itself, so generic code works with it as with any other
   type. It implements no other protocol unless `extend` says so. To have several, a protocol
   can have the methods of all.

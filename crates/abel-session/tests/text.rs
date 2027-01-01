@@ -215,7 +215,7 @@ fn readers_agree() {
         let text = format!("[{text}\n]");
         let file = Sources::default().add("test", &*text);
         let expected = match read_all(file, &text) {
-            Ok(forms) if forms.len() == 1 => format!("'{}", forms[0]),
+            Ok(forms) if forms.len() == 1 && integers_fit(&forms[0]) => format!("'{}", forms[0]),
             _ => "error".to_owned(),
         };
         cases.push((text, expected));
@@ -252,6 +252,8 @@ fn readers_agree() {
         "9223372036854775807 9223372036854775808",
         "-9223372036854775808",
         "18446744073709551615",
+        "18446744073709551616",
+        "`(a -9223372036854775809)",
         "1e308 1e309",
         "##Inf ##-Inf ##NaN",
         "##foo",
@@ -333,6 +335,19 @@ fn readers_agree() {
             assert_eq!(found, "true", "{text}\nexpected {expected}");
         }
     }
+}
+
+/// Whether each integer has a type that holds it. The compiler's reader takes larger ones, so
+/// that the error can name the type that is needed, but reading text at run time doesn't.
+fn integers_fit(form: &Form) -> bool {
+    let fits = match &form.kind {
+        Kind::Int(value) => (i128::from(i64::MIN)..=i128::from(u64::MAX)).contains(value),
+        Kind::List(all) | Kind::Vector(all) | Kind::Map(all) | Kind::Set(all) => {
+            all.iter().all(integers_fit)
+        }
+        _ => true,
+    };
+    fits && form.meta.iter().all(integers_fit)
 }
 
 const TYPES: &str = "

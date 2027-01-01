@@ -7,14 +7,22 @@
 //! until they are known. If inference comes to a halt, `decide` settles what is left. It
 //! considers all remaining uses of a type together, so the order of expressions doesn't
 //! matter.
+//!
+//! Where a protocol was written as the type of something, a value whose type implements it
+//! becomes dynamic. Only a declared type does that, and it is passed on to what gives the value:
+//! the branches of an `if`, or the items of a literal. So this doesn't depend on the order of
+//! expressions either.
 
 use super::{Engine, Node, Pending, Reason, Shape, Ty, result_span};
+use crate::DefId;
 use crate::ir;
 use crate::op::Op;
 use crate::resolve::{Expr, ExprKind};
-use crate::types::{Mask, Prim, Type};
+use crate::state::Dynamic;
+use crate::types::{Con, Mask, Prim, ProtocolName, Type};
 use abel_syntax::{Diagnostic, Span};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Literal {
@@ -46,6 +54,8 @@ pub(super) struct Join<'a> {
 enum Rule<'a> {
     /// The type is decided elsewhere. There is one part.
     Expected,
+    /// The same, for a type that was written. A value can become dynamic for it.
+    Declared,
     /// The table decides it, and it must be one of these.
     Operands { accepts: Mask, name: &'a str },
     /// The arguments for a parameter that is only a type variable. The variable may be
@@ -127,6 +137,126 @@ impl<'a> Engine<'a> {
         self.require(Pending::Join(Join { parts: vec![part], to, rule: Rule::Expected }));
     }
 
+    /// Infers an expression for a type that something else decides, such as the field of a
+    /// record. If that was declared with a protocol, the value can become dynamic.
+    pub(super) fn awaited_type(&mut self, expr: &'a Expr, to: Ty) {
+        let part = self.part(expr);
+        let rule = Rule::Declared;
+        self.require(Pending::Join(Join { parts: vec![part], to, rule }));
+    }
+
+    /// Infers an expression where a type was declared.
+    pub(super) fn declared(&mut self, expr: &'a Expr, to: Ty, declared: &Type) {
+        if !self.state.has_dynamic(declared) {
+            return self.expect(expr, to);
+        }
+        if !self.pass_on(expr, to, declared) {
+            return self.awaited_type(expr, to);
+        }
+        self.types[self.current].exprs[expr.id] = to;
+        self.types[self.current].spans[expr.id] = Some(expr.span);
+    }
+
+    /// Passes a declared type on to the expressions that give the value or its parts. Returns
+    /// whether there are such expressions.
+    fn pass_on(&mut self, expr: &'a Expr, to: Ty, declared: &Type) -> bool {
+        match &expr.kind {
+            ExprKind::If(condition, then, other, head) => {
+                self.condition(condition, *head);
+                self.declared(then, to, declared);
+                self.declared(other, to, declared);
+            }
+            ExprKind::Match(value, arms) => {
+                let ty = self.expr(value);
+                for (pattern, body) in arms {
+                    self.pattern(pattern, ty);
+                    self.declared(body, to, declared);
+                }
+            }
+            ExprKind::Let(bindings, body) => {
+                self.bindings(bindings);
+                self.declared(body, to, declared);
+            }
+            ExprKind::Do(first, last) => {
+                for expr in first {
+                    self.expr(expr);
+                }
+                self.declared(last, to, declared);
+            }
+            ExprKind::Loop(id, _, bindings, body) => {
+                self.bindings(bindings);
+                self.types[self.current].loops.insert(*id, to);
+                self.declared(body, to, declared);
+            }
+            ExprKind::Array(all) | ExprKind::Vector(all) | ExprKind::Set(all) => {
+                let con = match &expr.kind {
+                    ExprKind::Vector(_) => self.state.core_con("Vec"),
+                    ExprKind::Set(_) => self.state.core_con("Set"),
+                    _ => Con::Array,
+                };
+                let Some([(item, declared)]) = self.parts_of(con, to, declared) else {
+                    return false;
+                };
+                all.iter().for_each(|expr| self.declared(expr, item, &declared));
+                if let ExprKind::Set(_) = &expr.kind {
+                    self.compare_items(item, "#{}", all.first(), expr.span);
+                }
+            }
+            ExprKind::Map(entries) => {
+                let con = self.state.core_con("Map");
+                let Some(parts) = self.parts_of::<2>(con, to, declared) else { return false };
+                for (index, expr) in entries.iter().enumerate() {
+                    let (ty, declared) = &parts[index % 2];
+                    self.declared(expr, *ty, declared);
+                }
+                self.compare_items(parts[0].0, "{}", entries.first(), expr.span);
+            }
+            ExprKind::Op(Op::Atom, _, _, all) => {
+                let Some([(item, declared)]) = self.parts_of(Con::Atom, to, declared) else {
+                    return false;
+                };
+                all.iter().for_each(|expr| self.declared(expr, item, &declared));
+            }
+            ExprKind::Make(maker, name, args) => {
+                let Type::Con(con, arguments) = declared else { return false };
+                let (ty, fields) = self.maker(*maker, args.len(), expr.span);
+                let Shape::Con(own, _) = self.shape(ty) else { unreachable!() };
+                if own != con || fields.len() != args.len() {
+                    return false;
+                }
+                self.unify(ty, to, expr.span);
+                let tys = self.explain_fields(&fields, name);
+                for ((arg, field), ty) in args.iter().zip(&fields).zip(tys) {
+                    let declared = field.declared.substitute(arguments);
+                    let is_open = matches!(field.declared, Type::Var(_));
+                    if is_open && !self.state.has_dynamic(&declared) {
+                        // As if nothing was declared around it.
+                        let found = self.expr(arg);
+                        self.unify(found, ty, result_span(arg));
+                    } else {
+                        self.declared(arg, ty, &declared);
+                    }
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// The arguments of a type, if it is a certain one.
+    fn parts_of<const N: usize>(
+        &self,
+        con: Con,
+        ty: Ty,
+        declared: &Type,
+    ) -> Option<[(Ty, Type); N]> {
+        let (Type::Con(known, declared), Shape::Con(_, parts)) = (declared, self.shape(ty)) else {
+            return None;
+        };
+        let parts: Vec<_> = parts.iter().copied().zip(declared.iter().cloned()).collect();
+        parts.try_into().ok().filter(|_| *known == con)
+    }
+
     /// Infers arguments for parameters that are written with type variables.
     pub(super) fn arguments(&mut self, args: &'a [Expr], params: &[Type], vars: &[Ty], tys: &[Ty]) {
         let accepts: Vec<_> = vars.iter().map(|var| number(self.shape(*var))).collect();
@@ -137,7 +267,7 @@ impl<'a> Engine<'a> {
                     let part = self.part(arg);
                     shared.entry(*var).or_default().push(part);
                 }
-                _ => self.expect(arg, *ty),
+                _ => self.declared(arg, *ty, param),
             }
         }
         for (var, parts) in shared {
@@ -221,7 +351,7 @@ impl<'a> Engine<'a> {
         }
         match join.rule {
             // Report a type that doesn't fit where it is used.
-            Rule::Expected => self.unify(first.ty, join.to, first.span),
+            Rule::Expected | Rule::Declared => self.unify(first.ty, join.to, first.span),
             Rule::Shared { .. } => {
                 for part in &join.parts {
                     self.unify(part.ty, join.to, part.span);
@@ -241,15 +371,17 @@ impl<'a> Engine<'a> {
 
     /// Decides what to convert to if enough is known, returning whether it was.
     pub(super) fn try_join(&mut self, join: &Join<'a>) -> bool {
-        if let Rule::Expected = join.rule {
-            return self.try_expected(join);
+        match join.rule {
+            Rule::Expected => return self.try_expected(join),
+            Rule::Declared => return self.try_declared(join),
+            _ => {}
         }
         if let Rule::Shared { elsewhere: true, .. } = join.rule {
             let shape = self.shape(join.to);
             let is_decided = shape.is_decided() || is_other(shape);
             for part in join.parts.iter().filter(|_| is_decided) {
                 let parts = vec![*part];
-                self.require(Pending::Join(Join { parts, to: join.to, rule: Rule::Expected }));
+                self.require(Pending::Join(Join { parts, to: join.to, rule: Rule::Declared }));
             }
             return is_decided;
         }
@@ -409,6 +541,64 @@ impl<'a> Engine<'a> {
         }
     }
 
+    fn try_declared(&mut self, join: &Join<'a>) -> bool {
+        let part = join.parts[0];
+        let ((from, from_shape, _), (to, to_shape, _)) = (self.root(part.ty), self.root(join.to));
+        let dynamic = match to_shape {
+            Shape::Con(con, _) => self.state.dynamic(con),
+            // It may turn out to be a protocol.
+            Shape::Any if self.may_become_dynamic(from_shape) => return false,
+            _ => None,
+        };
+        let Some((protocol, maker)) = dynamic.filter(|_| from != to) else {
+            return self.try_expected(join);
+        };
+        match from_shape {
+            Shape::Any => return false,
+            Shape::Con(..) if from_shape == to_shape => self.equate(join),
+            _ => {
+                let name = self.state.def(protocol).name.clone();
+                let why = vec![(part.span, format!("a `{name}` is expected here"))];
+                let protocol = Arc::new(ProtocolName { id: protocol, name });
+                self.needs.push((part.ty, protocol, why));
+                self.hidden.push((part.index, maker));
+                self.convert_parts(join);
+            }
+        }
+        true
+    }
+
+    /// The protocols with dynamic values that a type implements, if its arguments do what they
+    /// must, with what makes those values.
+    pub(super) fn implements(&self, shape: &Shape) -> impl Iterator<Item = (DefId, DefId)> {
+        let ty = match shape {
+            Shape::Scalar(mask) => mask.single().map(Type::from),
+            Shape::Con(con, parts) => {
+                let parts = (0..parts.len() as u32).map(Type::Var);
+                Some(Type::new(con.clone(), parts))
+            }
+            _ => None,
+        };
+        let head = ty.and_then(|ty| self.state.type_head(&ty));
+        let mut all: Vec<_> = (self.state.dynamics.iter())
+            .filter_map(|(protocol, dynamic)| match (dynamic, &head) {
+                (Dynamic::Type(_, maker), Some(head)) => {
+                    let key = (*protocol, head.clone());
+                    self.state.implementations.contains_key(&key).then_some((*protocol, *maker))
+                }
+                _ => None,
+            })
+            .collect();
+        all.sort();
+        all.into_iter()
+    }
+
+    /// Whether a value could become dynamic, if that is what its place needs.
+    fn may_become_dynamic(&self, shape: &Shape) -> bool {
+        // Numbers wait for the type in any case.
+        number(shape).is_none() && self.implements(shape).next().is_some()
+    }
+
     fn try_expected(&mut self, join: &Join<'a>) -> bool {
         let part = join.parts[0];
         let ((from, from_shape, _), (to, to_shape, _)) = (self.root(part.ty), self.root(join.to));
@@ -446,6 +636,22 @@ impl<'a> Engine<'a> {
     pub(super) fn decide(&mut self) {
         loop {
             self.solve();
+            // A place whose type only follows from the value, or the other way around. More
+            // can follow from that, also for numbers.
+            let is_open = |pending: &Pending| match pending {
+                Pending::Join(join) if matches!(join.rule, Rule::Declared) => {
+                    let (from, to) = (self.shape(join.parts[0].ty), self.shape(join.to));
+                    (*from == Shape::Any) != (*to == Shape::Any)
+                        && number(from).is_none()
+                        && number(to).is_none()
+                }
+                _ => false,
+            };
+            if let Some(index) = self.pending.iter().position(is_open) {
+                let Pending::Join(join) = self.pending.remove(index) else { unreachable!() };
+                self.equate(&join);
+                continue;
+            }
             let is_deref = |pending: &Pending| matches!(pending, Pending::Deref { .. });
             if let Some(index) = self.pending.iter().position(is_deref) {
                 let pending = self.pending.remove(index);
@@ -464,7 +670,7 @@ impl<'a> Engine<'a> {
             // What an operation returns follows from its operands, unless nothing is
             // known about those.
             let results: Vec<_> = (joins.iter())
-                .filter(|join| !matches!(join.rule, Rule::Expected))
+                .filter(|join| !matches!(join.rule, Rule::Expected | Rule::Declared))
                 .map(|join| self.root(join.to).0)
                 .collect();
             if self.settle_shared(&joins)
@@ -505,7 +711,7 @@ impl<'a> Engine<'a> {
                 let list = if is_upper { &mut uses.upper } else { &mut uses.lower };
                 list.extend(types);
             };
-            if let Rule::Expected = join.rule {
+            if let Rule::Expected | Rule::Declared = join.rule {
                 let part = join.parts[0];
                 if let Some(to) = to
                     && is_open(part.ty)
@@ -616,9 +822,15 @@ impl<'a> Engine<'a> {
         self.convert(value, to)
     }
 
-    fn convert(&self, value: ir::Expr, to: Type) -> ir::Expr {
+    fn convert(&mut self, value: ir::Expr, to: Type) -> ir::Expr {
         if value.ty == to {
             return value;
+        }
+        if let Type::Con(con, _) = &to
+            && let Some((_, maker)) = self.state.dynamic(con)
+        {
+            let (span, callee) = (value.span, self.instance(maker, vec![value.ty.clone()]));
+            return ir::Expr::new(to, span, ir::ExprKind::Call(callee, vec![value]));
         }
         let (span, op) = (value.span, Op::Convert(to.prim()));
         ir::Expr::new(to, span, ir::ExprKind::Op(op, vec![value]))

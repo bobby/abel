@@ -187,7 +187,7 @@
 (let [x Show] x)
 ;=> error: `Show` is a protocol, not a value
 (let [^Show x 1] x)
-;=> error: expected `Show`, found a number
+;=> #<dyn Show> : Show
 
 ; A method that may suspend says so.
 (defprotocol Source (pull ^(~> s64) [self]) (peek ^s64 [self]))

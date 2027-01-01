@@ -59,8 +59,9 @@ pub(crate) struct Asleep {
 /// The type of a protocol's dynamic values, which has its name.
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) enum Dynamic {
-    /// A hidden record with a function for each method.
-    Type(DefId),
+    /// A hidden record with a function for each method, and the function that makes one of a
+    /// value, for places that expect one.
+    Type(DefId, DefId),
     /// There is none, because of the method at the span.
     Unable(Span, String),
 }
@@ -402,6 +403,29 @@ impl State {
     /// Whether a type is that of a protocol's dynamic values.
     pub(crate) fn is_dynamic(&self, id: TypeId) -> bool {
         matches!(self.def(self.type_def(id).def).part, Some(Part::Dynamic(_)))
+    }
+
+    /// The protocol whose dynamic values have a type, and the function that makes them.
+    pub(crate) fn dynamic(&self, ty: &Con) -> Option<(DefId, DefId)> {
+        let Con::Named(named) = ty else { return None };
+        let Some(Part::Dynamic(protocol)) = self.def(self.type_def(named.id).def).part else {
+            return None;
+        };
+        match self.dynamics.get(&protocol) {
+            Some(Dynamic::Type(_, maker)) => Some((protocol, *maker)),
+            _ => None,
+        }
+    }
+
+    /// Whether a type has dynamic values in it. Those in the fields of a record don't matter.
+    pub(crate) fn has_dynamic(&self, ty: &Type) -> bool {
+        let Type::Con(con, parts) = ty else { return false };
+        self.dynamic(con).is_some() || parts.iter().any(|part| self.has_dynamic(part))
+    }
+
+    /// Whether a function makes dynamic values where they are expected.
+    pub(crate) fn makes_dynamic(&self, id: DefId) -> bool {
+        matches!(self.def(id).part, Some(Part::Maker(_)))
     }
 
     /// The protocol whose dynamic values a type has.

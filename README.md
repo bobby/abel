@@ -210,12 +210,13 @@ Protocols are implemented for types, and calls are resolved when compiling:
   (show [self] (:name self)))
 ```
 
-`dyn` makes values of different types fit in one collection. Their type is the protocol's name,
-and calls find the implementation when the program runs:
+A protocol's name is also a type, for values of different types. Calls find the implementation when
+the program runs:
 
 ```clojure
-(def shown [(dyn Show "tea") (dyn Show (some "milk"))])  ; a (Vec Show)
-(map show shown)  ;=> ["tea" "milk"]
+(defn show-all [^(Vec Show) all] (map show all))
+
+(show-all ["tea" (some "milk") (->Item "cake")])  ;=> ["tea" "milk" "cake"]
 ```
 
 Macros are written as in Clojure, but return a `Result`, so that they can reject their

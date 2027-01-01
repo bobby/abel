@@ -1,0 +1,54 @@
+error: expected `Square`, found `Circle`
+ --> dynamic_expected.abel:9:32
+9 | (defn mixed [] [(->Square 1.0) (->Circle 1.0)])
+  |                 -------------- this is `Square`
+  |                                ^^^^^^^^^^^^^^ this is `Circle`
+  = both implement `Shape`, so they can be together where the type is given, as in `^Shape` or `^(Vec Shape)`
+
+error: expected `Square`, found `Circle`
+  --> dynamic_expected.abel:10:41
+10 | (defn branches [b] (if b (->Square 1.0) (->Circle 1.0)))
+   |                          -------------- this is `Square`
+   |                                         ^^^^^^^^^^^^^^ this is `Circle`
+   = both implement `Shape`, so they can be together where the type is given, as in `^Shape` or `^(Vec Shape)`
+
+error: expected `(Vec Shape)`, found `(Vec Square)`
+  --> dynamic_expected.abel:11:47
+ 8 | (defn total [^(Vec Shape) all] (reduce + 0.0 (map area all)))
+   |                           --- `total` takes `(Vec Shape)` here
+   ...
+11 | (defn existing [^(Vec Square) squares] (total squares))
+   |                  ------------ declared `(Vec Square)` here
+   |                                               ^^^^^^^ this is `(Vec Square)`
+   = `Square` implements `Shape`, but what exists already isn't converted; `(dyn Shape x)` makes each value dynamic
+
+error: expected a collection of `Shape`, found `(Vec Square)`
+  --> dynamic_expected.abel:12:47
+12 | (defn mapped [^(Vec Square) squares] (map one squares))
+   |                ------------ declared `(Vec Square)` here
+   |                                      ----------------- `map` needs a collection
+   |                                               ^^^^^^^ this is `(Vec Square)`
+   = `Square` implements `Shape`, but what exists already isn't converted; `(dyn Shape x)` makes each value dynamic
+
+error: expected `(Fn [Square] f64)`, found `(Fn [Shape] f64)`
+  --> dynamic_expected.abel:14:26
+ 7 | (defn one [^Shape s] (area s))
+   |       --- `one` is `(Fn [Shape] f64)`
+   ...
+13 | (defn function [^(Fn [Square] f64) f] f)
+   |                                    - `function` takes `(Fn [Square] f64)` here
+14 | (defn given [] (function one))
+   |                          ^^^ this is `(Fn [Shape] f64)`
+   = `(fn [x] (f x))` makes a `Shape` of each value for `f`
+
+error: `string` doesn't implement `Shape`
+  --> dynamic_expected.abel:15:23
+15 | (defn lacking [] (one "text"))
+   |                       ^^^^^^ a `Shape` is expected here
+
+error: expected `Shape`, found `Square`
+  --> dynamic_expected.abel:16:51
+16 | (defn inferred [^(Map string Shape) m] (get m "a" (->Square 1.0)))
+   |                  ------------------ declared `(Map string Shape)` here
+   |                                                   ^^^^^^^^^^^^^^ this is `Square`
+   = `(dyn Shape x)` makes a `Shape` of it

@@ -902,8 +902,8 @@ the like are as in Clojure, but one that Abel doesn't know is an error. A functi
 a time. `spawn`, `par` and `select` take the place of `future`, `pmap` and `alt!`, and a function that
 waits needs no `go` around it.
 
-**Protocols are for types that are known when compiling.** To mix several in one collection, wrap each
-in `dyn`. The type of such a value is the protocol's name:
+**Protocols are for types that are known when compiling.** To mix several in one collection, write the
+protocol's name as the type of its items:
 
 ```clojure repl
 user=> (defprotocol Area (area ^f64 [self]))
@@ -914,11 +914,14 @@ user=> (defrecord Square [^f64 side]
 user=> (defrecord Circle [^f64 radius]
          Area (area [self] (* 3.0 (:radius self) (:radius self))))
 ; Circle : type
-user=> (map area [(dyn Area (->Square 2.0)) (dyn Area (->Circle 1.0))])
-[4.0 3.0]
 user=> (defn total [^(Vec Area) all] (reduce + 0.0 (map area all)))
 ; total : (Fn [(Vec Area)] f64)
+user=> (total [(->Square 2.0) (->Circle 1.0)])
+7.0
 ```
+
+Only what is written there is converted. A `(Vec Square)` that exists already isn't a `(Vec Area)`.
+Where no type is given, `(dyn Area x)` makes such a value.
 
 So `[^Area a]` is a parameter for values whose type is only known when the program runs. Without a
 type, a parameter takes any type that has what the function calls, and nothing is wrapped. That is

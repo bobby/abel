@@ -15,7 +15,7 @@
 (defn missing [] (dyn Show true))
 (defn no-value [] (dyn Show))
 (defn not-a-name [] (dyn 1 2))
-(defn plain [] (let [^Show s 1] (show s)))
+(defn plain [] (let [^Show s "text"] (show s)))
 (defn as-value [] dyn)
 (defn as-record [^Show s] (:show s))
 (defn compares [^Show a] (= a a))

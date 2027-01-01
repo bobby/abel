@@ -64,11 +64,10 @@ error: expected a protocol
 17 | (defn not-a-name [] (dyn 1 2))
    |                          ^ this is an integer
 
-error: expected `Show`, found a number
+error: `string` doesn't implement `Show`
   --> dynamic.abel:18:30
-18 | (defn plain [] (let [^Show s 1] (show s)))
-   |                       ---- declared `Show` here
-   |                              ^ this is a number
+18 | (defn plain [] (let [^Show s "text"] (show s)))
+   |                              ^^^^^^ a `Show` is expected here
 
 error: `dyn` can't be used as a value
   --> dynamic.abel:19:19

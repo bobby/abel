@@ -19,11 +19,55 @@ impl<'a> Engine<'a> {
         }
     }
 
+    /// The type of an expression, if that was written or belongs to an earlier definition. It
+    /// doesn't depend on what was inferred so far.
+    fn written_type(&self, expr: &Expr) -> Option<Type> {
+        let is_member = |id: &DefId| self.inputs.iter().any(|input| input.id == Some(*id));
+        match &expr.kind {
+            ExprKind::Local(local) => {
+                let local = &self.inputs[self.current].body.locals[local.0 as usize];
+                local.annotation.as_ref().map(|annotation| annotation.ty.clone())
+            }
+            ExprKind::Ascribe(annotation, _) => Some(annotation.ty.clone()),
+            ExprKind::Value(id) if !is_member(id) => Some(self.state.value_type(*id).clone()),
+            ExprKind::CallDef(id, _) if !is_member(id) && self.state.generic(*id).is_none() => {
+                Some(self.state.signature(*id).ret.clone())
+            }
+            ExprKind::Update(record, _) => self.written_type(record),
+            ExprKind::Make(Maker::Case(id, _), ..) => Some(self.state.type_of_def(*id)),
+            ExprKind::Field(record, name, _) => {
+                self.written_field(&self.written_type(record)?, name)
+            }
+            _ => None,
+        }
+    }
+
+    /// The declared type of a record's field.
+    fn written_field(&self, record: &Type, name: &str) -> Option<Type> {
+        let Type::Con(Con::Named(named), args) = record else { return None };
+        let TypeKind::Record(fields) = &self.state.type_def(named.id).kind else { return None };
+        let field = fields.iter().find(|field| field.name == name)?;
+        Some(field.ty.substitute(args))
+    }
+
+    /// Infers values for the parameters of a function or loop in an input.
+    fn call_locals(&mut self, index: usize, params: &[LocalId], args: &'a [Expr]) {
+        let inputs = self.inputs;
+        for (arg, param) in args.iter().zip(params) {
+            let param = param.0 as usize;
+            let ty = self.types[index].locals[param];
+            match &inputs[index].body.locals[param].annotation {
+                Some(annotation) => self.declared(arg, ty, &annotation.ty),
+                None => self.expect(arg, ty),
+            }
+        }
+    }
+
     /// Infers what a function returns or a name is bound to. It is converted only to a type
     /// that is `declared`, since others may depend on what was visited first.
-    pub(super) fn produce(&mut self, expr: &'a Expr, ty: Ty, declared: bool) {
-        if declared {
-            return self.expect(expr, ty);
+    pub(super) fn produce(&mut self, expr: &'a Expr, ty: Ty, declared: Option<&Type>) {
+        if let Some(declared) = declared {
+            return self.declared(expr, ty, declared);
         }
         let found = self.expr(expr);
         self.unify(found, ty, result_span(expr));
@@ -98,14 +142,11 @@ impl<'a> Engine<'a> {
             ExprKind::CallDef(id, args) => {
                 if let Some(index) = inputs.iter().position(|i| i.id == Some(*id)) {
                     let types = &self.types[index];
-                    let params: Vec<_> = (inputs[index].body.functions[0].params.iter())
-                        .map(|p| types.locals[p.0 as usize])
-                        .collect();
                     let (ret, used) = (types.returns[0], types.suspensions[0]);
                     let target = Target::Function(index, 0);
                     self.called(target, &inputs[index].name, used, expr.span);
                     self.types[current].calls.insert(expr.id, used);
-                    self.call(args, &params);
+                    self.call_locals(index, &inputs[index].body.functions[0].params, args);
                     return ret;
                 }
                 let def = self.state.def(*id);
@@ -148,8 +189,7 @@ impl<'a> Engine<'a> {
             ExprKind::CallLocal(index, args) => {
                 let function = &inputs[current].body.functions[*index];
                 let types = &self.types[current];
-                let params: Vec<_> =
-                    function.params.iter().map(|p| types.locals[p.0 as usize]).collect();
+                let params = &function.params;
                 let (ret, used) = (types.returns[*index], types.suspensions[*index]);
                 let target = Target::Function(current, *index);
                 self.called(target, &function.name, used, expr.span);
@@ -163,7 +203,7 @@ impl<'a> Engine<'a> {
                     );
                     self.diagnostics.push(Diagnostic::at(expr.span, message, ""));
                 }
-                self.call(args, &params);
+                self.call_locals(current, params, args);
                 ret
             }
             ExprKind::CallValue(callee, args) => self.call_value(expr.span, callee, args),
@@ -184,9 +224,7 @@ impl<'a> Engine<'a> {
                     _ => Con::Array,
                 };
                 if let ExprKind::Set(_) = &expr.kind {
-                    let (op, name, head) = (Op::Eq, "#{}", expr.span);
-                    let span = items.first().map_or(expr.span, result_span);
-                    self.require(Pending::Compare { ty: item, op, name, head, span });
+                    self.compare_items(item, "#{}", items.first(), expr.span);
                 }
                 self.new_type(Shape::Con(con, vec![item]), None)
             }
@@ -200,9 +238,7 @@ impl<'a> Engine<'a> {
                                 use a record for fields of different types";
                     *diagnostic = diagnostic.clone().note(note);
                 }
-                let (op, name, head) = (Op::Eq, "{}", expr.span);
-                let span = entries.first().map_or(expr.span, result_span);
-                self.require(Pending::Compare { ty: key, op, name, head, span });
+                self.compare_items(key, "{}", entries.first(), expr.span);
                 self.new_type(Shape::Con(self.state.core_con("Map"), vec![key, value]), None)
             }
             ExprKind::Keyword(_) => {
@@ -226,6 +262,7 @@ impl<'a> Engine<'a> {
             ExprKind::Update(record, fields) => {
                 let ty = self.expr(record);
                 let record_span = result_span(record);
+                let written = self.written_type(record);
                 for (name, span, value) in fields {
                     let result = self.any();
                     let field = Pending::Field {
@@ -237,7 +274,13 @@ impl<'a> Engine<'a> {
                         is_update: true,
                     };
                     self.require(field);
-                    self.expect(value, result);
+                    match written.as_ref().and_then(|ty| self.written_field(ty, name)) {
+                        // The field is known by now.
+                        Some(declared) if *self.shape(result) != Shape::Any => {
+                            self.declared(value, result, &declared);
+                        }
+                        _ => self.awaited_type(value, result),
+                    }
                 }
                 ty
             }
@@ -291,9 +334,7 @@ impl<'a> Engine<'a> {
                 self.expr(last)
             }
             ExprKind::If(condition, then, other, head) => {
-                let ty = self.expr(condition);
-                let reason = Reason { span: *head, text: "this needs a condition".into() };
-                self.narrow(ty, Mask::of(Prim::Bool), reason, result_span(condition));
+                self.condition(condition, *head);
                 let then_ty = self.expr(then);
                 let other_ty = self.expr(other);
                 self.explain(then_ty, result_span(then), "this branch is");
@@ -309,9 +350,7 @@ impl<'a> Engine<'a> {
                 result
             }
             ExprKind::Recur(id, params, args) => {
-                let params: Vec<_> =
-                    params.iter().map(|p| self.types[current].locals[p.0 as usize]).collect();
-                self.call(args, &params);
+                self.call_locals(current, params, args);
                 // `recur` never produces a value, so it fits wherever the loop's
                 // result does.
                 self.types[current].loops[id]
@@ -319,7 +358,7 @@ impl<'a> Engine<'a> {
             ExprKind::Ascribe(annotation, inner) => {
                 let expected =
                     self.annotated(&Some(annotation.clone()), &self.types[current].vars.clone());
-                self.produce(inner, expected, true);
+                self.declared(inner, expected, &annotation.ty);
                 expected
             }
             ExprKind::Op(op, name, head, args) => self.op(expr, *op, name, *head, args),
@@ -334,7 +373,7 @@ impl<'a> Engine<'a> {
                 let state = self.state;
                 let text = "this replaces an import";
                 let ty = self.fixed(state.value_type(*held), value.span, text);
-                self.expect(value, ty);
+                self.declared(value, ty, state.value_type(*held));
                 ty
             }
             ExprKind::Steady(inner, head, why) => {
@@ -359,7 +398,7 @@ impl<'a> Engine<'a> {
         for (local, value) in bindings {
             let ty = self.types[self.current].locals[local.0 as usize];
             let local = &self.inputs[self.current].body.locals[local.0 as usize];
-            self.produce(value, ty, local.annotation.is_some());
+            self.produce(value, ty, local.annotation.as_ref().map(|annotation| &annotation.ty));
             // Locals without a name come from the compiler.
             if local.annotation.is_none() && !local.name.is_empty() {
                 self.name_literal(value, ty);
@@ -392,7 +431,15 @@ impl<'a> Engine<'a> {
                     self.diagnostics.push(arity_error(span, &name, params.len(), args.len()));
                 }
                 self.called(Target::Value, &name, rest[1], span);
-                self.call(args, params);
+                match self.written_type(callee) {
+                    Some(Type::Con(Con::Fn, declared)) => {
+                        for ((arg, param), declared) in args.iter().zip(params).zip(declared.iter())
+                        {
+                            self.declared(arg, *param, declared);
+                        }
+                    }
+                    _ => self.call(args, params),
+                }
                 rest[0]
             }
             Shape::Any => {
@@ -535,6 +582,24 @@ impl<'a> Engine<'a> {
         self.unify(literal, ty, span);
     }
 
+    pub(super) fn condition(&mut self, condition: &'a Expr, head: Span) {
+        let ty = self.expr(condition);
+        let reason = Reason { span: head, text: "this needs a condition".into() };
+        self.narrow(ty, Mask::of(Prim::Bool), reason, result_span(condition));
+    }
+
+    /// Requires that what a set or a map finds its items by can be compared.
+    pub(super) fn compare_items(
+        &mut self,
+        ty: Ty,
+        name: &'static str,
+        first: Option<&Expr>,
+        head: Span,
+    ) {
+        let span = first.map_or(head, result_span);
+        self.require(Pending::Compare { ty, op: Op::Eq, name, head, span });
+    }
+
     /// Requires that all parts of a literal have one type.
     pub(super) fn items(&mut self, items: impl Iterator<Item = &'a Expr>, ty: Ty, what: &str) {
         let mut first = None;
@@ -563,7 +628,11 @@ impl<'a> Engine<'a> {
             for (i, arg) in args.iter().enumerate() {
                 let param = &params[i.min(params.len() - 1)];
                 let param = self.instantiate(param, &mut var, name, head);
-                self.expect(arg, param);
+                // What comes first decides what the others are.
+                match i {
+                    0 => self.expect(arg, param),
+                    _ => self.awaited_type(arg, param),
+                }
             }
         }
         let compared = match op {

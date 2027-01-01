@@ -75,6 +75,8 @@ const DEFINITIONS: &[&[&str]] = &[
         "(defn held [] (->Held (dyn Show (->Item \"i\"))))",
         "(defn held [] (->Held (dyn Show (some-box 1))))",
         "(defn held [] (->Held [(dyn Show 1)] (dyn Show (dyn Show \"s\"))))",
+        "(defn held [] (->Held (->Item \"i\")))",
+        "(defn held [] (->Held [1 (->Item \"i\") \"s\"] (some-box 1)))",
     ],
     &[
         "(defn d [] (show (:any (held))))",
@@ -86,7 +88,10 @@ const DEFINITIONS: &[&[&str]] = &[
         "(defn e [] (label (->Item \"i\")))",
         "(defn e [] (label (some-box (red))))",
         "(defn e [] (label (dyn Label (->Item \"i\"))))",
+        "(defn e [] (labelled (->Item \"i\")))",
+        "(defn e [] (labelled (red)))",
     ],
+    &["(defn labelled [^Label x] (label x))", "(defn labelled [x] (label x))"],
 ];
 
 struct Random(u64);

@@ -214,7 +214,7 @@ pub(super) fn dynamic_type(
         return Err(Diagnostic::at(form.span, message, ""));
     };
     match state.dynamics.get(&protocol) {
-        Some(Dynamic::Type(id)) => Ok((protocol, *id)),
+        Some(Dynamic::Type(id, _)) => Ok((protocol, *id)),
         Some(Dynamic::Unable(span, reason)) => {
             let message = format!("`{symbol}` can't have dynamic values");
             Err(Diagnostic::at(form.span, message, "").label(*span, reason.clone()).note(
