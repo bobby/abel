@@ -5,7 +5,9 @@
 //! a new one.
 
 use crate::component::Program;
+use crate::session::{Error, Session};
 use crate::wasi::Wasi;
+use abel_syntax::read_all;
 use futures::future::{Either, select};
 use futures::stream::{FuturesUnordered, StreamExt};
 use http::header::{HOST, HeaderValue};
@@ -15,10 +17,13 @@ use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper::service::service_fn;
 use std::pin::pin;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot, watch};
-use wasmtime::component::Accessor;
+use wasmtime::component::{Accessor, Linker, Resource, ResourceType};
+use wasmtime::{StoreContextMut, format_err};
 use wasmtime_wasi_http::io::TokioIo;
 use wasmtime_wasi_http::p3::bindings::{Service, ServicePre};
 use wasmtime_wasi_http::{FieldMap, WasiBody, WasiHttpView, p3};
@@ -114,15 +119,7 @@ async fn answer(
     instance: &Service,
     Call { request, authority, answer }: Call,
 ) -> wasmtime::Result<Event> {
-    let (parts, body) = request.into_parts();
-    let (request, sent) = store.with(|mut store| {
-        let headers = FieldMap::new_immutable(store.data_mut().http().hooks, parts.headers);
-        let path = parts.uri.path_and_query().cloned();
-        let (scheme, authority) = (Some(Scheme::HTTP), Some(authority));
-        p3::Request::new(parts.method, scheme, authority, path, headers, None, body)
-    });
-    // What became of the request's body is only for whoever sends one.
-    drop(sent);
+    let request = store.with(|mut store| incoming(store.data_mut(), request, authority));
     match instance.handle(store, request).await? {
         Ok(response) => {
             let response = store.with(|store| response.into_http(store, async { Ok(()) }))?;
@@ -132,6 +129,20 @@ async fn answer(
         }
         Err(error) => Ok(Event::Failed(format!("{error:?}"))),
     }
+}
+
+/// A request as components see it.
+fn incoming(
+    wasi: &mut Wasi,
+    request: http::Request<Incoming>,
+    authority: Authority,
+) -> p3::Request {
+    let (parts, body) = request.into_parts();
+    let headers = FieldMap::new_immutable(wasi.http().hooks, parts.headers);
+    let path = parts.uri.path_and_query().cloned();
+    let (scheme, authority) = (Some(Scheme::HTTP), Some(authority));
+    // What became of the request's body is only for whoever sends one.
+    p3::Request::new(parts.method, scheme, authority, path, headers, None, body).0
 }
 
 /// Takes connections until `stop` changes, and passes on their requests.
@@ -202,4 +213,208 @@ fn plain(status: StatusCode, text: &'static str) -> Response<WasiBody> {
     let mut response = Response::new(body);
     *response.status_mut() = status;
     response
+}
+
+// Sessions
+
+/// The interface that `abel.serve` gets requests from.
+const EXCHANGES: &str = "abel:serve/exchanges@0.1.0";
+/// The namespace of what a session evaluates to answer requests.
+const NAMESPACE: &str = "abel.session";
+
+/// What the host and the code that answers requests in a session have in common.
+#[derive(Default)]
+pub struct Exchanges {
+    waiting: tokio::sync::Mutex<Option<mpsc::Receiver<Call>>>,
+    /// The number of the task that asks for requests, or will do so once tasks go on, or 0.
+    asking: watch::Sender<u64>,
+    last: AtomicU64,
+    /// Errors that handlers returned.
+    failures: Mutex<Vec<String>>,
+}
+
+/// A request in a session. If this is gone without a response, the client hears that something went
+/// wrong.
+struct Exchange {
+    request: Option<p3::Request>,
+    answer: Option<oneshot::Sender<Response<WasiBody>>>,
+}
+
+impl Exchanges {
+    /// Notes that no task asks for requests any more, or that a certain one doesn't.
+    pub(crate) fn stop_asking(&self, only: Option<u64>) {
+        self.asking.send_if_modified(|asking| {
+            let is_changed = only.is_none_or(|only| only == *asking);
+            if is_changed {
+                *asking = 0;
+            }
+            is_changed
+        });
+    }
+}
+
+/// Notes that a task doesn't ask for requests any more, unless one came or another task does now.
+struct Asking<'a>(Option<(&'a Exchanges, u64)>);
+
+impl Drop for Asking<'_> {
+    fn drop(&mut self) {
+        if let Some((exchanges, number)) = self.0 {
+            exchanges.stop_asking(Some(number));
+        }
+    }
+}
+
+/// Lets components get the requests.
+pub(crate) fn add_exchanges(
+    linker: &mut Linker<Wasi>,
+    exchanges: &Arc<Exchanges>,
+) -> wasmtime::Result<()> {
+    type Own<T> = Resource<T>;
+    let mut interface = linker.instance(EXCHANGES)?;
+    interface.resource("exchange", ResourceType::host::<Exchange>(), |mut store, number| {
+        store.data_mut().table().delete(Own::<Exchange>::new_own(number))?;
+        Ok(())
+    })?;
+    interface.func_wrap_concurrent(
+        "[method]exchange.request",
+        |store: &Accessor<Wasi>, (exchange,): (Own<Exchange>,)| {
+            let taken = store.with(|mut store| {
+                let table = store.data_mut().table();
+                let request = table.get_mut(&exchange)?.request.take();
+                let request = request.ok_or_else(|| format_err!("the request was taken before"))?;
+                wasmtime::Result::Ok((table.push(request)?,))
+            });
+            Box::pin(async move { taken })
+        },
+    )?;
+    interface.func_wrap(
+        "[method]exchange.respond",
+        |mut store: StoreContextMut<Wasi>,
+         (exchange, response): (Own<Exchange>, Own<p3::Response>)| {
+            let table = store.data_mut().table();
+            let response = table.delete(response)?;
+            let answer = table.get_mut(&exchange)?.answer.take();
+            let response = response.into_http(&mut store, async { Ok(()) })?;
+            if let Some(answer) = answer {
+                // The client can have left.
+                let _ = answer.send(response);
+            }
+            Ok(())
+        },
+    )?;
+    let own = exchanges.clone();
+    interface.func_wrap(
+        "[method]exchange.fail",
+        move |_: StoreContextMut<Wasi>, (_, reason): (Own<Exchange>, String)| {
+            own.failures.lock().unwrap().push(reason);
+            Ok(())
+        },
+    )?;
+    let own = exchanges.clone();
+    interface.func_wrap_concurrent("next", move |store: &Accessor<Wasi>, (): ()| {
+        let own = own.clone();
+        Box::pin(async move {
+            let mut current = own.asking.subscribe();
+            let number = *current.borrow_and_update();
+            let mut asking = Asking(Some((&own, number)));
+            let call = {
+                // The task can be cancelled, and then another one gets the next request.
+                let is_over = pin!(current.wait_for(|current| *current != number));
+                let next = pin!(async {
+                    match &mut *own.waiting.lock().await {
+                        Some(waiting) => waiting.recv().await,
+                        None => None,
+                    }
+                });
+                match select(is_over, next).await {
+                    Either::Left(_) => None,
+                    Either::Right((call, _)) => call,
+                }
+            };
+            let Some(Call { request, authority, answer }) = call else {
+                // There will never be one for this task.
+                return std::future::pending().await;
+            };
+            asking.0 = None;
+            let exchange = store.with(|mut store| {
+                let request = Some(incoming(store.data_mut(), request, authority));
+                store.data_mut().table().push(Exchange { request, answer: Some(answer) })
+            })?;
+            Ok((exchange,))
+        })
+    })?;
+    Ok(())
+}
+
+impl Session {
+    /// Answers what comes to a listener with the session's handler, once there is one. Call
+    /// `keep_serving` whenever that can have changed.
+    pub fn serve(&self, listener: std::net::TcpListener) -> std::io::Result<()> {
+        listener.set_nonblocking(true)?;
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+        let (calls, waiting) = mpsc::channel(64);
+        std::thread::spawn(move || {
+            runtime.block_on(async {
+                let (_go_on, stop) = watch::channel(false);
+                match TcpListener::from_std(listener) {
+                    Ok(listener) => listen(listener, stop, calls).await,
+                    Err(error) => eprintln!("error: {error}"),
+                }
+            });
+        });
+        let exchanges = self.exchanges();
+        *exchanges.waiting.try_lock().expect("nothing asks yet") = Some(waiting);
+        Ok(())
+    }
+
+    /// Starts the tasks that answer requests, unless they run, and makes them use the current
+    /// handler. Returns whether there is one.
+    pub fn keep_serving(&mut self) -> Result<bool, Error> {
+        let Some((namespace, name)) = self.compiler.state().http_handler() else {
+            return Ok(false);
+        };
+        let handler = format!("{namespace}/{name}");
+        let asking = *self.exchanges().asking.borrow();
+        let is_current = self.served.as_ref() == Some(&handler);
+        if asking != 0 && is_current {
+            return Ok(true);
+        }
+        let (namespace, name) = handler.split_once('/').expect("it was put there");
+        let before = self.compiler.namespace().to_owned();
+        let mut text = String::new();
+        if asking != 0 {
+            // Code that runs already calls what it was compiled for.
+            self.compiler.enter(NAMESPACE);
+            text += "(cancel server)";
+        }
+        text += &format!(
+            "(ns {NAMESPACE} (:require [abel.serve :as serve] [{namespace} :as app]))
+             (defn the-handler [request] (app/{name} request))
+             (def server (spawn (serve/answer-all (fn [request] (the-handler request)))))"
+        );
+        let exchanges = self.exchanges();
+        let number = exchanges.last.fetch_add(1, Ordering::SeqCst) + 1;
+        exchanges.asking.send_replace(number);
+        let file = self.compiler.sources.add("the server", &*text);
+        let forms = read_all(file, &text).expect("this is valid");
+        // The value of `*1` is the user's.
+        let keeps_last = std::mem::take(&mut self.compiler.keep_last);
+        let result = forms.iter().try_for_each(|form| self.eval(form).map(drop));
+        self.compiler.keep_last = keeps_last;
+        self.compiler.enter(&before);
+        match &result {
+            Ok(()) => self.served = Some(handler),
+            Err(_) => self.exchanges().stop_asking(None),
+        }
+        result.map(|()| true)
+    }
+
+    pub(crate) fn has_handler_failures(&self) -> bool {
+        !self.exchanges().failures.lock().unwrap().is_empty()
+    }
+
+    /// The errors that the handler returned since the last call.
+    pub fn take_handler_failures(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.exchanges().failures.lock().unwrap())
+    }
 }

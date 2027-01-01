@@ -211,6 +211,19 @@ impl State {
     }
 }
 
+impl State {
+    /// The namespace and name of the function that answers HTTP requests. Of several, the last one
+    /// that was defined.
+    pub fn http_handler(&self) -> Option<(&str, &str)> {
+        let marked = self.defs().filter(|(id, def)| {
+            let namespace = self.namespaces.get(&def.namespace);
+            namespace.is_some_and(|namespace| namespace.defs.get(&def.name) == Some(id))
+                && crate::owned::has_mark(&def.form, "http-handler")
+        });
+        marked.last().map(|(_, def)| (&*def.namespace, &*def.name))
+    }
+}
+
 impl Compiler {
     /// Makes a namespace the current one, if there is such a namespace.
     pub fn enter(&mut self, namespace: &str) -> bool {

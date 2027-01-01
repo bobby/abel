@@ -8,6 +8,9 @@ use std::process::ExitCode;
 use std::time::Duration;
 use tokio::sync::watch;
 
+/// Where requests come from, unless the user says something else.
+pub const ADDRESS: &str = "127.0.0.1:8080";
+
 /// What the process ends with if it doesn't stop by itself. The signal has this number.
 const INTERRUPTED: i32 = 130;
 
@@ -60,7 +63,7 @@ pub fn run(
 }
 
 /// Listens, and says where.
-fn listen(address: &str) -> Result<TcpListener> {
+pub fn listen(address: &str) -> Result<TcpListener> {
     let address = match address.parse::<u16>() {
         Ok(port) => format!("127.0.0.1:{port}"),
         Err(_) => address.to_owned(),

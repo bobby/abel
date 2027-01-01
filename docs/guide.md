@@ -684,6 +684,21 @@ All requests have the same instance of your program, so `visits` goes on countin
 stops because of a mistake, the requests that were open then fail too. You see where the mistake is,
 and the next request starts the program again.
 
+While you write a service, `abel repl --serve` is more useful. It answers requests from the prompt's
+session. Define a function again, and the next request uses it, while `visits` keeps its value. Look
+at `@app/visits`, or change it. A mistake ends only its own request, and is shown at the prompt:
+
+```text
+$ abel repl --serve
+Listening on http://localhost:8080
+user=> @app/visits
+3
+user=> (reset! app/visits 0)
+0
+```
+
+Requests wait while the session evaluates something that doesn't wait itself.
+
 `abel build` makes a component that any server for WASI 0.3 can run. At the prompt and in tests, you
 need no server, because a handler is only a function:
 

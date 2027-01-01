@@ -1868,7 +1868,23 @@ can disagree with the real one, so every test runs through both (section 11).
   files, the error itself does. An environment variable that isn't granted is one that isn't
   set, which nobody is told.
 
-### 8.5 Editors
+### 8.5 Serving from a session
+
+`abel repl --serve` answers HTTP requests with the session's handler: the last function that was
+defined with `^:http-handler`. People who know Clojure develop services in this way.
+
+- The host gives requests to the session through an interface of Abel's own, `abel:serve`. What answers
+  them is a task like any other (`library/serve.abel`), so tasks and the prompt get along as usual.
+  While a form is evaluated, requests go on only when it waits.
+- Each request has a task of its own. If one traps, only that ends, its client gets 500, and the prompt
+  shows why. So a session is better at this than a component, where a trap ends everything.
+- A function that is defined again counts from the next request on, since functions are called by name.
+  If another function becomes the handler, the task that asks for requests is started again, because
+  code that runs keeps what it was compiled for.
+- `:repl/cancel` ends all tasks, and then the server starts again.
+- Without a handler, requests wait until there is one.
+
+### 8.6 Editors
 
 `abel lsp` is a language server. `docs/editors.md` says what it does and how editors start it.
 
@@ -1914,7 +1930,7 @@ editing handles, and only the highlighting would gain.
 
 | Command | Purpose |
 |---|---|
-| `abel repl` | Start a session, loading the project if there is one |
+| `abel repl` | Start a session, loading the project if there is one. `--listen` lets editors use it, and `--serve` answers HTTP requests with its current handler |
 | `abel run <file or component>` | Build if needed, then run the function marked `^:main`, with the arguments after `--`. `--invoke 'add(1, 2)'` calls another function |
 | `abel serve` | Answer HTTP requests with the function marked `^:http-handler`, or with any component that exports `wasi:http/handler`. `--addr` says where, and is `127.0.0.1:8080` otherwise |
 | `abel build` | Produce a component. `--sizes` shows which namespaces and definitions its code comes from |

@@ -52,6 +52,7 @@ abel fmt fact.abel                       # formats it
 abel lint fact.abel                      # finds likely mistakes
 abel lsp                                 # helps your editor with all of that
 abel repl                                # evaluates forms as you type them
+abel repl --serve                        # and answers HTTP requests with what you define
 ```
 
 A program starts with the function that is marked `^:main`. It works wherever WASI 0.3 does:

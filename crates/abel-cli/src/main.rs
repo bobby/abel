@@ -38,6 +38,14 @@ enum Command {
             default_missing_value = "127.0.0.1:0"
         )]
         listen: Option<String>,
+        /// Answer HTTP requests with the current function that is marked `^:http-handler`
+        #[arg(
+            long,
+            value_name = "ADDRESS",
+            num_args = 0..=1,
+            default_missing_value = serve::ADDRESS
+        )]
+        serve: Option<String>,
         #[command(flatten)]
         access: Access,
     },
@@ -60,7 +68,7 @@ enum Command {
         /// An `.abel` file or a component, with a function that is marked `^:http-handler`
         file: Option<PathBuf>,
         /// Where to listen: an address with a port, or only a port
-        #[arg(long, value_name = "ADDRESS", default_value = "127.0.0.1:8080")]
+        #[arg(long, value_name = "ADDRESS", default_value = serve::ADDRESS)]
         addr: String,
         #[command(flatten)]
         access: Access,
@@ -188,7 +196,9 @@ fn main() -> ExitCode {
 
 fn run(command: Command) -> Result<ExitCode> {
     match command {
-        Command::Repl { listen, access } => return repl::run(&access, listen.as_deref()),
+        Command::Repl { listen, serve, access } => {
+            return repl::run(&access, listen.as_deref(), serve.as_deref());
+        }
         Command::Test { file, filter, access } => {
             return test::run(file.as_deref(), &filter, &access);
         }
