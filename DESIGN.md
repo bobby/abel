@@ -70,8 +70,8 @@ the `.abel` extension.
 
 (defrecord Item
   [^string name
-   ^s64    cents
-   ^s64    quantity])
+   ^s64 cents
+   ^s64 quantity])
 
 (defvariant Discount
   (full-price)
@@ -84,8 +84,8 @@ the `.abel` extension.
 (defn apply-discount [total d]
   (match d
     (full-price) total
-    (percent p)  (- total (quot (* total p) 100))
-    (fixed c)    (max 0 (- total c))))
+    (percent p) (- total (quot (* total p) 100))
+    (fixed c) (max 0 (- total c))))
 ```
 
 Type annotations use Clojure's metadata syntax, on parameters and fields, and on the
@@ -1545,7 +1545,7 @@ It follows Ring. A handler is a function from a request to a response, both of t
 (defn ^:http-handler app [^http/Request request]
   (match (:uri request)
     "/" (-> (http/response "Hello") (http/content-type "text/plain"))
-    _   (http/not-found "No such page")))
+    _ (http/not-found "No such page")))
 ```
 
 - `^:http-handler` exports the function as `wasi:http/handler`, which `wasmtime serve` and
@@ -1854,6 +1854,7 @@ editing handles, and only the highlighting would gain.
 | `abel build` | Produce a component. `--sizes` shows which namespaces and definitions its code comes from |
 | `abel check` | Type-check only |
 | `abel test` | Run the tests of a project or file in a session. `--filter` chooses them by name |
+| `abel fmt` | Format a project, or the files and directories that are named. `--check` only says what would change, and `-` formats standard input |
 
 `repl`, `run` and `test` have the same flags for what programs can use:
 
@@ -1866,6 +1867,23 @@ editing handles, and only the highlighting would gain.
 | `--net` | Connections to other computers, name lookup, and listening |
 
 Without them, a program has its arguments, the standard streams, clocks and random values.
+
+The author decides where lines end, and `abel fmt` decides the rest: indentation, the space between
+forms, and that no more than one line in a row is empty. It has no options, so that all Abel looks
+alike and nobody has to discuss it.
+
+- It never changes what code means. It checks that each time, by comparing everything but space.
+- Names such as `let` and `match` indent their contents by two. In other calls, arguments are below
+  the first one. If a call hangs, with its next line indented by two, it stays so, because long
+  arguments need the room.
+- In forms with pairs, a value on a line of its own is indented two further than what it belongs
+  to. Otherwise a long `match` or `cond` doesn't show which of its lines are cases.
+- It doesn't break or join lines. Where a line should end depends on what matters in it, which a
+  formatter can't know.
+- Macros of programs are indented like functions, unless their names start with `def` or `with-`.
+  To know more, it would have to compile the code, but it must work while that has errors.
+
+The Emacs mode and the VS Code extension have the same rules for indentation. A test compares them.
 
 A project is a directory with an `abel.edn` file naming its source paths, WIT
 world and dependencies:

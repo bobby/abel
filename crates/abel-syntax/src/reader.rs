@@ -29,6 +29,79 @@ pub fn read_one(file: FileId, text: &str, offset: usize) -> Result<Option<(Form,
     Ok(reader.next()?.map(|form| (form, reader.at)))
 }
 
+/// A piece of the text that forms are written with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Token<'a> {
+    /// White space and commas.
+    Space(&'a str),
+    /// From the semicolon to the end of the line.
+    Comment(&'a str),
+    /// What is in front of a form: `'`, `` ` ``, `~`, `~@`, `@`, `^` or `#_`.
+    Prefix(&'a str),
+    /// A bracket, or `#{`.
+    Open(&'a str),
+    Close(&'a str),
+    /// A name, number, string, character or keyword.
+    Atom(&'a str),
+}
+
+impl<'a> Token<'a> {
+    pub fn text(self) -> &'a str {
+        match self {
+            Token::Space(text)
+            | Token::Comment(text)
+            | Token::Prefix(text)
+            | Token::Open(text)
+            | Token::Close(text)
+            | Token::Atom(text) => text,
+        }
+    }
+}
+
+/// Splits a text into tokens, which together are the whole text. Any text has some: what isn't
+/// finished ends with the text.
+pub fn tokens<'a>(text: &'a str) -> impl Iterator<Item = Token<'a>> {
+    let mut rest = text;
+    std::iter::from_fn(move || {
+        let length = |rest: &str, is_part: &dyn Fn(char) -> bool| {
+            rest.find(|c| !is_part(c)).unwrap_or(rest.len())
+        };
+        let first = rest.chars().next()?;
+        let part = |c: char| !ends_token(c);
+        let (make, size): (fn(&'a str) -> Token<'a>, usize) = match first {
+            _ if is_space(first) => (Token::Space, length(rest, &is_space)),
+            ';' => (Token::Comment, rest.find('\n').unwrap_or(rest.len())),
+            '(' | '[' | '{' => (Token::Open, 1),
+            '#' if rest.starts_with("#{") => (Token::Open, 2),
+            ')' | ']' | '}' => (Token::Close, 1),
+            '#' if rest.starts_with("#_") => (Token::Prefix, 2),
+            '~' if rest.starts_with("~@") => (Token::Prefix, 2),
+            '~' if rest.starts_with("~>") => (Token::Atom, 1 + length(&rest[1..], &part)),
+            '\'' | '`' | '~' | '@' | '^' => (Token::Prefix, 1),
+            '"' => {
+                let mut is_escaped = false;
+                let end = rest[1..].find(|c| {
+                    let is_end = c == '"' && !is_escaped;
+                    is_escaped = c == '\\' && !is_escaped;
+                    is_end
+                });
+                (Token::Atom, end.map_or(rest.len(), |end| end + 2))
+            }
+            '\\' => {
+                let size = rest[1..].chars().next().map_or(0, |c| match ends_token(c) {
+                    true => c.len_utf8(),
+                    false => length(&rest[1..], &part),
+                });
+                (Token::Atom, 1 + size)
+            }
+            _ => (Token::Atom, first.len_utf8() + length(&rest[first.len_utf8()..], &part)),
+        };
+        let (token, after) = rest.split_at(size);
+        rest = after;
+        Some(make(token))
+    })
+}
+
 struct Reader<'a> {
     file: FileId,
     text: &'a str,

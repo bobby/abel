@@ -951,3 +951,41 @@ fn memory_at_the_prompt() {
     assert_eq!(String::from_utf8(output.stdout).unwrap(), "a\n");
     assert!(String::from_utf8(output.stderr).unwrap().contains("turns this warning off"));
 }
+
+#[test]
+fn formatting() {
+    let project = Project::math();
+    project.write("src/math/parity.abel", "(ns math.parity)\n\n(defn even? [n]\n  (zero? n))\n");
+    let before = std::fs::read_to_string(project.path().join("src/math/core.abel")).unwrap();
+    // `--check` changes nothing.
+    let output = project.abel(&["fmt", "--check"]);
+    assert_eq!(output.status.code(), Some(1));
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.ends_with("core.abel isn't formatted\n") && text.lines().count() == 1, "{text}");
+    let core = project.path().join("src/math/core.abel");
+    assert_eq!(std::fs::read_to_string(&core).unwrap(), before);
+
+    assert!(stdout(project.abel(&["fmt"])).contains("core.abel"));
+    assert_eq!(
+        std::fs::read_to_string(&core).unwrap(),
+        "(ns math.core (:require [math.parity :as p]))\n(defn ^:export add [a b] (+ a b))\n\
+         (defn ^:export is-even [n] (p/even? n))\n"
+    );
+    assert_eq!(stdout(project.abel(&["fmt", "--check"])), "");
+    assert_eq!(stdout(project.abel(&["fmt", "src"])), "");
+
+    // What the project needs to be built doesn't have to be there.
+    project.write("abel.edn", "{:components [\"missing.wasm\"]}");
+    assert_eq!(stdout(project.abel(&["fmt"])), "");
+
+    // Standard input, as editors use it.
+    assert_eq!(stdout(project.abel_with(&["fmt", "-"], "(a   b)")), "(a b)\n");
+    assert_eq!(project.abel_with(&["fmt", "--check", "-"], "(a   b)").status.code(), Some(1));
+    // A file with an error stays as it is, and the others are formatted.
+    project.write("a.abel", "(a   b");
+    project.write("b.abel", "(a   b)");
+    let error = stderr(project.abel(&["fmt", "a.abel", "b.abel"]));
+    assert!(error.contains("a.abel:1:1"), "{error}");
+    let read = |name| std::fs::read_to_string(project.path().join(name)).unwrap();
+    assert_eq!([read("a.abel"), read("b.abel")], ["(a   b", "(a b)\n"]);
+}

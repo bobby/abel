@@ -50,7 +50,7 @@
 (defn ^:private write-hex ^(Array u8) [^(Array u8) out ^u8 byte]
   (let [digit (fn [^u8 n] (+ n (if (< n 10) 48 87)))]
     (conj (conj (concat out (bytes "\\u00")) (digit (quot byte 16)))
-                (digit (rem byte 16)))))
+          (digit (rem byte 16)))))
 
 (defn ^:private write-text ^(Array u8) [^(Array u8) out ^string value]
   (conj
@@ -154,7 +154,7 @@
                  1)
         source (or-else (bytes->string (slice (:all in) start @(:at in))) "")
         ^(Result s64 ReadError) small (if (or point power) (err (->ReadError "" 0 0))
-                                                         (read-string source))]
+                                        (read-string source))]
     (if (or (= whole 0) (and zero (> whole 1)) (= part 0) (= digits 0))
       (wrong in "this isn't a number")
       (match small

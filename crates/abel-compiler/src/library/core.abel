@@ -70,10 +70,10 @@
       (array-conj nodes (new-path (- shift 5) items))
       (match (array-take nodes i (branch (array)))
         (tuple nodes (branch inner))
-        (array-assoc nodes i (branch (nodes-push inner (- shift 5) at items)))
+          (array-assoc nodes i (branch (nodes-push inner (- shift 5) at items)))
         ;; There is always room for a leaf below a branch.
         (tuple nodes (leaf full))
-        (array-assoc nodes i (leaf full))))))
+          (array-assoc nodes i (leaf full))))))
 
 (defn ^:private vec-push
   "Adds a leaf of 32 items to a vector whose tail is empty until the caller adds one."
@@ -87,27 +87,27 @@
 (defn ^:private vec-conj ^(Vec a) [^(Vec a) v ^a item]
   (match v
     {:size size :shift shift :root root :tail tail}
-    (if (< (array-count tail) 32)
-      (->Vec (+ size 1) shift root (array-conj tail item))
-      (match (vec-push size shift root tail)
-        {:size size :shift shift :root root}
-        (->Vec (+ size 1) shift root (array item))))))
+      (if (< (array-count tail) 32)
+        (->Vec (+ size 1) shift root (array-conj tail item))
+        (match (vec-push size shift root tail)
+          {:size size :shift shift :root root}
+            (->Vec (+ size 1) shift root (array item))))))
 
 (defn ^:private nodes-assoc
   ^(Array (Node a)) [^(Array (Node a)) nodes ^s64 shift ^s64 at ^a item]
   (let [i (position at shift)]
     (match (array-take nodes i (branch (array)))
       (tuple nodes (leaf items))
-      (array-assoc nodes i (leaf (array-assoc items (bit-and at 31) item)))
+        (array-assoc nodes i (leaf (array-assoc items (bit-and at 31) item)))
       (tuple nodes (branch inner))
-      (array-assoc nodes i (branch (nodes-assoc inner (- shift 5) at item))))))
+        (array-assoc nodes i (branch (nodes-assoc inner (- shift 5) at item))))))
 
 (defn ^:private vec-assoc ^(Vec a) [^(Vec a) v ^s64 at ^a item]
   (match v
     {:size size :shift shift :root root :tail tail}
-    (if (>= at (- (s64 size) (array-count tail)))
-      (->Vec size shift root (array-assoc tail (bit-and at 31) item))
-      (->Vec size shift (nodes-assoc root (s64 shift) at item) tail))))
+      (if (>= at (- (s64 size) (array-count tail)))
+        (->Vec size shift root (array-assoc tail (bit-and at 31) item))
+        (->Vec size shift (nodes-assoc root (s64 shift) at item) tail))))
 
 (defn ^:private nodes-pop
   "Takes out the last leaf."
@@ -116,24 +116,24 @@
     (match (array-take nodes i (branch (array)))
       (tuple nodes (leaf items)) (tuple (array-pop nodes) items)
       (tuple nodes (branch inner))
-      (match (nodes-pop inner)
-        (tuple inner items)
-        (if (= (array-count inner) 0)
-          (tuple (array-pop nodes) items)
-          (tuple (array-assoc nodes i (branch inner)) items))))))
+        (match (nodes-pop inner)
+          (tuple inner items)
+            (if (= (array-count inner) 0)
+              (tuple (array-pop nodes) items)
+              (tuple (array-assoc nodes i (branch inner)) items))))))
 
 (defn ^:private vec-pop ^(Vec a) [^(Vec a) v]
   (match v
     {:size size :shift shift :root root :tail tail}
-    (if (or (> (array-count tail) 1) (= size 1))
-      (->Vec (- size 1) shift root (array-pop tail))
-      (match (nodes-pop root)
-        (tuple root tail)
-        (if (and (> shift 5) (= (array-count root) 1))
-          (match (array-nth root 0)
-            (branch root) (->Vec (- size 1) (- shift 5) root tail)
-            (leaf _) (->Vec (- size 1) shift root tail))
-          (->Vec (- size 1) shift root tail))))))
+      (if (or (> (array-count tail) 1) (= size 1))
+        (->Vec (- size 1) shift root (array-pop tail))
+        (match (nodes-pop root)
+          (tuple root tail)
+            (if (and (> shift 5) (= (array-count root) 1))
+              (match (array-nth root 0)
+                (branch root) (->Vec (- size 1) (- shift 5) root tail)
+                (leaf _) (->Vec (- size 1) shift root tail))
+              (->Vec (- size 1) shift root tail))))))
 
 (defn ^:private vec-append
   "Adds the items of an array. A leaf of its own can share the array."
@@ -145,15 +145,15 @@
         v
         (match v
           {:size size :shift shift :root root :tail tail}
-          (let [used (array-count tail)]
-            (cond
-              (= used 32) (recur (vec-push size shift root tail) from)
-              (and (= used 0) (= from 0) (<= left 32))
-              (->Vec (+ size (u32 left)) shift root items)
-              :else
-              (let [part (min left (- 32 used))
-                    tail (array-concat tail (array-slice items from (+ from part)))]
-                (recur (->Vec (+ size (u32 part)) shift root tail) (+ from part))))))))))
+            (let [used (array-count tail)]
+              (cond
+                (= used 32) (recur (vec-push size shift root tail) from)
+                (and (= used 0) (= from 0) (<= left 32))
+                  (->Vec (+ size (u32 left)) shift root items)
+                :else
+                  (let [part (min left (- 32 used))
+                        tail (array-concat tail (array-slice items from (+ from part)))]
+                    (recur (->Vec (+ size (u32 part)) shift root tail) (+ from part))))))))))
 
 (defn ^:private vec-of ^(Vec a) [^(Array a) items]
   (vec-append (->Vec 0 5 (array) (array)) items))
@@ -234,18 +234,18 @@
   ^(Option v) [^(MapNode (Tuple k v)) node ^s64 depth ^u32 hash ^k key]
   (match node
     {:data data :nodes nodes :entries entries :children children}
-    (if (>= depth 35)
-      (match (array-get entries (key-index entries key))
-        (some (tuple _ value)) (some value)
-        (none) (none))
-      (let [bit (hash-bit hash depth)]
-        (cond
-          (not= (bit-and data bit) 0)
-          (match (array-nth entries (bits-below data bit))
-            (tuple other value) (if (same-key? other key) (some value) (none)))
-          (not= (bit-and nodes bit) 0)
-          (recur (array-nth children (bits-below nodes bit)) (+ depth 5) hash key)
-          :else (none))))))
+      (if (>= depth 35)
+        (match (array-get entries (key-index entries key))
+          (some (tuple _ value)) (some value)
+          (none) (none))
+        (let [bit (hash-bit hash depth)]
+          (cond
+            (not= (bit-and data bit) 0)
+              (match (array-nth entries (bits-below data bit))
+                (tuple other value) (if (same-key? other key) (some value) (none)))
+            (not= (bit-and nodes bit) 0)
+              (recur (array-nth children (bits-below nodes bit)) (+ depth 5) hash key)
+            :else (none))))))
 
 (defn ^:private map-get ^(Option v) [^(Map k v) m ^k key]
   (node-get (:root m) 0 (hash key) key))
@@ -263,7 +263,7 @@
           b-bit (hash-bit b-hash depth)]
       (cond
         (= a-bit b-bit)
-        (->MapNode 0 a-bit (array) (array (node-pair (+ depth 5) a-hash a b-hash b)))
+          (->MapNode 0 a-bit (array) (array (node-pair (+ depth 5) a-hash a b-hash b)))
         (< a-bit b-bit) (->MapNode (bit-or a-bit b-bit) 0 (array a b) (array))
         :else (->MapNode (bit-or a-bit b-bit) 0 (array b a) (array))))))
 
@@ -273,41 +273,41 @@
   [^(MapNode (Tuple k v)) node ^s64 depth ^u32 hash ^k key ^v value]
   (match node
     {:data data :nodes nodes :entries entries :children children}
-    (if (>= depth 35)
-      (let [at (key-index entries key)]
-        (if (= at (array-count entries))
-          (tuple (->MapNode 0 0 (array-conj entries (tuple key value)) children) true)
-          (tuple (->MapNode 0 0 (array-assoc entries at (tuple key value)) children) false)))
-      (let [bit (hash-bit hash depth)
-            at (bits-below data bit)
-            child-at (bits-below nodes bit)]
-        (cond
-          (not= (bit-and data bit) 0)
-          (let [old (array-nth entries at)]
-            (match old
-              (tuple other _)
-              (if (same-key? other key)
-                (tuple (->MapNode data nodes (array-assoc entries at (tuple key value)) children)
-                       false)
-                (let [child (node-pair (+ depth 5) (key-hash other) old hash (tuple key value))]
-                  (tuple (->MapNode (bit-xor data bit)
-                                    (bit-or nodes bit)
-                                    (array-remove entries at)
-                                    (array-insert children child-at child))
-                         true)))))
-          (not= (bit-and nodes bit) 0)
-          (match (array-take children child-at (no-node))
-            (tuple children child)
-            (match (node-assoc child (+ depth 5) hash key value)
-              (tuple child is-new)
-              (tuple (->MapNode data nodes entries (array-assoc children child-at child))
-                     is-new)))
-          :else
-          (tuple (->MapNode (bit-or data bit)
-                            nodes
-                            (array-insert entries at (tuple key value))
-                            children)
-                 true))))))
+      (if (>= depth 35)
+        (let [at (key-index entries key)]
+          (if (= at (array-count entries))
+            (tuple (->MapNode 0 0 (array-conj entries (tuple key value)) children) true)
+            (tuple (->MapNode 0 0 (array-assoc entries at (tuple key value)) children) false)))
+        (let [bit (hash-bit hash depth)
+              at (bits-below data bit)
+              child-at (bits-below nodes bit)]
+          (cond
+            (not= (bit-and data bit) 0)
+              (let [old (array-nth entries at)]
+                (match old
+                  (tuple other _)
+                    (if (same-key? other key)
+                      (tuple (->MapNode data nodes (array-assoc entries at (tuple key value)) children)
+                             false)
+                      (let [child (node-pair (+ depth 5) (key-hash other) old hash (tuple key value))]
+                        (tuple (->MapNode (bit-xor data bit)
+                                          (bit-or nodes bit)
+                                          (array-remove entries at)
+                                          (array-insert children child-at child))
+                               true)))))
+            (not= (bit-and nodes bit) 0)
+              (match (array-take children child-at (no-node))
+                (tuple children child)
+                  (match (node-assoc child (+ depth 5) hash key value)
+                    (tuple child is-new)
+                      (tuple (->MapNode data nodes entries (array-assoc children child-at child))
+                             is-new)))
+            :else
+              (tuple (->MapNode (bit-or data bit)
+                                nodes
+                                (array-insert entries at (tuple key value))
+                                children)
+                     true))))))
 
 (defn ^:private key-hash ^u32 [^k key]
   (hash key))
@@ -315,32 +315,32 @@
 (defn ^:private map-assoc ^(Map k v) [^(Map k v) m ^k key ^v value]
   (match m
     {:size size :root root}
-    (match (node-assoc root 0 (hash key) key value)
-      (tuple root is-new) (->Map (if is-new (+ size 1) size) root))))
+      (match (node-assoc root 0 (hash key) key value)
+        (tuple root is-new) (->Map (if is-new (+ size 1) size) root))))
 
 (defn ^:private node-dissoc
   "Removes a key that is there."
   ^(MapNode (Tuple k v)) [^(MapNode (Tuple k v)) node ^s64 depth ^u32 hash ^k key]
   (match node
     {:data data :nodes nodes :entries entries :children children}
-    (if (>= depth 35)
-      (->MapNode 0 0 (array-remove entries (key-index entries key)) children)
-      (let [bit (hash-bit hash depth)
-            at (bits-below data bit)
-            child-at (bits-below nodes bit)]
-        (if (not= (bit-and data bit) 0)
-          (->MapNode (bit-xor data bit) nodes (array-remove entries at) children)
-          (match (array-take children child-at (no-node))
-            (tuple children child)
-            (let [child (node-dissoc child (+ depth 5) hash key)]
-              (if (and (= (array-count (:entries child)) 1)
-                       (= (array-count (:children child)) 0))
-                ;; A child needs two entries.
-                (->MapNode (bit-or data bit)
-                           (bit-xor nodes bit)
-                           (array-insert entries at (array-nth (:entries child) 0))
-                           (array-remove children child-at))
-                (->MapNode data nodes entries (array-assoc children child-at child))))))))))
+      (if (>= depth 35)
+        (->MapNode 0 0 (array-remove entries (key-index entries key)) children)
+        (let [bit (hash-bit hash depth)
+              at (bits-below data bit)
+              child-at (bits-below nodes bit)]
+          (if (not= (bit-and data bit) 0)
+            (->MapNode (bit-xor data bit) nodes (array-remove entries at) children)
+            (match (array-take children child-at (no-node))
+              (tuple children child)
+                (let [child (node-dissoc child (+ depth 5) hash key)]
+                  (if (and (= (array-count (:entries child)) 1)
+                           (= (array-count (:children child)) 0))
+                    ;; A child needs two entries.
+                    (->MapNode (bit-or data bit)
+                               (bit-xor nodes bit)
+                               (array-insert entries at (array-nth (:entries child) 0))
+                               (array-remove children child-at))
+                    (->MapNode data nodes entries (array-assoc children child-at child))))))))))
 
 (defn dissoc
   "The map without a key."
@@ -450,16 +450,16 @@
     (finished) (none)
     (one-array items) (some (tuple items (finished)))
     (vec-leaves v next)
-    (some (tuple (vec-leaf v next) (leaves-from v (+ next 32))))
+      (some (tuple (vec-leaf v next) (leaves-from v (+ next 32))))
     (map-nodes nodes)
-    (if (= (array-count nodes) 0)
-      (none)
-      (match (array-nth nodes (- (array-count nodes) 1))
-        {:entries entries :children children}
-        (let [rest (map-nodes (push-children (array-pop nodes) children))]
-          (if (= (array-count entries) 0)
-            (next-chunk rest)
-            (some (tuple entries rest))))))))
+      (if (= (array-count nodes) 0)
+        (none)
+        (match (array-nth nodes (- (array-count nodes) 1))
+          {:entries entries :children children}
+            (let [rest (map-nodes (push-children (array-pop nodes) children))]
+              (if (= (array-count entries) 0)
+                (next-chunk rest)
+                (some (tuple entries rest))))))))
 
 ;;; Conversion
 
@@ -489,12 +489,12 @@
     (match (next-chunk chunks)
       (none) all
       (some (tuple items rest))
-      (recur (loop [all all
-                    i 0]
-               (if (= i (array-count items))
-                 all
-                 (recur (set-conj all (array-nth items i)) (+ i 1))))
-             rest))))
+        (recur (loop [all all
+                      i 0]
+                 (if (= i (array-count items))
+                   all
+                   (recur (set-conj all (array-nth items i)) (+ i 1))))
+               rest))))
 
 (defn keys
   "The keys of a map, in the order of its entries."
@@ -504,13 +504,13 @@
     (match (next-chunk chunks)
       (none) all
       (some (tuple entries rest))
-      (recur (loop [all all
-                    i 0]
-               (if (= i (array-count entries))
-                 all
-                 (match (array-nth entries i)
-                   (tuple key _) (recur (vec-conj all key) (+ i 1)))))
-             rest))))
+        (recur (loop [all all
+                      i 0]
+                 (if (= i (array-count entries))
+                   all
+                   (match (array-nth entries i)
+                     (tuple key _) (recur (vec-conj all key) (+ i 1)))))
+               rest))))
 
 (defn vals
   "The values of a map, in the order of its entries."
@@ -520,13 +520,13 @@
     (match (next-chunk chunks)
       (none) all
       (some (tuple entries rest))
-      (recur (loop [all all
-                    i 0]
-               (if (= i (array-count entries))
-                 all
-                 (match (array-nth entries i)
-                   (tuple _ value) (recur (vec-conj all value) (+ i 1)))))
-             rest))))
+        (recur (loop [all all
+                      i 0]
+                 (if (= i (array-count entries))
+                   all
+                   (match (array-nth entries i)
+                     (tuple _ value) (recur (vec-conj all value) (+ i 1)))))
+               rest))))
 
 ;;; Functions
 ;;;
@@ -572,32 +572,32 @@
     (match (next-chunk chunks)
       (none) all
       (some (tuple items rest))
-      (recur (loop [all all
-                    i 0]
-               (if (= i (array-count items))
-                 all
-                 (recur (f all (array-nth items i)) (+ i 1))))
-             rest))))
-
-(defn ^:private reduce*2 [f items]
-  (match (next-chunk (chunks items))
-    (none) (array-nth (into-array items) (check-items 0))
-    (some (tuple items rest))
-    (loop [all (loop [all (array-nth items 0)
-                      i 1]
-                 (if (= i (array-count items))
-                   all
-                   (recur (f all (array-nth items i)) (+ i 1))))
-           chunks rest]
-      (match (next-chunk chunks)
-        (none) all
-        (some (tuple items rest))
         (recur (loop [all all
                       i 0]
                  (if (= i (array-count items))
                    all
                    (recur (f all (array-nth items i)) (+ i 1))))
-               rest)))))
+               rest))))
+
+(defn ^:private reduce*2 [f items]
+  (match (next-chunk (chunks items))
+    (none) (array-nth (into-array items) (check-items 0))
+    (some (tuple items rest))
+      (loop [all (loop [all (array-nth items 0)
+                        i 1]
+                   (if (= i (array-count items))
+                     all
+                     (recur (f all (array-nth items i)) (+ i 1))))
+             chunks rest]
+        (match (next-chunk chunks)
+          (none) all
+          (some (tuple items rest))
+            (recur (loop [all all
+                          i 0]
+                     (if (= i (array-count items))
+                       all
+                       (recur (f all (array-nth items i)) (+ i 1))))
+                   rest)))))
 
 (defn ^:private steps
   "Reduces until a step returns `reduced`, and says whether one did."
@@ -607,15 +607,15 @@
     (match (next-chunk chunks)
       (none) (continue all)
       (some (tuple items rest))
-      (match (loop [all all
-                    i 0]
-               (if (= i (array-count items))
-                 (continue all)
-                 (match (step all (array-nth items i))
-                   (continue all) (recur all (+ i 1))
-                   (reduced all) (reduced all))))
-        (continue all) (recur all rest)
-        (reduced all) (reduced all)))))
+        (match (loop [all all
+                      i 0]
+                 (if (= i (array-count items))
+                   (continue all)
+                   (match (step all (array-nth items i))
+                     (continue all) (recur all (+ i 1))
+                     (reduced all) (reduced all))))
+          (continue all) (recur all rest)
+          (reduced all) (reduced all)))))
 
 (defn reduce-while
   "Like `reduce`, but `step` returns `(continue result)` to go on, or `(reduced result)` to
@@ -655,12 +655,12 @@
     (match (next-chunk chunks)
       (none) all
       (some (tuple items rest))
-      (recur (loop [all all
-                    i 0]
-               (if (= i (array-count items))
-                 all
-                 (recur (vec-conj all (f (array-nth items i))) (+ i 1))))
-             rest))))
+        (recur (loop [all all
+                      i 0]
+                 (if (= i (array-count items))
+                   all
+                   (recur (vec-conj all (f (array-nth items i))) (+ i 1))))
+               rest))))
 
 (defn ^:private map*1 [f]
   (fn [step] (fn [all item] (step all (f item)))))
@@ -910,7 +910,7 @@
       (and (= i b) (= j end)) all
       ;; Items that are equal stay in order.
       (or (= j end) (and (< i b) (not (before? (array-nth items j) (array-nth items i)))))
-      (recur (array-conj all (array-nth items i)) (+ i 1) j)
+        (recur (array-conj all (array-nth items i)) (+ i 1) j)
       :else (recur (array-conj all (array-nth items j)) i (+ j 1)))))
 
 (defn sort-with
@@ -969,7 +969,7 @@
   (reduce (fn [all entry]
             (match entry
               (tuple key y)
-              (map-assoc all key (match (map-get all key) (some x) (f x y) (none) y))))
+                (map-assoc all key (match (map-get all key) (some x) (f x y) (none) y))))
           a
           b))
 
@@ -1111,12 +1111,12 @@
   ^Syntax [^Syntax form ^Syntax x ^bool as-last]
   (match (:kind form)
     (abel.syntax/list items)
-    (assoc form
-           :kind
-           (abel.syntax/list
-             (if (or as-last (= (count items) 0))
-               (conj items x)
-               (concat (array (nth items 0) x) (slice items 1 (count items))))))
+      (assoc form
+             :kind
+             (abel.syntax/list
+               (if (or as-last (= (count items) 0))
+                 (conj items x)
+                 (concat (array (nth items 0) x) (slice items 1 (count items))))))
     _ `(~form ~x)))
 
 (defn ^:private check-pairs
@@ -1233,12 +1233,12 @@
   (match (vector-items binding "expected a name and a number, as in `[i 10]`")
     (err error) (err error)
     (ok items)
-    (if (= (count items) 2)
-      (let [name (nth items 0)]
-        (ok `(let [end# (s64 ~(nth items 1))]
-               (loop [~name 0]
-                 (when (< ~name end#) ~@body (recur (inc ~name)))))))
-      (err (abel.syntax/error binding "expected a name and a number, as in `[i 10]`")))))
+      (if (= (count items) 2)
+        (let [name (nth items 0)]
+          (ok `(let [end# (s64 ~(nth items 1))]
+                 (loop [~name 0]
+                   (when (< ~name end#) ~@body (recur (inc ~name)))))))
+        (err (abel.syntax/error binding "expected a name and a number, as in `[i 10]`")))))
 
 (defn ^:private modifier
   "The name of a keyword."
@@ -1264,7 +1264,7 @@
                      (some "when") `(if ~value ~body ~all)
                      (some "let") `(let ~value ~body)
                      (some _)
-                     (? (err (abel.syntax/error name "expected `:when`, `:let` or a name"))))]
+                       (? (err (abel.syntax/error name "expected `:when`, `:let` or a name"))))]
           (recur body (- i 2)))))))
 
 (defmacro doseq
@@ -1309,14 +1309,14 @@
         test (fn ^(Result Syntax MacroError) [^Syntax form]
                (match (:kind form)
                  (abel.syntax/symbol _ _)
-                 (err (abel.syntax/error form "expected a literal; `cond` can compare names"))
+                   (err (abel.syntax/error form "expected a literal; `cond` can compare names"))
                  (abel.syntax/list literals)
-                 (match (find-first is-name literals)
-                   (some name)
-                   (err (abel.syntax/error name "expected a literal; `cond` can compare names"))
-                   (none)
-                   (let [tests (map (fn [literal] `(= ~value ~literal)) literals)]
-                     (ok `(or ~@(into-array tests)))))
+                   (match (find-first is-name literals)
+                     (some name)
+                       (err (abel.syntax/error name "expected a literal; `cond` can compare names"))
+                     (none)
+                       (let [tests (map (fn [literal] `(= ~value ~literal)) literals)]
+                         (ok `(or ~@(into-array tests)))))
                  _ (ok `(= ~value ~form))))
         chosen (? (choose x clauses test))]
     (ok `(let [~value ~x] ~chosen))))

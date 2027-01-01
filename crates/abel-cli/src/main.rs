@@ -1,6 +1,7 @@
 //! The `abel` command.
 
 mod events;
+mod fmt;
 mod listen;
 mod repl;
 mod sizes;
@@ -75,6 +76,14 @@ enum Command {
         filter: Vec<String>,
         #[command(flatten)]
         access: Access,
+    },
+    /// Format source files, or those of the current project
+    Fmt {
+        /// `.abel` files, or directories with them. `-` formats standard input
+        files: Vec<PathBuf>,
+        /// Change nothing, and fail if something would change
+        #[arg(long)]
+        check: bool,
     },
     /// Report errors without writing anything
     Check {
@@ -217,6 +226,7 @@ fn run(command: Command) -> Result<ExitCode> {
                 );
             }
         }
+        Command::Fmt { files, check } => return fmt::run(&files, check),
         Command::Check { file } => {
             Built::new(file.as_deref())?;
         }
@@ -250,10 +260,13 @@ fn read_source(path: &Path) -> Result<String> {
 
 /// Opens the project around the current directory.
 fn open_project() -> Result<Project> {
+    Project::open(&project_root()?, use_color(std::io::stderr()))
+}
+
+fn project_root() -> Result<PathBuf> {
     let current = std::env::current_dir().map_err(plain)?;
-    let root = Project::find(&current)
-        .ok_or_else(|| plain("name a file, or run this in a directory with `abel.edn`"))?;
-    Project::open(&root, use_color(std::io::stderr()))
+    Project::find(&current)
+        .ok_or_else(|| plain("name a file, or run this in a directory with `abel.edn`"))
 }
 
 /// A program's arguments, the first of which is its own name.

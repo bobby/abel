@@ -51,8 +51,8 @@ struct Settings {
 }
 
 impl Settings {
-    /// Reads the project file in a directory.
-    fn read(root: &Path, sources: &mut Sources) -> Result<Self, Diagnostic> {
+    /// Reads the project file in a directory. If `exist`, everything that it names must.
+    fn read(root: &Path, sources: &mut Sources, exist: bool) -> Result<Self, Diagnostic> {
         let path = root.join(FILE);
         let text = std::fs::read_to_string(&path)
             .map_err(|e| Diagnostic::new(format!("{}: {e}", path.display())))?;
@@ -66,7 +66,9 @@ impl Settings {
                 return Err(Diagnostic::at(form.span, "expected a vector of strings", ""));
             };
             let path = |item: &Form| match &item.kind {
-                Kind::String(path) if root.join(&**path).exists() => Ok(root.join(&**path)),
+                Kind::String(path) if !exist || root.join(&**path).exists() => {
+                    Ok(root.join(&**path))
+                }
                 Kind::String(path) => {
                     Err(Diagnostic::at(item.span, format!("`{path}` doesn't exist"), ""))
                 }
@@ -86,7 +88,7 @@ impl Settings {
                     settings.dependencies = paths(value)?;
                     let Kind::Vector(items) = &value.kind else { unreachable!() };
                     for (path, item) in settings.dependencies.iter().zip(items) {
-                        if !path.join(FILE).is_file() {
+                        if exist && !path.join(FILE).is_file() {
                             let message = format!("{item} isn't a project");
                             let note = format!(
                                 "a project is a directory with `{FILE}`; WIT packages belong in \
@@ -151,7 +153,7 @@ impl Project {
     }
 
     fn read(root: &Path, sources: &mut Sources) -> Result<Self, Diagnostic> {
-        let own = Settings::read(root, sources)?;
+        let own = Settings::read(root, sources, true)?;
         if let ([], Some((_, span))) = (&own.wit[..], &own.world) {
             let message = "`:world` needs `:wit`, which names WIT packages";
             return Err(Diagnostic::at(*span, message, ""));
@@ -166,7 +168,7 @@ impl Project {
             if !seen.insert(real(&path)) {
                 continue;
             }
-            let settings = Settings::read(&path, sources)?;
+            let settings = Settings::read(&path, sources, true)?;
             let name = shown(root, &path);
             let mut paths = settings.source_paths(&path);
             paths.retain(|path| path.is_dir());
@@ -262,6 +264,23 @@ impl Project {
             }
             None => Ok(tests),
         }
+    }
+
+    /// The own source files of the project in a directory, with those of its tests. What else it
+    /// needs doesn't have to be there. Errors are ready to print.
+    pub fn files(root: &Path, color: bool) -> Result<Vec<PathBuf>, String> {
+        let mut sources = Sources::default();
+        let settings =
+            Settings::read(root, &mut sources, false).map_err(|d| d.render(&sources, color))?;
+        let mut paths = settings.source_paths(root);
+        paths.extend(settings.test_paths.unwrap_or_else(|| vec![root.join("test")]));
+        let mut files = Vec::new();
+        for path in paths.iter().filter(|path| path.is_dir()) {
+            for namespace in Self::find_namespaces(std::slice::from_ref(path))? {
+                files.push(path.join(format!("{}.abel", namespace.replace('.', "/"))));
+            }
+        }
+        Ok(files)
     }
 
     fn find_namespaces(paths: &[PathBuf]) -> Result<Vec<String>, String> {

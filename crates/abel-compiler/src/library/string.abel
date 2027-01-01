@@ -175,7 +175,7 @@
         all (reduce (fn [^(Option (Array u8)) all ^string item]
                       (match all
                         (some all)
-                        (some (array-concat (array-concat all separator) (bytes item)))
+                          (some (array-concat (array-concat all separator) (bytes item)))
                         (none) (some (bytes item))))
                     (none)
                     items)]
@@ -360,4 +360,3 @@
     ""
     (let [size (char-size (array-nth (bytes text) 0))]
       (str (upper-case (subs text 0 size)) (lower-case (subs text size (byte-count text)))))))
-
