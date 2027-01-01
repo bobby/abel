@@ -135,7 +135,7 @@ While something is evaluated, these come before the last answer:
 
 | Fields | Meaning |
 |---|---|
-| `value`, `type` | An expression's value, as the prompt shows it |
+| `value`, `type` | An expression's value, as the prompt shows it, and its type. For `(type form)` there is only a `value` |
 | `defined`, `type`, `suspends` | A definition |
 | `namespace` | `ns` was evaluated |
 | `out` or `err` | The program wrote this |

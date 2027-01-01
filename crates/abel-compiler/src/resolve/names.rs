@@ -131,7 +131,9 @@ impl<'a> Resolver<'a> {
         let mut diagnostic = Diagnostic::at(form.span, format!("unknown name `{symbol}`"), "");
         if name == "nil" {
             diagnostic = Diagnostic::at(form.span, "Abel has no `nil`", "")
-                .note("a function with nothing to return ends with `()`");
+                .note("a function with nothing to return ends with `unit`");
+        } else if name == "type" {
+            diagnostic = diagnostic.note("`(type form)` shows a type, but only at the prompt");
         } else if self.together.iter().any(|other| other == name) {
             diagnostic = diagnostic
                 .note("`par` evaluates its values at the same time, so they can't use each other")

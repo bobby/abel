@@ -99,7 +99,7 @@
 (let [a (atom 1)] (atomic (swap! a inc) (reset! a (* @a 10)) @a))
 ;=> 20 : s64
 (atomic)
-;=> () : unit
+;=> unit : unit
 (loop [i 0] (atomic (if (< i 100000) (recur (inc i)) i)))
 ;=> 100000 : s64
 (defn early [^(Result s64 string) r] (atomic (let [x (? r)] (ok (+ x 1)))))

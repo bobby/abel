@@ -520,7 +520,10 @@ impl State {
             def.namespace == namespace
                 && !def.is_private
                 && def.instance.is_none()
-                && !matches!(def.part, Some(Part::Implementation(..) | Part::Dynamic(_)))
+                && !matches!(
+                    def.part,
+                    Some(Part::Implementation(..) | Part::Dynamic(_) | Part::Maker(_))
+                )
         })
     }
 

@@ -1,6 +1,10 @@
 //! Functions that a module has once for each type that needs them.
 
 use super::*;
+use crate::runtime::layout::block;
+
+/// The distance from a block's count to its payload.
+const TO_COUNT: i32 = block::TO_COUNT as i32;
 
 /// How to compare two values.
 #[derive(Clone, Copy)]
@@ -194,6 +198,7 @@ impl Emitter<'_> {
             }
             match &ty {
                 Type::Con(Con::Fn, _) | Type::Prim(_) | Type::Var(_) => {}
+                _ if self.state.dynamic_protocol(&ty).is_some() => {}
                 Type::Con(Con::Named(_), _) if !seen.insert(ty.clone()) => {}
                 Type::Con(Con::Named(_), _) => {
                     let cases = self.layouts().cases(&ty).unwrap().cases;
@@ -392,7 +397,7 @@ impl Emitter<'_> {
                 let byte_size = [I::I32Const(size as i32), I::I32Mul];
                 body.extend([I::LocalGet(1), I::I32Const(1), I::I32Add, I::LocalSet(needed)]);
                 // Nothing else can see the array if this is the only reference.
-                body.extend([I::LocalGet(0), I::I32Const(4), I::I32Sub, load_word(0)]);
+                body.extend([I::LocalGet(0), I::I32Const(TO_COUNT), I::I32Sub, load_word(0)]);
                 body.extend([I::I32Const(1), I::I32Eq, I::If(BlockType::Result(word))]);
                 body.push(I::LocalGet(0));
                 self.runtime_call(&mut body, "capacity");
@@ -425,7 +430,7 @@ impl Emitter<'_> {
                 self.runtime_call(&mut body, "add_sizes");
                 body.push(I::LocalSet(count));
                 // As for `Conj`.
-                body.extend([I::LocalGet(0), I::I32Const(4), I::I32Sub, load_word(0)]);
+                body.extend([I::LocalGet(0), I::I32Const(TO_COUNT), I::I32Sub, load_word(0)]);
                 body.extend([I::I32Const(1), I::I32Eq, I::If(BlockType::Result(word))]);
                 body.push(I::LocalGet(0));
                 self.runtime_call(&mut body, "capacity");
@@ -455,7 +460,7 @@ impl Emitter<'_> {
                 let item = is_array(ty).unwrap();
                 let (index, mut body) = self.new_function(vec![word; 2], vec![word]);
                 let size = self.layouts().size_align(item).0;
-                body.extend([I::LocalGet(0), I::I32Const(4), I::I32Sub, load_word(0)]);
+                body.extend([I::LocalGet(0), I::I32Const(TO_COUNT), I::I32Sub, load_word(0)]);
                 body.extend([I::I32Const(1), I::I32Ne, I::If(BlockType::Empty)]);
                 let new = self.new_items(&mut body, ty, 1, size);
                 body.extend([I::LocalGet(new), I::LocalGet(0), I::LocalGet(1)]);
@@ -636,7 +641,7 @@ impl Emitter<'_> {
                 body.push(I::MemoryInit { mem: 0, data_index: *literal as u32 });
                 if let Some(global) = global {
                     // A count of zero keeps it forever.
-                    body.extend([I::LocalGet(address), I::I32Const(4), I::I32Sub]);
+                    body.extend([I::LocalGet(address), I::I32Const(TO_COUNT), I::I32Sub]);
                     body.extend([I::I32Const(0), store_word(0)]);
                     body.extend([I::LocalGet(address), I::GlobalSet(global), I::End]);
                 }
@@ -649,7 +654,7 @@ impl Emitter<'_> {
 
     /// Makes a copy of the array in the first two locals take its place there.
     pub(in crate::emit) fn replace_array(&mut self, body: &mut Body, item: &Type, new: u32) {
-        let count = [I::LocalGet(0), I::I32Const(4), I::I32Sub, load_word(0)];
+        let count = [I::LocalGet(0), I::I32Const(TO_COUNT), I::I32Sub, load_word(0)];
         body.extend(count);
         body.extend([I::I32Const(1), I::I32Eq, I::If(BlockType::Empty), I::LocalGet(0)]);
         // The items have moved.
@@ -685,7 +690,7 @@ impl Emitter<'_> {
             body.push(I::End);
         }
         let (pending, busy) = self.drain(key);
-        let link = |offset_of: I<'static>| [offset_of, I::I32Const(4), I::I32Sub];
+        let link = |offset_of: I<'static>| [offset_of, I::I32Const(TO_COUNT), I::I32Sub];
         body.extend([I::GlobalGet(busy), I::If(BlockType::Empty)]);
         body.extend(link(I::LocalGet(0)));
         body.extend([I::GlobalGet(pending), store_word(0)]);

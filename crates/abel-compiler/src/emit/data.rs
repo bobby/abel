@@ -366,7 +366,7 @@ impl Emitter<'_> {
         }
         let Some(cases) = self.layouts().cases(ty) else {
             let Type::Con(con, parts) = ty else { unreachable!() };
-            let is_function = *con == Con::Fn;
+            let is_function = self.has_environment(con, ty);
             body.push_slots(&slots[is_function as usize..][..1], &[ValType::I32]);
             if !drop {
                 self.counted_call(body, "retain");
@@ -385,6 +385,12 @@ impl Emitter<'_> {
         }
         body.push_slots(slots, &self.flat(ty));
         self.call(body, if drop { Key::Drop(ty.clone()) } else { Key::Retain(ty.clone()) });
+    }
+
+    /// Whether a value is the index of a function in the table, or of the first of several, and
+    /// an environment.
+    fn has_environment(&self, con: &Con, ty: &Type) -> bool {
+        *con == Con::Fn || self.state.dynamic_protocol(ty).is_some()
     }
 
     /// How many references a value of one case holds at most.
@@ -484,7 +490,14 @@ impl Emitter<'_> {
         let mut temps = Vec::new();
         // The box that holds the part, once that is reached.
         let mut owner: Option<(u32, Type)> = None;
+        // The position of a method, if the part is one of a dynamic value.
+        let mut method = None;
         for (step, (case, index)) in place.path.iter().enumerate() {
+            if self.state.dynamic_protocol(&current).is_some() {
+                debug_assert_eq!(step + 1, place.path.len());
+                method = Some((*index, std::mem::replace(&mut current, ty.clone())));
+                break;
+            }
             let cases = self.layouts().cases(&current).unwrap();
             if place.last && owner.is_none() {
                 // Nothing else needs the fields next to it.
@@ -509,7 +522,17 @@ impl Emitter<'_> {
             self.call(body, Key::OpenBox(ty.clone()));
             return temps.into_iter().for_each(|temp| body.free_word(temp));
         }
-        self.load(body, &at, ty);
+        match method {
+            // Its function comes that many places after the first, with the same environment.
+            Some((index, dynamic)) => {
+                self.load(body, &at, &dynamic);
+                let value = body.pop(&[ValType::I32; 2]);
+                body.extend([value[0].0.clone(), I::I32Const(index as i32), I::I32Add]);
+                body.push(value[1].0.clone());
+                body.free_slots(value);
+            }
+            None => self.load(body, &at, ty),
+        }
         if place.taken {
             return debug_assert!(temps.is_empty(), "parts of boxes can't be taken");
         }
@@ -693,17 +716,26 @@ impl Emitter<'_> {
         body.free_word(address);
     }
 
-    /// Makes a function value from what it captures. `suspends` says how it is called.
+    /// Makes a function value from what it captures, or a dynamic value from what all its
+    /// methods do. Each function comes with whether it may suspend, which says how it is called.
     pub(super) fn closure(
         &mut self,
         body: &mut Body,
-        (callee, suspends): (Callee, bool),
+        functions: &[(Callee, bool)],
         captures: &[Expr],
     ) {
-        let slot = self.table_slot(match callee {
-            Callee::Def(id) => Key::Wrapper(Some(id), None, suspends),
-            Callee::Local(index) => Key::Wrapper(body.owner, Some(index), suspends),
-        });
+        let key = |(callee, suspends): &(Callee, bool)| {
+            let suspends = *suspends && !self.direct;
+            match *callee {
+                Callee::Def(id) => Key::Wrapper(Some(id), None, suspends),
+                Callee::Local(index) => Key::Wrapper(body.owner, Some(index), suspends),
+            }
+        };
+        let keys: Vec<_> = functions.iter().map(key).collect();
+        let slot = match keys.is_empty() {
+            true => I::I32Const(0),
+            false => self.table_slots(keys),
+        };
         body.push(slot);
         if captures.is_empty() {
             return body.push(I::I32Const(EMPTY));
@@ -843,7 +875,7 @@ impl Emitter<'_> {
         }
         // The header's count of zero means that it is never freed.
         self.data.resize(align_to(self.data.len() as u32, 8) as usize + 8, 0);
-        let address = crate::runtime::START + self.data.len() as u32;
+        let address = crate::runtime::layout::state::START + self.data.len() as u32;
         self.data.extend(text.as_bytes());
         self.strings.push((text.into(), address));
         address

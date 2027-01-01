@@ -1,0 +1,25 @@
+(ns implementing)
+
+(defprotocol Show (show ^string [self]))
+(defprotocol Size (size ^s64 [self]) (sized ^Self [self ^s64 to]))
+
+(defrecord Item [^string name]
+  Show
+  (show [self] 1)
+  Size
+  (size [self] (:nam self))
+  (sized [self to] self))
+
+(defrecord Lacking [^a x]
+  Size
+  (size [self] 1))
+
+(defvariant Light (red) (green)
+  Show
+  (shown [self] ""))
+
+(defrecord Unknown [^s64 x]
+  Shw
+  (show [self] ""))
+
+(extend Show Item (show [self] "again"))

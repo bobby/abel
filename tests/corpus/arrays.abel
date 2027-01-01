@@ -47,9 +47,9 @@
 ;=> error: expected a number, found `string`
 (let [a (array)] 1)
 ;=> error: can't infer the type of `a`
-(array () ())
-;=> (array () ()) : (Array unit)
-(count (conj (array () ()) ()))
+(array unit unit)
+;=> (array unit unit) : (Array unit)
+(count (conj (array unit unit) unit))
 ;=> 3 : s64
 (tuple 1 "a" (array true))
 ;=> (tuple 1 "a" (array true)) : (Tuple s64 string (Array bool))

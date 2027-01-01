@@ -43,7 +43,7 @@ impl Compiler {
                 for form in *forms {
                     let (name, span) = (head(form).unwrap(), form.list().unwrap()[0].span);
                     if SPECIAL.contains(&name) {
-                        return Err(Diagnostic::at(span, format!("`{name}` is reserved"), ""));
+                        return Err(reserved(name, span));
                     }
                     if let Some(first) = cases.iter().find(|c| c.name == name) {
                         let message = format!("duplicate case `{name}`");
@@ -377,7 +377,11 @@ impl Compiler {
                 is_flags: false,
                 kind,
             });
-            self.state.types.pop();
+            // In a file, protocols that were declared after it have types too. Nothing refers to
+            // this one then.
+            if new_id.0 as usize + 1 == self.state.types.len() {
+                self.state.types.pop();
+            }
             self.state.def_mut(id).kind = Some(DefKind::Type(old_id));
         }
         same

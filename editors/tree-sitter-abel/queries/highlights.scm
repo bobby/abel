@@ -8,11 +8,13 @@
 (character) @character
 (number) @number
 (boolean) @boolean
+((symbol) @constant.builtin (#eq? @constant.builtin "unit"))
 
 ; `:key`, and properties such as `^:private`.
 (keyword) @string.special.symbol
 (property "^" @attribute)
 (property (keyword) @attribute)
+(property (map (keyword) @attribute))
 
 ; Types are only written after `^`.
 (type "^" @type)

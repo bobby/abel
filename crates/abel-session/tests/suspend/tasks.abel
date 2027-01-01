@@ -20,7 +20,7 @@
 (defn leaves-tasks []
   (let [name (str "left" 1)]
     (spawn (fetch-and-note name))
-    (spawn (do (source/pause 1) (spawn (fetch-and-note (str name "x"))) ()))
+    (spawn (do (source/pause 1) (spawn (fetch-and-note (str name "x"))) unit))
     (str name "!")))
 
 ;; Leaving the scope cancels what wasn't joined.
@@ -52,7 +52,7 @@
     (source/pause 1)
     (cancel a)
     (cancel a)
-    (match (try-join a) (some x) (do (swap! log conj x) ()) (none) ())
+    (match (try-join a) (some x) (do (swap! log conj x) unit) (none) unit)
     (let [end (join c)]
       ; `a` can be done before it is cancelled.
       (if (= end (if (empty? @log) "bnone" "bK1")) "as expected" end))))
@@ -110,7 +110,7 @@
   (let [mark (str "m" 1)
         t (spawn
             (with-redefs [log/note (fn [text] (log/note (str mark text)))]
-              (with-redefs [log/note (fn [_] ())]
+              (with-redefs [log/note (fn [_] unit)]
                 (source/fetch mark)
                 (log/note "never"))
               (source/pause 1)
@@ -121,7 +121,7 @@
       (if cancels "ended" end))))
 
 (defn leaves-body ^(~> (Option string)) [^(Option string) value]
-  (with-redefs [log/note (fn [_] ())]
+  (with-redefs [log/note (fn [_] unit)]
     (source/pause 1)
     (some (str (? value) "!"))))
 

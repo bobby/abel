@@ -32,7 +32,7 @@ impl Test {
         let mut last = String::new();
         for form in read_all(file, text).unwrap() {
             last = match session.eval(&form) {
-                Ok(found) => found.to_string(),
+                Ok(found) => found.typed(),
                 Err(error) => error.render(&session.compiler.sources, false),
             };
             session.check_memory().unwrap_or_else(|e| panic!("{text}: {e}"));
@@ -55,7 +55,7 @@ fn requests_and_responses_are_values() {
             "(http/->Response 200 {} (http/text-body \"Hi\")) : Response",
         ),
         (
-            "(-> (http/response ()) (http/status 204) (http/header \"X-A\" 1) (http/header \"x-a\" 2))",
+            "(-> (http/response unit) (http/status 204) (http/header \"X-A\" 1) (http/header \"x-a\" 2))",
             "(http/->Response 204 {\"x-a\" [\"2\"]} (http/no-body)) : Response",
         ),
         (
@@ -100,7 +100,7 @@ fn own_messages_and_contents() {
     );
     test.check(&[
         (
-            "(http/body (http/response ()) (->Page \"Hi\"))",
+            "(http/body (http/response unit) (->Page \"Hi\"))",
             "(http/->Response 200 {} (http/text-body \"<h1>Hi</h1>\")) : Response",
         ),
         (
@@ -171,7 +171,7 @@ const APP: &str = r#"
     (tuple _ "/fail") (err (wasi/HTTP-response-timeout))
     (tuple _ "/invalid") (ok (http/header (http/response "") "a b" "c"))
     (tuple _ "/status") (ok (http/status (http/response "") 7))
-    _ (ok (http/not-found ()))))
+    _ (ok (http/not-found unit))))
 "#;
 
 #[test]
@@ -311,7 +311,7 @@ fn a_session_makes_requests() {
         ("(string/starts-with? (text-of (http/get (str url \"/broken\"))) \"broken: \")", "true : bool"),
         ("(string/starts-with? (text-of (http/get \"http://127.0.0.1:1/\")) \"failed: \")", "true : bool"),
         // A response that nobody reads
-        ("(do (http/get (str url \"/long\")) ())", "() : unit"),
+        ("(do (http/get (str url \"/long\")) unit)", "unit : unit"),
         // Two at the same time
         ("(let [a (spawn (text-of (http/get (str url \"/slow/a\")))) b (spawn (text-of (http/get (str url \"/slow/b\"))))]
             [(join a) (join b)])", "[\"200 a\" \"200 b\"] : (Vec string)"),

@@ -1,0 +1,26 @@
+error: expected a protocol before its methods
+ --> implementing-syntax.abel:5:32
+5 | (defrecord NoProtocol [^s64 x] (show [self] ""))
+  |                                ^^^^^^^^^^^^^^^^ this is a list
+  = such as `(defrecord NoProtocol [...] Show (show [self] ...))`
+
+error: `Twice` implements `Show` twice
+ --> implementing-syntax.abel:6:49
+6 | (defrecord Twice [^s64 x] Show (show [self] "") Show (show [self] ""))
+  |                           ---- first here
+  |                                                 ^^^^
+
+error: `TwoVectors` needs one vector of fields
+ --> implementing-syntax.abel:7:1
+7 | (defrecord TwoVectors [^s64 x] [^s64 y])
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ such as `[^string name ^s64 cents]`
+
+error: expected a case
+ --> implementing-syntax.abel:8:19
+8 | (defvariant Names red green)
+  |                   ^^^ such as `(none)` or `(some [^s64 value])`
+
+error: expected a case
+ --> implementing-syntax.abel:9:28
+9 | (defvariant LastName (red) green)
+  |                            ^^^^^ such as `(none)` or `(some [^s64 value])`

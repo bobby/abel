@@ -51,7 +51,10 @@ module.exports = grammar({
     annotated: ($) => prec.right(seq(repeat1($._annotation), field("form", $._plain))),
     _annotation: ($) => choice($.type, $.property),
     type: ($) => seq("^", choice($.type_name, $.type_list, $._unquoted)),
-    property: ($) => seq("^", choice($.keyword, $.map)),
+    property: ($) => seq("^", choice($.keyword, alias($.property_map, $.map))),
+    // `{:tag string :borrow true}`, in which a type can be too.
+    property_map: ($) => seq("{", repeat(choice($._tag, $._form)), "}"),
+    _tag: ($) => seq(alias(":tag", $.keyword), $._type_form),
 
     type_name: ($) => $._name,
     // A type with arguments, such as `(Vec string)`.

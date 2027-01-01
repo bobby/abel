@@ -30,7 +30,7 @@
   [^u16 status ^(Map string (Vec string)) headers ^Body body])
 
 (defprotocol Content
-  "What can be the body of a message: a string, bytes, a `(Reader u8)`, a `Body`, or `()`."
+  "What can be the body of a message: a string, bytes, a `(Reader u8)`, a `Body`, or `unit`."
   (as-body ^Body [content] "The body that this is."))
 
 (extend Content Body (as-body [content] content))
@@ -296,7 +296,7 @@
         authority (or-else (wasi/request.get-authority request) "")
         path (or-else (wasi/request.get-path-with-query request) "/")
         headers (read-headers (wasi/request.get-headers request))
-        body (incoming-body (wasi/request.consume-body request (abel.core/ready-future (ok ()))))
+        body (incoming-body (wasi/request.consume-body request (abel.core/ready-future (ok unit))))
         response (? (answer (handler (request-of method scheme authority path headers body))))
         body (:body response)
         fields (? (write-headers (:headers response) body))]
@@ -338,7 +338,7 @@
                   status (wasi/response.get-status-code found)
                   headers (read-headers (wasi/response.get-headers found))]
               (ok (->Response status headers
-                    (incoming-body (wasi/response.consume-body found (abel.core/ready-future (ok ())))))))))))
+                    (incoming-body (wasi/response.consume-body found (abel.core/ready-future (ok unit)))))))))))
 
 (defn get "Sends a `GET` request." ^(~> (Result Response wasi/error-code)) [^string url]
   (request (->request :get url)))

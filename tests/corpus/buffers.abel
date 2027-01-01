@@ -85,6 +85,6 @@
 (match (stream)
   (tuple writer reader)
     (let [b (buffer 1 "a")]
-      (spawn (write! writer (array "b" "c")) ())
+      (spawn (write! writer (array "b" "c")) unit)
       (let [more (read-into! reader b 1)] (tuple more (freeze b)))))
 ;=> (tuple true (array "a" "b")) : (Tuple bool (Array string))

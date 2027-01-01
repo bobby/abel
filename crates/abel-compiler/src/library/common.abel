@@ -50,6 +50,6 @@
   (common-map 1 1) (common-map 1 "a") (common-map :a true) (common-map "a" [1])
   (common-map "a" ["a"])
   (common-set 1) (common-set "a") (common-set :a)
-  (common-task 1) (common-task "a") (common-task ())
+  (common-task 1) (common-task "a") (common-task unit)
   (common-numbers [1]) (common-text ["a"])
-  ())
+  unit)

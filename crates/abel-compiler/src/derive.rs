@@ -165,7 +165,7 @@ impl Builder<'_> {
         }
         match ty {
             Type::Prim(prim) => match prim {
-                Prim::Unit => self.write_text(out, "()"),
+                Prim::Unit => self.write_text(out, "unit"),
                 Prim::Bool => self.call("write-bool", vec![out, given]),
                 Prim::Char => self.call("write-char", vec![out, given]),
                 Prim::F32 => self.call("write-f32", vec![out, given]),

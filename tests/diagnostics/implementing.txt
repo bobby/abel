@@ -1,0 +1,35 @@
+error: `Item` already implements `Show`
+  --> implementing.abel:7:3
+ 7 |   Show
+   |   ^^^^
+   ...
+25 | (extend Show Item (show [self] "again"))
+   |              ---- implemented here
+
+error: `Item` has no field `:nam`
+  --> implementing.abel:10:17
+10 |   (size [self] (:nam self))
+   |                 ^^^^
+   = did you mean `:name`?
+
+error: this implementation lacks `sized`
+  --> implementing.abel:14:3
+ 4 | (defprotocol Size (size ^s64 [self]) (sized ^Self [self ^s64 to]))
+   |              ---- declared here
+   ...
+14 |   Size
+   |   ^^^^
+
+error: `Show` has no method `shown`
+  --> implementing.abel:19:4
+ 3 | (defprotocol Show (show ^string [self]))
+   |              ---- defined here
+   ...
+19 |   (shown [self] ""))
+   |    ^^^^^
+   = its methods are `show`
+
+error: unknown protocol `Shw`
+  --> implementing.abel:22:3
+22 |   Shw
+   |   ^^^

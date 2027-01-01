@@ -7,8 +7,9 @@
 //! 1. For a component, `known` copies functions for the functions that they are given.
 //! 2. `borrow` finds out which values a function or a local only borrows. For a component, it
 //!    looks at the whole program.
-//! 3. `own` decides which uses move a value and where values are dropped.
-//! 4. `suspend` finds out what functions that wait must save.
+//! 3. Dynamic values, which are records of functions until then, get their own representation.
+//! 4. `own` decides which uses move a value and where values are dropped.
+//! 5. `suspend` finds out what functions that wait must save.
 
 mod borrow;
 mod known;
@@ -18,7 +19,7 @@ pub mod suspend;
 use self::borrow::{Borrowed, analyze};
 use self::own::{Lent, own};
 use crate::DefId;
-use crate::ir::{Callee, Code, ExprKind};
+use crate::ir::{Callee, Code, Expr, ExprKind};
 
 use crate::state::{Class, DefKind, State};
 use std::cell::RefCell;
@@ -178,6 +179,9 @@ impl<'a> Lowering<'a> {
             }
         };
         let mut code = Code::clone(code);
+        for function in &mut code.functions {
+            dynamic(self.state, &mut function.body);
+        }
         own(&mut code, |index| Lent {
             state: self.state,
             session: self.program.is_none(),
@@ -188,6 +192,26 @@ impl<'a> Lowering<'a> {
         suspend::plan(&mut code);
         Lowered { code: Arc::new(code), borrows }
     }
+}
+
+/// Makes dynamic values from what their methods capture, instead of from a function value for
+/// each method.
+fn dynamic(state: &State, expr: &mut Expr) {
+    if let ExprKind::Make(_, methods) = &mut expr.kind
+        && state.dynamic_protocol(&expr.ty).is_some()
+    {
+        let (mut callees, mut held) = (Vec::new(), Vec::new());
+        for method in std::mem::take(methods) {
+            let ExprKind::Closure(callee, captures) = method.kind else {
+                unreachable!("only `dyn` makes dynamic values")
+            };
+            callees.push((callee, method.ty.suspends()));
+            debug_assert!(matches!(captures[..], [Expr { kind: ExprKind::Local(..), .. }]));
+            held = captures;
+        }
+        expr.kind = ExprKind::Dynamic(callees, held);
+    }
+    expr.parts_mut(&mut |part| dynamic(state, part));
 }
 
 /// The code that `infer` made.

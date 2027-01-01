@@ -35,7 +35,7 @@ fn try_eval(session: &mut Session, text: &str) -> Result<Evaluated, Error> {
 
 fn eval(session: &mut Session, text: &str) -> String {
     match try_eval(session, text) {
-        Ok(evaluated) => evaluated.to_string(),
+        Ok(evaluated) => evaluated.typed(),
         Err(error) => panic!("{}", error.render(&session.compiler.sources, false)),
     }
 }
@@ -377,20 +377,65 @@ fn large_values_are_cut_short() {
     );
     let numbers = eval(s, "(numbers 1000)");
     assert!(numbers.starts_with("(array 0 1 2 "), "{numbers}");
-    assert!(numbers.ends_with(" 98 99 ... 900 more) : (Array s64)"), "{numbers}");
+    assert!(numbers.ends_with(" 98 99 #<900 more>) : (Array s64)"), "{numbers}");
     let whole = eval(s, "(numbers 100)");
     assert!(whole.ends_with(" 98 99) : (Array s64)"), "{whole}");
     // Many short arrays are too much as well.
     let rows = "(loop [i 0 all (array)] (if (= i 90) all (recur (inc i) (conj all (numbers 90)))))";
     let rows = eval(s, rows);
-    assert!(rows.len() < 10_000 && rows.contains(" more) ... "), "{}", rows.len());
+    assert!(rows.len() < 10_000 && rows.contains(" more>) #<"), "{}", rows.len());
     eval(s, "(defvariant List (empty) (cons [^s64 first ^List rest]))");
     eval(s, "(defn list ^List [^s64 n ^List l] (if (= n 0) l (list (dec n) (cons n l))))");
     let list = eval(s, "(list 100000 (empty))");
-    assert!(list.starts_with("(cons 1 (cons 2 ") && list.contains(" (cons 50 ...))"), "{list}");
+    assert!(list.starts_with("(cons 1 (cons 2 ") && list.contains(" (cons 50 #<...>))"), "{list}");
     let text = "(loop [i 0 s \"λ\"] (if (= i 15) s (recur (inc i) (str s s))))";
     let text = eval(s, text);
-    assert!(text.ends_with("λ\"... 55536 more bytes : string"), "{}", &text[text.len() - 60..]);
+    assert!(text.ends_with("λ\" #<55536 more bytes> : string"), "{}", &text[text.len() - 60..]);
+}
+
+/// What is left out can't be mistaken for a part of the value.
+#[test]
+fn what_the_prompt_shows_can_be_read() {
+    let s = &mut session(&[]);
+    let mut show = |text: &str| try_eval(s, text).unwrap().to_string();
+    assert_eq!(show("[1 2]"), "[1 2]");
+    assert_eq!(show("(println \"; a\")"), "unit");
+    assert_eq!(show("\"a ; b\""), "\"a ; b\"");
+    assert_eq!(show("(def x (u8 1))"), "; x : u8");
+    assert_eq!(show("(defrecord R [^s64 n])"), "; R : type");
+    assert_eq!(show("(ns other)"), "; in other");
+    for (code, end) in [
+        ("(range 200)", " 99 #<100 more>]"),
+        ("(into #{} (range 200))", " #<100 more>}"),
+        ("(into {} (map (fn [n] (tuple n n)) (range 200)))", ", #<100 more>}"),
+        ("inc", "#<function>"),
+        ("(atom inc)", "(atom #<function>)"),
+    ] {
+        let shown = show(code);
+        assert!(shown.ends_with(end), "{shown}");
+        let file = abel_syntax::Sources::default().add("", &*shown);
+        assert!(read_all(file, &shown).is_err(), "{shown}");
+    }
+}
+
+#[test]
+fn a_type_is_shown_on_request() {
+    let s = &mut session(&[]);
+    s.compiler.keep_last = true;
+    let show = |s: &mut Session, text: &str| try_eval(s, text).unwrap().to_string();
+    assert_eq!(show(s, "[(u8 1)] (type *1)"), "(Vec u8)");
+    assert_eq!(show(s, "*1"), "[1]");
+    assert_eq!(show(s, "(def n (atom 0)) (type (swap! n inc))"), "s64");
+    assert_eq!(show(s, "@n"), "0");
+    assert_eq!(
+        show(s, "(defn twice [x] (+ x x)) (type twice)"),
+        "(Fn [a] a) ; where a is a number"
+    );
+    assert_eq!(show(s, "(type (defn add [a b] (+ a b)))"), "(Fn [a a] a) ; where a is a number");
+    assert!(fail(s, "(add 1 2)").contains("unknown name `add`"));
+    assert!(fail(s, "(type (+ 1 true))").contains("expected a number"));
+    assert!(fail(s, "(type (ns other))").contains("this has no type"));
+    assert_eq!(show(s, "(defn type [x] (inc x)) (type 1)"), "2");
 }
 
 #[test]
@@ -464,14 +509,14 @@ fn a_trap_restores_specializations() {
 #[test]
 fn endless_specialization_is_reported() {
     let s = &mut session(&[]);
-    eval(s, "(defn step [x] ()) (defn run [x] (step (some x)))");
-    assert_eq!(eval(s, "(run 1)"), "() : unit");
+    eval(s, "(defn step [x] unit) (defn run [x] (step (some x)))");
+    assert_eq!(eval(s, "(run 1)"), "unit : unit");
     let error = fail(s, "(defn step [x] (run x))");
     assert!(error.contains("is needed for endlessly many types"), "{error}");
     let error = fail(s, "(defn step [x] (run (tuple x x)))");
     assert!(error.contains("is needed for endlessly many types"), "{error}");
     // The old definitions still work.
-    assert_eq!(eval(s, "(run \"a\")"), "() : unit");
+    assert_eq!(eval(s, "(run \"a\")"), "unit : unit");
 }
 
 #[test]
@@ -662,7 +707,7 @@ fn dynamic_values_follow_their_protocol() {
     eval(s, SHOW);
     eval(s, "(def all [(dyn Show 1) (dyn Show (->Item \"i\"))])");
     eval(s, "(defn go [] (map show all))");
-    eval(s, "(defrecord Held [^(Dyn Show) any])");
+    eval(s, "(defrecord Held [^Show any])");
     eval(s, "(defn held [] (show (:any (->Held (dyn Show 1)))))");
     let before = eval(s, "(go)");
     // The same definition changes nothing, and another implementation is used at once.
@@ -675,7 +720,7 @@ fn dynamic_values_follow_their_protocol() {
     assert!(names.contains(&"go".to_owned()), "{names:?}");
     eval(s, "(extend Show s64 (show [self] \"n\") (size [self] self))");
     assert_eq!(eval(s, "[(held) (str (size (dyn Show 5)))]"), "[\"n\" \"5\"] : (Vec string)");
-    assert!(eval(s, "all").ends_with(": (Vec old (Dyn Show))"));
+    assert!(eval(s, "all").ends_with(": (Vec old Show)"));
     // A protocol can't lose its dynamic values while a type has them, but functions break.
     let text = "(defprotocol Show (show ^string [self ^Self other]))";
     assert!(fail(s, text).contains("`show` needs another `Self`, `other`"));
@@ -877,4 +922,21 @@ fn callers_are_checked_when_a_function_keeps_what_it_borrowed() {
     eval(s, keeps);
     let error = fail(s, "(pass t)");
     assert!(error.contains("`t` can't be given away"), "{error}");
+}
+
+/// The type of dynamic values can come from other namespaces, and from macros.
+#[test]
+fn a_protocol_is_a_type_elsewhere() {
+    let s = &mut session(&[(
+        "shapes",
+        "(ns shapes) (defprotocol Shape (area ^s64 [self])) (extend Shape s64 (area [n] n)) (defmacro by-area [name] (ok `(defn ~name ^s64 [^Shape ~'s] (area ~'s))))",
+    )]);
+    eval(s, "(ns app (:require [shapes :as sh :refer [Shape]]))");
+    assert_eq!(
+        eval(s, "(defn a [^sh/Shape s ^(Option Shape) o] (sh/area s))"),
+        "a : (Fn [Shape (Option Shape)] s64)"
+    );
+    assert_eq!(eval(s, "(a (dyn sh/Shape 5) (none))"), "5 : s64");
+    assert_eq!(eval(s, "(sh/by-area b) (b (dyn Shape 6))"), "6 : s64");
+    assert!(fail(s, "(defrecord Shape [^s64 x])").contains("`Shape` is already"));
 }

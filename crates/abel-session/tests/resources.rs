@@ -210,7 +210,7 @@ fn eval(session: &mut Session, text: &str) -> Result<String, String> {
     let mut last = String::new();
     for form in read_all(file, text).unwrap() {
         match session.eval(&form) {
-            Ok(found) => last = found.to_string(),
+            Ok(found) => last = found.typed(),
             Err(error) => return Err(show(session, &error)),
         }
         session.check_memory().unwrap_or_else(|e| panic!("{text}: {e}"));
@@ -267,7 +267,7 @@ fn a_session_holds_resources() {
             ("a", Ok("#<t/item> : item")),
             ("(pr-str a)", Ok("\"#<item>\" : string")),
             ("(t/item.name a)", Ok("\"a\" : string")),
-            ("(t/item.rename a \"b\")", Ok("() : unit")),
+            ("(t/item.rename a \"b\")", Ok("unit : unit")),
             ("(t/item.wait a a)", Ok("\"bb\" : string")),
             ("(t/count)", Ok("1 : u32")),
             ("[(= a a) (= a (t/->item \"b\"))]", Ok("[true false] : (Vec bool)")),
@@ -331,7 +331,7 @@ fn mistakes_with_resources() {
     let packages = Packages::parse(WIT, None).unwrap();
     let mut compiler = Compiler::new(Box::new(NoLoader), Box::new(packages.clone()));
     let text = "(ns app (:require [\"demo:things/things\" :as t]))
-        (defn ^:export f [^(Shared t/item) s] ())";
+        (defn ^:export f [^(Shared t/item) s] unit)";
     let built = compiler.load_file("app.abel", text).and_then(|_| packages.build(&compiler));
     let error = Error::Compile(built.err().unwrap()).render(&compiler.sources, false);
     assert!(error.contains("shared values can't be passed"), "{error}");
@@ -461,7 +461,7 @@ fn resources_of_a_program_in_a_session() {
         session,
         &[
             ("(def a (->counter 1))", Ok("a : Counter")),
-            ("(counter.add a 2)", Ok("() : unit")),
+            ("(counter.add a 2)", Ok("unit : unit")),
             ("(counter.get a)", Ok("3 : s64")),
             ("(def b (counter.merge a (->counter 1)))", Ok("b : Counter")),
             (
@@ -511,8 +511,8 @@ fn mistakes_with_exported_resources() {
             "`one` is exported twice",
         ),
         ("w", "(def ^:export one 1)", "only functions and types can be exported"),
-        ("w", "(defn ^:export hold [holder] ())", "records and variants with exported resources"),
-        ("w", "(defn ^:export all [things] ())", "streams and futures of exported resources"),
+        ("w", "(defn ^:export hold [holder] unit)", "records and variants with exported resources"),
+        ("w", "(defn ^:export all [things] unit)", "streams and futures of exported resources"),
         ("w", one, "nothing implements the resource `demo:wrong/a#thing`"),
         (
             "w",

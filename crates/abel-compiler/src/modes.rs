@@ -144,18 +144,20 @@ impl Modes {
     }
 }
 
-/// Finds the mark of a parameter.
+/// Finds the mark of a parameter. Every form that can have metadata comes by here, so this also
+/// checks that all of it means something.
 pub fn mark(form: &Form) -> Result<Option<(Mark, Span)>, Diagnostic> {
+    crate::meta::check(form)?;
     let mut found: Option<(Mark, Span)> = None;
-    for meta in &form.meta {
-        let Kind::Keyword(name) = &meta.kind else { continue };
+    for property in crate::meta::properties(form).filter(|property| property.is_set()) {
         let all = [Mark::Borrow, Mark::Take, Mark::TakeOwned];
-        let Some(mark) = all.into_iter().find(|mark| *mark.name() == *name.name) else { continue };
+        let Some(mark) = all.into_iter().find(|mark| property.is(mark.name())) else { continue };
+        let own = property.key.span;
         if let Some((first, span)) = found {
             let message = format!("this has `^:{}` already", first.name());
-            return Err(Diagnostic::at(meta.span, message, "remove one of them").label(span, ""));
+            return Err(Diagnostic::at(own, message, "remove one of them").label(span, ""));
         }
-        found = Some((mark, meta.span));
+        found = Some((mark, own));
     }
     Ok(found)
 }

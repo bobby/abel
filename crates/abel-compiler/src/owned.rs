@@ -22,7 +22,7 @@ use crate::resolve::DYNAMIC;
 use crate::state::{Def, DefKind, State, TypeKind};
 use crate::types::{Con, Type};
 use crate::{DefId, LocalId};
-use abel_syntax::{Diagnostic, Kind, Span};
+use abel_syntax::{Diagnostic, Span};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -44,9 +44,7 @@ const ONCE: &[&str] = &["spawn*", "par-start", "par-try"];
 /// Whether a definition's name has a mark such as `^:private`.
 pub(crate) fn has_mark(form: &abel_syntax::Form, mark: &str) -> bool {
     let name = form.list().and_then(|items| items.get(1));
-    let is_mark =
-        |meta: &abel_syntax::Form| matches!(&meta.kind, Kind::Keyword(k) if *k.name == *mark);
-    name.is_some_and(|name| name.meta.iter().any(is_mark))
+    name.is_some_and(|name| crate::meta::find_mark(name, mark).is_some())
 }
 
 impl State {
@@ -453,7 +451,11 @@ impl<'a> Checker<'a> {
             checker: self,
             code,
             trusted: is_marked(TRUSTED)
-                || id.is_some_and(|id| self.state.is_derived(self.state.origin(id))),
+                || id.is_some_and(|id| {
+                    let origin = self.state.origin(id);
+                    // What is wrong with a dynamic value is reported where it is expected.
+                    self.state.is_derived(origin) || self.state.makes_dynamic(origin)
+                }),
             is_value: def.is_some_and(|def| def.class == crate::state::Class::Value),
             is_method: def.is_some_and(|def| matches!(def.part, Some(Part::Implementation(..)))),
             lent: def.map_or(&[], |def| &def.borrows),
@@ -834,6 +836,16 @@ impl Walk<'_, '_> {
         }
     }
 
+    /// Reports a value with one owner that would become dynamic.
+    fn not_dynamic(&mut self, ty: &Type, span: Span) {
+        let ty = self.checker.state.show_type(ty);
+        let message = format!("a `{ty}` can't be a dynamic value");
+        let diagnostic = Diagnostic::at(span, message, "")
+            .note("it has one owner, but a dynamic value can have several")
+            .note(format!("a record with a `(Shared {ty})` can implement the protocol instead"));
+        self.report(diagnostic);
+    }
+
     /// Creates a function value. If it is only run once, it can hold owned values.
     fn closure(&mut self, expr: &Expr, once: Option<bool>) {
         let ExprKind::Closure(callee, captures) = &expr.kind else {
@@ -857,16 +869,7 @@ impl Walk<'_, '_> {
                 Some(false) => {
                     self.take(place, capture.span, &"a task takes it over here".into());
                 }
-                None if self.is_dynamic(capture) => {
-                    let ty = self.checker.state.show_type(&capture.ty);
-                    let message = format!("a `{ty}` can't be in a `Dyn`");
-                    let diagnostic = Diagnostic::at(capture.span, message, "")
-                        .note("it has one owner, but a `Dyn` can have several")
-                        .note(format!(
-                            "a record with a `(Shared {ty})` can implement the protocol instead"
-                        ));
-                    self.report(diagnostic);
-                }
+                None if self.is_dynamic(capture) => self.not_dynamic(&capture.ty, capture.span),
                 None => {
                     let name = self.name(place.0);
                     let message = format!("a function value can't hold {name}");
@@ -971,8 +974,13 @@ impl Walk<'_, '_> {
         let mut modes = self.modes.get(&place.local).cloned().unwrap_or_default();
         for (case, index) in &place.path {
             modes = self.field(&ty, *case, *index, &modes);
-            let cases = Layouts::new(state).cases(&ty).expect("it has parts").cases;
-            ty = cases[*case][*index].ty.clone();
+            ty = match state.dynamic_protocol(&ty) {
+                Some(_) => state.record(&ty).expect("it has methods")[*index].ty.clone(),
+                None => {
+                    let cases = Layouts::new(state).cases(&ty).expect("it has parts").cases;
+                    cases[*case][*index].ty.clone()
+                }
+            };
         }
         modes
     }
@@ -1240,6 +1248,7 @@ impl Walk<'_, '_> {
                 self.flow = None;
             }
             ExprKind::Drop(_, value) => self.expr(value, want),
+            ExprKind::Dynamic(..) => unreachable!("this comes before `lower`"),
             ExprKind::Unit
             | ExprKind::Bool(_)
             | ExprKind::Char(_)
@@ -1319,6 +1328,13 @@ impl Walk<'_, '_> {
             });
         }
         let checker = self.checker;
+        if state.makes_dynamic(origin)
+            && let [value] = all
+            && self.is_owned(&value.ty)
+        {
+            self.not_dynamic(&value.ty, span);
+            return self.expr(value, Want::Take(&GIVEN.into()));
+        }
         let known = checker.known(id);
         let Def { name, param_spans, .. } = state.def(id);
         let mistakes = self.found.len();

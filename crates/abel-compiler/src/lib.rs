@@ -18,6 +18,7 @@ pub mod layout;
 mod library;
 mod lower;
 mod matching;
+mod meta;
 pub mod modes;
 mod op;
 mod order;

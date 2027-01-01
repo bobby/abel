@@ -1,0 +1,102 @@
+; A value becomes dynamic where a protocol was written as the type.
+(defprotocol Shape (area ^f64 [self]))
+(defrecord Square [^f64 side] Shape (area [s] (* (:side s) (:side s))))
+(defrecord Circle [^f64 radius] Shape (area [c] (* 3.0 (:radius c) (:radius c))))
+(extend Shape s64 (area [n] (f64 (s32 n))))
+(extend Shape (Option a) (area [o] (match o (some x) (area x) (none) 0.0)))
+
+; Arguments, also of functions that are only known here
+(defn one [^Shape s] (area s))
+[(one (->Square 3.0)) (one (->Circle 1.0)) (one 5) (one (dyn Shape 6)) (one (some 7))]
+;=> [9.0 3.0 5.0 6.0 7.0] : (Vec f64)
+(let [f (fn [^Shape s] (area s))] (tuple (f 1) (f (->Square 2.0))))
+;=> (tuple 1.0 4.0) : (Tuple f64 f64)
+(defn apply-to-square [^(Fn [Shape] f64) f] (f (->Square 5.0)))
+(apply-to-square area)
+;=> 25.0 : f64
+(map (fn [s] (one s)) [(->Square 1.0) (->Square 2.0)])
+;=> [1.0 4.0] : (Vec f64)
+
+; Results
+(defn pick ^Shape [round] (if round (->Circle 1.0) (->Square 1.0)))
+[(area (pick true)) (area (pick false))]
+;=> [3.0 1.0] : (Vec f64)
+(defn pick-some ^(Option Shape) [^s64 n]
+  (match n 0 (some (->Square 1.0)) 1 (let [r 2.0] (some (->Circle r))) _ (none)))
+(map (fn [n] (match (pick-some n) (some s) (area s) (none) -1.0)) [0 1 2])
+;=> [1.0 12.0 -1.0] : (Vec f64)
+(let [^(Fn [] Shape) f (fn [] (->Square 3.0))] (area (f)))
+;=> 9.0 : f64
+
+; Bindings and values
+(let [^Shape s (->Square 4.0)] (area s))
+;=> 16.0 : f64
+(def ^Shape standard 5)
+(area standard)
+;=> 5.0 : f64
+(loop [^Shape s (->Square 1.0) n 2]
+  (if (= n 0) (area s) (recur (->Circle 2.0) (dec n))))
+;=> 12.0 : f64
+
+; Fields, and the items of literals
+(defrecord Drawing [^string title ^(Vec Shape) parts])
+(defrecord Holder [^a content])
+(def drawing (->Drawing "d" [(->Square 2.0) (->Circle 1.0) 7]))
+(map area (:parts drawing))
+;=> [4.0 3.0 7.0] : (Vec f64)
+(map area (:parts (assoc drawing :parts [1 (->Square 3.0)])))
+;=> [1.0 9.0] : (Vec f64)
+(let [^(Holder Shape) h (->Holder 3)] (area (:content h)))
+;=> 3.0 : f64
+(let [^(Tuple Shape (Result Shape string)) t (tuple 3 (ok (->Square 2.0)))]
+  (match t (tuple a (ok b)) (+ (area a) (area b)) _ 0.0))
+;=> 7.0 : f64
+(let [^(Map string Shape) m {"a" (->Square 1.0) "b" 2}] (reduce + 0.0 (map area (vals m))))
+;=> 3.0 : f64
+(let [^(Array Shape) a (array 1 (->Square 3.0))] (+ (area (nth a 0)) (area (nth a 1))))
+;=> 10.0 : f64
+(let [^(Atom Shape) a (atom (->Square 1.0))]
+  (reset! a (->Circle 1.0))
+  (area @a))
+;=> 3.0 : f64
+(let [^(Vec (Vec Shape)) all [[1] [(->Square 2.0) 3] []]] (map count all))
+;=> [1 2 0] : (Vec s64)
+
+; A type variable is decided by what has one already.
+(map area (conj (:parts drawing) (->Square 1.0)))
+;=> [4.0 3.0 7.0 1.0] : (Vec f64)
+
+; The order of expressions doesn't matter.
+(let [f (fn [x] (let [a (one x)] (+ a (:side x))))] (f (->Square 2.0)))
+;=> 6.0 : f64
+(let [f (fn [x] (let [b (:side x)] (+ b (one x))))] (f (->Square 2.0)))
+;=> 6.0 : f64
+(let [x (->Square 2.0) f (fn [g] (g x))] (f (fn [^Square y] (one y))))
+;=> 4.0 : f64
+
+; A parameter that only this decides has the protocol as its type.
+(defn through [x] (one x))
+(tuple (through 1) (through (->Square 2.0)))
+;=> (tuple 1.0 4.0) : (Tuple f64 f64)
+
+; What exists already isn't converted.
+(def squares [(->Square 1.0)])
+(defn total [^(Vec Shape) all] (reduce + 0.0 (map area all)))
+(total [(->Square 1.0) 2])
+;=> 3.0 : f64
+(total squares)
+;=> error: expected `(Vec Shape)`, found `(Vec Square)`
+(total (map (fn ^Shape [s] s) squares))
+;=> 1.0 : f64
+(map one squares)
+;=> error: expected a collection of `Shape`, found `(Vec Square)`
+
+; Where nothing was written, types must be the same.
+[(->Square 1.0) (->Circle 1.0)]
+;=> error: expected `Square`, found `Circle`
+(if true (->Square 1.0) (->Circle 1.0))
+;=> error: expected `Square`, found `Circle`
+(one "text")
+;=> error: `string` doesn't implement `Shape`
+(one (some "text"))
+;=> error: `string` doesn't implement `Shape`

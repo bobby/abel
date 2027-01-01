@@ -1,0 +1,6 @@
+(ns reserved)
+
+(def unit 1)
+
+(defprotocol Measure
+  (scaled ^string [self ^string unit]))

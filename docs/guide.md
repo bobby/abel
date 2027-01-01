@@ -91,26 +91,39 @@ error: expected `string`, found `s64`
 
 ## The prompt
 
-`abel repl` starts a session. You enter a form, and it prints the value and its type:
+`abel repl` starts a session. You enter a form, and it prints the value:
 
 ```clojure repl
 user=> (+ 1 2)
-3 : s64
+3
 user=> (str "tea" " and " "milk")
-"tea and milk" : string
+"tea and milk"
 user=> [1 2 3]
-[1 2 3] : (Vec s64)
+[1 2 3]
+user=> (type *1)
+(Vec s64)
 ```
 
-What you define stays, and later forms use it. `*1` is the last value:
+What it prints for a value is code for the same value, unless there is none, as for a function. The
+types that Abel has found are only shown if you ask with `type`, which doesn't evaluate its form.
+A form with nothing to say gives `unit`, the only value of the type `unit`:
+
+```clojure repl
+user=> (println "tea")
+tea
+unit
+```
+
+What you define stays, and later forms use it. `*1` is the last value. For a definition, a comment
+shows the type:
 
 ```clojure repl
 user=> (defn square [x] (* x x))
-square : (Fn [a] a), where a is a number
+; square : (Fn [a] a), where a is a number
 user=> (square 12)
-144 : s64
+144
 user=> (+ *1 1)
-145 : s64
+145
 ```
 
 Nobody said what `square` takes, so it takes any number. Its type is that of a function,
@@ -118,7 +131,7 @@ Nobody said what `square` takes, so it takes any number. Its type is that of a f
 
 ```clojure repl
 user=> (square 1.5)
-2.25 : f64
+2.25
 user=> (square "tea")
 error: expected a number, found `string`
  --> repl:1:9
@@ -131,20 +144,20 @@ You can define something again. What uses it then uses the new one:
 
 ```clojure repl
 user=> (defn area [side] (square side))
-area : (Fn [a] a), where a is a number
+; area : (Fn [a] a), where a is a number
 user=> (defn twice-area [side] (* 2 (area side)))
-twice-area : (Fn [a] a), where a is a number
+; twice-area : (Fn [a] a), where a is a number
 user=> (defn square [x] (* x x 1.0))
-square : (Fn [a] a), where a is a decimal number
+; square : (Fn [a] a), where a is a decimal number
 user=> (twice-area 3.0)
-18.0 : f64
+18.0
 ```
 
 If a change breaks something else, you find out at once, and not when that is called:
 
 ```clojure repl
 user=> (defn square [x] (str x " squared"))
-square : (Fn [a] string)
+; square : (Fn [a] string)
 
 This change breaks `twice-area`. Calling them will fail until they are fixed.
 
@@ -167,13 +180,15 @@ place needs another type. Different types can be mixed as long as no value could
 
 ```clojure repl
 user=> (+ (u8 200) (s64 100))
-300 : s64
+300
+user=> (type *1)
+s64
 user=> (+ (u8 1) 2.5)
-3.5 : f64
+3.5
 user=> (quot 7 2)
-3 : s64
+3
 user=> (/ 7.0 2)
-3.5 : f64
+3.5
 ```
 
 What could change a number must be written, with the name of the type:
@@ -187,7 +202,7 @@ error: `f64` and `s64` can't be mixed, because no type holds all their values
   |        ------- this is `s64`
   = convert it with `(f64 ...)`, which rounds large integers
 user=> (* 1.5 (f64 (s64 3)))
-4.5 : f64
+4.5
 user=> (u8 300)
 error: 300 doesn't fit in `u8`
  --> repl:1:5
@@ -212,7 +227,7 @@ true or false.
 
 ```clojure repl
 user=> (let [price 450 count 3] (if (> count 2) (* price count) price))
-1350 : s64
+1350
 user=> (if 1 "yes" "no")
 error: expected `bool`, found a number
  --> repl:1:5
@@ -229,17 +244,17 @@ The two share most of their memory, so that isn't slow.
 
 ```clojure repl
 user=> (def drinks ["tea" "milk"])
-drinks : (Vec string)
+; drinks : (Vec string)
 user=> (conj drinks "water")
-["tea" "milk" "water"] : (Vec string)
+["tea" "milk" "water"]
 user=> drinks
-["tea" "milk"] : (Vec string)
+["tea" "milk"]
 user=> (def prices {"tea" 450 "milk" 120})
-prices : (Map string s64)
+; prices : (Map string s64)
 user=> (assoc prices "water" 0)
-{"water" 0, "tea" 450, "milk" 120} : (Map string s64)
+{"water" 0, "tea" 450, "milk" 120}
 user=> (contains? #{1 2 3} 2)
-true : bool
+true
 ```
 
 All items of a vector have one type, and so do all keys and all values of a map.
@@ -249,11 +264,11 @@ or `none`. You can't forget about the second case, because an `Option` isn't the
 
 ```clojure repl
 user=> (get prices "tea")
-(some 450) : (Option s64)
+(some 450)
 user=> (get prices "coffee")
-(none) : (Option s64)
+(none)
 user=> (get prices "coffee" 0)
-0 : s64
+0
 user=> (+ 1 (get prices "tea"))
 error: expected a number, found `(Option s64)`
  --> repl:1:6
@@ -268,18 +283,18 @@ value through several calls, each time as the last argument:
 
 ```clojure repl
 user=> (map (fn [n] (* n n)) [1 2 3])
-[1 4 9] : (Vec s64)
+[1 4 9]
 user=> (->> (range 10) (filter odd?) (map (fn [n] (* n n))) (reduce +))
-165 : s64
+165
 user=> (for [x [1 2] y ["a" "b"]] (tuple x y))
-[(tuple 1 "a") (tuple 1 "b") (tuple 2 "a") (tuple 2 "b")] : (Vec (Tuple s64 string))
+[(tuple 1 "a") (tuple 1 "b") (tuple 2 "a") (tuple 2 "b")]
 ```
 
 To repeat something, `loop` gives names their first values, and `recur` goes back with new ones:
 
 ```clojure repl
 user=> (loop [n 27 steps 0] (if (= n 1) steps (recur (if (even? n) (quot n 2) (+ (* 3 n) 1)) (inc steps))))
-111 : s64
+111
 ```
 
 ## Types of your own
@@ -288,13 +303,13 @@ A record has named fields. Their types are written before them, after `^`:
 
 ```clojure repl
 user=> (defrecord Item [^string name ^s64 cents])
-Item : type
+; Item : type
 user=> (def tea (->Item "tea" 450))
-tea : Item
+; tea : Item
 user=> (:cents tea)
-450 : s64
+450
 user=> (assoc tea :cents 500)
-(->Item "tea" 500) : Item
+(->Item "tea" 500)
 user=> (:price tea)
 error: `Item` has no field `:price`
  --> repl:1:2
@@ -307,15 +322,15 @@ A variant is one of several cases, each with its own fields. `match` finds out w
 
 ```clojure repl
 user=> (defvariant Discount (full-price) (percent [^s64 amount]) (fixed [^s64 cents]))
-Discount : type
+; Discount : type
 user=> (defn price [^Item item discount]
          (match discount
            (full-price) (:cents item)
            (percent p) (- (:cents item) (quot (* (:cents item) p) 100))
            (fixed c) (max 0 (- (:cents item) c))))
-price : (Fn [Item Discount] s64)
+; price : (Fn [Item Discount] s64)
 user=> (price tea (percent 10))
-405 : s64
+405
 ```
 
 If you leave out a case, the compiler says which:
@@ -332,28 +347,40 @@ error: this `match` doesn't cover `(full-price)`
 You rarely have to write types, since they follow from what the code does. They do help readers, and
 make the messages about mistakes better. `^Item item` is the type of a parameter, and what a
 function returns goes before the parameters: `(defn price ^s64 [^Item item discount] ...)`. A type
-with arguments is a list, as in `^(Vec Item)`. A single small letter stands for any type:
+with arguments is a list, as in `^(Vec Item)`. As in Clojure, `^Item item` is short for
+`^{:tag Item} item`, which you may meet in macros. A single small letter stands for any type:
 
 ```clojure repl
 user=> (defrecord Pair [^a left ^b right])
-Pair : type
+; Pair : type
 user=> (defn swap-pair [^(Pair a b) p] (->Pair (:right p) (:left p)))
-swap-pair : (Fn [(Pair a b)] (Pair b a))
+; swap-pair : (Fn [(Pair a b)] (Pair b a))
 user=> (swap-pair (->Pair 1 "one"))
-(->Pair "one" 1) : (Pair string s64)
+(->Pair "one" 1)
 ```
 
 A protocol is a set of functions that each type has its own version of:
 
 ```clojure repl
 user=> (defprotocol Show (show ^string [self]))
-Show : protocol
+; Show : protocol
 user=> (extend Show Item (show [self] (str (:name self) ": " (:cents self))))
-Show for Item : implementation
+; Show for Item : implementation
 user=> (extend Show string (show [self] self))
-Show for string : implementation
+; Show for string : implementation
 user=> (map show [tea (->Item "milk" 120)])
-["tea: 450" "milk: 120"] : (Vec string)
+["tea: 450" "milk: 120"]
+```
+
+A record or variant can also implement protocols where it is defined, as in Clojure:
+
+```clojure repl
+user=> (defrecord Shelf [^string name ^(Vec Item) items]
+         Show
+         (show [self] (str (:name self) " with " (count (:items self)) " items")))
+; Shelf : type
+user=> (show (->Shelf "top" [tea]))
+"top with 1 items"
 ```
 
 ### Failures
@@ -363,20 +390,20 @@ out, and if there is none, the function returns the failure right there:
 
 ```clojure repl
 user=> (defn half [n] (if (even? n) (ok (quot n 2)) (err (str n " is odd"))))
-half : (Fn [a] (Result a string)), where a is an integer
+; half : (Fn [a] (Result a string)), where a is an integer
 user=> (defn quarter [n] (let [h (? (half n))] (half h)))
-quarter : (Fn [a] (Result a string)), where a is an integer
+; quarter : (Fn [a] (Result a string)), where a is an integer
 user=> (quarter 12)
-(ok 3) : (Result s64 string)
+(ok 3)
 user=> (quarter 6)
-(err "3 is odd") : (Result s64 string)
+(err "3 is odd")
 ```
 
 At the prompt you can use `?` without a function. A failure then ends the form:
 
 ```clojure repl
 user=> (+ 1 (? (half 6)))
-4 : s64
+4
 user=> (+ 1 (? (half 3)))
 error: this failed with `(err "3 is odd")`
  --> repl:1:6
@@ -402,13 +429,13 @@ atom, which holds one value at a time:
 
 ```clojure repl
 user=> (def ^(Atom (Vec string)) cart (atom []))
-cart : (Atom (Vec string))
+; cart : (Atom (Vec string))
 user=> (swap! cart conj "tea")
-["tea"] : (Vec string)
+["tea"]
 user=> (swap! cart conj "milk")
-["tea" "milk"] : (Vec string)
+["tea" "milk"]
 user=> @cart
-["tea" "milk"] : (Vec string)
+["tea" "milk"]
 ```
 
 The type is there because an empty vector doesn't say what it is for.
@@ -418,11 +445,11 @@ The type is there because an empty vector doesn't say what it is for.
 
 ```clojure repl
 user=> (def before @cart)
-before : (Vec string)
+; before : (Vec string)
 user=> (reset! cart [])
-[] : (Vec string)
+[]
 user=> before
-["tea" "milk"] : (Vec string)
+["tea" "milk"]
 ```
 
 There are no threads that could interfere. Another task can run only while yours waits for
@@ -431,15 +458,15 @@ that nothing between them waits. It costs nothing, since it is checked when comp
 
 ```clojure repl
 user=> (def from (atom 100))
-from : (Atom s64)
+; from : (Atom s64)
 user=> (def to (atom 0))
-to : (Atom s64)
+; to : (Atom s64)
 user=> (defn move [amount] (atomic (swap! from - amount) (swap! to + amount)))
-move : (Fn [s64] s64)
+; move : (Fn [s64] s64)
 user=> (move 30)
-30 : s64
+30
 user=> [@from @to]
-[70 30] : (Vec s64)
+[70 30]
 ```
 
 Memory is freed as soon as nothing uses it. The one thing that you must avoid is atoms that lead back
@@ -447,7 +474,7 @@ to themselves, because those keep each other. The compiler warns of types that a
 
 ```clojure repl
 user=> (defrecord Node [^string name ^(Atom (Vec Node)) neighbors])
-Node : type
+; Node : type
 
 warning: an atom in `neighbors` can refer to itself
  --> repl:1:50
@@ -462,11 +489,11 @@ A weak reference doesn't keep its atom, and `upgrade` returns the atom while som
 
 ```clojure repl
 user=> (def home (atom "Oslo"))
-home : (Atom string)
+; home : (Atom string)
 user=> (def link (weak home))
-link : (Weak string)
+; link : (Weak string)
 user=> (match (upgrade link) (some town) @town (none) "gone")
-"Oslo" : string
+"Oslo"
 ```
 
 ## Waiting
@@ -476,11 +503,11 @@ mark. Abel finds out which functions may wait, and shows it with `~>`:
 
 ```clojure repl
 user=> (ns user (:require [abel.time :as time]))
-in user
+; in user
 user=> (defn brew [drink] (time/sleep (time/ms 20)) (str "hot " drink))
-brew : (Fn [a] (~> string))
+; brew : (Fn [a] (~> string))
 user=> (brew "tea")
-"hot tea" : string
+"hot tea"
 ```
 
 Calls run one after the other. With `par`, they run at the same time, and the body starts when all of
@@ -488,18 +515,18 @@ them are done. `pmap` does the same for a collection:
 
 ```clojure repl
 user=> (par [a (brew "tea") b (brew "milk")] (str a " and " b))
-"hot tea and hot milk" : string
+"hot tea and hot milk"
 user=> (pmap brew ["tea" "milk" "cocoa"])
-["hot tea" "hot milk" "hot cocoa"] : (Vec string)
+["hot tea" "hot milk" "hot cocoa"]
 ```
 
 `spawn` starts a task that goes on while you do something else. `join` waits for its result:
 
 ```clojure repl
 user=> (def order (spawn (brew "coffee")))
-order : (Task string)
+; order : (Task string)
 user=> (join order)
-"hot coffee" : string
+"hot coffee"
 ```
 
 `(with-scope ...)` cancels the tasks that were started in it and still run when it ends, so that
@@ -508,7 +535,7 @@ others:
 
 ```clojure repl
 user=> (select [drink (brew "tea")] drink [_ (time/sleep (time/ms 1))] "too slow")
-"too slow" : string
+"too slow"
 ```
 
 You can promise that a function never waits, by writing its result without `~>`. If it does, or
@@ -534,16 +561,16 @@ user=> (defn write-numbers [writer n]
          (loop [i 1]
            (when (<= i n) (write! writer (array i)) (recur (inc i))))
          (close! writer))
-write-numbers : (Fn [(Writer s64) s64] (~> unit))
+; write-numbers : (Fn [(Writer s64) s64] (~> unit))
 user=> (defn add-all [reader]
          (loop [sum 0]
            (match (read! reader)
              (some items) (recur (reduce + sum items))
              (none) sum)))
-add-all : (Fn [^:borrow (Reader s64)] (~> s64))
+; add-all : (Fn [^:borrow (Reader s64)] (~> s64))
 user=> (match (stream)
          (tuple writer reader) (do (spawn (write-numbers writer 4)) (add-all reader)))
-10 : s64
+10
 ```
 
 An end of a stream has one owner. After you gave it away or closed it, the compiler doesn't let
@@ -560,7 +587,7 @@ you have to give it permission when you run it. Here `--dir` lets it use one dir
 (defn ^:main start []
   (? (fs/append "notes/today" "Water the plants\n"))
   (print (? (fs/slurp "notes/today")))
-  (ok ()))
+  (ok unit))
 ```
 
 ```console
@@ -595,11 +622,11 @@ a [project](#projects-and-tests), so that the prompt finds it:
 
 ```clojure repl
 user=> (ns user (:require [app :as app] [abel.http :as http]))
-in user
+; in user
 user=> (:status (app/app (http/->request :get "/nowhere")))
-404 : u16
+404
 user=> (http/body-string (app/app (http/->request :get "/")))
-(ok "Visit 1") : (Result string error-code)
+(ok "Visit 1")
 ```
 
 The flags for requests to others and for other connections are `--http` and `--net`. They and `--dir`
@@ -813,7 +840,7 @@ error: expected a number, found `string`
 1 | [1 "one"]
   |    ^^^^^ this is `string`
 user=> (tuple 1 "one")
-(tuple 1 "one") : (Tuple s64 string)
+(tuple 1 "one")
 ```
 
 **There is no `nil`.** `get` returns an `Option`, and `match`, `if-let` or a default value deals
@@ -821,7 +848,7 @@ with it. Conditions are `true` or `false`, so `(if (seq items) ...)` becomes `(i
 
 ```clojure repl
 user=> (if-let [price (get {:tea 450} :tea)] (inc price) 0)
-451 : s64
+451
 user=> (if (get {:tea 450} :tea) 1 0)
 error: expected `bool`, found `(Option number)`
  --> repl:1:5
@@ -848,11 +875,11 @@ error: `/` needs decimal numbers, but `f64` can't hold every `s64`
   = convert it with `(f64 ...)`, which rounds large integers
   = `quot` divides integers
 user=> (/ (f64 (s64 10)) 4)
-2.5 : f64
+2.5
 user=> (quot 10 4)
-2 : s64
+2
 user=> (= 1 1.0)
-true : bool
+true
 ```
 
 **A map isn't a record.** All values of a map have the same type. `(:name item)` is checked if `item`
@@ -863,11 +890,11 @@ make no collections in between. There is no infinite `(range)`:
 
 ```clojure repl
 user=> (into [] (comp (map inc) (filter even?) (take 2)) (range 1000000))
-[2 4] : (Vec s64)
+[2 4]
 ```
 
 **`^` always gives a type or a property.** `^string name` is checked, and isn't a hint. `^:private` and
-the like are as in Clojure. A function's result type goes before its parameters.
+the like are as in Clojure, but one that Abel doesn't know is an error. A function's result type goes before its parameters.
 
 **A function has one parameter vector.** There are no functions with several arities.
 
@@ -875,33 +902,40 @@ the like are as in Clojure. A function's result type goes before its parameters.
 a time. `spawn`, `par` and `select` take the place of `future`, `pmap` and `alt!`, and a function that
 waits needs no `go` around it.
 
-**Protocols are for types that are known when compiling.** To mix several in one collection, wrap each
-in `dyn`:
+**Protocols are for types that are known when compiling.** To mix several in one collection, write the
+protocol's name as the type of its items:
 
 ```clojure repl
 user=> (defprotocol Area (area ^f64 [self]))
-Area : protocol
-user=> (defrecord Square [^f64 side])
-Square : type
-user=> (defrecord Circle [^f64 radius])
-Circle : type
-user=> (extend Area Square (area [self] (* (:side self) (:side self))))
-Area for Square : implementation
-user=> (extend Area Circle (area [self] (* 3.0 (:radius self) (:radius self))))
-Area for Circle : implementation
-user=> (map area [(dyn Area (->Square 2.0)) (dyn Area (->Circle 1.0))])
-[4.0 3.0] : (Vec f64)
+; Area : protocol
+user=> (defrecord Square [^f64 side]
+         Area (area [self] (* (:side self) (:side self))))
+; Square : type
+user=> (defrecord Circle [^f64 radius]
+         Area (area [self] (* 3.0 (:radius self) (:radius self))))
+; Circle : type
+user=> (defn total [^(Vec Area) all] (reduce + 0.0 (map area all)))
+; total : (Fn [(Vec Area)] f64)
+user=> (total [(->Square 2.0) (->Circle 1.0)])
+7.0
 ```
+
+Only what is written there is converted. A `(Vec Square)` that exists already isn't a `(Vec Area)`.
+Where no type is given, `(dyn Area x)` makes such a value.
+
+So `[^Area a]` is a parameter for values whose type is only known when the program runs. Without a
+type, a parameter takes any type that has what the function calls, and nothing is wrapped. That is
+the usual way.
 
 **Macros return a `Result`.** Then they can reject what they are given with a message of their own.
 They see syntax, with its place in the source, instead of lists:
 
 ```clojure repl
-user=> (defmacro unless [condition body] (ok `(if ~condition () (do ~body ()))))
-unless : macro
+user=> (defmacro unless [condition body] (ok `(if ~condition unit (do ~body unit))))
+; unless : macro
 user=> (unless (= 1 2) (println "different"))
 different
-() : unit
+unit
 ```
 
 **There is no `eval` and no Java.** A program has what WASI and other components offer.

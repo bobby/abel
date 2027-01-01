@@ -25,3 +25,14 @@
 (def ^s64 limit true)
 ;         ^ constant
 ;               ^ boolean
+
+(ok unit)
+;   ^ constant.builtin
+
+(def ^{:tag s64 :private true} limit {:tag s64})
+;       ^ attribute
+;            ^ type
+;                 ^ attribute
+;                          ^ boolean
+;                                ^ constant
+;                                        ^ string.special.symbol

@@ -126,13 +126,15 @@ impl<'a> Layouts<'a> {
         Self { state, weak: false }
     }
 
-    /// The parts of a type made of fields.
+    /// The parts of a type made of fields. Dynamic values have none.
     pub fn cases(&self, ty: &Type) -> Option<Cases> {
         let Type::Con(con, parts) = ty else { return None };
         let plain = |ty: &Type| Slot { ty: ty.clone(), boxed: false };
         let with_tag =
             |cases: Vec<Vec<Slot>>| Some(Cases { tag: abi::tag_size(cases.len()), cases });
         match con {
+            // The index of its first method in the table, and what it holds.
+            Con::Named(_) if self.state.dynamic_protocol(ty).is_some() => None,
             Con::Named(_) => {
                 let slot = |inner: &Type| Slot {
                     ty: inner.clone(),
@@ -223,6 +225,7 @@ impl<'a> Layouts<'a> {
             let Type::Con(con, parts) = &ty else { continue };
             match con {
                 Con::Fn => return true,
+                Con::Named(_) if self.state.dynamic_protocol(&ty).is_some() => return true,
                 // Atoms are compared by identity.
                 Con::Atom | Con::Weak if or_atom => return true,
                 Con::Atom | Con::Weak => {}
@@ -279,7 +282,7 @@ impl<'a> Layouts<'a> {
                 Type::Prim(Prim::F64) => vec![ValType::F64],
                 Type::Prim(_) => vec![ValType::I32],
                 Type::Var(_) => unreachable!("code is specialized"),
-                // A pointer and length, or a function's table index and environment.
+                // A pointer and length, or a table index and environment.
                 Type::Con(..) => vec![ValType::I32; 2],
             };
         };

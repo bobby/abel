@@ -40,14 +40,14 @@
       (if (= (bit-and result 15) 1)
         (array)
         (array-concat (array-slice lent count (array-count lent)) @(:bytes out))))
-    ()))
+    unit))
 
 (defn ^:private report-lost ^unit [^Output out]
   (let [lost @(:lost out)]
     (when (> lost 0)
       (reset! (:lost out) 0)
       (swap! (:bytes out) write-text (str "[" lost " bytes of output were lost]\n"))
-      ())))
+      unit)))
 
 ;; Offers all bytes, until the host leaves some for later.
 (defn ^:private start-output ^unit [^Output out ^bool error]
@@ -57,9 +57,9 @@
       (when (not= @(:stream out) 0)
         (output-close @(:stream out))
         (reset! (:stream out) 0)
-        ())
+        unit)
       (do
-        (when (= @(:stream out) 0) (reset! (:stream out) (output-open error)) ())
+        (when (= @(:stream out) 0) (reset! (:stream out) (output-open error)) unit)
         (reset! (:lent out) bytes)
         (reset! (:bytes out) (array))
         (let [result (output-write bytes @(:stream out))]
@@ -119,7 +119,7 @@
     (if (and (is-offered? out)
              (not (can-wait-here?))
              (> (+ size (array-count @(:bytes out))) (output-limit)))
-      (do (swap! (:lost out) + size) ())
+      (do (swap! (:lost out) + size) unit)
       (do
         (report-lost out)
         (swap! (:bytes out) write-text text)
@@ -133,7 +133,7 @@
               (reset! (:task out) (task-current))
               (finish-output out error)
               (reset! (:task out) 0)
-              ())))))))
+              unit)))))))
 
 (defn flush
   "Waits until everything that was printed has been taken. Only an export that isn't `async`
@@ -166,7 +166,7 @@
 (defn ^:private wait-for-reader ^(~> unit) [^Input in]
   (let [me (task-current)]
     (swap! (:others in) array-conj me)
-    (finally (fn [] (task-wait)) (fn [] (swap! (:others in) without me) ()))))
+    (finally (fn [] (task-wait)) (fn [] (swap! (:others in) without me) unit))))
 
 ;; The text of bytes. What isn't UTF-8 becomes U+FFFD.
 (defn ^:private lossy-text ^string [^(Array u8) bytes]
@@ -202,11 +202,11 @@
   (let [room @(:lent in)]
     (reset! (:lent in) (array))
     (swap! (:bytes in) array-concat (array-filled room (s64 (quot result 16))))
-    (when (= (bit-and result 15) 1) (reset! (:ended in) true) ())))
+    (when (= (bit-and result 15) 1) (reset! (:ended in) true) unit)))
 
 ;; Waits for more bytes.
 (defn ^:private read-input ^(~> unit) [^Input in]
-  (when (= @(:stream in) 0) (reset! (:stream in) (input-open)) ())
+  (when (= @(:stream in) 0) (reset! (:stream in) (input-open)) unit)
   (reset! (:lent in) (array-room (array) 4096))
   (let [stream @(:stream in)
         me (task-current)

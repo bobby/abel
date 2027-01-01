@@ -1,0 +1,6 @@
+(ns dynamic-owned)
+
+(defprotocol Shape (area ^f64 [self]))
+(defrecord ^:owned Token [^s64 id] Shape (area [t] 1.0))
+(defn one [^Shape s] (area s))
+(defn owned [] (one (->Token 1)))

@@ -167,7 +167,8 @@ impl Resolver<'_> {
                 ("vector", vec![self.syntax_array(items, span, mode, is_type, depth).kind])
             }
             Kind::Map(items) => {
-                ("map", vec![self.syntax_array(items, span, mode, false, depth).kind])
+                // In metadata, a map can have a type.
+                ("map", vec![self.syntax_array(items, span, mode, is_type, depth).kind])
             }
             Kind::Set(items) => {
                 ("set", vec![self.syntax_array(items, span, mode, false, depth).kind])

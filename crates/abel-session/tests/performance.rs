@@ -154,6 +154,10 @@ fn costs_stay_as_they_were() {
         "records 5002",
         "trees 505669",
         "words 70",
+        "dynamic-one 1666670000",
+        "dynamic-five 7540000",
+        "dynamic-grow 2002",
+        "dynamic-known 2664667000",
     ];
     let mut sorted = results.clone();
     sorted.sort();

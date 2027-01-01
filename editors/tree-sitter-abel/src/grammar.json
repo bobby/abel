@@ -195,10 +195,62 @@
               "name": "keyword"
             },
             {
-              "type": "SYMBOL",
-              "name": "map"
+              "type": "ALIAS",
+              "content": {
+                "type": "SYMBOL",
+                "name": "property_map"
+              },
+              "named": true,
+              "value": "map"
             }
           ]
+        }
+      ]
+    },
+    "property_map": {
+      "type": "SEQ",
+      "members": [
+        {
+          "type": "STRING",
+          "value": "{"
+        },
+        {
+          "type": "REPEAT",
+          "content": {
+            "type": "CHOICE",
+            "members": [
+              {
+                "type": "SYMBOL",
+                "name": "_tag"
+              },
+              {
+                "type": "SYMBOL",
+                "name": "_form"
+              }
+            ]
+          }
+        },
+        {
+          "type": "STRING",
+          "value": "}"
+        }
+      ]
+    },
+    "_tag": {
+      "type": "SEQ",
+      "members": [
+        {
+          "type": "ALIAS",
+          "content": {
+            "type": "STRING",
+            "value": ":tag"
+          },
+          "named": true,
+          "value": "keyword"
+        },
+        {
+          "type": "SYMBOL",
+          "name": "_type_form"
         }
       ]
     },

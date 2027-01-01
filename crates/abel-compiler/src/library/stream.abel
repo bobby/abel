@@ -54,7 +54,7 @@
 (defn ^:private wait-at ^(~> unit) [^(Atom u32) place]
   (when (not= @place 0) ^unit (fail-busy))
   (reset! place (task-current))
-  (finally (fn [] (task-wait)) (fn [] (reset! place 0) ())))
+  (finally (fn [] (task-wait)) (fn [] (reset! place 0) unit)))
 
 (defn ^:private ^:trusted new-flow [^bool single ^Link link]
   (->Flow single (atom (array)) (atom (array)) (atom false) (atom false) (atom true) (atom true)
@@ -65,17 +65,17 @@
 
 (defn ^:private ^:trusted no-items ^unit [^(Flow a) flow]
   (reset! (:items flow) (array))
-  ())
+  unit)
 
 ;; What happens when nothing uses the reading end any more.
 (defn ^:private ^:trusted close-reader ^unit [^(Flow a) flow]
   (match @(:link flow)
-    (link-out _) ()
+    (link-out _) unit
     (link-in handle) (channel-drop-reader @(:items flow) (:single flow) handle)
     (link-none)
       (do
         (reset! (:reads flow) false)
-        (when (has-items? flow) (reset! (:lost flow) true) ())
+        (when (has-items? flow) (reset! (:lost flow) true) unit)
         (no-items flow)
         (wake-one (:writer flow)))))
 
@@ -85,7 +85,7 @@
     (link-out handle)
       (cond
         ;; The task that sends the value goes on.
-        (and (:single flow) (has-items? flow)) ()
+        (and (:single flow) (has-items? flow)) unit
         ;; A program that forgets the value is wrong, but one that is cancelled isn't. There
         ;; is no way to tell the other component, so this end stays.
         (and (:single flow) @(:reads flow)) (when (not= (task-current) 0) ^unit (fail-undelivered))
@@ -99,7 +99,7 @@
   (atom (->End flow (on-drop (fn [] (close-writer flow))))))
 
 ;; An end is dropped after its last use, which must therefore come after what is done with it.
-(defn ^:private ^:trusted keep-end ^unit [end] ())
+(defn ^:private ^:trusted keep-end ^unit [end] unit)
 
 (defn ^:private ^:trusted flow-of ^(Flow a) [^(Atom (End a)) end] (:flow @end))
 
@@ -131,8 +131,8 @@
         count (if (:single flow) (if (= status 0) 1 0) (s64 (quot result 16)))
         room @(:room flow)]
     (reset! (:room flow) (array))
-    (when (> count 0) (reset! (:items flow) (channel-taken room count)) ())
-    (when (or (= status 1) (:single flow)) (reset! (:writes flow) (= status 2)) ())))
+    (when (> count 0) (reset! (:items flow) (channel-taken room count)) unit)
+    (when (or (= status 1) (:single flow)) (reset! (:writes flow) (= status 2)) unit)))
 
 ;; Reads up to `max` items from another component.
 (defn ^:private ^:trusted receive ^(~> unit) [^(Flow a) flow ^u32 handle ^s64 max]
@@ -167,10 +167,10 @@
       (channel-given items count)
       (reset! (:begun flow) true)
       (reset! (:items flow) (array-slice items count all))
-      ())
+      unit)
     (when (= status 1)
       (reset! (:reads flow) false)
-      (when (< count all) (reset! (:lost flow) true) ())
+      (when (< count all) (reset! (:lost flow) true) unit)
       (no-items flow))))
 
 ;; Offers the items to another component.
@@ -356,13 +356,13 @@
       (close-writer flow)
       (reset! (:link flow) (link-none))
       (reset! (:reads flow) false)
-      ())))
+      unit)))
 
 ;; Moves the items of a stream to another one.
 (defn ^:private ^:trusted forward ^(~> unit) [^(Reader a) from ^(Writer a) to]
   (match (read! from)
     (some items) (when (write! to items) (recur from to))
-    (none) ()))
+    (none) unit))
 
 ;; Gives the reading end to another component, as the number that it is returned as. Items
 ;; that a stream has read already go first.
@@ -412,8 +412,8 @@
       (do
         (channel-drop-reader @(:items flow) (:single flow) handle)
         (reset! (:link flow) (link-none))
-        ())
-    _ ()))
+        unit)
+    _ unit))
 
 ;; Takes over what another flow has.
 (defn ^:private ^:trusted new-flow-from ^(Flow a) [^(Flow a) flow ^u32 handle]
@@ -480,7 +480,7 @@
                 (swap! (:tasks group) without me)
                 (stop-all (:tasks group))))
             (fn []
-              (when (= @(:first group) -1) (reset! (:first group) -2) ())
+              (when (= @(:first group) -1) (reset! (:first group) -2) unit)
               (swap! (:tasks group) without me)
               (wake-one (:waiting group)))))))))
 
@@ -489,7 +489,7 @@
   (cond
     (= @(:first group) -1) (do (wait-at (:waiting group)) (recur group))
     (= @(:first group) -2) (fail-cancelled)
-    :else ()))
+    :else unit))
 
 (defn ^:private select-first ^s64 [^SelectGroup group] @(:first group))
 

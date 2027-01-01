@@ -1,6 +1,7 @@
 //! The parts of definitions as they are written.
 
 use super::*;
+use crate::meta::{EXPORT, Property};
 
 /// A parsed `def` or `defn`.
 pub(super) struct DefSyntax<'f> {
@@ -44,6 +45,7 @@ pub(super) fn check_case(case: &Form) -> std::result::Result<(), Diagnostic> {
     let Some(name) = head(case) else {
         return error(case.span, "expected a case".into());
     };
+    no_mark(&case.list().unwrap()[0])?;
     match &case.list().unwrap()[1..] {
         [] => Ok(()),
         [Form { kind: Kind::Vector(fields), .. }] if !fields.is_empty() => Ok(()),
@@ -86,36 +88,21 @@ pub(crate) fn head(form: &Form) -> Option<&str> {
 }
 
 pub(crate) fn export_mark(name: &Form) -> std::result::Result<Option<Export>, Diagnostic> {
-    for meta in &name.meta {
-        match &meta.kind {
-            Kind::Keyword(k) if k.namespace.is_none() && *k.name == *"export" => {
-                return Ok(Some(Export { path: None, span: meta.span }));
-            }
-            Kind::Map(items) => {
-                let entry = items
-                    .chunks(2)
-                    .find(|e| matches!(&e[0].kind, Kind::Keyword(k) if *k.name == *"export"));
-                match entry.map(|e| (&e[1], &e[1].kind)) {
-                    None | Some((_, Kind::Bool(false))) => {}
-                    Some((_, Kind::Bool(true))) => {
-                        return Ok(Some(Export { path: None, span: meta.span }));
-                    }
-                    Some((value, Kind::String(path))) => {
-                        return Ok(Some(Export { path: Some(path.to_string()), span: value.span }));
-                    }
-                    Some((value, _)) => {
-                        return Err(Diagnostic::at(
-                            value.span,
-                            "`:export` needs a string",
-                            "such as \"wasi:http/handler#handle\"",
-                        ));
-                    }
-                }
-            }
-            _ => {}
+    let mut all = crate::meta::properties(name).filter(|p| p.is(EXPORT) && p.is_set());
+    let Some(Property { key, value }) = all.next() else { return Ok(None) };
+    match value {
+        None | Some(Form { kind: Kind::Bool(_), .. }) => {
+            Ok(Some(Export { path: None, span: key.span }))
         }
+        Some(Form { kind: Kind::String(path), span, .. }) => {
+            Ok(Some(Export { path: Some(path.to_string()), span: *span }))
+        }
+        Some(value) => Err(Diagnostic::at(
+            value.span,
+            "`:export` needs a string",
+            "such as \"wasi:http/handler#handle\"",
+        )),
     }
-    Ok(None)
 }
 
 /// Makes an exported definition an ordinary one.
@@ -126,7 +113,7 @@ pub(super) fn remove_exports(form: &mut Form) {
     let Kind::List(items) = &mut form.kind else { return };
     let Some(name) = items.get_mut(1) else { return };
     let is_export = |key: &Form| {
-        let marks = ENTRIES.iter().map(|entry| entry.mark).chain(["export"]);
+        let marks = ENTRIES.iter().map(|entry| entry.mark).chain([EXPORT]);
         matches!(&key.kind, Kind::Keyword(k) if k.namespace.is_none()
             && marks.into_iter().any(|mark| *k.name == *mark))
     };
@@ -151,8 +138,7 @@ pub(super) fn documentation(form: &Form) -> Option<Arc<str>> {
 
 /// The mark that makes a definition a test.
 pub(super) fn test_mark(form: &Form) -> Option<Span> {
-    let is_mark = |meta: &&Form| matches!(&meta.kind, Kind::Keyword(k) if *k.name == *"test");
-    form.list()?.get(1)?.meta.iter().find(is_mark).map(|meta| meta.span)
+    crate::meta::find_mark(form.list()?.get(1)?, "test")
 }
 
 /// A mark that exports a definition through one of Abel's libraries.
@@ -186,10 +172,8 @@ pub(super) const ENTRIES: [Entry; 2] = [
 impl Entry {
     /// The mark in a definition.
     pub(super) fn find(&self, form: &Form) -> Option<Span> {
-        let is_mark =
-            |meta: &&Form| matches!(&meta.kind, Kind::Keyword(k) if *k.name == *self.mark);
         is_definition(form).then_some(())?;
-        form.list()?.get(1)?.meta.iter().find(is_mark).map(|meta| meta.span)
+        crate::meta::find_mark(form.list()?.get(1)?, self.mark)
     }
 
     /// The definition that exports what is marked.
@@ -215,7 +199,7 @@ impl Entry {
         let list = |items: Vec<Form>| make(Kind::List(items));
         // Names with parentheses can't be written in source, so they hide nothing.
         let mut name = symbol(&format!("({})", self.mark));
-        let key = make(Kind::Keyword(Symbol::plain("export")));
+        let key = make(Kind::Keyword(Symbol::plain(EXPORT)));
         name.meta.push(make(Kind::Map(vec![key, make(Kind::String(self.export.into()))])));
         let marked = symbol(syntax.name);
         let (own, body) = match (self.library, params) {
@@ -243,6 +227,90 @@ impl Entry {
     }
 }
 
+/// Where the protocols start that a type implements in its own definition, in what follows
+/// its name.
+fn implementations_start(keyword: &str, rest: &[Form]) -> usize {
+    if keyword == "defrecord" {
+        return rest.len().min(1);
+    }
+    // A case is a list. A name alone is a case without its parentheses, unless methods follow.
+    let is_protocol = |pair: &[Form]| {
+        let method = pair[1].list().and_then(|items| items.get(1));
+        pair[0].symbol().is_some() && method.is_some_and(|f| matches!(f.kind, Kind::Vector(_)))
+    };
+    let first = rest.windows(2).position(is_protocol);
+    first.filter(|first| *first > 0).unwrap_or(rest.len())
+}
+
+/// Checks that methods in the definition of a type follow protocols, each of them once.
+fn check_implementations(
+    keyword: &str,
+    name: &str,
+    forms: &[Form],
+) -> std::result::Result<(), Diagnostic> {
+    if let Some(first) = forms.first().filter(|first| first.list().is_some()) {
+        let message = "expected a protocol before its methods";
+        return Err(Diagnostic::at(first.span, message, "this is a list")
+            .note(format!("such as `({keyword} {name} [...] Show (show [self] ...))`")));
+    }
+    let mut seen: Vec<(&Symbol, Span)> = Vec::new();
+    for form in forms {
+        let Some(protocol) = form.symbol() else { continue };
+        if let Some((_, first)) = seen.iter().find(|(other, _)| *other == protocol) {
+            let message = format!("`{name}` implements `{protocol}` twice");
+            return Err(Diagnostic::at(form.span, message, "").label(*first, "first here"));
+        }
+        seen.push((protocol, form.span));
+    }
+    Ok(())
+}
+
+/// Splits what a type implements in its own definition into a protocol and its methods.
+pub(crate) fn implementations(form: &Form) -> impl Iterator<Item = &[Form]> {
+    let is_type = matches!(head(form), Some("defrecord" | "defvariant"));
+    let mut rest = form.list().filter(|_| is_type).and_then(|items| items.get(2..)).unwrap_or(&[]);
+    if rest.len() > 1 && matches!(rest[0].kind, Kind::String(_)) {
+        rest = &rest[1..];
+    }
+    let mut rest = &rest[implementations_start(head(form).unwrap_or(""), rest)..];
+    std::iter::from_fn(move || {
+        let is_next = |form: &Form| form.symbol().is_some();
+        let methods = rest.get(1..)?.iter().position(is_next);
+        let (first, others) = rest.split_at(methods.map_or(rest.len(), |count| count + 1));
+        rest = others;
+        Some(first)
+    })
+}
+
+/// The `extend` forms that the definition of a type stands for. Any mistake in the type itself
+/// is reported when that is defined.
+pub(super) fn extensions(form: &Form) -> Vec<Form> {
+    if implementations(form).next().is_none() {
+        return Vec::new();
+    }
+    let Ok(DefSyntax { name, params, .. }) = def_syntax(form) else { return Vec::new() };
+    let extension = |parts: &[Form]| {
+        let protocol = &parts[0];
+        // What is wrong with the type is wrong with the protocol here.
+        let symbol = |name: &str| Form::new(Kind::Symbol(Symbol::plain(name)), protocol.span);
+        let ty = match params.is_empty() {
+            true => symbol(name),
+            false => {
+                let params = params.iter().map(|(param, _)| symbol(param));
+                Form::new(
+                    Kind::List([symbol(name)].into_iter().chain(params).collect()),
+                    protocol.span,
+                )
+            }
+        };
+        let mut items = vec![symbol("extend"), protocol.clone(), ty];
+        items.extend_from_slice(&parts[1..]);
+        let end = parts.last().map_or(protocol.span.end, |last| last.span.end);
+        Form::new(Kind::List(items), Span { end, ..protocol.span })
+    };
+    implementations(form).map(extension).collect()
+}
+
 /// Checks a form that names a new definition.
 pub(crate) fn def_name(form: &Form) -> std::result::Result<&str, Diagnostic> {
     let Some(name) = form.name() else {
@@ -254,8 +322,7 @@ pub(crate) fn def_name(form: &Form) -> std::result::Result<&str, Diagnostic> {
         return Err(qualified_name(form, diagnostic));
     };
     if SPECIAL.contains(&name) {
-        let message = format!("`{name}` is reserved");
-        return Err(Diagnostic::at(form.span, message, "choose another name"));
+        return Err(reserved(name, form.span));
     }
     Ok(name)
 }
@@ -286,21 +353,31 @@ pub(super) fn def_syntax(form: &Form) -> std::result::Result<DefSyntax<'_>, Diag
     }
     let export = export_mark(name_form)?;
     let ty = annotation_form(name_form)?;
+    let (parts, implementations) = match is_type {
+        true => rest.split_at(implementations_start(keyword, rest)),
+        false => (rest, &[][..]),
+    };
+    let parts = match implementations {
+        // Fields again, which is wrong too.
+        [Form { kind: Kind::Vector(_), .. }, ..] => rest,
+        _ => parts,
+    };
+    check_implementations(keyword, name, implementations)?;
     let content = if keyword == "defrecord" {
-        let [Form { kind: Kind::Vector(fields), .. }] = rest else {
+        let [Form { kind: Kind::Vector(fields), .. }] = parts else {
             let message = format!("`{name}` needs one vector of fields");
             let example = "such as `[^string name ^s64 cents]`";
             return Err(Diagnostic::at(form.span, message, example));
         };
         Content::Type(TypeSyntax::Record(fields))
     } else if keyword == "defvariant" {
-        for case in rest {
+        for case in parts {
             check_case(case)?;
         }
-        if rest.is_empty() {
+        if parts.is_empty() {
             return Err(Diagnostic::at(form.span, format!("`{name}` has no cases"), ""));
         }
-        Content::Type(TypeSyntax::Variant(rest))
+        Content::Type(TypeSyntax::Variant(parts))
     } else if keyword == "defprotocol" {
         check_methods(name_form, rest)?;
         Content::Protocol(rest)

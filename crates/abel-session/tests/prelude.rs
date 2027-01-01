@@ -26,7 +26,7 @@ fn session() -> Session {
 
 fn eval(session: &mut Session, text: &str) -> String {
     let form = read(&mut session.compiler.sources, text);
-    session.eval(&form).map_or_else(|e| describe(&e), |evaluated| evaluated.to_string())
+    session.eval(&form).map_or_else(|e| describe(&e), |evaluated| evaluated.typed())
 }
 
 #[test]
@@ -67,15 +67,15 @@ fn nothing_is_compiled_twice() {
     let mut session = session();
     let before = prelude::counts();
     for (form, expected) in [
-        ("(println (map inc [1 2]))", "() : unit"),
+        ("(println (map inc [1 2]))", "unit : unit"),
         ("(-> {\"a\" 1} (assoc \"b\" 2) (get \"b\"))", "(some 2) : (Option s64)"),
         (
             "(ns a (:require [abel.time :as t] [abel.test :refer [deftest is]] [abel.fs :as f]))",
             "in a",
         ),
         ("(deftest one (is (= 1 1)))", "one : (Fn [] unit)"),
-        ("(one)", "() : unit"),
-        ("(t/sleep (t/ms 1))", "() : unit"),
+        ("(one)", "unit : unit"),
+        ("(t/sleep (t/ms 1))", "unit : unit"),
         ("(ok? (f/slurp \"nothing\"))", "false : bool"),
     ] {
         assert_eq!(eval(&mut session, form), expected);

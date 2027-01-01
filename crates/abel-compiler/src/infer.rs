@@ -130,6 +130,8 @@ pub struct Solved {
     pub requests: Vec<Request>,
     /// Types without variables that must implement protocols.
     pub needs: Vec<Need>,
+    /// Functions that the definitions use without naming them, by the definition's index.
+    pub hidden: Vec<(usize, DefId)>,
 }
 
 /// What inference finds out about a definition.
@@ -225,6 +227,8 @@ struct Engine<'a> {
     steady: Option<(Span, Steady)>,
     /// Types that must implement protocols.
     needs: Vec<(Ty, Arc<ProtocolName>, Chain)>,
+    /// What makes dynamic values where they are expected, with the inputs that do.
+    hidden: Vec<(usize, DefId)>,
     /// Whether a missing implementation is reported here. Otherwise that is done once
     /// more is known about implementations.
     is_final: bool,
@@ -269,7 +273,7 @@ pub fn infer(state: &State, inputs: &[Input]) -> Result<Solved, Vec<Diagnostic>>
         });
     }
     match engine.diagnostics.is_empty() {
-        true => Ok(Solved { all, requests: engine.requests, needs }),
+        true => Ok(Solved { all, requests: engine.requests, needs, hidden: engine.hidden }),
         false => Err(engine.diagnostics),
     }
 }
@@ -322,6 +326,7 @@ fn solve<'a>(
         bounds: Vec::new(),
         steady: None,
         needs: Vec::new(),
+        hidden: Vec::new(),
         is_final: false,
     };
     for input in inputs {
@@ -383,8 +388,9 @@ fn solve<'a>(
             if let (Some(_), Shape::Con(_, parts)) = (function.leaves, engine.shape(ret)) {
                 ret = parts[0];
             }
-            let known = function.ret.is_some() || (i == 0 && input.expected.is_some());
-            engine.produce(&function.body, ret, known);
+            let fixed = input.expected.as_ref().filter(|_| i == 0).map(|(all, _)| &all.ret);
+            let declared = function.ret.as_ref().map(|annotation| &annotation.ty).or(fixed);
+            engine.produce(&function.body, ret, declared);
             engine.solve();
         }
     }
@@ -698,7 +704,63 @@ impl<'a> Engine<'a> {
                 _ => diagnostic,
             };
         }
+        if let Some(note) = self.dynamic_note(&found_shape, &expected_shape) {
+            diagnostic = diagnostic.note(note);
+        }
         self.diagnostics.push(diagnostic);
+    }
+
+    /// What a dynamic value would do about two types that differ.
+    fn dynamic_note(&self, found: &Shape, expected: &Shape) -> Option<String> {
+        let (a, a_parts, b, b_parts) = match (found, expected) {
+            (Shape::Con(a, a_parts), Shape::Con(b, b_parts)) => (a, &a_parts[..], b, &b_parts[..]),
+            // A collection of any kind, whose items are the last argument.
+            (Shape::Con(a, a_parts), Shape::Items(_, b_parts)) => {
+                let last = a_parts.len().saturating_sub(1);
+                (a, &a_parts[last..], a, &b_parts[b_parts.len() - 1..])
+            }
+            _ => return None,
+        };
+        if a == b {
+            return a_parts.iter().zip(b_parts).find_map(|(a_part, b_part)| {
+                let (found, expected) = (self.shape(*a_part), self.shape(*b_part));
+                let becomes = |from: &Shape, to: &Shape| {
+                    let Shape::Con(con, _) = to else { return None };
+                    let (protocol, _) = self.state.dynamic(con).filter(|_| from != to)?;
+                    (self.implements(from).any(|(known, _)| known == protocol))
+                        .then(|| (self.show(from), self.state.def(protocol).name.clone()))
+                };
+                if *a == Con::Fn {
+                    return becomes(expected, found).map(|(_, protocol)| {
+                        format!("`(fn [x] (f x))` makes a `{protocol}` of each value for `f`")
+                    });
+                }
+                becomes(found, expected).map(|(ty, protocol)| {
+                    format!(
+                        "`{ty}` implements `{protocol}`, but what exists already isn't \
+                         converted; `(dyn {protocol} x)` makes each value dynamic"
+                    )
+                })
+            });
+        }
+        if let Some((protocol, _)) = self.state.dynamic(b) {
+            let name = &self.state.def(protocol).name;
+            return (self.implements(found).any(|(known, _)| known == protocol))
+                .then(|| format!("`(dyn {name} x)` makes a `{name}` of it"));
+        }
+        if self.state.dynamic(a).is_some() {
+            return None;
+        }
+        let others: Vec<_> = self.implements(expected).collect();
+        let (shared, _) = self.implements(found).find(|one| others.contains(one))?;
+        if self.state.is_library(shared) {
+            return None;
+        }
+        let name = &self.state.def(shared).name;
+        Some(format!(
+            "both implement `{name}`, so they can be together where the type is given, as in \
+             `^{name}` or `^(Vec {name})`"
+        ))
     }
 }
 
@@ -726,6 +788,7 @@ mod tests {
             bounds: Vec::new(),
             steady: None,
             needs: Vec::new(),
+            hidden: Vec::new(),
             is_final: false,
         };
         let file = Sources::default().add("test", "x");

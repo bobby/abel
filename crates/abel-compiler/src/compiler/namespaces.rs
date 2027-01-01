@@ -148,6 +148,12 @@ impl Compiler {
                 expanded_forms.push((wrapper, true));
             }
         }
+        for index in 0..expanded_forms.len() {
+            let (form, expanded) = &expanded_forms[index];
+            let expanded = *expanded;
+            expanded_forms.extend(extensions(form).into_iter().map(|form| (form, expanded)));
+        }
+        let mut left_out = Vec::new();
         for (form, expanded) in &expanded_forms {
             let scope = Scope { ns: &ns, expanded: *expanded };
             match head(form) {
@@ -156,19 +162,24 @@ impl Compiler {
                     && means_the_same
                     && let Some(id) = self.repeated(scope, form)
                     && seen.insert(id) => {}
-                _ if is_definition(form) => match self.declare_again(scope, form, reloading, &seen)
-                {
-                    Ok(id) => {
-                        seen.insert(id);
-                        ids.push(id);
+                _ if is_definition(form) => {
+                    if reloading {
+                        left_out.extend(self.leave_out(scope, form));
                     }
-                    Err(errors) => {
-                        diagnostics.extend(errors);
-                        has_broken_type |= matches!(head(form), Some("defrecord" | "defvariant"));
-                        undeclared.extend(form.list().unwrap().get(1).and_then(Form::name));
-                        undeclared.extend(method_names(form));
+                    match self.declare_again(scope, form, reloading, &seen) {
+                        Ok(id) => {
+                            seen.insert(id);
+                            ids.push(id);
+                        }
+                        Err(errors) => {
+                            diagnostics.extend(errors);
+                            has_broken_type |=
+                                matches!(head(form), Some("defrecord" | "defvariant"));
+                            undeclared.extend(form.list().unwrap().get(1).and_then(Form::name));
+                            undeclared.extend(method_names(form));
+                        }
                     }
-                },
+                }
                 Some("ns") => diagnostics.push(Diagnostic::at(
                     form.span,
                     "`ns` must be the first form in a file",
@@ -188,13 +199,14 @@ impl Compiler {
         let (protocols, mut others): (Vec<_>, Vec<_>) =
             others.into_iter().partition(|id| self.state.def(*id).class == Class::Protocol);
         // Nothing that uses a broken type or protocol can be checked.
-        let mut changed = Vec::new();
+        let mut changed = left_out;
         let mut result = self.define_types(&types).map(|types| changed.extend(types));
         if result.is_ok() {
             self.warn_of_cycles(&types);
             result = self.define_protocols(&protocols, false).map(|_| ());
             changed.extend(protocols.iter().flat_map(|id| self.methods(*id).into_values()));
             changed.extend(&protocols);
+            changed.extend(self.dynamic_types(&protocols));
         }
         let mut unimplemented = Vec::new();
         if result.is_ok() && !has_broken_type {

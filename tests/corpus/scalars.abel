@@ -9,8 +9,29 @@ true
 ;=> true : bool
 \a
 ;=> \a : char
+unit
+;=> unit : unit
+(= unit unit)
+;=> true : bool
+(match unit unit 1)
+;=> 1 : s64
+(match (tuple unit 2) (tuple unit n) n)
+;=> 2 : s64
 ()
-;=> () : unit
+;=> error: `()` isn't a value
+(match unit () 1)
+;=> error: `()` can't be a pattern
+(unit)
+;=> error: `unit` is a value, not a function
+(let [unit 1] unit)
+;=> error: `unit` is reserved
+(defn takes-unit [unit] 1)
+;=> error: `unit` is reserved
+(def unit 1)
+;=> error: `unit` is reserved
+(defrecord HasUnit [^s64 unit])
+(:unit (->HasUnit 3))
+;=> 3 : s64
 0xff
 ;=> 255 : s64
 ##NaN

@@ -38,7 +38,7 @@ fn try_eval(session: &mut Session, text: &str) -> Result<Evaluated, Error> {
 
 fn eval(session: &mut Session, text: &str) -> String {
     match try_eval(session, text) {
-        Ok(evaluated) => evaluated.to_string(),
+        Ok(evaluated) => evaluated.typed(),
         Err(error) => panic!("{}", error.render(&session.compiler.sources, false)),
     }
 }
@@ -133,12 +133,12 @@ fn syntax_that_is_too_deep_is_not_shown() {
            (if (zero? n) form (recur `(~form) (dec n))))",
     );
     assert_eq!(eval(s, "(nest 'x 2)"), "'((x)) : Syntax");
-    assert_eq!(eval(s, "(nest 'x 10000)"), "... : Syntax");
+    assert_eq!(eval(s, "(nest 'x 10000)"), "#<...> : Syntax");
 }
 
 const CONTROL: &str = "
 (defmacro unless [condition & body]
-  (ok `(if ~condition () (do ~@body ()))))
+  (ok `(if ~condition unit (do ~@body unit))))
 
 (defmacro either [a b]
   (ok `(let [x# ~a] (if x# x# ~b))))
@@ -157,7 +157,7 @@ fn a_macro_works_in_the_next_form() {
     eval(s, CONTROL);
     assert_eq!(eval(s, "(defmacro same [x] (ok x))"), "same : macro");
     assert_eq!(eval(s, "(same (+ 1 2))"), "3 : s64");
-    assert_eq!(eval(s, "(unless true (quot 1 0))"), "() : unit");
+    assert_eq!(eval(s, "(unless true (quot 1 0))"), "unit : unit");
     assert_eq!(eval(s, "(each-of true (< 1 2) (= 1 1))"), "true : bool");
     assert_eq!(eval(s, "(each-of true (< 2 1) (= 1 (quot 1 0)))"), "false : bool");
     // The names that a macro makes hide nothing of the user's, also when it is nested.
@@ -607,4 +607,21 @@ fn redefinition_agrees_with_a_new_session() {
         }
     }
     assert!(compared > 300 && failed > 20 && failed * 2 < compared, "{failed} of {compared}");
+}
+
+/// Macros see metadata as it was written, and can write a type and marks either way.
+#[test]
+fn metadata_is_kept_as_written() {
+    let s = &mut session(&[]);
+    eval(
+        s,
+        "(ns shop (:require [abel.syntax :as syntax]))
+         (defmacro written [form] (ok (syntax/make (syntax/string (pr-str (:meta form))))))
+         (defmacro typed [name type]
+           (ok `(defn ~name ^{:tag ~type} [^{:tag ~type :borrow true} ~'x] ~'x)))",
+    );
+    assert_eq!(eval(s, "(written ^{:tag s64} x)"), "\"(array '{:tag s64})\" : string");
+    assert_eq!(eval(s, "(written ^s64 ^:borrow x)"), "\"(array 's64 ':borrow)\" : string");
+    assert_eq!(eval(s, "(typed byte u8)"), "byte : (Fn [u8] u8)");
+    assert_eq!(eval(s, "(typed bytes (Array u8))"), "bytes : (Fn [(Array u8)] (Array u8))");
 }

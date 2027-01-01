@@ -1,7 +1,7 @@
 //! What tools for people show about definitions.
 
 use crate::op::BUILTINS;
-use crate::resolve::SPECIAL;
+use crate::resolve::{SPECIAL, UNIT};
 use crate::state::{DefKind, State, TypeKind};
 use crate::{Compiler, DefId, Type};
 use abel_syntax::{Span, Symbol};
@@ -121,6 +121,7 @@ impl State {
             return None;
         }
         let kind = match name {
+            UNIT => "value",
             _ if SPECIAL.contains(&name) => "special form",
             _ if BUILTINS.iter().any(|(known, _)| *known == name) => "built in",
             _ => {

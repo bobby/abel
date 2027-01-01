@@ -37,7 +37,7 @@
 
 (defconst abel--name "[^][ \t\n\r\f,(){}\";@^`~\\]+" "Matches a name.")
 
-(defconst abel--annotations "\\(?:\\^\\(?:(.*?)\\|[^( \t\n]+\\)[ \t\n]+\\)*"
+(defconst abel--annotations "\\(?:\\^\\(?:(.*?)\\|{[^}]*}\\|[^( \t\n]+\\)[ \t\n]+\\)*"
   "Matches the types and properties in front of a name.")
 
 (defconst abel--definitions
@@ -78,9 +78,14 @@
           (let ((end (ignore-errors (scan-sexps (point) 1))))
             (when (and end (<= end (max limit (line-end-position))))
               (set-match-data
-               (if (eq (char-after) ?:)
-                   (list start end nil nil start end)
-                 (list start end start end)))
+               (cond
+                ((eq (char-after) ?:) (list start end nil nil start end))
+                ((not (eq (char-after) ?{)) (list start end start end))
+                ;; In a map, only what follows `:tag' is a type.
+                ((and (re-search-forward ":tag[ \t\n,]+" end t)
+                      (ignore-errors (scan-sexps (point) 1)))
+                 (list start end (point) (scan-sexps (point) 1) start (1+ start)))
+                (t (list start end nil nil start (1+ start)))))
               (goto-char end)
               (setq found t))))))
     found))
@@ -94,7 +99,7 @@
     (abel--match-type (1 font-lock-type-face t t) (2 font-lock-preprocessor-face t t))
     (,(concat "\\(?:^\\|[^^[:word:]]\\)\\(:" abel--name "\\)") 1 font-lock-constant-face)
     (,(concat "\\\\\\(?:" abel--name "\\|.\\)") 0 font-lock-string-face)
-    ("\\_<\\(?:true\\|false\\)\\_>" 0 font-lock-constant-face)
+    ("\\_<\\(?:true\\|false\\|unit\\)\\_>" 0 font-lock-constant-face)
     ("\\_<[+-]?[0-9][^][ \t\n(){}]*" 0 font-lock-constant-face))
   "What is highlighted in Abel, besides strings and comments.")
 
@@ -140,11 +145,11 @@ Arguments are below the first one.  What is in a vector or map is below its star
         (goto-char (- (point-max) from-end))))))
 
 (defun abel--in-definition-p (open)
-  "Whether the list at OPEN is a method in a protocol or an implementation."
+  "Whether the list at OPEN is a method in a protocol, an implementation or a type."
   (save-excursion
     (let ((outer (nth 1 (syntax-ppss open))))
       (and outer
-           (progn (goto-char outer) (looking-at "(\\(?:extend\\|defprotocol\\)\\_>"))))))
+           (progn (goto-char outer) (looking-at "(\\(?:extend\\|def\\(?:protocol\\|record\\|variant\\)\\)\\_>"))))))
 
 ;;; Sessions
 
@@ -269,8 +274,8 @@ If the session is busy, give up soon."
       (abel--append (concat (alist-get 'rendered .diagnostic) "\n"))
       (display-buffer (abel--output)))
      ((or .out .err) (abel--append (or .out .err)) (display-buffer (abel--output)))
-     (.value (message "%s : %s" .value .type))
-     (.defined (message "%s : %s%s" .defined .type (abel--suspends .suspends)))
+     (.value (message "%s" .value))
+     (.defined (message "; %s : %s%s" .defined .type (abel--suspends .suspends)))
      (.broken (abel--append (format "This breaks `%s'.\n" .broken)))
      (.problem (message "%s" .problem)))))
 

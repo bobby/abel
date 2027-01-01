@@ -35,7 +35,7 @@ fn eval(session: &mut Session, text: &str) -> String {
     let mut last = String::new();
     for form in read_all(file, text).unwrap() {
         last = match session.eval(&form) {
-            Ok(evaluated) => evaluated.to_string(),
+            Ok(evaluated) => evaluated.typed(),
             Err(error) => panic!("{}\n{text}", error.render(&session.compiler.sources, false)),
         };
     }

@@ -60,7 +60,20 @@ pub const SPECIAL: &[&str] = &[
     "syntax-quote",
     "unquote",
     "unquote-splicing",
+    UNIT,
 ];
+
+/// The value of the type with the same name.
+pub(crate) const UNIT: &str = "unit";
+
+/// Says that a name can't be given to anything.
+pub(crate) fn reserved(name: &str, span: Span) -> Diagnostic {
+    let diagnostic = Diagnostic::at(span, format!("`{name}` is reserved"), "choose another name");
+    match name {
+        UNIT => diagnostic.note("it is the value of the type `unit`"),
+        _ => diagnostic,
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Annotation {
@@ -210,6 +223,7 @@ pub struct Pattern {
 pub enum PatternKind {
     Any,
     Bind(LocalId),
+    Unit,
     Bool(bool),
     Char(char),
     Int(i128),
@@ -496,9 +510,7 @@ impl<'a> Resolver<'a> {
     fn binding_name<'f>(&mut self, form: &'f Form) -> Option<&'f str> {
         let diagnostic = match form.name() {
             Some("&") => Diagnostic::at(form.span, "variable argument lists aren't supported", ""),
-            Some(name) if SPECIAL.contains(&name) => {
-                Diagnostic::at(form.span, format!("`{name}` is reserved"), "choose another name")
-            }
+            Some(name) if SPECIAL.contains(&name) => reserved(name, form.span),
             Some(name) => return Some(name),
             None if matches!(form.kind, Kind::Vector(_) | Kind::Map(_)) => {
                 Diagnostic::at(form.span, "destructuring isn't supported yet", "expected a name")
@@ -751,6 +763,7 @@ impl<'a> Resolver<'a> {
                 self.uses_collections();
                 ExprKind::Set(self.args(items))
             }
+            Kind::Symbol(_) if form.name() == Some(UNIT) => ExprKind::Unit,
             Kind::Symbol(_) => match self.lookup(form) {
                 Ok(Found::Local(local)) => {
                     self.capture(local);
@@ -792,7 +805,10 @@ impl<'a> Resolver<'a> {
                 Err(diagnostic) => self.report(diagnostic),
             },
             Kind::List(items) => match items.split_first() {
-                None => ExprKind::Unit,
+                None => {
+                    let diagnostic = Diagnostic::at(form.span, "`()` isn't a value", "");
+                    self.report(diagnostic.note("write `unit` for the value of `unit`"))
+                }
                 Some((head, args)) => self.list(form, head, args, target),
             },
         }
@@ -930,6 +946,10 @@ impl<'a> Resolver<'a> {
                 "expected a function to call",
                 format!("this is {}", head.describe()),
             ));
+        }
+        if head.name() == Some(UNIT) {
+            let message = "`unit` is a value, not a function";
+            return self.report(Diagnostic::at(head.span, message, ""));
         }
         if let Some(name) = head.name().filter(|n| SPECIAL.contains(n)) {
             return self.special(form, name, head.span, args, target);
@@ -1108,6 +1128,7 @@ impl<'a> Resolver<'a> {
                     .note("compare with `=` or `<` instead"));
             }
             Kind::Symbol(_) if form.name() == Some("_") => PatternKind::Any,
+            Kind::Symbol(_) if form.name() == Some(UNIT) => PatternKind::Unit,
             Kind::Symbol(_) => {
                 if let Ok(Found::Make(maker)) = self.lookup(form)
                     && self.arity(maker) == Some(0)
@@ -1149,7 +1170,10 @@ impl<'a> Resolver<'a> {
                 }
                 PatternKind::Fields(fields)
             }
-            Kind::List(items) if items.is_empty() => PatternKind::Any,
+            Kind::List(items) if items.is_empty() => {
+                return Err(Diagnostic::at(form.span, "`()` can't be a pattern", "")
+                    .note("write `unit` for the value of `unit`"));
+            }
             _ => {
                 let message = format!("{} can't be a pattern", form.describe());
                 return Err(Diagnostic::at(form.span, message, ""));

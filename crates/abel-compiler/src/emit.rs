@@ -134,7 +134,7 @@ pub enum Holder {
 }
 
 /// Where the arguments of `Holder::Arguments` are.
-const ARGUMENTS: u32 = suspend::ARGS;
+const ARGUMENTS: u32 = runtime::layout::leaf::ARGS;
 
 /// The module of a session's functions for streams and futures. `new` is followed by the name
 /// of what it makes. The others get the number of an end and, except for those that only
@@ -460,6 +460,8 @@ struct Emitter<'a> {
     tags: BTreeMap<u32, String>,
     /// Functions in the table, apart from those of a session's definitions.
     table: Vec<Key>,
+    /// Where functions start that something refers to, and how many that follow each other.
+    runs: BTreeMap<usize, usize>,
     uses_table: bool,
     free_slot: u32,
     uses_memory: bool,
@@ -532,6 +534,7 @@ impl<'a> Emitter<'a> {
             options,
             tags: runtime::TAGS.map(|(tag, name)| (tag, name.to_owned())).into(),
             table: Vec::new(),
+            runs: BTreeMap::new(),
             uses_table: session,
             free_slot: 1,
             uses_memory: false,
@@ -604,11 +607,20 @@ impl<'a> Emitter<'a> {
 
     /// Puts a function in the table, returning an instruction that pushes its index.
     fn table_slot(&mut self, key: Key) -> I<'static> {
-        self.function(key.clone());
-        let index = self.table.iter().position(|k| *k == key).unwrap_or_else(|| {
-            self.table.push(key);
-            self.table.len() - 1
-        });
+        self.table_slots(vec![key])
+    }
+
+    /// Puts functions in the table one after another, returning an instruction that pushes the
+    /// index of the first.
+    fn table_slots(&mut self, keys: Vec<Key>) -> I<'static> {
+        keys.iter().for_each(|key| _ = self.function(key.clone()));
+        let index = self.table.windows(keys.len()).position(|slots| slots == keys);
+        let index = index.unwrap_or(self.table.len());
+        if index == self.table.len() {
+            self.table.extend_from_slice(&keys);
+        }
+        let run = self.runs.entry(index).or_default();
+        *run = keys.len().max(*run);
         self.uses_table = true;
         // This becomes a constant when it is encoded.
         I::RefFunc(self.free_slot + index as u32)
@@ -678,7 +690,7 @@ impl<'a> Emitter<'a> {
         if let ExprKind::String(text) = &body.kind {
             self.uses_memory = true;
             let address = match text.is_empty() {
-                true => runtime::EMPTY,
+                true => runtime::layout::state::EMPTY,
                 false => self.static_string(text),
             };
             let parts = [address, text.len() as u32];
@@ -777,7 +789,7 @@ impl<'a> Emitter<'a> {
             // The key must be there before the first value.
             let ty = self.type_index(vec![ValType::I32], Vec::new());
             let import = self.imported_function(&hash_seed(), ty);
-            let key = [I::I32Const(runtime::HASH_KEY as i32), I::Call(import)];
+            let key = [I::I32Const(runtime::layout::state::HASH_KEY as i32), I::Call(import)];
             match self.index.get(&Key::Init) {
                 Some(index) => bodies[*index as usize].1.prepend(&key),
                 None => {
@@ -1310,7 +1322,7 @@ impl<'a> Emitter<'a> {
             }
             ExprKind::Op(Op::Recoveries, _) => {
                 self.uses_memory = true;
-                body.extend([I::I32Const(0), suspend::load(runtime::RECOVERIES)]);
+                body.extend([I::I32Const(0), suspend::load(runtime::layout::state::RECOVERIES)]);
             }
             ExprKind::Op(Op::Fail(why), _) => body.trap(expr.span, Trap::Unable(*why)),
             ExprKind::Op(op, args) if let Some(function) = op.of_tasks() => {
@@ -1346,9 +1358,9 @@ impl<'a> Emitter<'a> {
             }
             ExprKind::Await(wait) => self.wait(body, wait, tail),
             ExprKind::Closure(callee, captures) => {
-                let suspends = expr.ty.suspends() && !self.direct;
-                self.closure(body, (*callee, suspends), captures);
+                self.closure(body, &[(*callee, expr.ty.suspends())], captures);
             }
+            ExprKind::Dynamic(methods, captures) => self.closure(body, methods, captures),
             ExprKind::Make(case, args) => self.make(body, &expr.ty, *case, args),
             ExprKind::Array(items) => self.array(body, &expr.ty, items),
             ExprKind::Project(place) => self.project(body, place, &expr.ty),

@@ -156,7 +156,7 @@ fn a_project_with_errors() {
     let error = stderr(project.abel(&["check"]));
     assert!(error.contains("expected `bool`") && error.contains("is-even"), "{error}");
     // The REPL starts anyway.
-    assert_eq!(stdout(project.abel_with(&["repl"], "(+ 1 2)")), "3 : s64\n");
+    assert_eq!(stdout(project.abel_with(&["repl"], "(+ 1 2)")), "3\n");
 }
 
 #[test]
@@ -183,8 +183,8 @@ fn a_piped_session() {
     let input = "(ns user (:require [math.core :as m]))\n(m/add 1 2)\n(def x\n  5)\n(bit-and x 1.5)\nx :repl/quit x";
     let output = project.abel_with(&["repl"], input);
     let text = String::from_utf8(output.stdout).unwrap();
-    assert!(text.starts_with("in user\n3 : u32\nx : s64\nerror: expected an integer"), "{text}");
-    assert!(text.ends_with("\n5 : s64\n"), "{text}");
+    assert!(text.starts_with("; in user\n3\n; x : s64\nerror: expected an integer"), "{text}");
+    assert!(text.ends_with("\n5\n"), "{text}");
 }
 
 /// What a task waits for isn't stopped between forms.
@@ -194,9 +194,9 @@ fn tasks_wait_between_forms() {
         (def t (spawn (time/sleep (time/ms 20)) (+ 1 2)))
         (+ 1 1)
         (join t)
-        (do (spawn (time/sleep (time/ms 20)) (println \"last\")) ())";
+        (do (spawn (time/sleep (time/ms 20)) (println \"last\")) unit)";
     let shown = stdout(Project::empty().abel_with(&["repl"], input));
-    assert_eq!(shown, "in user\nt : (Task s64)\n2 : s64\n3 : s64\n() : unit\nlast\n");
+    assert_eq!(shown, "; in user\n; t : (Task s64)\n2\n3\nunit\nlast\n");
 }
 
 /// A form that fails takes nothing from the tasks that it started, although it was the first to
@@ -207,12 +207,12 @@ fn tasks_outlive_a_form_that_fails() {
         (do (spawn (time/sleep (time/ms 30)) (println \"still\"))
             (time/sleep (time/ms 1))
             (? (none))
-            ())
+            unit)
         (time/sleep (time/ms 60))
         (println \"end\")";
     let shown = String::from_utf8(Project::empty().abel_with(&["repl"], input).stdout).unwrap();
-    assert!(shown.starts_with("in user\nerror: this failed with `(none)`\n"), "{shown}");
-    assert!(shown.ends_with("\nstill\n() : unit\nend\n() : unit\n"), "{shown}");
+    assert!(shown.starts_with("; in user\nerror: this failed with `(none)`\n"), "{shown}");
+    assert!(shown.ends_with("\nstill\nunit\nend\nunit\n"), "{shown}");
 }
 
 #[test]
@@ -304,7 +304,7 @@ fn failing_tests() {
 (deftest leaks
   (let [node (->Node (atom (none)))]
     (reset! (:next node) (some node))
-    ()))
+    unit))
 (deftest last (is true))",
     );
     let output = project.abel(&["test"]);
@@ -406,7 +406,7 @@ fn tests_at_the_prompt() {
     assert_eq!(output.status.code(), Some(1));
     let text = String::from_utf8(output.stdout).unwrap();
     let expected = "\
-in user
+; in user
 error: this check failed
  --> test/shop/core-test.abel:5:20
 5 | (deftest wrong (is (= 1 2)))
@@ -414,11 +414,11 @@ error: this check failed
   = expected: 1
   = actual:   2
 
-() : unit
-true : bool
-a : (Atom s64)
-() : unit
-5 : s64
+unit
+true
+; a : (Atom s64)
+unit
+5
 error: the assertion failed
  --> stdin:7:1
 7 | (assert (= @a 6))
@@ -464,7 +464,7 @@ world till { import stock; export price: func(name: string) -> string; }";
     let input = "(ns user (:require [\"demo:shop/stock\" :as s] [till]))
 (s/find \"tea\")
 (till/price \"tea\")";
-    let expected = "in user\n(some (s/->item \"tea\" 450)) : (Option item)\n\"high\" : string\n";
+    let expected = "; in user\n(some (s/->item \"tea\" 450))\n\"high\"\n";
     assert_eq!(stdout(till.abel_with(&["repl"], input)), expected);
 }
 
@@ -518,7 +518,7 @@ world shop { export stock; }";
     let call = ["run", "--invoke", "price(\"tea\")"];
     assert_eq!(stdout(abel("till", &call, "")), "\"$4!\"\n");
     let input = "(ns user (:require [till] [money]))\n(till/price \"pie\")\n(money/show 200)";
-    let expected = "in user\n\"unknown!\" : string\n\"$2\" : string\n";
+    let expected = "; in user\n\"unknown!\"\n\"$2\"\n";
     assert_eq!(stdout(abel("till", &["repl"], input)), expected);
 
     // Two namespaces require one with a mistake, which is reported once.
@@ -627,8 +627,8 @@ world app { import names; import greetings; export both: async func(id: u32) -> 
 (def name (names/find 7))
 (str name (names/find 8))
 *1";
-    let expected = "in user\n\"hello n1, n2\" : string\nname : string\n\"n7n8\" : string\n\
-                    \"n7n8\" : string\n";
+    let expected = "; in user\n\"hello n1, n2\"\n; name : string\n\"n7n8\"\n\
+                    \"n7n8\"\n";
     assert_eq!(stdout(app.abel_with(&["repl"], input)), expected);
     app.write(
         "test/app_test.abel",
@@ -656,7 +656,7 @@ fn programs_with_arguments_and_streams() {
          (defn ^:main greet [args]
            (println \"Hello\" (nth args 0) (or-else (cli/env \"PLACE\") \"-\"))
            (match (read-line)
-             (some line) (do (println line) (ok ()))
+             (some line) (do (println line) (ok unit))
              (none) (err \"no input\")))
          (defn ^:export add [^s64 a ^s64 b] (+ a b))",
     );
@@ -692,7 +692,7 @@ fn a_project_with_a_main_function() {
     assert_eq!(stdout(project.abel(&["run"])), "runs\n");
     let tests = stdout(project.abel(&["test"]));
     assert!(tests.starts_with("in a test\nok     app.main-test/speaks"), "{tests}");
-    project.write("src/app/other.abel", "(ns app.other)\n(defn ^:main also [] ())");
+    project.write("src/app/other.abel", "(ns app.other)\n(defn ^:main also [] unit)");
     let error = stderr(project.abel(&["build"]));
     assert!(error.contains("`wasi:cli/run@0.3.0#run` is exported twice"), "{error}");
 }
@@ -804,7 +804,7 @@ fn a_program_that_uses_the_network() {
     let shown = stdout(project.abel_with(&["repl"], form));
     assert!(shown.contains("(err (access-denied))") || shown.contains("/access-denied"), "{shown}");
     // It is said once, after the form that it is about.
-    assert!(shown.contains(&format!("{hint}1 : s64")), "{shown}");
+    assert!(shown.contains(&format!("{hint}1\n")), "{shown}");
 }
 
 #[test]
@@ -817,7 +817,7 @@ fn a_program_that_uses_files() {
          (defn ^:main main []
            (? (fs/copy \"data/in\" \"data/out\"))
            (println (? (fs/slurp \"data/out\")))
-           (ok ()))
+           (ok unit))
          (defn ^:test found [] (is (= (fs/slurp \"data/in\") (ok \"text\"))))",
     );
     let denied = stderr(project.abel(&["run", "copy.abel"]));
@@ -891,7 +891,7 @@ fn memory_at_the_prompt() {
     let input = "(defrecord Node [^s64 id ^(Atom (Option Node)) next])
 :repl/mark
 (def kept [(str \"a\" 1)])
-(let [next (atom (none))] (reset! next (some (->Node 1 next))) ())
+(let [next (atom (none))] (reset! next (some (->Node 1 next))) unit)
 :repl/memory";
     let text = stdout(project.abel_with(&["repl"], input));
     assert!(text.contains("warning: an atom in `next` can refer to itself"), "{text}");

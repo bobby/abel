@@ -1,0 +1,63 @@
+; The methods of a dynamic value are in one place of the function table, one after another.
+(defprotocol Step
+  (first-of ^s64 [self])
+  (second-of ^s64 [self])
+  (third-of ^s64 [self ^s64 by]))
+
+; Most of the code is the same, so a component has it only once. What differs still counts.
+(defrecord Up [^s64 n])
+(defrecord Down [^s64 n])
+(defrecord Same [^s64 n])
+(extend Step Up (first-of [s] (:n s)) (second-of [s] (+ (:n s) 1)) (third-of [s by] (+ (:n s) by)))
+(extend Step Down (first-of [s] (:n s)) (second-of [s] (- (:n s) 1)) (third-of [s by] (+ (:n s) by)))
+(extend Step Same (first-of [s] (:n s)) (second-of [s] (:n s)) (third-of [s by] (+ (:n s) by)))
+(defn up ^Step [^s64 n] (->Up n))
+(defn down ^Step [^s64 n] (->Down n))
+(defn same ^Step [^s64 n] (->Same n))
+(defn all-of [^Step s] (tuple (first-of s) (second-of s) (third-of s 10)))
+(tuple (all-of (up 5)) (all-of (down 5)))
+;=> (tuple (tuple 5 6 15) (tuple 5 4 15)) : (Tuple (Tuple s64 s64 s64) (Tuple s64 s64 s64))
+; Used again, so that their code doesn't take the place of a call
+(tuple (all-of (down 1)) (all-of (up 1)))
+;=> (tuple (tuple 1 0 11) (tuple 1 2 11)) : (Tuple (Tuple s64 s64 s64) (Tuple s64 s64 s64))
+(tuple (all-of (same 5)) (all-of (same 1)))
+;=> (tuple (tuple 5 5 15) (tuple 1 1 11)) : (Tuple (Tuple s64 s64 s64) (Tuple s64 s64 s64))
+
+; A protocol whose methods are the last ones of another
+(defprotocol Ends (middle-of ^s64 [self]) (rest-of ^s64 [self ^s64 by]))
+(extend Ends Up (middle-of [s] (+ (:n s) 1)) (rest-of [s by] (+ (:n s) by)))
+(extend Ends Down (middle-of [s] (- (:n s) 1)) (rest-of [s by] (+ (:n s) by)))
+(defn ends [^Ends e] (tuple (middle-of e) (rest-of e 20)))
+(tuple (ends (->Up 1)) (ends (->Down 1)))
+;=> (tuple (tuple 2 21) (tuple 0 21)) : (Tuple (Tuple s64 s64) (Tuple s64 s64))
+
+; A method as a value keeps what the dynamic value holds.
+(defprotocol Text (start ^string [self]) (finish ^string [self ^string more]))
+(extend Text string (start [s] s) (finish [s more] (str s more)))
+(defn finisher [^Text t] (fn [more] (finish t more)))
+(let [f (finisher (str "a" "b"))] [(f "c") (f "d")])
+;=> ["abc" "abd"] : (Vec string)
+(defn both [^Text t] (str (start t) (finish t (start t))))
+(both (str "x" "y"))
+;=> "xyxyxy" : string
+
+; In places that are changed, and behind something else
+(let [^(Atom Text) a (atom (str "o" "ld"))]
+  (let [before (start @a)]
+    (reset! a (str "ne" "w"))
+    [before (start @a) (finish @a "er")]))
+;=> ["old" "new" "newer"] : (Vec string)
+(defrecord Chain [^string name ^(Option Chain) next ^Text text])
+(let [c (->Chain "a" (some (->Chain "b" (none) (str "in" "ner"))) "outer")]
+  (match (:next c) (some n) (finish (:text n) (start (:text c))) (none) ""))
+;=> "innerouter" : string
+
+; Some methods can suspend, and others can't.
+(defprotocol Mixed (now ^string [self]) (later ^(~> string) [self]) (then ^string [self]))
+(extend Mixed string
+  (now [s] (str s 1))
+  (later [s] (join (spawn (str s 2))))
+  (then [s] (str s 3)))
+(extend Mixed s64 (now [n] "n") (later [n] (str n)) (then [n] "t"))
+(map (fn [^Mixed m] (str (now m) (later m) (then m))) [(dyn Mixed (str "a" "b")) (dyn Mixed 4)])
+;=> ["ab1ab2ab3" "n4t"] : (Vec string)

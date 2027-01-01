@@ -379,13 +379,11 @@ impl Reader<'_> {
                 let hidden = b as usize - items.len();
                 Data::Call("array".into(), items, hidden)
             }
-            Con::Named(_)
-            | Con::Option
-            | Con::Result
-            | Con::Tuple
-            | Con::Atom
-            | Con::Weak
-            | Con::Suspension(_) => unreachable!("`{ty}` has cases, or no values"),
+            // A dynamic value.
+            Con::Named(_) => self.call(ty, 0, Vec::new()),
+            Con::Option | Con::Result | Con::Tuple | Con::Atom | Con::Weak | Con::Suspension(_) => {
+                unreachable!("`{ty}` has cases, or no values")
+            }
         }
     }
 }
@@ -409,7 +407,7 @@ impl fmt::Display for Data {
             _ => f.write_str(&text),
         };
         match self {
-            Data::Unit => f.write_str("()"),
+            Data::Unit => f.write_str("unit"),
             Data::Bool(value) => write!(f, "{value}"),
             Data::Char(c) => write_literal(f, Kind::Char(*c)),
             Data::Int(value) => write!(f, "{value}"),
@@ -419,7 +417,7 @@ impl fmt::Display for Data {
                 write_literal(f, Kind::String(text.as_str().into()))?;
                 match hidden {
                     0 => Ok(()),
-                    n => write!(f, "... {n} more bytes"),
+                    n => write!(f, " #<{n} more bytes>"),
                 }
             }
             Data::Call(name, args, hidden) => {
@@ -428,14 +426,14 @@ impl fmt::Display for Data {
                     write!(f, " {arg}")?;
                 }
                 if *hidden > 0 {
-                    write!(f, " ... {hidden} more")?;
+                    write!(f, " #<{hidden} more>")?;
                 }
                 f.write_str(")")
             }
             Data::Items(open, items, close, hidden) => {
                 let mut all: Vec<_> = items.iter().map(Data::to_string).collect();
                 if *hidden > 0 {
-                    all.push(format!("... {hidden} more"));
+                    all.push(format!("#<{hidden} more>"));
                 }
                 write!(f, "{open}{}{close}", all.join(" "))
             }
@@ -444,7 +442,7 @@ impl fmt::Display for Data {
                     |parts: &Vec<Data>| parts.iter().map(Data::to_string).collect::<Vec<_>>();
                 let mut all: Vec<_> = entries.iter().map(|e| entry(e).join(" ")).collect();
                 if *hidden > 0 {
-                    all.push(format!("... {hidden} more"));
+                    all.push(format!("#<{hidden} more>"));
                 }
                 write!(f, "{{{}}}", all.join(", "))
             }
@@ -462,7 +460,7 @@ impl fmt::Display for Data {
             Data::Unreadable(text) => f.write_str(text),
             Data::Interrupted => f.write_str("#<interrupted atom>"),
             Data::Syntax(form) => write!(f, "'{form}"),
-            Data::Hidden => f.write_str("..."),
+            Data::Hidden => f.write_str("#<...>"),
         }
     }
 }

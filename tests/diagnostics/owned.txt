@@ -30,7 +30,7 @@ error: `t` is used after it was given away
 
 error: `t` is used after it was given away
   --> owned.abel:22:9
-21 |   (when early (shut t) ())
+21 |   (when early (shut t) unit)
    |                     - `shut` takes it over here
 22 |   (show t))
    |         ^ used here
@@ -149,7 +149,7 @@ error: `t` is used after it was given away
 
 error: `reader` is used after it was given away
   --> owned.abel:80:28
-80 |   (par [a (read! reader) b (read! reader)] ()))
+80 |   (par [a (read! reader) b (read! reader)] unit))
    |           -------------- a task takes it over here
    |                            ^^^^^^^^^^^^^^ used here
    = it has one owner at a time, and that is no longer this code
@@ -300,9 +300,9 @@ error: `t` is used after it was given away
     |                                                       ^ used here
     = it has one owner at a time, and that is no longer this code
 
-error: a `Token` can't be in a `Dyn`
+error: a `Token` can't be a dynamic value
    --> owned.abel:121:26
 121 | (defn dynamic [^Token t] (dyn Store t))
     |                          ^^^^^^^^^^^^^
-    = it has one owner, but a `Dyn` can have several
+    = it has one owner, but a dynamic value can have several
     = a record with a `(Shared Token)` can implement the protocol instead

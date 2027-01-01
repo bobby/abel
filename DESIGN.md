@@ -88,8 +88,15 @@ parameter vector for the result:
 (def ^string greeting "hello")
 ```
 
-- `^` before a symbol or a list gives a type. Before a keyword or a map it is ordinary
-  metadata.
+- `^` before a symbol or a list gives a type, and before a keyword a mark. As in Clojure,
+  these stand for a map: `^string name` is `^{:tag string} name`, and `^:borrow ^Source from` is
+  `^{:tag Source :borrow true} from`. The short forms are the usual ones. A map helps where
+  something has a value, as in `^{:export "path"}`, and macros that put several things together.
+- A map describes one name, not a whole signature. Each place reads the types and marks that it
+  has a use for.
+- What nobody knows is an error, as is a second type. So a misspelled `:borrow` is found.
+  Clojure ignores it, since its metadata is open and there for libraries to read.
+- A form keeps the way that it was written, and macros see that.
 - `(~> r)` marks a result that may suspend. An annotated result without it promises
   that the function never suspends, and the compiler checks this.
 - `(Fn [a b] r)` is a function type: parameter types, then the result.
@@ -258,6 +265,27 @@ specialized for each concrete layout it is used with.
   (show [self] (str (:name self) " x" (show (:quantity self)))))
 ```
 
+As in Clojure, the definition of a type can hold implementations, after its fields or cases:
+
+```clojure
+(defrecord Square [^f64 side]
+  Area
+  (area [self] (* (:side self) (:side self)))
+  Show
+  (show [self] (str "a square of " (:side self))))
+```
+
+- This is short for the type and an `extend` for each protocol, with the same rules. A record
+  with type variables implements a protocol for all of their types.
+- Fields aren't in scope by name in the methods, as they are in Clojure. `self` is an ordinary
+  parameter, so where a value comes from is always written.
+- `defvariant` has the same, since nothing is different there. A name after the cases is only a
+  protocol if a method follows. So `(defvariant Color (red) green)` still says that a case needs
+  parentheses.
+- If a type is defined again in a session, it loses the implementations that the new definition
+  leaves out. So the session does what the source says. One that `extend` added or replaced isn't
+  a part of the definition, and stays.
+
 An implementation must live with its protocol or its type, so there is at most one
 per pair. A protocol method that may suspend must say so in its declaration, with `(~> r)`.
 
@@ -273,27 +301,48 @@ per pair. A protocol method that may suspend must say so in its declaration, wit
 - An error about a missing implementation shows the calls that need it, down to the
   method.
 
-`(dyn Show x)` makes a `(Dyn Show)`, a value of which only the protocol is known. So one
-collection can hold values of different types, and a call finds the implementation when the
-program runs:
+The name of a protocol is also a type. `^Show x` is a dynamic value, of which only the protocol is
+known. So one collection can hold values of different types, and a call finds the implementation
+when the program runs. A value becomes dynamic where a protocol was written as its type:
 
 ```clojure
-(def shown [(dyn Show 1) (dyn Show (->Item "tea" 2))])
-(map show shown)
+(defrecord Menu [^string title ^(Vec Show) entries])
+(def menu (->Menu "today" [1 (->Item "tea" 2)]))
+(map show (:entries menu))
 ```
 
-- Nothing becomes a `Dyn` by itself, because the call through it costs more and the value
-  is copied to the heap.
-- A `(Dyn Show)` implements `Show` itself, so generic code works with it as with any other
+- `^Show` is not a limit on a type variable. `(defn describe [^Show x] ...)` is one function that
+  takes dynamic values. `(defn describe [x] (show x))` is compiled for each type that it is used
+  with, and needs no annotation, since `where a implements `Show`` is inferred. Rust has to
+  write `dyn` in the type to tell these apart. Abel doesn't, because it writes no limits.
+- This used to be written `(Dyn Show)`. The shorter name says the same, and is what other
+  languages with interfaces do. A type and a protocol in one namespace can't share a name anyway.
+- This is the rule that numbers have (section 3.2): a place whose type is known converts what is
+  put there. Such places are arguments, fields, results, and bindings with an annotation. The
+  type is passed on to what gives the value: the branches of `if` and `match`, the last
+  expression of `let` and `do`, and the parts of a literal or a constructor, such as
+  `[(->Square 2.0) (->Circle 1.0)]` for a `(Vec Shape)`. The order of expressions doesn't matter.
+- Only the value itself is converted. A `(Vec Square)` that exists is never a `(Vec Shape)`, since
+  that would copy all of it, and a function for one isn't a function for the other. The errors
+  show what to write instead.
+- Without a type that was written, nothing becomes dynamic. `[(->Square 2.0) (->Circle 1.0)]`
+  alone is an error, which suggests the annotation if the types share a protocol. `(dyn Show x)`
+  makes a dynamic value where no type is expected. `(get shapes k (->Square 1.0))` needs it too,
+  because the type of the default is a type variable that `shapes` decides.
+- Before, only `dyn` made dynamic values, because a call through one costs more and the value is
+  copied to the heap. But that cost appears only where somebody wrote a protocol as a type, and
+  writing it again at each value said nothing new.
+- The type `Show` implements the protocol `Show` itself, so generic code works with it as with any other
   type. It implements no other protocol unless `extend` says so. To have several, a protocol
   can have the methods of all.
-- It is made of one function for each method, which hold the value. So suspension, memory and
-  the tags of section 4.4 work as they do for functions, and a method takes no more to call
-  than a function value.
-- A protocol has no `Dyn` if a call would need a type that isn't known: if `Self` is in
+- For types, suspension and the tags of section 4.4, it is a record with one function for each
+  method, all of which hold the value. In memory it is two words, however many methods there are:
+  where the first one is in the function table, and what they hold (section 4.6). So it takes one
+  allocation to make, and a method takes no more to call than a function value.
+- A protocol has no dynamic values if a call would need a type that isn't known: if `Self` is in
   another place than the first parameter, or if a method has a type variable of its own. The
   error shows the method.
-- Something with one owner can't be in a `Dyn`, since that can be copied. A record with a
+- Something with one owner can't be a dynamic value, since that can be copied. A record with a
   `Shared` can.
 - In a session, a new implementation is used by the values that exist. If the protocol
   itself changes, they keep their old type, like those of a redefined record.
@@ -358,7 +407,7 @@ A map is a tree that the hashes of its keys lead through, five bits at a time (a
 trie). A node holds an array of entries and one of children, with a bit for each, and a
 child has at least two entries below it. Equal maps therefore have trees of the same shape,
 so `=` compares nodes, and only looks for entries in any order where whole hashes collide.
-A set is a map from its items to `()`, which takes no memory. `dissoc`, `disj`, `keys`,
+A set is a map from its items to `unit`, which takes no memory. `dissoc`, `disj`, `keys`,
 `vals`, `vec`, `set` and `into-array` complete the operations above. The order of entries
 follows from the hashes and means nothing.
 
@@ -456,6 +505,10 @@ read: a function would be code, and an atom would be a new one. A type with one 
 
 A keyword whose name can't follow a colon is written as `(keyword "a b")`, and can be read.
 
+The value of the type `unit` is written `unit`. That is a literal like `true`, so nothing else can
+have the name except a field. `()` isn't a value: it would look like an empty list, which Abel
+doesn't have. As a form it is one, which macros can use.
+
 A `Syntax` is written with a quote before it, and can be read from any form. The reader is
 the same as the compiler's, which tests ensure. Like that, it allows 200 levels of nesting,
 because each uses some stack, so a longer linked list can be written but not read.
@@ -541,7 +594,7 @@ They also carry metadata, so macros can read, keep and add types and `^:export`.
 
 ```clojure
 (defmacro unless [condition & body]
-  (ok `(if ~condition () (do ~@body ()))))
+  (ok `(if ~condition unit (do ~@body unit))))
 
 (defmacro def-getter [name type field]
   (match (:kind field)
@@ -644,7 +697,7 @@ kind of value isn't finished until it follows all of them.
 | Resources | Their type, such as `#<http/request>` | No | By identity |
 | `Shared` | `#<shared>` | No | By identity |
 | Functions | `#<function>` | No | No |
-| `Dyn` | Their protocol, such as `#<dyn Show>` | No | No |
+| Dynamic values | Their protocol, such as `#<dyn Show>` | No | No |
 
 Atoms are the one exception to rule 2: their text is source, but makes another atom.
 Kinds of values that are planned get a row here when they are designed.
@@ -855,6 +908,15 @@ known type, so there any word that is a block's address counts as a reference.
 - A closure is a function-table index and a counted environment, which starts with the
   index of its drop function. A local function that is only called needs neither: what
   it captures is passed as arguments, so a recursive one doesn't refer to itself.
+- A dynamic value is a function-table index and an environment too. The methods of an
+  implementation are in consecutive places of the table, and the index is that of the first, so a
+  call adds the number of the method. All of them find the value in the same environment. That
+  needs no table of methods in memory, and a method can be taken out as a function value by
+  counting the environment once more. A module for a session adds such places for the dynamic
+  values that it makes, and never changes them. What is there calls the current implementation.
+  Before, a dynamic value was a record of closures, each with an environment of its own. With
+  five methods, making one took five allocations instead of one, and a loop that calls three of
+  them took half as many instructions again.
 - The allocator keeps freed blocks of up to 448 bytes on a list for each size, which makes most
   allocations a few instructions. It joins larger ones with their free neighbors at once, and
   finds and splits them with eight bins for each power of two, so at most a ninth of a block is
@@ -864,7 +926,8 @@ known type, so there any word that is a block's address counts as a reference.
 - An array or string that grows in place gets room for half as much again.
 - The allocator is written in WAT, and the compiler copies only the functions a module needs,
   about 1 KB. Its state is in the first 1168 bytes of memory, which lets every module of a
-  session use its own copy.
+  session use its own copy. `runtime/layout.rs` says where everything is in the blocks that the
+  runtime shares with the compiler and the session. The WAT uses the same constants by name.
 
 ## 5. Asynchronous execution
 
@@ -1396,7 +1459,7 @@ The names are those of `clojure.core` and `babashka.fs`:
 (defn echo [^net/Connection client]
   (match (net/receive client)
     (ok (some bytes)) (do (net/send client bytes) (recur client))
-    _ ()))
+    _ unit))
 
 (net/serve (? (net/listen "127.0.0.1" 7000)) echo)
 ```
@@ -1443,7 +1506,7 @@ It follows Ring. A handler is a function from a request to a response, both of t
 - Headers are a map from names in lower case to a `Vec` of values, so one can occur more than
   once.
 - `Body` is a variant: nothing, text, bytes or a stream. The protocol `Content` decides what
-  can become one: strings, `(Array u8)`, `(Reader u8)`, which streams, `()`, and any type that
+  can become one: strings, `(Array u8)`, `(Reader u8)`, which streams, `unit`, and any type that
   implements it. Text and bytes set `content-length`. A body that came in can be passed on
   without reading it.
 - `body-string` and `body-bytes` wait for a whole body, and `body-reader` takes it as a
@@ -1653,7 +1716,17 @@ can disagree with the real one, so every test runs through both (section 11).
 
 ### 8.4 Behavior
 
-- Results print with their type and, for functions, whether they suspend.
+- **What is printed can be read.** A value prints as source for it, with nothing after it. What
+  isn't a value is a comment: `; add : (Fn [a a] a), where a is a number` for a definition, and
+  `; in shop` for a namespace. Where there is no source, as for `#<function>`, and where parts of a
+  large value are left out, as in `[0 1 #<98 more>]`, the reader rejects the text. So it is never
+  taken for another value.
+- **`(type form)`** shows the type of a form without evaluating it, and for functions whether they
+  suspend. It is a part of the prompt and not a function, because types don't exist when a program
+  runs. `*1` stays what it was. A definition with the name `type` takes its place.
+- Types aren't printed with values, because the reader would take `3 : s64` for three forms. A text
+  can stand for values of several types, but whoever needs to know can ask. Definitions show them,
+  since inference can find something other than what was meant.
 - `*1` is the value of the last expression. It is kept until the next one, or as long as a
   function that was defined with it.
 - **`?` works at the prompt** outside of a function too. A failure ends the form and is shown, and
@@ -1895,7 +1968,7 @@ checks need no import and work in any code.
 | Bridge and component behavior drift apart | Run the whole corpus through both |
 | Specialization makes components large | Share identical layouts; track size in CI |
 | Compiled values don't survive suspension or cancellation correctly | Compile one small case at the start of M3 |
-| Automatic conversion hides a rounded or widened number | Only 64-bit integers round; narrowing is always written; the REPL shows types |
+| Automatic conversion hides a rounded or widened number | Only 64-bit integers round; narrowing is always written; `(type form)` shows the result |
 | Hidden suspension causes surprising races | `atomic`, types that show suspension, tooling |
 | Inference errors are hard to understand | Annotated boundaries, nominal types, tested diagnostics |
 | Cycles leak in long-lived services | Compiler warning, `Weak`, live-allocation reports |

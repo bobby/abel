@@ -24,6 +24,7 @@ const HELP: &str = "\
 Type an expression or a definition to evaluate it.
 
   (ns user (:require [shop.pricing :as p]))   use a namespace of the project
+  (type form)                                 show a type, without evaluating the form
   :repl/cancel                                cancel all tasks that `spawn` started
   :repl/help                                  show this
   :repl/mark                                  remember what is in memory now

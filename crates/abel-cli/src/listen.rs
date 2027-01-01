@@ -414,6 +414,7 @@ impl Reply {
                     }
                     message
                 }
+                Outcome::Type(_) => json!({"value": evaluated.to_string()}),
                 Outcome::Namespace(name) => json!({"namespace": name}),
             });
             self.broken(session, &evaluated.broken);

@@ -30,7 +30,7 @@
   (tuple writer reader)
     (let [task (spawn [(write! writer (array 1 2)) (write! writer (array 3))])
           first (read! reader 1)]
-      (spawn (do (= reader reader) ()))
+      (spawn (do (= reader reader) unit))
       (tuple first (join task))))
 ;=> (tuple (some (array 1)) [false false]) : (Tuple (Option (Array s64)) (Vec bool))
 (match (stream)
@@ -48,7 +48,7 @@
 (match (promise)
   (tuple promise future) (do (deliver promise "x") [(await future) (await future)]))
 ;=> ["x" "x"] : (Vec string)
-(defn close-over ^unit [^(Promise s64) promise] (let [kept (tuple promise 1)] ()))
+(defn close-over ^unit [^(Promise s64) promise] (let [kept (tuple promise 1)] unit))
 (defn never ^(Option s64) [^(Future s64) future] (none))
 (defn dropped ^(~> (Option s64)) []
   (match (promise) (tuple promise future) (do (close-over promise) (try-await future))))
@@ -57,12 +57,12 @@
 (match (promise) (tuple promise future) (do (close-over promise) (never future) (await future)))
 ;=> trap: the promise of this future is gone without a value
 (match (promise)
-  (tuple promise future) (do (let [kept (tuple future 1)] ()) (deliver promise 5)))
+  (tuple promise future) (do (let [kept (tuple future 1)] unit) (deliver promise 5)))
 ;=> false : bool
 
 ; They print and compare by what they are.
 (match (stream)
-  (tuple writer reader) (do (spawn (write! writer (array 1)) ()) [(str reader) (str (= reader reader))]))
+  (tuple writer reader) (do (spawn (write! writer (array 1)) unit) [(str reader) (str (= reader reader))]))
 ;=> ["#<reader>" "true"] : (Vec string)
 
 ; Values with one owner can't be read twice.
@@ -80,7 +80,7 @@
       (tuple promise stop)
         (do
           (spawn (write! writer (array 1)) (write! writer (array 2)) (deliver promise "stop")
-            (join (spawn (await stop))) ())
+            (join (spawn (await stop))) unit)
           0)))
 ;=> 0 : s64
 (match (stream)
@@ -99,7 +99,7 @@
   (tuple a-writer a)
     (match (stream)
       (tuple b-writer b)
-        (let [writing (spawn (par [x (write! a-writer (array "a")) y (write! b-writer (array "b"))] ()))]
+        (let [writing (spawn (par [x (write! a-writer (array "a")) y (write! b-writer (array "b"))] unit))]
           [(select [x (read! a)] (str "a" x) [x (read! b)] (str "b" x))
            (str (read! b))])))
 ;=> ["a(some (array \"a\"))" "(some (array \"b\"))"] : (Vec string)
@@ -125,7 +125,7 @@
 (defn pairs ^(~> unit) [^(Reader s64) from ^(Writer string) to]
   (match (read! from)
     (some items) (when (write! to (array (str (nth items 0) "^2=" (nth items 1)))) (recur from to))
-    (none) ()))
+    (none) unit))
 (match (stream)
   (tuple a-writer a)
     (match (stream)

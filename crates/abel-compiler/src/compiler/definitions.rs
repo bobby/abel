@@ -163,6 +163,9 @@ impl Compiler {
             match result {
                 Ok(solved) => {
                     inferred.extend(&group);
+                    for (index, id) in solved.hidden {
+                        self.state.def_mut(group[index]).deps.insert(id);
+                    }
                     needs.push((group.clone(), solved.needs));
                     for (index, (id, output)) in group.iter().zip(solved.all).enumerate() {
                         let is_new = match output {
