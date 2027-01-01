@@ -70,6 +70,18 @@ fn syntax_knows_where_it_was_read() {
     assert_ne!(eval(s, "(:file (:span 'x))"), file);
 }
 
+#[test]
+fn short_functions_in_macros() {
+    let s = &mut session(&[]);
+    // What a macro is given has its own `%`.
+    eval(s, "(defmacro each [body items] (ok `(map #(+ % ~body) ~items)))");
+    assert_eq!(eval(s, "(#(each % [1 2]) 10)"), "[11 12] : (Vec s64)");
+    eval(s, "(defmacro adder [n] (ok `(fn [x#] (#(+ %1 %2 ~n) x# 1))))");
+    assert_eq!(eval(s, "((adder 5) 10)"), "16 : s64");
+    eval(s, "(defmacro names [& all] (ok `(array ~@(into-array (map #(nth (array % %) 1) all)))))");
+    assert_eq!(eval(s, "(names 1 2)"), "(array 1 2) : (Array s64)");
+}
+
 const SHAPES: Texts = &[
     ("shapes", "(ns shapes) (defvariant Shape (dot) (circle [^s64 r])) (defrecord Size [^s64 w])"),
     (

@@ -22,7 +22,8 @@
 ((type_name) @keyword (#eq? @keyword "~>"))
 
 ["(" ")" "[" "]" "{" "}" "#{"] @punctuation.bracket
-["'" "`" "~" "~@" "@"] @operator
+["'" "`" "~" "~@" "@" "#"] @operator
+((symbol) @variable.parameter (#match? @variable.parameter "^%[0-9]*$"))
 
 ; What defines something, and its name.
 (list

@@ -1,0 +1,25 @@
+; `#(...)` is short for `fn`.
+
+(map #(* % 2) [1 2 3])
+;=> [2 4 6] : (Vec s64)
+(reduce #(+ %1 (* 2 %2)) 0 [1 2 3])
+;=> 12 : s64
+(#(str %2 %1) 1 "a")
+;=> "a1" : string
+(#(+ 1 2))
+;=> 3 : s64
+(let [n 10 add #(+ n %)] (add 5))
+;=> 15 : s64
+(for [x [1 2]] (#(if (= x %) "same" "other") 1))
+;=> ["same" "other"] : (Vec string)
+(defn twice [f ^s64 x] (f (f x)))
+(twice #(-> % inc (* 2)) 1)
+;=> 10 : s64
+(map #(match % (some x) x (none) 0) [(some 1) (none)])
+;=> [1 0] : (Vec s64)
+'#(f %)
+;=> '(fn [%1] (f %1)) : Syntax
+(#(+ % 1) 1 2)
+;=> error: `fn` needs 1 argument, found 2
+(#(+ % "a") 1)
+;=> error: expected a number, found `string`

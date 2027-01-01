@@ -278,13 +278,14 @@ error: expected a number, found `(Option s64)`
   |       --- `get` returns an `Option`
 ```
 
-Functions for collections take functions. `fn` makes one without a name, and `->>` passes a
-value through several calls, each time as the last argument:
+Functions for collections take functions. `fn` makes one without a name. `#(...)` is shorter: `%` is
+its argument, and with several they are `%1`, `%2` and so on. `->>` passes a value through several
+calls, each time as the last argument:
 
 ```clojure repl
 user=> (map (fn [n] (* n n)) [1 2 3])
 [1 4 9]
-user=> (->> (range 10) (filter odd?) (map (fn [n] (* n n))) (reduce +))
+user=> (->> (range 10) (filter odd?) (map #(* % %)) (reduce +))
 165
 user=> (for [x [1 2] y ["a" "b"]] (tuple x y))
 [(tuple 1 "a") (tuple 1 "b") (tuple 2 "a") (tuple 2 "b")]

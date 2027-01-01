@@ -817,7 +817,10 @@
 ;;; maps and sets only when they become values.
 
 (defrecord ^:private TextReader
-  [^(Array char) text ^(Atom s64) at])
+  [^(Array char) text
+   ^(Atom s64) at
+   ;; How many parameters the `#(...)` around this has so far, or -1 outside of one.
+   ^(Atom s64) short])
 
 (defn ^:private peek ^(Option char) [^TextReader reader]
   (array-get (:text reader) (deref (:at reader))))
@@ -1072,9 +1075,11 @@
               (let [start (deref (:at reader))]
                 (skip-char reader)
                 (if (and (= c \#) (= (peek reader) (some \_)))
-                  (do (skip-char reader)
-                      (? (read-required reader start depth))
-                      (recur reader close depth))
+                  (let [short @(:short reader)]
+                    (skip-char reader)
+                    (? (read-required reader start depth))
+                    (reset! (:short reader) short)
+                    (recur reader close depth))
                   (ok (some (? (read-form reader start c depth)))))))))
 
 (defn ^:private read-form
@@ -1126,6 +1131,7 @@
            (do (skip-char reader)
                (let [items (? (read-items reader start \} depth))]
                  (ok (make-form reader start (abel.syntax/set items)))))
+         (some \() (read-short reader start depth)
          _ (do
              (skip-token reader)
              (let [text (text-from reader start)]
@@ -1141,6 +1147,38 @@
         (err (error-from reader start (str "unexpected `" (char-text c) "`")))
         (read-token reader start))))
 
+(defn ^:private read-short
+  "What `#(f % %2)` is short for: `(fn [%1 %2] (f %1 %2))`."
+  ^(Result Syntax ReadError) [^TextReader reader ^s64 start ^s64 depth]
+  (if (>= @(:short reader) 0)
+    (err (error-from reader start "`#(...)` can't be in another one"))
+    (let [_ (reset! (:short reader) 0)
+          _ (skip-char reader)
+          items (? (read-items reader (+ start 1) \) depth))
+          body (make-form reader (+ start 1) (abel.syntax/list items))
+          name (fn [^string name] (make-form reader start (abel.syntax/symbol (none) name)))
+          params (loop [^(Array Syntax) all (array) n 1]
+                   (if (> n @(:short reader))
+                     all
+                     (recur (array-conj all (name (str "%" n))) (+ n 1))))
+          params (make-form reader start (abel.syntax/vector params))]
+      (reset! (:short reader) -1)
+      (if (= (array-count items) 0)
+        (err (error-from reader start "`#()` has nothing to call"))
+        (ok (make-form reader start (abel.syntax/list (array (name "fn") params body))))))))
+
+(defn ^:private read-parameter
+  "A name such as `%2` in `#(...)`. `%` is `%1`."
+  ^(Result Syntax ReadError) [^TextReader reader ^s64 start ^string text]
+  (let [digits (bytes (subs text 1 (byte-count text)))
+        number (match (if (= text "%") (some (some 1)) (parse-digits digits 0 10))
+                 (some (some n)) n
+                 _ 0)]
+    (if (or (< number 1) (> number 20))
+      (err (error-from reader start (str "`" text "` isn't a parameter")))
+      (do (swap! (:short reader) max (s64 number))
+          (ok (make-form reader start (abel.syntax/symbol (none) (str "%" number))))))))
+
 (defn ^:private read-token
   "A symbol, a number, `true` or `false`."
   ^(Result Syntax ReadError) [^TextReader reader ^s64 start]
@@ -1155,6 +1193,7 @@
           (< (digit-value digit) 10)
             (let [kind (? (read-number reader start text))]
               (ok (make-form reader start kind)))
+          (and (= first 37) (>= @(:short reader) 0)) (read-parameter reader start text)
           :else
             (match (read-name text)
               (some (tuple namespace name))
@@ -1167,7 +1206,7 @@
   other than those of constructors are errors, and nothing is called. A `Syntax` can be made
   of any form."
   [^string text]
-  (let [reader (->TextReader (chars text) (atom 0))]
+  (let [reader (->TextReader (chars text) (atom 0) (atom -1))]
     (match (? (read-next reader 0))
       (none) (err (error-from reader 0 "expected a value, found nothing"))
       (some form)

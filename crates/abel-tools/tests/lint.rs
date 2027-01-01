@@ -34,6 +34,7 @@ const CASES: &[Case] = &[
             "(defn f [] (loop [i 0] (if (= i 3) 1 (recur (+ i 1)))))",
             "(defn f [] (fn g [x] (if (= x 0) 0 (g (- x 1)))))",
             "(defn f [] (for [x [1 2]] (+ x 1)))",
+            "(defn f [] (reduce #(+ %2 1) 0 [1 2]))",
             // Something else decides what these take.
             "(defprotocol P (p ^s64 [self ^s64 n]))\n(defrecord R [] P (p [self n] 1))",
             "(defprotocol P (p ^s64 [self ^s64 n]))\n(defrecord R [])\n(extend P R (p [self n] 1))",

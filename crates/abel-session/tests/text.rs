@@ -291,6 +291,18 @@ fn readers_agree() {
         "{:a 1, :b 2}",
         "#{1 2}",
         "#{",
+        "#(f % %3 #_%4 [%2])",
+        "#(f #(g))",
+        "#(f % #_#(g))",
+        "#(f)(#(g %))",
+        "#()",
+        "#(",
+        "#(%0)",
+        "#(%&)",
+        "#(%20 %)",
+        "#(%21)",
+        "#(%/a a%)",
+        "%",
         "a,b",
         "\u{a0}a\u{3000}b",
         "true false true/a",
@@ -300,7 +312,7 @@ fn readers_agree() {
     }
     // Pieces of source with a few characters changed.
     let random = &mut Random(3);
-    let marks: Vec<char> = "()[]{}\"\\;'`~@^#:/_ \n,0129exrun-+.λ".chars().collect();
+    let marks: Vec<char> = "()[]{}\"\\;'`~@^#%:/_ \n,0129exrun-+.λ".chars().collect();
     for _ in 0..4000 {
         let source: Vec<char> = random.pick(&sources).chars().collect();
         let start = random.below(source.len());

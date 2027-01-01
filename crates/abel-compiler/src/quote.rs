@@ -262,6 +262,10 @@ impl Resolver<'_> {
                 _ => symbol.clone(),
             };
         }
+        // The parameters of `#(...)` mustn't meet those in what a macro is given.
+        if name.starts_with('%') && level == 1 {
+            return Symbol::plain(&format!("{name}__{site}#"));
+        }
         if SPECIAL.contains(&name)
             || UNQUALIFIED.contains(&name)
             || is_type && is_type_variable(name)

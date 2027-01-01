@@ -65,6 +65,10 @@ The reader accepts Clojure's familiar forms: lists, `[]`, `{}`, `#{}`, keywords,
 strings, characters, comments, `#_`, and quote and syntax quote. Source files use
 the `.abel` extension.
 
+`#(f % %2)` is read as `(fn [%1 %2] (f %1 %2))`. In a syntax quote, these parameters get names of
+their own, so that a macro can be used in another `#(...)`. As in Clojure, one can't be written in
+another. `%&` is an error, because functions have a fixed number of parameters.
+
 ```clojure
 (ns shop.pricing)
 

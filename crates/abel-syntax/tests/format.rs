@@ -120,6 +120,7 @@ fn lines_are_indented() {
         ("((f) a\nb)", "((f) a\n b)"),
         ("[a\nb]", "[a\n b]"),
         ("#{a\nb}", "#{a\n  b}"),
+        ("(map #( f  %\n% )\nx)", "(map #(f %\n         %)\n     x)"),
         ("(f ^s64 a\nb)", "(f ^s64 a\n   b)"),
         ("(f a\n  ; x\n  b)", "(f a\n  ; x\n  b)"),
         // Bodies.
