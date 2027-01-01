@@ -983,6 +983,10 @@ known type, so there any word that is a block's address counts as a reference.
   block. WIT has no such types, so this affects no interface.
 - Strings and arrays are a pointer and a length, so records in memory match the
   canonical ABI's layout.
+- A map is its size and a pointer to a block with the root of its tree. That is as much as a list,
+  so what has maps in it also matches, once these are converted (section 6.1). The root was part of the
+  map before, which took 28 bytes. The block costs an allocation for each new map, and 4.5% more
+  instructions in a program that does nothing but update them.
 - `cabi_realloc` reserves space for the header. Abel can therefore adopt strings and
   arrays received from the host without copying them.
 - An atom is a pointer to a counted block with an `Option`, which is `none` while `swap!`
@@ -1284,6 +1288,7 @@ The prototypes add these rules for generated code:
 | `list<T>` | `(Array T)` |
 | `option<T>`, `result<T, E>` | `(Option T)`, `(Result T E)`; nested options are preserved |
 | `tuple<...>` | Tuple |
+| `map<K, V>` | `(Map K V)`, converted at the boundary |
 | `record`, `variant` | Record, variant |
 | `enum` | Variant with no payloads |
 | `flags` | A type of its own, stored as bits |
@@ -1337,11 +1342,44 @@ What Abel can't pass between components yet is reported when it is used:
 - Records and variants with resources in lists or streams, whose fields can't be both owned and
   shared. A tuple can be used instead.
 - Lists with resources in streams or futures
-- `error-context`, `map`, and lists of a fixed length
+- `error-context`, and lists of a fixed length
+- Maps whose values have resources, streams or futures
 - Resources that the program itself exports, in records, variants, streams or futures
 
 An interface's types are the same Abel types wherever the interface is used, and values
 cross the boundary in place: lists and strings that arrive are used where they are.
+
+Maps are the exception. A WIT map is a list of entries, without an index, in which a key can occur
+twice. It becomes a `Map` when it arrives and a list when it leaves, so programs have one type of map,
+and `get` never searches through all entries:
+
+- If a key occurs twice, its last value counts. That is the component model's rule, and what
+  `assoc` does.
+- The order of entries is lost, as in every `Map`. An interface that needs it has
+  `list<tuple<K, V>>`.
+- WIT's keys are integers, booleans, characters and strings. A program without a world that exports a
+  map with other keys gets an error.
+- A `Map` takes as many bytes as a list (section 4.6). Records, variants, lists and streams with maps in
+  them therefore stay where they are, and only the maps are replaced.
+- The items of a stream are still the program's while another component reads them. It reads
+  lists that are made for this and dropped after it.
+- A component that takes maps hashes their keys. So its world should import
+  `wasi:random/insecure-seed`, as for other maps (section 3.5).
+
+This was measured with calls from one component to another that pass 11 maps with short strings, ten of
+them in a list of records, compared with the same as `list<tuple<string, string>>`:
+
+| Entries in each map | Instructions with lists | With maps |
+|---|---|---|
+| 4 | 22,000 | 98,000 |
+| 20 | 92,000 | 512,000 |
+| 200 | 876,000 | 6,379,000 |
+
+An entry costs 1,700 to 2,500 instructions for both components together, most of it for building the
+map. Looking up a key in each map adds 13,000 to 42,000. A few small maps in a call are no
+problem. If large ones that are only passed on turn out to be common, a `Map` can also hold the list
+as it arrived until something looks at it. No program would have to change. `cargo test -p
+abel-session --test components -- --ignored --nocapture maps_and_lists` repeats the measurement.
 
 ### 6.2 Imports and exports
 

@@ -32,6 +32,8 @@ pub enum WitType {
     /// A missing type is `unit`.
     Result(Box<WitType>, Box<WitType>),
     Tuple(Vec<WitType>),
+    /// From keys to values.
+    Map(Box<WitType>, Box<WitType>),
     /// The type of the items is `unit` if there are none.
     Stream(Box<WitType>),
     Future(Box<WitType>),
@@ -332,7 +334,7 @@ impl Compiler {
                 ItemKind::Function { import, signature, params } => {
                     let borrows = signature.borrows.clone();
                     let signature = self.wit_signature(&signature, span)?;
-                    self.add_channels(&signature)?;
+                    self.add_converters(&signature)?;
                     for (index, key) in self.state.channels_of(&signature).into_iter().enumerate() {
                         let all = self.state.channels.entry(key).or_default();
                         all.push((import.clone(), index as u32));
@@ -447,21 +449,13 @@ impl Compiler {
         Ok(Signature::new(params, ret, signature.suspends))
     }
 
-    /// Makes what a program needs to pass the streams and futures of a function between
+    /// Makes what a program needs to pass the streams, futures and maps of a function between
     /// components.
-    pub(crate) fn add_channels(&mut self, signature: &Signature) -> Result<(), Vec<Diagnostic>> {
-        let mut requests: Vec<Request> = Vec::new();
-        for (is_future, item) in self.state.channels_of(signature) {
-            let args: Arc<[Type]> = [item].into();
-            for function in crate::library::converters(is_future) {
-                let generic = self.state.core_def(function).expect("the library has it");
-                let is_known = self.state.instances.contains_key(&(generic, args.clone()))
-                    || requests.iter().any(|r| r.generic == generic && r.args == args);
-                if !is_known {
-                    requests.push(Request { generic, args: args.clone() });
-                }
-            }
-        }
+    pub(crate) fn add_converters(&mut self, signature: &Signature) -> Result<(), Vec<Diagnostic>> {
+        let requests = self.state.conversions(signature);
+        let requests = requests.into_iter().map(|(generic, args)| Request { generic, args });
+        let is_new = |r: &Request| !self.state.instances.contains_key(&(r.generic, r.args.clone()));
+        let requests = requests.filter(is_new).collect();
         self.add_instances(requests, None)?;
         self.finish_instances(false)
     }
@@ -479,6 +473,10 @@ impl Compiler {
             WitType::Tuple(parts) => {
                 let parts = parts.iter().map(|part| self.wit_type(part, span));
                 Type::new(Con::Tuple, parts.collect::<Result<Vec<_>, _>>()?)
+            }
+            WitType::Map(key, value) => {
+                let parts = [self.wit_type(key, span)?, self.wit_type(value, span)?];
+                Type::new(self.state.core_con("Map"), parts)
             }
             WitType::Stream(item) | WitType::Future(item) => {
                 let is_future = matches!(ty, WitType::Future(_));

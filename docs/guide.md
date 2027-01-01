@@ -855,6 +855,9 @@ namespace. The exported function gets its types from WIT, so they needn't be wri
     (none) (err (str "there is no " name))))
 ```
 
+Most types have the same names in both, or nearly so: `option<item>` is an `(Option item)`, and
+`map<string, u32>` a `(Map string u32)`. A `list<string>` is an `(Array string)`, not a vector.
+
 The stock can come from a component in any language. Here it is written in Abel too, in a
 directory of its own:
 
@@ -886,7 +889,7 @@ world warehouse {
 
 ```console
 $ cd stock && abel build -o ../stock.wasm
-wrote ../stock.wasm (9457 bytes, of which 7680 are code)
+wrote ../stock.wasm (9542 bytes, of which 7765 are code)
 note: whoever chooses the keys of its maps can make them slow; the world can prevent that with `import wasi:random/insecure-seed@0.3.0;`
 ```
 

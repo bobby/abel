@@ -17,6 +17,11 @@
 ;=> {:b 2.5 :a 1.0} : (Map Keyword f64)
 {1 [1] 2 []}
 ;=> {1 [1] 2 []} : (Map s64 (Vec s64))
+; Other components can have these.
+{1 "a" 2 "b" 3 "c"}
+;=> {1 "a" 2 "b" 3 "c"} : (Map s64 string)
+(array (some {true {\a 1.5 \b 2.5} false {}}) (none))
+;=> (array (some {true {\b 2.5 \a 1.5} false {}}) (none)) : (Array (Option (Map bool (Map char f64))))
 {:name "tea" :cents 450}
 ;=> error: expected `string`, found a number
 {:a 1 "b" 2}

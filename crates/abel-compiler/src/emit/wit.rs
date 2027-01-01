@@ -14,7 +14,9 @@ use crate::types::{Con, Signature, Type};
 use crate::wit::Import;
 use wasm_encoder::{BlockType, Instruction as I, ValType};
 
-/// The streams, futures and resources in a value are numbers for other components, but blocks here.
+/// The streams, futures and resources in a value are numbers for other components, but blocks
+/// here. Maps are lists for them. A map takes as many bytes as a list, so everything stays where
+/// it is.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum Convert {
     /// To another component.
@@ -26,8 +28,11 @@ pub(super) enum Convert {
     /// Leaves nothing where the numbers are that others have now, so that the rest of the value
     /// can be dropped.
     Forget,
-    /// Puts the number of a resource where it was, which others can only borrow.
+    /// Puts the number of a resource where it was, which others can only borrow. What has maps is
+    /// copied.
     Lend,
+    /// Drops those copies.
+    Return,
     /// Makes a resource whose number others have now one that need not be dropped.
     Given,
 }
@@ -59,7 +64,7 @@ impl Emitter<'_> {
         }
     }
 
-    /// Converts the streams and futures in a value in memory.
+    /// Converts the streams, futures, resources and maps in a value in memory.
     pub(super) fn convert(
         &mut self,
         body: &mut Body,
@@ -88,6 +93,10 @@ impl Emitter<'_> {
             self.convert_shared(&mut body, (ty, resource), how);
             return (index, body);
         }
+        if self.state.is_map(ty) {
+            self.convert_map(&mut body, ty, how);
+            return (index, body);
+        }
         if let Type::Con(Con::Array, items) = ty {
             self.convert_items(&mut body, (ty, &items[0]), how);
             return (index, body);
@@ -102,7 +111,7 @@ impl Emitter<'_> {
         body.push(I::LocalGet(0));
         match how {
             Convert::Forget => body.push(I::I32Const(super::data::EMPTY)),
-            Convert::Lend | Convert::Given | Convert::Borrow => {
+            Convert::Lend | Convert::Return | Convert::Given | Convert::Borrow => {
                 unreachable!("a stream isn't lent")
             }
             Convert::Give | Convert::Take => {
@@ -119,9 +128,13 @@ impl Emitter<'_> {
 
     /// A resource is a block with its number after a word that is zero once others have it.
     fn convert_resource(&mut self, body: &mut Body, ty: &Type, how: Convert) {
+        if how == Convert::Return {
+            return;
+        }
         let block = body.new_local(ValType::I32);
         body.push(I::LocalGet(0));
         match how {
+            Convert::Return => unreachable!("nothing was copied"),
             Convert::Forget => body.push(I::I32Const(super::data::EMPTY)),
             Convert::Take | Convert::Borrow => {
                 let tag = self.tag(ty);
@@ -199,7 +212,7 @@ impl Emitter<'_> {
                 body.push(I::LocalGet(number));
                 builtin(self, body, "resource-drop", false);
             }
-            Convert::Lend | Convert::Given => {
+            Convert::Lend | Convert::Return | Convert::Given => {
                 unreachable!("no other component has a function for it")
             }
         }
@@ -225,6 +238,7 @@ impl Emitter<'_> {
         let held_at = 4;
         let load = super::suspend::load;
         match how {
+            Convert::Return => {}
             Convert::Forget => {
                 body.extend([I::LocalGet(0), I::I32Const(super::data::EMPTY)]);
                 body.push(super::suspend::store(0));
@@ -254,8 +268,70 @@ impl Emitter<'_> {
         }
     }
 
+    /// A map is a list of tuples for other components. That list is made for them, so it is theirs
+    /// even if they only borrow the map.
+    fn convert_map(&mut self, body: &mut Body, ty: &Type, how: Convert) {
+        let Type::Con(_, parts) = ty else { unreachable!("it is a map") };
+        let entries = Type::new(Con::Array, [Type::new(Con::Tuple, parts.iter().cloned())]);
+        let [give, take] = crate::library::MAP_CONVERTERS.map(|name| {
+            let generic = self.state.core_def(name).expect("the library has it");
+            self.state.instances.get(&(generic, parts.to_vec().into())).copied()
+        });
+        let missing = "it was made with what converts the map";
+        match how {
+            Convert::Take | Convert::Borrow => {
+                self.convert(body, (0, 0), &entries, Convert::Take);
+                self.load(body, &At::Memory(0, 0), &entries);
+                self.call_function(body, Callee::Def(take.expect(missing)), false);
+                self.store_popped(body, (0, 0), ty);
+            }
+            Convert::Give | Convert::Lend => {
+                if how == Convert::Lend {
+                    self.retain_at(body, ty);
+                }
+                self.load(body, &At::Memory(0, 0), ty);
+                self.call_function(body, Callee::Def(give.expect(missing)), false);
+                self.store_popped(body, (0, 0), &entries);
+                self.convert(body, (0, 0), &entries, Convert::Give);
+            }
+            Convert::Forget | Convert::Return => {
+                self.convert(body, (0, 0), &entries, Convert::Forget);
+                self.drop_at(body, (0, 0), &entries);
+                // An empty map, whose root nothing looks at.
+                body.extend([I::LocalGet(0), I::I32Const(0), super::suspend::store(0)]);
+                body.extend([I::LocalGet(0), I::I32Const(super::data::EMPTY)]);
+                body.push(super::suspend::store(4));
+            }
+            // The map itself stayed here.
+            Convert::Given => {}
+        }
+    }
+
+    /// Adds a reference to what the value at the address in the first local refers to.
+    fn retain_at(&mut self, body: &mut Body, ty: &Type) {
+        self.load(body, &At::Memory(0, 0), ty);
+        let slots = body.pop(&self.flat(ty));
+        self.retain(body, &slots, ty);
+        body.free_slots(slots);
+    }
+
     /// Converts the items of an array, which nothing else may refer to then.
     fn convert_items(&mut self, body: &mut Body, (ty, item): (&Type, &Type), how: Convert) {
+        // Those without maps have resources. Lists of these can't be in streams.
+        if self.state.has_map(ty) {
+            match how {
+                Convert::Lend => {
+                    self.retain_at(body, ty);
+                    return self.convert(body, (0, 0), ty, Convert::Give);
+                }
+                Convert::Return => {
+                    self.convert(body, (0, 0), ty, Convert::Forget);
+                    return self.drop_at(body, (0, 0), ty);
+                }
+                Convert::Given => return,
+                _ => {}
+            }
+        }
         let [array, count] = [(); 2].map(|()| body.new_local(ValType::I32));
         let load = super::suspend::load;
         body.extend([I::LocalGet(0), load(4), I::LocalSet(count)]);

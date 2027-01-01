@@ -29,7 +29,7 @@ use crate::types::{Con, Generic, Limits, Prim, Type, TypeId};
 use crate::wit::{NoWit, UNIMPLEMENTED, Wit};
 use abel_syntax::{Diagnostic, Form, Kind, Sources, Span, Symbol, read_all};
 use std::cell::Cell;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 pub(crate) type Result<T> = std::result::Result<T, Vec<Diagnostic>>;

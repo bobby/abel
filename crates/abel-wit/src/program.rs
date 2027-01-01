@@ -85,6 +85,20 @@ impl Types<'_> {
                     false => format!("{kind}<{}>", self.item(item)?),
                 }
             }
+            Con::Named(_) if self.state.is_library_type(ty, "Map") => {
+                let is_key = match &parts[0] {
+                    Type::Con(con, _) => *con == Con::String,
+                    key => !matches!(key.prim(), Prim::Unit | Prim::F32 | Prim::F64),
+                };
+                if !is_key {
+                    return Err(format!(
+                        "WIT only allows maps whose keys are integers, booleans, characters or \
+                         strings, not `{}`; pass an `Array` of tuples",
+                        parts[0]
+                    ));
+                }
+                format!("map<{}, {}>", self.show(&parts[0])?, self.show(&parts[1])?)
+            }
             Con::Named(_) if self.state.is_library_type(ty, "Buffer") => {
                 return Err("buffers can't be passed between components; use `freeze` and \
                             pass the `Array`"

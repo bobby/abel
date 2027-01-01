@@ -61,6 +61,12 @@
 (defn ^:export same-success [value] (ok (str "" (? value))))
 (defn ^:export same-failure [value] value)
 (defn ^:export same-plain [value] value)
+(defn ^:export same-counts [value]
+  (reduce (fn [all entry] (match entry (tuple k n) (assoc all k n))) {} value))
+(defn ^:export same-flags [value] value)
+(defn ^:export same-index [value]
+  (assoc value :names (dissoc (assoc (:names value) "new name" 1) "new name")))
+(defn ^:export same-indexes [value] (into {} (into-array value)))
 (defn ^:export same-pair [value]
   (match value (tuple a b c) (tuple a (copy-shape b) c)))
 (defn ^:export same-all [a b c d e]

@@ -87,6 +87,12 @@ pub(crate) fn converters(is_future: bool) -> [&'static str; 2] {
     }
 }
 
+/// The functions that turn a map into the list that it is for other components, and back.
+pub(crate) const MAP_CONVERTERS: [&str; 2] = ["give-map", "map-of"];
+
+/// The functions whose operations convert the items of a stream or future.
+const CHANNEL_USERS: [&str; 2] = ["end-read", "send"];
+
 /// The name of a session's function that makes streams or futures with items of a type.
 pub(crate) fn channel_name(is_future: bool, item: &Type) -> String {
     format!("{} {item:?}", if is_future { "future" } else { "stream" })
@@ -272,16 +278,58 @@ impl State {
         }
     }
 
-    /// The functions that a call with this signature uses to pass streams and futures on.
-    pub(crate) fn converters_of(&self, signature: &Signature) -> Vec<DefId> {
-        let all = self.channels_of(signature).into_iter().flat_map(|(is_future, item)| {
+    /// The functions that a call with this signature uses to pass streams, futures and maps on,
+    /// with the types that they are for.
+    pub(crate) fn conversions(&self, signature: &Signature) -> Vec<(DefId, Arc<[Type]>)> {
+        let mut all = Vec::new();
+        let core = |name| self.core_def(name).expect("the library has it");
+        for (is_future, item) in self.channels_of(signature) {
             let args: Arc<[Type]> = [item].into();
-            converters(is_future).map(|name| {
-                let generic = self.core_def(name).expect("the library has it");
-                self.instances.get(&(generic, args.clone())).copied()
-            })
+            all.extend(converters(is_future).map(|name| (core(name), args.clone())));
+        }
+        for ty in signature.params.iter().chain([&signature.ret]) {
+            all.extend(self.map_conversions(ty));
+        }
+        let mut seen = HashSet::new();
+        all.retain(|conversion| seen.insert(conversion.clone()));
+        all
+    }
+
+    /// The same for the maps in a type.
+    pub(crate) fn map_conversions(&self, ty: &Type) -> Vec<(DefId, Arc<[Type]>)> {
+        let mut maps = Vec::new();
+        self.maps_in(ty, &mut HashSet::new(), &mut maps);
+        let all = maps.into_iter().flat_map(|args| {
+            MAP_CONVERTERS
+                .map(|name| (self.core_def(name).expect("the library has it"), args.clone()))
         });
-        all.flatten().collect()
+        all.collect()
+    }
+
+    /// For an instance that reads or writes what another component has, the conversions of the
+    /// maps in the items. Its code calls them, although no expression does.
+    pub(crate) fn item_conversions(
+        &self,
+        generic: DefId,
+        args: &[Type],
+    ) -> Vec<(DefId, Arc<[Type]>)> {
+        match CHANNEL_USERS.iter().any(|name| self.core_def(name) == Some(generic)) {
+            true => self.map_conversions(&args[0]),
+            false => Vec::new(),
+        }
+    }
+
+    /// The same that exist.
+    pub(crate) fn item_converters(&self, id: DefId) -> Vec<DefId> {
+        let Some(instance) = &self.def(id).instance else { return Vec::new() };
+        let all = self.item_conversions(instance.generic, &instance.args).into_iter();
+        all.filter_map(|key| self.instances.get(&key).copied()).collect()
+    }
+
+    /// The functions that exist of those that a call with this signature uses.
+    pub(crate) fn converters_of(&self, signature: &Signature) -> Vec<DefId> {
+        let all = self.conversions(signature).into_iter();
+        all.filter_map(|key| self.instances.get(&key).copied()).collect()
     }
 
     pub fn macros(&self) -> impl Iterator<Item = DefId> {
@@ -347,6 +395,13 @@ impl State {
         }
     }
 
+    /// Whether a type is that of maps.
+    pub(crate) fn is_map(&self, ty: &Type) -> bool {
+        // Most other types are told apart by the name alone.
+        ty.named().is_some_and(|named| &*self.type_def(named.id).name == "Map")
+            && self.is_library_type(ty, "Map")
+    }
+
     /// Whether a type is that of tasks.
     pub fn is_task(&self, ty: &Type) -> bool {
         self.is_library_type(ty, "Task")
@@ -391,8 +446,9 @@ impl State {
         Some((def.resource.as_ref()?, &def.name))
     }
 
-    /// Whether a type has something that components give each other as a number, but that is a
-    /// block here: a stream, future or resource.
+    /// Whether a type has something that components give each other in another form: a stream,
+    /// future or resource, which is a number for them and a block here, or a map, which is a
+    /// list for them.
     pub(crate) fn has_handle(&self, ty: &Type) -> bool {
         self.finds_handle(ty, &mut HashSet::new())
     }
@@ -402,6 +458,7 @@ impl State {
             || self.resource(ty).is_some()
             || self.shared_resource(ty).is_some()
             || self.exported_resource(ty).is_some()
+            || self.is_map(ty)
         {
             return true;
         }
@@ -459,6 +516,32 @@ impl State {
         for slot in cases.iter().flat_map(|cases| &cases.cases).flatten().filter(|s| !s.boxed) {
             self.channels_in(&slot.ty, found);
         }
+    }
+
+    /// Finds the types of the keys and values of the maps in a type, where `has_handle` finds
+    /// them too, and in streams, futures and other maps.
+    fn maps_in(&self, ty: &Type, seen: &mut HashSet<Type>, found: &mut Vec<Arc<[Type]>>) {
+        let Type::Con(con, parts) = ty else { return };
+        if !seen.insert(ty.clone()) {
+            return;
+        }
+        if self.is_map(ty) {
+            found.push(parts.to_vec().into());
+        }
+        if self.is_map(ty) || self.channel(ty).is_some() || *con == Con::Array {
+            return parts.iter().for_each(|part| self.maps_in(part, seen, found));
+        }
+        let cases = crate::layout::Layouts::new(self).cases(ty);
+        for slot in cases.iter().flat_map(|cases| &cases.cases).flatten().filter(|s| !s.boxed) {
+            self.maps_in(&slot.ty, seen, found);
+        }
+    }
+
+    /// Whether a type has a map that is a list for other components.
+    pub(crate) fn has_map(&self, ty: &Type) -> bool {
+        let mut found = Vec::new();
+        self.maps_in(ty, &mut HashSet::new(), &mut found);
+        !found.is_empty()
     }
 
     /// How values are written that only their type tells something about.

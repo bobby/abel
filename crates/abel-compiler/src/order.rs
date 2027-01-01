@@ -47,6 +47,7 @@ impl State {
         {
             code.uses(&mut all);
         }
+        all.extend(self.item_converters(id));
         all
     }
 }

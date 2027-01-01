@@ -22,6 +22,15 @@ interface source {
   /// Without items that have data.
   ticks: async func(n: u32) -> stream;
   maybe: async func(numbers: option<stream<u32>>) -> result<stream<u32>, string>;
+  /// Adds one to each number.
+  count-more: async func(all: stream<tuple<string, map<string, u32>>>)
+    -> stream<tuple<string, map<string, u32>>>;
+  /// How many entries there are, and the text for a number in them.
+  look-up: async func(pages: stream<list<map<u32, string>>>, key: future<map<string, u32>>)
+    -> future<map<string, u32>>;
+  /// The sum for each name in both, which it waits for. Its parameters are in memory.
+  add-maps: async func(a: map<string, u32>, b: map<string, u32>, wait: future<string>)
+    -> map<string, u32>;
   forever: async func(numbers: stream<u32>) -> u32;
 }
 

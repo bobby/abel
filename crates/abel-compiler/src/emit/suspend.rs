@@ -220,7 +220,7 @@ impl Emitter<'_> {
         body.push(I::I32Const(0));
     }
 
-    fn store_popped(&mut self, body: &mut Body, at: (u32, u32), ty: &Type) {
+    pub(super) fn store_popped(&mut self, body: &mut Body, at: (u32, u32), ty: &Type) {
         let slots = body.pop(&self.flat(ty));
         self.store(body, at, &slots, ty);
         body.free_slots(slots);

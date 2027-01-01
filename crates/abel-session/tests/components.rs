@@ -17,7 +17,7 @@ use wit_component::ComponentEncoder;
 
 mod values;
 
-use values::Generator;
+use values::{Generator, sorted};
 
 const ECHO: &str = "demo:echo/echo@1.0.0";
 const RELAY: &str = "demo:echo/relay@1.0.0";
@@ -86,6 +86,7 @@ fn write(value: &Val) -> String {
         Val::U8(v) => v.to_string(),
         Val::U16(v) => v.to_string(),
         Val::S32(v) => v.to_string(),
+        Val::U32(v) => v.to_string(),
         Val::S64(v) => v.to_string(),
         Val::U64(v) => v.to_string(),
         Val::Float32(v) => format!("{v:?}"),
@@ -102,8 +103,16 @@ fn write(value: &Val) -> String {
         }
         Val::List(items) => format!("(array{})", all(items)),
         Val::Tuple(parts) => format!("(tuple{})", all(parts)),
+        Val::Map(entries) => {
+            let entries = entries.iter().map(|(k, v)| format!("{} {}", write(k), write(v)));
+            format!("{{{}}}", entries.collect::<Vec<_>>().join(" "))
+        }
         Val::Record(fields) => {
-            let name = if fields.len() == 3 { "point" } else { "mixed" };
+            let name = match &*fields[0].0 {
+                "x" => "point",
+                "names" => "index",
+                _ => "mixed",
+            };
             call(&format!("t/->{name}"), &fields.iter().map(|(_, v)| v).collect::<Vec<_>>())
         }
         Val::Variant(name, value) => payload(&format!("t/{name}"), value),
@@ -149,7 +158,7 @@ fn returns_everything(component: &[u8], interface: &str, provider: Option<&[u8]>
             let mut results = vec![Val::Bool(false); ty.results().len()];
             func.call(&mut running.store, &args, &mut results)
                 .unwrap_or_else(|e| panic!("{name} {args:?}: {e:?}"));
-            assert_eq!(results.first(), expected(&args).as_ref(), "{name}");
+            assert_eq!(results.first().map(sorted), expected(&args).as_ref().map(sorted), "{name}");
         }
     }
 }
@@ -215,8 +224,8 @@ fn session_returns_everything(session: &mut Session) {
                 .unwrap_or_else(|e| panic!("{name}{shown}: {e}"));
             let expected = expected(&args).map_or("unit".into(), |value| write(&value));
             let (value, _) = result.rsplit_once(" : ").unwrap();
-            // Printing may leave out some of a long value.
-            if value.contains("#<") {
+            // Printing may leave out some of a long value, and maps have no order.
+            if value.contains("#<") || value.contains('{') {
                 let equal = eval(session, &format!("(= (echo/{name}{shown}) {expected})"));
                 assert_eq!(equal.unwrap(), "true : bool", "{name}");
             } else {
@@ -452,7 +461,7 @@ fn imports(bytes: &[u8]) -> BTreeSet<String> {
 #[test]
 fn unused_imports_are_left_out() {
     let all = imports(&ABEL_RELAY);
-    assert_eq!(all.len(), 21, "{all:?}");
+    assert_eq!(all.len(), 25, "{all:?}");
     assert!(all.iter().all(|name| name.starts_with(ECHO)), "{all:?}");
     let wit = "package demo:app; interface api { a: func() -> u8; b: func() -> u8; }
         world w { import api; import other: func(); export run: func() -> u8; }";
@@ -678,5 +687,143 @@ fn replacing_imports_in_a_component() {
         let mut results = [Val::Bool(false)];
         func.call(&mut running.store, &[Val::String("a".into())], &mut results).unwrap();
         assert_eq!(results[0], Val::String("a!a a".into()));
+    }
+}
+
+/// As in a map that is made with `assoc`, the last value of a key counts.
+#[test]
+fn keys_that_occur_twice() {
+    let entry = |key: &str, n| (Val::String(key.into()), Val::S64(n));
+    let value = Val::Map(vec![entry("a", 1), entry("b", 2), entry("a", 3)]);
+    let (mut store, func) = limited(&ABEL, ECHO, "same-counts", 2 << 16);
+    let mut result = [Val::Bool(false)];
+    func.call(&mut store, std::slice::from_ref(&value), &mut result).unwrap();
+    assert_eq!(sorted(&result[0]), Val::Map(vec![entry("a", 3), entry("b", 2)]));
+
+    let mut session = session();
+    let mut linker = session.host().linker.instance(ECHO).unwrap();
+    for (name, _) in functions(&Engine::default(), &ABEL, ECHO) {
+        let value = value.clone();
+        let give = move |_: wasmtime::StoreContextMut<_>, _, _: &[Val], results: &mut [Val]| {
+            results[0] = value.clone();
+            Ok(())
+        };
+        linker.func_new(&name, give).unwrap();
+    }
+    eval(&mut session, REQUIRE).unwrap();
+    let found = eval(&mut session, "(= (echo/same-counts {}) {\"a\" 3 \"b\" 2})");
+    assert_eq!(found.unwrap(), "true : bool");
+}
+
+#[test]
+fn maps_without_a_world() {
+    let build = |text: &str| build(Packages::parse("package a:b;", None).unwrap(), text);
+    let text = "(ns app)
+        (defrecord Event [^string kind ^(Map string string) attributes])
+        (defn ^:export kinds ^(Map string u32) [^(Array Event) events]
+          (reduce (fn [^(Map string u32) all event] (assoc all (:kind event) 1)) {} events))";
+    let text = wasmprinter::print_bytes(build(text).unwrap_or_else(|e| panic!("{e}"))).unwrap();
+    assert!(text.contains("(map string u32)"), "{text}");
+    for (ty, reason) in [
+        ("(Map f64 string)", "characters or strings, not `f64`"),
+        ("(Map (Tuple u8 u8) string)", "pass an `Array` of tuples"),
+        ("(Map string (Fn [] unit))", "functions can't be passed"),
+    ] {
+        let error = build(&format!("(ns app) (defn ^:export f [^{ty} m] unit)")).unwrap_err();
+        assert!(error.contains(reason), "{error}");
+    }
+    let wit = "package a:b; interface i { resource r; f: func(all: map<string, r>); }
+        world w { import i; }";
+    let text = "(ns app (:require [\"a:b/i\" :as i])) (defn g [x] (i/f x))";
+    let error = failure(wit, text);
+    assert!(error.contains("maps of resources, streams or futures aren't supported"), "{error}");
+}
+
+fn failure(wit: &str, text: &str) -> String {
+    build(Packages::parse(wit, Some("w")).unwrap(), text).unwrap_err()
+}
+
+/// Prints how long calls with maps take, and the same with lists of tuples.
+#[test]
+#[ignore = "a measurement"]
+fn maps_and_lists() {
+    const WIT: &str = "package demo:decide;
+interface maps {
+  record event { kind: string, attributes: map<string, string> }
+  ignore: func(state: map<string, string>, events: list<event>) -> u32;
+  find: func(state: map<string, string>, events: list<event>) -> u32;
+}
+interface lists {
+  record event { kind: string, attributes: list<tuple<string, string>> }
+  ignore: func(state: list<tuple<string, string>>, events: list<event>) -> u32;
+  find: func(state: list<tuple<string, string>>, events: list<event>) -> u32;
+}
+world provider { export maps; export lists; }
+world app { import maps; import lists; export run: func(what: u32, entries: u32, times: u32) -> u32; }";
+    let provider = "(ns provider (:require [\"demo:decide/maps\" :as m] [\"demo:decide/lists\" :as l]))
+        (defn ^{:export \"demo:decide/maps#ignore\"} ignore-maps [state events] (u32 (count events)))
+        (defn ^{:export \"demo:decide/lists#ignore\"} ignore-lists [state events] (u32 (count events)))
+        (defn size ^u32 [^(Option string) found]
+          (match found (some text) (u32 (count (bytes text))) (none) 0))
+        (defn ^{:export \"demo:decide/maps#find\"} find-maps [state events]
+          (reduce (fn [^u32 n event] (+ n (size (get (:attributes event) \"attribute 2\"))))
+            (size (get state \"attribute 2\")) events))
+        (defn look ^(Option string) [^(Array (Tuple string string)) all ^string key]
+          (loop [i 0]
+            (if (= i (count all))
+              (none)
+              (match (nth all i) (tuple k v) (if (= k key) (some v) (recur (inc i)))))))
+        (defn ^{:export \"demo:decide/lists#find\"} find-lists [state events]
+          (reduce (fn [^u32 n event] (+ n (size (look (:attributes event) \"attribute 2\"))))
+            (size (look state \"attribute 2\")) events))";
+    let app = "(ns app (:require [\"demo:decide/maps\" :as m] [\"demo:decide/lists\" :as l]))
+        (defn entries ^(Array (Tuple string string)) [^u32 n]
+          (into (array) (map (fn [i] (tuple (str \"attribute \" i) (str \"value \" i))) (range 0 (s64 n)))))
+        (defn repeat-call ^u32 [^u32 times ^(Fn [] u32) f]
+          (loop [i 0 last 0] (if (= i (s64 times)) (u32 last) (recur (inc i) (s64 (f))))))
+        (defn ^:export run [what n times]
+          (let [list (entries n)
+                map-of-all (into {} list)
+                lists (into (array) (map (fn [_] (l/->event \"created\" list)) (range 0 10)))
+                maps (into (array) (map (fn [_] (m/->event \"created\" map-of-all)) (range 0 10)))]
+            (cond
+              (= what 0) (repeat-call times (fn [] (l/ignore list lists)))
+              (= what 1) (repeat-call times (fn [] (m/ignore map-of-all maps)))
+              (= what 2) (repeat-call times (fn [] (l/find list lists)))
+              :else (repeat-call times (fn [] (m/find map-of-all maps))))))";
+    let part = |world, text| {
+        build(Packages::parse(WIT, Some(world)).unwrap(), text).unwrap_or_else(|e| panic!("{e}"))
+    };
+    let engine = Engine::new(wasmtime::Config::new().consume_fuel(true)).unwrap();
+    let mut host = Host::new(&engine);
+    host.add("provider", &part("provider", provider)).unwrap();
+    let component = host.join(&part("app", app)).unwrap();
+    let mut store = Store::new(&engine, ());
+    store.set_fuel(u64::MAX).unwrap();
+    let instance = Linker::new(&engine).instantiate(&mut store, &component).unwrap();
+    let run = instance.get_typed_func::<(u32, u32, u32), (u32,)>(&mut store, "run").unwrap();
+    for entries in [4, 20, 200] {
+        for (what, name) in
+            (0..).zip(["lists, ignored", "maps, ignored", "lists, one found", "maps, one found"])
+        {
+            let times = 2000 / entries;
+            // Other programs only ever make this slower.
+            let mut measure = |times| {
+                let mut best = (f64::MAX, 0);
+                for _ in 0..15 {
+                    let (start, fuel) = (std::time::Instant::now(), store.get_fuel().unwrap());
+                    run.call(&mut store, (what, entries, times)).unwrap();
+                    let time = start.elapsed().as_secs_f64() * 1e6;
+                    best = (best.0.min(time), fuel - store.get_fuel().unwrap());
+                }
+                best
+            };
+            let (setup, all) = (measure(0), measure(times));
+            println!(
+                "{entries} entries, {name}: {:.1} µs, {} instructions",
+                (all.0 - setup.0) / f64::from(times),
+                (all.1 - setup.1) / u64::from(times)
+            );
+        }
     }
 }

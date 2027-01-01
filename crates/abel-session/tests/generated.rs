@@ -15,7 +15,7 @@ use wit_component::ComponentEncoder;
 
 mod values;
 
-use values::Generator;
+use values::{Generator, sorted};
 
 const SOURCE: &str = "demo:generated/source";
 const RELAY: &str = "demo:generated/relay";
@@ -27,6 +27,7 @@ enum Ty {
     Option(Box<Ty>),
     Result(Option<Box<Ty>>, Option<Box<Ty>>),
     Tuple(Vec<Ty>),
+    Map(Box<Ty>, Box<Ty>),
     /// The number of a definition.
     Named(usize),
 }
@@ -102,7 +103,7 @@ fn ty(random: &mut Generator, known: usize, depth: usize) -> Ty {
     }
     let part = |random: &mut Generator| Box::new(ty(random, known, depth - 1));
     let maybe = |random: &mut Generator| (random.below(3) > 0).then(|| part(random));
-    match random.below(8) {
+    match random.below(9) {
         0 | 1 => plain(random),
         2 => Ty::List(part(random)),
         3 => Ty::Option(part(random)),
@@ -110,6 +111,16 @@ fn ty(random: &mut Generator, known: usize, depth: usize) -> Ty {
         5 => {
             let count = 1 + random.below(4);
             Ty::Tuple((0..count).map(|_| ty(random, known, depth - 1)).collect())
+        }
+        6 => {
+            let (wit, rust) = loop {
+                // WIT doesn't allow floats.
+                match PLAIN[random.below(PLAIN.len())] {
+                    ("f32" | "f64", _) => {}
+                    found => break found,
+                }
+            };
+            Ty::Map(Box::new(Ty::Plain(wit, rust)), part(random))
         }
         _ => Ty::Named(random.below(known)),
     }
@@ -126,6 +137,7 @@ impl Ty {
             Ty::Plain(name, _) => name.to_string(),
             Ty::List(item) => format!("list<{}>", item.wit()),
             Ty::Option(some) => format!("option<{}>", some.wit()),
+            Ty::Map(key, value) => format!("map<{}, {}>", key.wit(), value.wit()),
             Ty::Result(None, None) => "result".into(),
             Ty::Result(Some(ok), None) => format!("result<{}>", ok.wit()),
             Ty::Result(ok, err) => format!("result<{}, {}>", part(ok), part(err)),
@@ -140,6 +152,9 @@ impl Ty {
             Ty::Plain(_, name) => name.to_string(),
             Ty::List(item) => format!("Vec<{}>", item.rust()),
             Ty::Option(some) => format!("Option<{}>", some.rust()),
+            Ty::Map(key, value) => {
+                format!("wit_bindgen::rt::Map<{}, {}>", key.rust(), value.rust())
+            }
             Ty::Result(ok, err) => format!("Result<{}, {}>", part(ok), part(err)),
             Ty::Tuple(parts) => {
                 format!("({})", parts.iter().map(|ty| ty.rust() + ",").collect::<String>())
@@ -158,6 +173,11 @@ impl Ty {
             (Ty::Plain(..), _) => plain(value),
             (Ty::List(item), Val::List(items)) => {
                 format!("(array{})", spaced(items.iter().map(|value| item.write(value))))
+            }
+            (Ty::Map(key, item), Val::Map(entries)) => {
+                let entries = entries.iter();
+                let entries = entries.map(|(k, v)| format!("{} {}", key.write(k), item.write(v)));
+                format!("{{{}}}", entries.collect::<Vec<_>>().join(" "))
             }
             (Ty::Option(_), Val::Option(None)) => "(none)".into(),
             (Ty::Option(ty), Val::Option(Some(value))) => format!("(some {})", ty.write(value)),
@@ -357,7 +377,7 @@ fn components_pass_generated_types() {
             func.call(&mut running.store, &args, &mut results)
                 .unwrap_or_else(|e| panic!("same{index} {args:?}: {e:?}"));
             let expected = if args.len() == 1 { args[0].clone() } else { Val::Tuple(args.clone()) };
-            assert_eq!(results[0], expected, "same{index}");
+            assert_eq!(sorted(&results[0]), sorted(&expected), "same{index}");
         }
     }
 }
@@ -402,8 +422,8 @@ fn a_session_passes_generated_types() {
                 if types.len() == 1 { args.trim().into() } else { format!("(tuple{args})") };
             let found = eval(&format!("(def x (g/same{index}{args})) x"));
             let (value, _) = found.rsplit_once(" : ").unwrap();
-            // Printing may leave out some of a long value.
-            if value.contains("#<") {
+            // Printing may leave out some of a long value, and maps have no order.
+            if value.contains("#<") || value.contains('{') {
                 assert_eq!(eval(&format!("(= x {expected})")), "true : bool", "same{index}");
             } else {
                 assert_eq!(value, expected, "same{index}");

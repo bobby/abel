@@ -238,6 +238,7 @@ impl Reader<'_> {
         for (slot, offset) in cases.cases[0].iter().zip(layouts.offsets(&cases, 0)) {
             let at = at + offset;
             match &slot.ty {
+                _ if slot.boxed => bits.push(number(self.memory, at, 4)),
                 Type::Con(Con::Named(_), _) => bits.extend(self.record_bits(&slot.ty, at)),
                 Type::Prim(_) => bits.push(number(self.memory, at, layouts.size_align(&slot.ty).0)),
                 _ => bits.extend([at, at + 4].map(|at| number(self.memory, at, 4))),
@@ -268,22 +269,20 @@ impl Reader<'_> {
         }
         let node = self.state.record(&fields[1].ty).expect("it is a node");
         let (entries, nodes) = (&node[2].ty, &node[3].ty);
-        let &[size, _, _, first, count, children, others] = bits else {
-            unreachable!("it is a map")
-        };
-        let mut open = vec![[first, count, children, others].map(|word| word as u32)];
+        let &[size, root] = bits else { unreachable!("it is a map") };
+        // Where nodes are, the last one first.
+        let mut open = vec![root as u32];
         let mut items = Vec::new();
         let Type::Con(_, parts) = nodes else { unreachable!() };
         let (node_size, _) = self.layouts().size_align(&parts[0]);
-        while let Some([first, count, children, others]) = open.pop() {
+        while let Some(at) = open.pop() {
+            let bits = self.record_bits(&fields[1].ty, at);
+            let [first, count, children, others] = [2, 3, 4, 5].map(|i| bits[i] as u32);
             self.items(entries, first, count, depth, &mut items);
             if self.left == 0 || items.len() == MAX_ITEMS {
                 break;
             }
-            for i in (0..others).rev() {
-                let bits = self.record_bits(&parts[0], children + i * node_size);
-                open.push([2, 3, 4, 5].map(|i| bits[i] as u32));
-            }
+            open.extend((0..others).rev().map(|i| children + i * node_size));
         }
         let hidden = size as usize - items.len();
         let parts = |item| match item {
