@@ -15,6 +15,7 @@ use abel_compiler::emit::{
     SESSION, Site, TABLE, global_name,
 };
 use abel_compiler::layout::Layouts;
+use abel_compiler::runtime::layout::{fiber, leaf, root, state};
 use abel_compiler::wit::Import;
 use abel_compiler::{Compiler, DefId, DefKind, Loader, Type, Unit, runtime};
 use abel_syntax::{Diagnostic, Form, Sources};
@@ -739,7 +740,7 @@ impl Session {
 
     /// Bytes of memory that are set aside for values, whether in use or not.
     pub fn memory_used(&self) -> u32 {
-        crate::value::number(self.memory.data(&self.store), runtime::END, 4) as u32
+        crate::value::number(self.memory.data(&self.store), state::END, 4) as u32
     }
 
     /// Whether some bytes are anywhere in memory, freed or not.
@@ -768,7 +769,7 @@ impl Session {
 
     /// Whether the form that runs is a task that isn't done.
     fn has_form(&self) -> bool {
-        self.root().is_some_and(|root| self.word(root + 24) != 0)
+        self.root().is_some_and(|root| self.word(root + root::MAIN) != 0)
     }
 
     /// Whether tasks go on although no form runs.
@@ -782,9 +783,9 @@ impl Session {
         for global in &self.resets {
             global.set(&mut self.store, Val::I32(0)).unwrap();
         }
-        self.set_word(0, 0);
-        self.set_word(4, 0);
-        self.set_word(runtime::RECOVERIES, self.word(runtime::RECOVERIES).wrapping_add(1));
+        self.set_word(state::FIBER, 0);
+        self.set_word(state::ROOT, 0);
+        self.set_word(state::RECOVERIES, self.word(state::RECOVERIES).wrapping_add(1));
         if self.fibers().iter().any(|fiber| fiber.leaf == 0) {
             // Their code needs valid memory.
             self.repair_memory();
@@ -802,7 +803,7 @@ impl Session {
         let mut waiting = Vec::new();
         if let Some(root) = self.root() {
             for fiber in self.fibers() {
-                let call = self.word(fiber.leaf + 12);
+                let call = self.word(fiber.leaf + leaf::SUBTASK);
                 if call != 0 {
                     waiting.push((fiber.address, call));
                 }
@@ -864,7 +865,7 @@ impl Session {
             }
         }
         let roots = self.roots();
-        let finished = self.word(runtime::FINISHED);
+        let finished = self.word(state::FINISHED);
         let result = self.result.as_ref().filter(|_| finished != 0).map(|ty| (finished, ty));
         let tasks = self.root();
         let heap = Heap { state: self.compiler.state(), holders: &self.holders, tags: &self.tags };
@@ -917,7 +918,8 @@ impl Session {
             let _ = self.step(deliver, &[EVENT_CANCELLED, 0, 0]);
         }
         // One may have started others at its end.
-        let goes_on = |fiber: &heap::Fiber| self.word(fiber.address + 28) & 4 != 0;
+        let goes_on =
+            |task: &heap::Fiber| self.word(task.address + fiber::STATE) & fiber::GOES_ON != 0;
         debug_assert!(self.fibers().iter().all(goes_on));
     }
 
@@ -951,7 +953,7 @@ impl Session {
             };
             let support = self.store.data().support.unwrap();
             self.step(support.proceed, &[root as i32]).expect("no form runs");
-            let set = self.root().map_or(0, |root| self.word(root + 12));
+            let set = self.root().map_or(0, |root| self.word(root + root::SET));
             if !self.can_go_on(set) {
                 return;
             }
@@ -995,7 +997,7 @@ impl Session {
                 let done = std::mem::take(&mut self.done);
                 self.compiler.keep_values(&done);
                 self.execute(&undo).expect("replacing functions runs no code");
-                self.set_word(runtime::FINISHED, 0);
+                self.set_word(state::FINISHED, 0);
                 self.clean_up();
                 Err(Error::Trap(diagnostic))
             }

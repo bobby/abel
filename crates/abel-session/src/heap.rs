@@ -3,6 +3,7 @@
 use crate::value::number;
 use abel_compiler::emit::Holder;
 use abel_compiler::layout::{Layouts, Slot, weak_block};
+use abel_compiler::runtime::layout::{block, fiber, frame, guard, leaf, scope, state, waits};
 use abel_compiler::runtime::{self, Block};
 use abel_compiler::{Con, State, Type};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -19,7 +20,7 @@ enum Contents {
     Weak,
 }
 
-/// A task, as `runtime.wat` describes it.
+/// A task, which `runtime.wat` calls a fiber.
 pub struct Fiber {
     pub address: u32,
     /// What it waits for, or zero if it was running.
@@ -42,25 +43,26 @@ pub fn fibers(memory: &[u8], root: u32) -> Vec<Fiber> {
         all
     };
     let (mut open, mut all) = (vec![root], Vec::new());
-    while let Some(scope) = open.pop() {
-        for address in list(word(scope), &|fiber| word(fiber + 16), 0) {
-            let scopes = list(word(address + 8), &|scope| word(scope + 4), word(address + 12));
-            let outer = |guard: u32| word(guard + word(guard + 12) + 24);
-            let guards = list(word(address + 36), &outer, 0);
+    while let Some(owner) = open.pop() {
+        for address in list(word(owner + scope::FIRST), &|at| word(at + fiber::NEXT), 0) {
+            let own = word(address + fiber::SCOPE);
+            let scopes = list(word(address + fiber::OPENED), &|at| word(at + scope::OUTER), own);
+            let outer = |at: u32| word(at + word(at + guard::SIZE) + guard::OUTER);
+            let guards = list(word(address + fiber::GUARD), &outer, 0);
             open.extend(&scopes);
-            all.push(Fiber { address, leaf: word(address), scopes, guards });
+            all.push(Fiber { address, leaf: word(address + fiber::LEAF), scopes, guards });
         }
     }
     all
 }
 
 /// The frames of a task that waits, except for what it waits for.
-fn frames(memory: &[u8], fiber: &Fiber) -> Vec<u32> {
-    let (mut all, end) = (Vec::new(), fiber.address + 32);
-    let mut frame = number(memory, fiber.leaf + 8, 4) as u32;
-    while frame != end {
-        all.push(frame);
-        frame = number(memory, frame + 8, 4) as u32;
+fn frames(memory: &[u8], task: &Fiber) -> Vec<u32> {
+    let (mut all, end) = (Vec::new(), task.address + fiber::FRAME);
+    let mut at = number(memory, task.leaf + leaf::PARENT, 4) as u32;
+    while at != end {
+        all.push(at);
+        at = number(memory, at + frame::PARENT, 4) as u32;
     }
     all
 }
@@ -68,20 +70,21 @@ fn frames(memory: &[u8], fiber: &Fiber) -> Vec<u32> {
 /// The tasks that wait for operations of streams and futures, with the numbers of these.
 pub fn watched(memory: &[u8]) -> Vec<(u32, u32)> {
     let word = |at: u32| number(memory, at, 4) as u32;
-    let table = word(runtime::WAITS);
+    let table = word(state::WAITS);
     if table == 0 {
         return Vec::new();
     }
-    let count = runtime::capacity(memory, table) / 4 - 1;
-    let entries = (0..count).map(|id| (word(table + 4 + 4 * id), id));
-    entries.filter(|(event, _)| event & 1 == 1).map(|(event, id)| (word(event - 1), id)).collect()
+    let count = (runtime::capacity(memory, table) - waits::FIRST) / 4;
+    let entries = (0..count).map(|id| (word(table + waits::FIRST + 4 * id), id));
+    let events = entries.filter(|(at, _)| at & waits::IS_EVENT != 0);
+    events.map(|(at, id)| (word(at - waits::IS_EVENT + waits::EVENT_FIBER), id)).collect()
 }
 
 /// The functions that some task that waits will call at its end.
 pub fn guards(memory: &[u8], fibers: &[Fiber]) -> Vec<u32> {
     let word = |at: u32| number(memory, at, 4) as u32;
     let guards = fibers.iter().filter(|fiber| fiber.leaf != 0).flat_map(|fiber| &fiber.guards);
-    guards.map(|guard| word(guard + word(guard + 12) + 16)).collect()
+    guards.map(|at| word(at + word(at + guard::SIZE) + guard::AFTER)).collect()
 }
 
 /// What is in the block of a part of a type.
@@ -209,35 +212,38 @@ impl Heap<'_> {
     fn in_tasks(&self, memory: &[u8], root: u32, found: &mut Vec<(u32, Contents)>) {
         let word = |at: u32| number(memory, at, 4) as u32;
         found.push((root, Contents::Nothing));
-        if word(runtime::WAITS) != 0 {
-            found.push((word(runtime::WAITS), Contents::Nothing));
+        if word(state::WAITS) != 0 {
+            found.push((word(state::WAITS), Contents::Nothing));
         }
         for fiber in fibers(memory, root) {
             found.push((fiber.address, Contents::Nothing));
             found.extend(fiber.scopes.iter().map(|scope| (*scope, Contents::Nothing)));
-            let finally = |guard: u32| {
-                let end = guard + word(guard + 12);
-                [(guard, Contents::Nothing), (word(end + 20), Contents::Environment)]
+            let finally = |at: u32| {
+                let environment = word(at + word(at + guard::SIZE) + guard::AFTER_ENVIRONMENT);
+                [(at, Contents::Nothing), (environment, Contents::Environment)]
             };
             if fiber.leaf == 0 {
                 found.extend(fiber.guards.iter().flat_map(|guard| finally(*guard)));
                 continue;
             }
-            for frame in frames(memory, &fiber) {
-                match self.holders.get(&word(frame + 4)) {
-                    Some(Holder::Finally) => found.extend(finally(frame)),
+            for at in frames(memory, &fiber) {
+                match self.holders.get(&word(at + frame::CANCEL)) {
+                    Some(Holder::Finally) => found.extend(finally(at)),
                     Some(Holder::Frame(points)) => {
-                        found.push((frame, Contents::Nothing));
-                        let here = points.iter().find(|(point, _)| *point == word(frame + 12));
+                        found.push((at, Contents::Nothing));
+                        let here =
+                            points.iter().find(|(point, _)| *point == word(at + frame::POINT));
                         for (offset, ty) in here.iter().flat_map(|(_, saved)| saved) {
-                            self.in_memory(memory, ty, frame + offset, found);
+                            self.in_memory(memory, ty, at + offset, found);
                         }
                     }
                     _ => unreachable!("other functions have no frames"),
                 }
             }
             found.push((fiber.leaf, Contents::Nothing));
-            if let Some(Holder::Arguments(ty, offset)) = self.holders.get(&word(fiber.leaf)) {
+            if let Some(Holder::Arguments(ty, offset)) =
+                self.holders.get(&word(fiber.leaf + leaf::DROP_ARGS))
+            {
                 self.in_memory(memory, ty, fiber.leaf + offset, found);
             }
         }
@@ -311,7 +317,7 @@ impl Heap<'_> {
                 Contents::Environment => {
                     // Empty ones, and those without references, have no function.
                     let drop = number(memory, address, 4) as u32;
-                    if address != runtime::EMPTY && drop != 0 {
+                    if address != state::EMPTY && drop != 0 {
                         let all = [abel_compiler::Prim::U32.into()].into_iter();
                         let Holder::Environment(types) = &self.holders[&drop] else {
                             unreachable!("an environment has its own function")
@@ -337,7 +343,7 @@ impl Heap<'_> {
         roots: &[(Type, Vec<u64>)],
         tasks: Option<u32>,
     ) -> Result<HashSet<u32>, String> {
-        let blocks = runtime::blocks(memory, runtime::START)?;
+        let blocks = runtime::blocks(memory, state::START)?;
         let found = self.references(memory, &blocks, roots, tasks, Vec::new(), false);
         let References { counts: expected, links, weak, .. } = found;
         let mut problems: BTreeMap<String, usize> = BTreeMap::new();
@@ -371,7 +377,7 @@ impl Heap<'_> {
         roots: &[(Type, Vec<u64>)],
         tasks: Option<u32>,
     ) -> Result<Memory, String> {
-        let blocks = runtime::blocks(memory, runtime::START)?;
+        let blocks = runtime::blocks(memory, state::START)?;
         let found = self.references(memory, &blocks, roots, tasks, Vec::new(), true);
         let used: Vec<_> = blocks.iter().filter(|b| !b.is_free() && !b.is_permanent()).collect();
         let index: HashMap<u32, usize> =
@@ -432,17 +438,18 @@ impl Heap<'_> {
         tasks: Option<u32>,
         result: Option<(u32, &Type)>,
     ) -> HashSet<u32> {
-        let blocks = runtime::blocks(memory, runtime::START).expect("traps leave memory valid");
+        let blocks = runtime::blocks(memory, state::START).expect("traps leave memory valid");
         let mut found = Vec::new();
         if let Some((address, ty)) = result {
             found.push((address, Contents::Nothing));
-            self.in_memory(memory, ty, address + 48, &mut found);
+            self.in_memory(memory, ty, address + fiber::RESULT, &mut found);
         }
         let found = self.references(memory, &blocks, roots, tasks, found, false);
         let References { counts: expected, links, weak, .. } = found;
         for block in blocks.iter().filter(|block| !block.is_permanent()) {
             if let Some(count) = expected.get(&block.address) {
-                memory[block.address as usize - 4..][..4].copy_from_slice(&count.to_le_bytes());
+                memory[(block.address - block::TO_COUNT) as usize..][..4]
+                    .copy_from_slice(&count.to_le_bytes());
             }
         }
         for shared in weak {

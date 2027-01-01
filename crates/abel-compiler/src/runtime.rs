@@ -3,6 +3,10 @@
 //! Its functions are copied into the modules that use them, along with the functions
 //! those call. They keep their state in memory, so copies can share it.
 
+pub mod layout;
+
+use layout::state::{BINS, BITS, END, START};
+use layout::{block, state, tag};
 use std::convert::Infallible;
 use std::sync::LazyLock;
 use wasm_encoder::reencode::{Error, Reencode};
@@ -11,25 +15,15 @@ use wasmparser::{FunctionBody, Operator, Parser, Payload};
 
 static WASM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/runtime.wasm"));
 
-/// Where the end of the used memory is stored.
-pub const END: u32 = 8;
-/// The first address that isn't reserved for the allocator's state.
-pub const START: u32 = 1168;
-/// Where the two words of the key for hashes are. It is zero unless the host gives one.
-pub const HASH_KEY: u32 = 256;
-/// The address that stands for every empty string, array and environment.
-pub const EMPTY: u32 = 24;
-
 /// Names for the tags of the blocks that only the runtime makes.
-pub const TAGS: [(u32, &str); 6] =
-    [(2, "task"), (3, "scope"), (4, "tasks"), (5, "waiting tasks"), (6, "wait"), (7, "cleanup")];
-
-/// The address of the block with the tasks that wait for calls, by the call's number.
-pub const WAITS: u32 = 248;
-/// Where a session counts how often it has recovered from a trap.
-pub const RECOVERIES: u32 = 252;
-/// The address of the task that a session's form was, once it is done.
-pub const FINISHED: u32 = 12;
+pub const TAGS: [(u32, &str); 6] = [
+    (tag::FIBER, "task"),
+    (tag::SCOPE, "scope"),
+    (tag::ROOT, "tasks"),
+    (tag::WAITS, "waiting tasks"),
+    (tag::PARKED, "wait"),
+    (tag::GUARD, "cleanup"),
+];
 
 /// A function of the runtime, by index.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -217,7 +211,7 @@ pub struct Block {
 
 impl Block {
     pub fn is_free(&self) -> bool {
-        self.count >= FREE
+        self.count >= block::FREED
     }
 
     /// Whether it is never freed, as string literals aren't.
@@ -225,17 +219,6 @@ impl Block {
         self.count == 0
     }
 }
-
-/// Counts from this one on mean that a block is free.
-const FREE: u32 = 1 << 31;
-/// Flags in the word with a block's size, as `runtime.wat` describes them.
-const IN_BIN: u32 = 1;
-const AFTER_FREE: u32 = 2;
-const HAS_TAG: u32 = 4;
-/// Where the lists of small blocks start and end, the bits for the bins, and the bins.
-const SMALL: (u32, u32) = (28, 248);
-const BITS: u32 = 272;
-const BINS: u32 = 304;
 
 fn word(memory: &[u8], at: u32) -> Result<u32, String> {
     let bytes = memory.get(at as usize..at as usize + 4);
@@ -245,8 +228,8 @@ fn word(memory: &[u8], at: u32) -> Result<u32, String> {
 
 /// How many bytes there is room for at an address where a block's payload starts.
 pub fn capacity(memory: &[u8], address: u32) -> u32 {
-    let header = word(memory, address - 8).expect("the address of a block");
-    (header & !7) - 8 - (header & HAS_TAG)
+    let header = word(memory, address - block::HEADER).expect("the address of a block");
+    (header & block::SIZE) - block::HEADER - (header & block::HAS_TAG)
 }
 
 /// Finds all blocks, starting at the address `start`. Fails if memory isn't as the
@@ -255,16 +238,16 @@ pub fn blocks(memory: &[u8], start: u32) -> Result<Vec<Block>, String> {
     let end = word(memory, END)?;
     let (mut blocks, mut at) = (Vec::new(), start);
     while at < end {
-        let (header, count) = (word(memory, at)?, word(memory, at + 4)?);
-        let size = header & !7;
-        if size < 16 || size > end - at {
+        let (header, count) = (word(memory, at)?, word(memory, at + block::COUNT)?);
+        let size = header & block::SIZE;
+        if size < block::SMALLEST || size > end - at {
             return Err(format!("the header of the block at {at} was overwritten"));
         }
-        let tag = match header & HAS_TAG {
+        let tag = match header & block::HAS_TAG {
             0 => 0,
             _ => word(memory, at + size - 4)?,
         };
-        blocks.push(Block { address: at + 8, size, tag, count });
+        blocks.push(Block { address: at + block::HEADER, size, tag, count });
         at += size;
     }
     Ok(blocks)
@@ -276,40 +259,40 @@ pub fn rebuild(memory: &mut [u8], blocks: &[Block], is_free: impl Fn(&Block) -> 
     let mut write = |at: u32, word: u32| {
         memory[at as usize..][..4].copy_from_slice(&word.to_le_bytes());
     };
-    (SMALL.0..SMALL.1).step_by(4).for_each(|at| write(at, 0));
+    (state::FIRST_SMALL..state::END_SMALL).step_by(4).for_each(|at| write(at, 0));
     (BITS..START).step_by(4).for_each(|at| write(at, 0));
-    let mut bins = [0; ((START - BINS) / 4) as usize];
+    let mut bins = [0; state::BIN_COUNT as usize];
     let mut free: Option<(u32, u32)> = None;
     for block in blocks {
-        let at = block.address - 8;
+        let at = block.address - block::HEADER;
         if is_free(block) {
             // In case that something still refers to it.
-            write(at + 4, u32::MAX);
+            write(at + block::COUNT, u32::MAX);
             free = Some((free.map_or(at, |(first, _)| first), at + block.size));
             continue;
         }
-        let tagged = if block.tag == 0 { 0 } else { HAS_TAG };
+        let tagged = if block.tag == 0 { 0 } else { block::HAS_TAG };
         let Some((first, end)) = free.take() else {
             write(at, block.size | tagged);
             continue;
         };
-        write(at, block.size | tagged | AFTER_FREE);
+        write(at, block.size | tagged | block::AFTER_FREE);
         let size = end - first;
         let k = 25 - (size | 64).leading_zeros();
         let bin = ((k << 3) + (size >> (k + 3))) as usize;
-        write(first, size | IN_BIN);
-        write(first + 4, FREE);
-        write(first + 8, bins[bin]);
+        write(first, size | block::IN_BIN);
+        write(first + block::PREVIOUS, block::FREED);
+        write(first + block::NEXT, bins[bin]);
         write(end - 4, first);
         if bins[bin] != 0 {
-            write(bins[bin] + 4, FREE | first >> 3);
+            write(bins[bin] + block::PREVIOUS, block::FREED | first >> 3);
         }
         bins[bin] = first;
     }
     if let Some((first, _)) = free {
         write(END, first);
     }
-    let mut bits = [0; 8];
+    let mut bits = [0; state::BIT_COUNT as usize / 32];
     for (bin, first) in bins.into_iter().enumerate() {
         write(BINS + 4 * bin as u32, first);
         bits[bin / 32] |= u32::from(first != 0) << (bin % 32);
@@ -368,7 +351,7 @@ mod tests {
         /// Checks a new allocation against the others, and fills it.
         fn add(&mut self, pointer: u32, size: u32, fill: u8) {
             assert_eq!(pointer % 8, 0);
-            assert!(pointer >= START + 8);
+            assert!(pointer >= START + block::HEADER);
             assert!(pointer + size <= self.end());
             assert_eq!(self.word(pointer - 4), 1, "the reference count");
             if let Some((before, (length, _))) = self.live.range(..=pointer).next_back() {
@@ -391,16 +374,16 @@ mod tests {
             let found = blocks(self.memory.data(&self.store), START).unwrap();
             let (mut small, mut large) = (Vec::new(), Vec::new());
             let mut before = None;
-            for block in &found {
-                let at = block.address - 8;
-                let flags = word(at) & 7;
-                assert_eq!(flags & AFTER_FREE != 0, before.is_some(), "the block at {at}");
+            for found in &found {
+                let at = found.address - block::HEADER;
+                let flags = word(at) & !block::SIZE;
+                assert_eq!(flags & block::AFTER_FREE != 0, before.is_some(), "the block at {at}");
                 if let Some(before) = before {
                     assert_eq!(word(at - 4), before);
-                    assert_eq!(flags & IN_BIN, 0, "neighbors at {before} and {at}");
+                    assert_eq!(flags & block::IN_BIN, 0, "neighbors at {before} and {at}");
                 }
-                before = (flags & IN_BIN != 0).then_some(at);
-                match (block.is_free(), before) {
+                before = (flags & block::IN_BIN != 0).then_some(at);
+                match (found.is_free(), before) {
                     (true, Some(_)) => large.push(at),
                     (true, None) => small.push(at),
                     (false, _) => assert_eq!(before, None),
@@ -408,25 +391,25 @@ mod tests {
             }
             assert_eq!(before, None, "a free block is the last one");
             let mut listed = Vec::new();
-            for size in (16..=448).step_by(8) {
-                let mut at = word(20 + size / 2);
+            for size in (block::SMALLEST..=block::LARGEST_SMALL).step_by(8) {
+                let mut at = word(state::SMALL + size / 2);
                 while at != 0 {
-                    assert_eq!(word(at) & !7, size);
+                    assert_eq!(word(at) & block::SIZE, size);
                     listed.push(at);
-                    at = word(at + 8);
+                    at = word(at + block::NEXT);
                 }
             }
             listed.sort();
             assert_eq!(listed, small);
             listed.clear();
-            for bin in 0..(START - BINS) / 4 {
+            for bin in 0..state::BIN_COUNT {
                 let (mut at, mut before) = (word(BINS + 4 * bin), 0);
                 let bit = word(BITS + 4 * (bin / 32)) >> (bin % 32) & 1;
                 assert_eq!(bit != 0, at != 0, "the bit for bin {bin}");
                 while at != 0 {
-                    assert_eq!(word(at + 4), FREE | before >> 3);
+                    assert_eq!(word(at + block::PREVIOUS), block::FREED | before >> 3);
                     listed.push(at);
-                    (before, at) = (at, word(at + 8));
+                    (before, at) = (at, word(at + block::NEXT));
                 }
             }
             listed.sort();
@@ -571,7 +554,7 @@ mod tests {
         all.iter().step_by(3).for_each(|block| heap.free(*block));
         // Nothing but the sizes of blocks and what is in use is needed.
         let memory = heap.memory.data_mut(&mut heap.store);
-        memory[28..248].fill(0xee);
+        memory[state::FIRST_SMALL as usize..state::END_SMALL as usize].fill(0xee);
         memory[BITS as usize..START as usize].fill(0xee);
         let found = blocks(memory, START).unwrap();
         let live = &heap.live;

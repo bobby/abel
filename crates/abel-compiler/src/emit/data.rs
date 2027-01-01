@@ -843,7 +843,7 @@ impl Emitter<'_> {
         }
         // The header's count of zero means that it is never freed.
         self.data.resize(align_to(self.data.len() as u32, 8) as usize + 8, 0);
-        let address = crate::runtime::START + self.data.len() as u32;
+        let address = crate::runtime::layout::state::START + self.data.len() as u32;
         self.data.extend(text.as_bytes());
         self.strings.push((text.into(), address));
         address

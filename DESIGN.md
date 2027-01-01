@@ -916,7 +916,8 @@ known type, so there any word that is a block's address counts as a reference.
 - An array or string that grows in place gets room for half as much again.
 - The allocator is written in WAT, and the compiler copies only the functions a module needs,
   about 1 KB. Its state is in the first 1168 bytes of memory, which lets every module of a
-  session use its own copy.
+  session use its own copy. `runtime/layout.rs` says where everything is in the blocks that the
+  runtime shares with the compiler and the session. The WAT uses the same constants by name.
 
 ## 5. Asynchronous execution
 

@@ -134,7 +134,7 @@ pub enum Holder {
 }
 
 /// Where the arguments of `Holder::Arguments` are.
-const ARGUMENTS: u32 = suspend::ARGS;
+const ARGUMENTS: u32 = runtime::layout::leaf::ARGS;
 
 /// The module of a session's functions for streams and futures. `new` is followed by the name
 /// of what it makes. The others get the number of an end and, except for those that only
@@ -678,7 +678,7 @@ impl<'a> Emitter<'a> {
         if let ExprKind::String(text) = &body.kind {
             self.uses_memory = true;
             let address = match text.is_empty() {
-                true => runtime::EMPTY,
+                true => runtime::layout::state::EMPTY,
                 false => self.static_string(text),
             };
             let parts = [address, text.len() as u32];
@@ -777,7 +777,7 @@ impl<'a> Emitter<'a> {
             // The key must be there before the first value.
             let ty = self.type_index(vec![ValType::I32], Vec::new());
             let import = self.imported_function(&hash_seed(), ty);
-            let key = [I::I32Const(runtime::HASH_KEY as i32), I::Call(import)];
+            let key = [I::I32Const(runtime::layout::state::HASH_KEY as i32), I::Call(import)];
             match self.index.get(&Key::Init) {
                 Some(index) => bodies[*index as usize].1.prepend(&key),
                 None => {
@@ -1310,7 +1310,7 @@ impl<'a> Emitter<'a> {
             }
             ExprKind::Op(Op::Recoveries, _) => {
                 self.uses_memory = true;
-                body.extend([I::I32Const(0), suspend::load(runtime::RECOVERIES)]);
+                body.extend([I::I32Const(0), suspend::load(runtime::layout::state::RECOVERIES)]);
             }
             ExprKind::Op(Op::Fail(why), _) => body.trap(expr.span, Trap::Unable(*why)),
             ExprKind::Op(op, args) if let Some(function) = op.of_tasks() => {

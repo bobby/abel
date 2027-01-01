@@ -24,41 +24,18 @@ use crate::layout::abi::{MAX_ASYNC_PARAMS, MAX_PARAMS};
 use crate::layout::align_to;
 use crate::lower::suspend::{first_point, points};
 use crate::op::Op;
-use crate::runtime::{FINISHED, Runtime};
+use crate::runtime::Runtime;
+use crate::runtime::layout::frame::{CANCEL, PARENT, POINT, RESULT, RESUME};
+use crate::runtime::layout::leaf::{
+    ARGS, DROP_ARGS, DROP_RESULT, NOT_STARTED, SUBTASK, TAKE_RESULT,
+};
+use crate::runtime::layout::{fiber as fiber_block, state};
 use crate::state::DefKind;
 use crate::types::{Con, Type};
 use crate::wit::Import;
 use crate::{DefId, LocalId};
 use std::sync::Arc;
 use wasm_encoder::{BlockType, Instruction as I, MemArg, ValType};
-
-// The first words of a frame. What follows is room for the result of the call that the
-// function makes, and then what it saves.
-/// The functions in the table that continue and that cancel it.
-const RESUME: u32 = 0;
-const CANCEL: u32 = 4;
-/// The caller's frame.
-const PARENT: u32 = 8;
-/// Where to continue.
-const POINT: u32 = 12;
-const RESULT: u32 = 16;
-
-// For an import, the frame ends with its arguments, and has these instead.
-/// The function in the table that drops the arguments, or zero once that is done. If the call
-/// borrows some, another one takes its place, which drops them at the end.
-const DROP_ARGS: u32 = 0;
-/// The function that drops the result, or zero if nothing has to be dropped.
-const DROP_RESULT: u32 = 4;
-const SUBTASK: u32 = 12;
-/// The function that takes over the streams and futures in the result, or zero.
-const TAKE_RESULT: u32 = 16;
-/// Whether the call was cancelled before it took over those in the arguments.
-const NOT_STARTED: u32 = 20;
-pub const ARGS: u32 = 24;
-
-/// Where the frame that a fiber's code returns to is in the fiber's block. `runtime.wat`
-/// describes fibers.
-const FIBER_FRAME: u32 = 32;
 
 // The states of a subtask. The first is the only one in which its arguments are in use.
 const STARTING: i32 = 0;
@@ -760,7 +737,7 @@ impl Emitter<'_> {
         let size = self.layouts().size_align(ret).0;
         body.extend([I::I32Const(size as i32), done, I::I32Const(self.session as i32)]);
         self.runtime_call(body, "fiber_start");
-        body.extend([I::LocalTee(fiber), I::I32Const(FIBER_FRAME as i32), I::I32Add]);
+        body.extend([I::LocalTee(fiber), I::I32Const(fiber_block::FRAME as i32), I::I32Add]);
         body.push(I::LocalSet(base));
         (fiber, base)
     }
@@ -798,9 +775,9 @@ impl Emitter<'_> {
 
     /// Takes the result of the fiber that `fiber_started` left.
     fn finished(&mut self, body: &mut Body, fiber: u32, ret: &Type) {
-        body.extend([I::I32Const(0), load(FINISHED), I::LocalSet(fiber)]);
-        body.extend([I::I32Const(0), I::I32Const(0), store(FINISHED)]);
-        self.load(body, &At::Memory(fiber, FIBER_FRAME + RESULT), ret);
+        body.extend([I::I32Const(0), load(state::FINISHED), I::LocalSet(fiber)]);
+        body.extend([I::I32Const(0), I::I32Const(0), store(state::FINISHED)]);
+        self.load(body, &At::Memory(fiber, fiber_block::RESULT), ret);
         self.free_area(body, fiber);
     }
 
@@ -857,21 +834,21 @@ impl Emitter<'_> {
         let mut flat = self.flat(ret);
         let gives = self.state.has_handle(ret);
         if gives {
-            self.convert(&mut body, (0, FIBER_FRAME + RESULT), ret, Convert::Give);
+            self.convert(&mut body, (0, fiber_block::RESULT), ret, Convert::Give);
         }
         if flat.len() > MAX_PARAMS {
             flat = vec![WORD];
-            let offset = (FIBER_FRAME + RESULT) as i32;
+            let offset = (fiber_block::RESULT) as i32;
             body.extend([I::LocalGet(0), I::I32Const(offset), I::I32Add]);
         } else {
-            self.load(&mut body, &At::Memory(0, FIBER_FRAME + RESULT), ret);
+            self.load(&mut body, &At::Memory(0, fiber_block::RESULT), ret);
         }
         self.builtin(&mut body, &module, &name, &flat);
         if gives {
-            self.convert(&mut body, (0, FIBER_FRAME + RESULT), ret, Convert::Forget);
+            self.convert(&mut body, (0, fiber_block::RESULT), ret, Convert::Forget);
         }
         if self.layouts().is_counted(ret) {
-            self.drop_at(&mut body, (0, FIBER_FRAME + RESULT), ret);
+            self.drop_at(&mut body, (0, fiber_block::RESULT), ret);
         }
         (index, body)
     }

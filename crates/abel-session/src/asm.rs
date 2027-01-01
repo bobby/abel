@@ -2,6 +2,10 @@
 //!
 //! A function is known by a `Func` as soon as it is imported or defined, although its number
 //! depends on how many are imported in the end.
+//!
+//! The compiler doesn't use this. Its functions know the types of Abel's values, where each local
+//! is free again, and which place in the source a trap belongs to. This is for code that has only
+//! numbers.
 
 use wasm_encoder::{
     BlockType, CodeSection, ConstExpr, EntityType, ExportKind, ExportSection, Function,
