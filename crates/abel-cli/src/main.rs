@@ -45,8 +45,16 @@ enum Command {
             default_missing_value = serve::ADDRESS
         )]
         serve: Option<String>,
+        /// Write all that is typed and printed to `.abel/sessions`
+        #[arg(long)]
+        log: bool,
         #[command(flatten)]
         access: Access,
+    },
+    /// Show what happened in a session that wrote a log, by default the last one
+    Log {
+        /// A directory in `.abel/sessions`
+        session: Option<PathBuf>,
     },
     /// Run a source file, a component, or the current project
     Run {
@@ -195,9 +203,10 @@ fn main() -> ExitCode {
 
 fn run(command: Command) -> Result<ExitCode> {
     match command {
-        Command::Repl { listen, serve, access } => {
-            return repl::run(&access, listen.as_deref(), serve.as_deref());
+        Command::Repl { listen, serve, log, access } => {
+            return repl::run(&access, listen.as_deref(), serve.as_deref(), log);
         }
+        Command::Log { session } => return repl::show_log(session),
         Command::Test { file, filter, access } => {
             return test::run(file.as_deref(), &filter, &access);
         }

@@ -116,31 +116,60 @@ fn read(stream: TcpStream, token: &str, door: &Door) {
     }
     let (ear, events) = queue(LIMIT);
     let client: Client = door.join(Role::Guest, ear);
-    std::thread::spawn(move || write(writer, events));
+    let own = client.id();
+    std::thread::spawn(move || write(writer, events, own));
     while let Some(Ok(request)) = next() {
         if request.get("op") == Some(&json!("interrupt")) {
             client.interrupt();
             continue;
         }
         let text = |name: &str| request.get(name).and_then(Value::as_str).map(str::to_owned);
+        let number = |name: &str| request.get(name).and_then(Value::as_u64);
+        let id = request.get("id").cloned().unwrap_or_default().to_string();
+        if request.get("op") == Some(&json!("subscribe")) {
+            client.subscribe(id, number("after"));
+            continue;
+        }
         client.send(Request {
-            id: request.get("id").cloned().unwrap_or_default().to_string(),
+            id,
             namespace: text("namespace"),
+            // No session gets to a revision that is larger.
+            expected: number("expected").map(|number| number.try_into().unwrap_or(u32::MAX)),
             action: action(&request).unwrap_or_else(Action::Reject),
         });
     }
 }
 
 /// Sends an editor what it should know, until it leaves or is too far behind.
-fn write(mut stream: TcpStream, events: Events) {
+fn write(mut stream: TcpStream, events: Events, own: u64) {
+    let mut is_subscribed = false;
     for event in events {
-        let mut lines = String::new();
-        for mut message in messages(&event) {
-            if let Some(id) = &event.request {
+        is_subscribed |= matches!(event.what, What::Done(Ok(Answer::Subscribed { .. })));
+        // Others don't expect it.
+        if !is_subscribed && event.client.is_none() && matches!(event.what, What::Output(..)) {
+            continue;
+        }
+        let mut all = messages(&event);
+        for message in &mut all {
+            if let Some(client) = event.client.filter(|client| *client != own) {
+                message["client"] = client.into();
+            } else if let Some(id) = &event.request {
                 message["id"] = serde_json::from_str(id).expect("it was written as JSON");
             }
-            lines += &format!("{message}\n");
         }
+        if !is_subscribed && matches!(event.what, What::Done(Ok(Answer::Evaluated { .. }))) {
+            for message in &mut all {
+                message.as_object_mut().expect("all messages are").remove("revision");
+            }
+        }
+        // Who goes on after this position has all messages of the event.
+        if is_subscribed
+            && let Some(last) = all.last_mut()
+            && let Some(position) = event.position
+        {
+            last["position"] = position.into();
+        }
+        let lines: String = all.iter().map(|message| format!("{message}\n")).collect();
         if stream.write_all(lines.as_bytes()).is_err() {
             break;
         }
@@ -189,6 +218,17 @@ fn messages(event: &Event) -> Vec<Value> {
             all
         }
         What::Diagnostic(one) => vec![json!({"diagnostic": show_diagnostic(one)})],
+        What::Rejected(all) | What::Failed(all) => {
+            all.iter().map(|one| json!({"diagnostic": show_diagnostic(one)})).collect()
+        }
+        What::Submitted(form) => vec![json!({
+            "submitted": form.text,
+            "namespace": form.namespace,
+            "file": form.file,
+            "line": form.line,
+            "column": form.column,
+            "load": form.is_file,
+        })],
         What::Output(Stream::Output, text) => vec![json!({"out": text})],
         What::Output(Stream::Error, text) => vec![json!({"err": text})],
         What::Done(result) => {
@@ -200,9 +240,13 @@ fn messages(event: &Event) -> Vec<Value> {
             vec![last]
         }
         // The prompt shows these.
-        What::Denied(_) | What::NoHandler | What::HandlerBroken(_) | What::HandlerFailed(_) => {
-            Vec::new()
-        }
+        What::Denied(_)
+        | What::NoHandler
+        | What::HandlerBroken(_)
+        | What::HandlerFailed(_)
+        | What::LogFailed(_) => Vec::new(),
+        // These are only for the log.
+        What::Started { .. } | What::Read { .. } | What::Prepared { .. } => Vec::new(),
     }
 }
 
@@ -224,7 +268,20 @@ fn show_outcome(outcome: &Outcome) -> Option<Value> {
 
 fn show_answer(answer: &Answer) -> Value {
     match answer {
-        Answer::Evaluated { ok, namespace, .. } => json!({"ok": ok, "namespace": namespace}),
+        Answer::Evaluated { ok, namespace, revision, .. } => {
+            json!({"ok": ok, "namespace": namespace, "revision": revision})
+        }
+        Answer::Stale(revision) => json!({
+            "ok": false,
+            "revision": revision,
+            "problem": format!("definitions have changed; the session is at revision {revision}"),
+        }),
+        Answer::Subscribed { client, revision, last, is_complete } => json!({
+            "client": client,
+            "revision": revision,
+            "last": last,
+            "complete": is_complete,
+        }),
         Answer::Type(ty) => json!({"type": ty}),
         Answer::Found(Some(found)) => json!({"found": show_found(found)}),
         Answer::Names(all) => {

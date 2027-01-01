@@ -123,7 +123,7 @@ fn interrupts_stop_only_what_the_client_started() {
         let (all, result) = a.wait(&id);
         assert!(matches!(result, Ok(Answer::Evaluated { ok: false, .. })));
         let interrupted =
-            |what: &What| matches!(what, What::Diagnostic(d) if d.message == "interrupted");
+            |what: &What| matches!(what, What::Failed(all) if all[0].message == "interrupted");
         assert!(all.iter().any(interrupted), "{all:?}");
         assert!(matches!(b.wait(&waits).1, Ok(Answer::Evaluated { ok: true, .. })));
     });
@@ -203,8 +203,8 @@ fn places_are_those_of_the_file() {
             Code { line: 7, column: 3, start: 4, ..Code::new("a.abel", "(f)\n  (quot 1 0)") };
         let id = owner.send(Action::Eval { code, goes_on: false, has_commands: false });
         let (all, _) = owner.wait(&id);
-        let [What::Diagnostic(found)] = &all[..] else { panic!("{all:?}") };
-        let place = &found.places[0];
+        let [What::Failed(found)] = &all[..] else { panic!("{all:?}") };
+        let place = &found[0].places[0];
         assert_eq!((&*place.file, place.line, place.column), ("a.abel", 8, 3));
         assert_eq!(place.excerpt, "  (quot 1 0)");
     });

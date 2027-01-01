@@ -89,6 +89,9 @@ impl fmt::Display for Evaluated {
     }
 }
 
+/// Is told what the compiler knows after a change, and the patch for it.
+pub type Observer = Box<dyn FnMut(&Compiler, &Patch)>;
+
 /// A running program that grows one form at a time: a compiler, and a runtime that gets what this
 /// makes as patches.
 pub struct Session {
@@ -98,6 +101,8 @@ pub struct Session {
     failures: Vec<Diagnostic>,
     warnings: Vec<Diagnostic>,
     interrupter: Interrupter,
+    /// Is told about each change before its code runs.
+    pub observer: Option<Observer>,
     /// The function that answers HTTP requests.
     pub(crate) served: Option<String>,
 }
@@ -151,6 +156,7 @@ impl Session {
             failures: Vec::new(),
             warnings: Vec::new(),
             interrupter,
+            observer: None,
             served: None,
         })
     }
@@ -330,6 +336,9 @@ impl Session {
         self.runtime.listen();
         self.explain_failures();
         let pending = self.compiler.prepare(change).map_err(Error::Compile)?;
+        if let Some(observe) = &mut self.observer {
+            observe(&self.compiler, &pending.patch);
+        }
         let result = match cfg!(debug_assertions) {
             // Nothing else may reach the runtime than what can be stored and sent.
             true => {

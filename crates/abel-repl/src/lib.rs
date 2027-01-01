@@ -4,12 +4,18 @@
 mod client;
 mod engine;
 mod event;
+mod files;
+mod hub;
+mod log;
 mod queue;
 mod request;
 
 pub use client::{Client, Door, Listener, Role};
 pub use engine::Engine;
-pub use event::{Answer, Broken, Command, Event, Found, Outcome, Stream, What};
+pub use event::{
+    Answer, Broken, Command, Event, Found, Granted, Outcome, Position, Stream, Submitted, What,
+};
+pub use files::{DIRECTORY, last_log, read_log, unfinished};
 pub use queue::{Events, LIMIT, Queue, queue};
 pub use request::{Action, Code, Request};
 

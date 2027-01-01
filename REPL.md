@@ -89,7 +89,7 @@ apply one change, given the patches before it. It is `Patch` in `abel-compiler/s
 | `details` | For traps and repairs: sites, tags, holders and restores |
 
 What changed for people (what is defined, what broke and why, warnings) is still in the `Unit` that
-the compiler keeps next to the patch. The log (section 6) needs it as data, so R3 adds it.
+the compiler keeps next to the patch. The log (section 6) has the text of each change instead.
 
 ### 4.1 Who needs what
 
@@ -141,11 +141,10 @@ the crate.
 ## 5. The engine
 
 The engine owns the compiler, the runtime and the log, on one thread. It takes one request at a time,
-and lets tasks go on between them. R2 built it in `abel-repl`, without the log.
+and lets tasks go on between them. R2 built it in `abel-repl`, and R3 added the log.
 
 **The goal is one interface for all uses:** the prompt, piped input, editors, `abel test` and later
-frontends. Two parts are still missing. Code from the terminal uses the standard streams directly until
-R3 is done, and `abel test` uses `Session`.
+frontends. One part is still missing: `abel test` uses `Session`.
 
 ### 5.1 Requests
 
@@ -170,7 +169,7 @@ terminal into requests.
 
 A client has a namespace and a queue of events. `*1` stays one value for the session.
 
-- All clients can see all events, and a frontend chooses what to show. Output of an evaluation has the
+- All clients that subscribe see all events, and a frontend chooses what to show. Output of an evaluation has the
   id of its request, and that of a task has none.
 - `subscribe(after)` gives the events after a position, first old ones and then new ones. A client that
   reconnects passes the last position that it saw.
@@ -220,8 +219,9 @@ Requests are what somebody wants. Events are what happened. Only events are in t
 
 | Event | Has |
 |---|---|
-| `started` | Versions of Abel and Wasmtime, project, grants, hash of the configuration |
-| `submitted` | Client, request, namespace, place, text of the form |
+| `started` | Version of Abel, revision, grants |
+| `submitted` | Client, request, namespace, place, text of the form or file |
+| `read` | A file that something needs, with its text |
 | `rejected` | Diagnostics. Nothing changed |
 | `prepared` | The patch, by its hash |
 | `evaluated` | The value as text, its type, or what was defined; what broke |
@@ -229,31 +229,35 @@ Requests are what somebody wants. Events are what happened. Only events are in t
 | `wrote` | Text for `out` or `err`, and for which request |
 | `task-failed`, `tasks-cancelled` | The diagnostic |
 | `components-restarted` | Why. Calls and streams are gone |
+| `log-failed` | Why nothing more is written to files |
 | `imaged` | An image, by its hash |
 | `forked`, `switched` | From which position, and to which branch |
 | `built` | What the shadow found, for which revision |
 
-Each has a position, a time and a branch. `submitted` is written before anything is compiled, and
+The names of events in the code differ a little. R3 built all down to `log-failed`, except for
+`components-restarted`.
+
+Each has a position, a time and, from R5, a branch. `submitted` is written before anything is compiled, and
 `prepared` before anything runs. If the process dies in between, the log shows a form whose end isn't
 known. **It is never evaluated again by itself,** because it may have had effects.
 
-`load` is one change, as now, with the hash of each file that it read. The log keeps those texts,
-since the files will be different later.
+`load` is one change, as now. The log keeps the texts of the files that it read, since they will be
+different later.
 
 ### 6.2 Where it is
 
-In memory by default, with a limit: old output is dropped first, then patches that are older than the
-oldest image. `abel repl --log` also writes it to `.abel/sessions/<id>/`:
+In memory by default, with a limit: old output is dropped first, then the oldest events. Patches are only
+kept in files. `abel repl --log` also writes it to `.abel/sessions/<id>/`:
 
 - `log.jsonl`, one event per line, only ever appended to
-- `blobs/<hash>` for patches, texts and images
+- `blobs/<hash>` for patches and images
 
 The source text is the truth, and patches are a cache: they are only used by the same version of Abel
 and are otherwise made again. That works because compiling the same text twice gives the same bytes.
 
 A log has what was typed and printed, and an image has all of memory, which can include passwords and
 customers' data. So writing is off unless it is asked for, only the user can read the files, and
-`.abel/` belongs in `.gitignore`. There is no promise that secrets are found and removed.
+`.abel/` has a `.gitignore` for itself. There is no promise that secrets are found and removed.
 
 ### 6.3 Projections
 
@@ -602,7 +606,7 @@ Each can be merged by itself and leaves `abel repl` working.
 | R0 (done) | Prototypes: adapters (10.5), and an image that is restored in a new store | The findings are written down, with a decision for each. Both go on |
 | R1 (done) | The patch, with commit and abort | The runtime doesn't name `State` or `Compiler`. All tests pass, and the times of 10.2 in DESIGN.md hold |
 | R2 (done) | The engine. Terminal and editors use it | There is one evaluation loop. The tests of protocol 1 pass unchanged |
-| R3 | The log, subscriptions, `--log` | A client that reconnects misses nothing. A process that is killed leaves a log that can be read |
+| R3 (done) | The log, subscriptions, `--log` | A client that reconnects misses nothing. A process that is killed leaves a log that can be read |
 | R4 | The shadow, `:repl/build` | The time to evaluate a form is the same with and without it |
 | R5 | Images, forks, undo | The corpus gives the same results if each session is restored from an image after every form |
 | R6 | MCP | An agent can evaluate, fork and undo, and the engine didn't change for it |

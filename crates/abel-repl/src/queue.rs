@@ -7,8 +7,6 @@ use std::sync::{Arc, Condvar, Mutex};
 
 /// How many bytes of events a client can be behind.
 pub const LIMIT: usize = 64 << 20;
-/// What an event counts for, besides the text that a program wrote.
-const EVENT: usize = 1 << 10;
 /// Output is put together up to this size.
 const PIECE: usize = 64 << 10;
 
@@ -41,13 +39,6 @@ pub fn queue(limit: usize) -> (Queue, Events) {
     (Queue { shared: shared.clone(), limit }, Events(shared))
 }
 
-fn size(event: &Event) -> usize {
-    match &event.what {
-        What::Output(_, text) => EVENT + text.len(),
-        _ => EVENT,
-    }
-}
-
 impl Listener for Queue {
     fn hear(&mut self, event: Event) -> bool {
         let mut state = self.shared.state.lock().unwrap();
@@ -56,14 +47,18 @@ impl Listener for Queue {
         }
         // Programs often write a few characters at a time.
         if let What::Output(stream, text) = &event.what
-            && let Some(Event { request, what: What::Output(last, all) }) = state.events.back_mut()
-            && (&*request, &*last) == (&event.request, stream)
+            && let Some(before) = state.events.back_mut()
+            && (before.client, &before.request) == (event.client, &event.request)
+            && let What::Output(last, all) = &mut before.what
+            && last == stream
             && all.len() + text.len() <= PIECE
         {
             all.push_str(text);
+            // Who goes on after this one has seen all of it.
+            (before.position, before.time) = (event.position, event.time);
             state.size += text.len();
         } else {
-            state.size += size(&event);
+            state.size += event.size();
             state.events.push_back(event);
         }
         if state.size > self.limit {
@@ -91,7 +86,7 @@ impl Iterator for Events {
         let waits = |state: &mut State| state.events.is_empty() && !state.is_closed;
         let mut state = self.0.changed.wait_while(state, waits).unwrap();
         let event = state.events.pop_front()?;
-        state.size -= size(&event);
+        state.size -= event.size();
         Some(event)
     }
 }

@@ -15,6 +15,9 @@ const CANCELLED: u32 = 2;
 /// Nothing has happened yet.
 pub const BLOCKED: u32 = u32::MAX;
 
+/// What a read returns at the end of input. More can come later, such as for somebody else.
+const ENDED: u32 = 3;
+
 /// The number of the stream from standard input, which no other stream has.
 pub const INPUT: u32 = 1;
 /// How many bytes are read at most.
@@ -41,7 +44,7 @@ pub struct Streams {
 }
 
 pub enum Input {
-    /// That of this process.
+    /// What comes while the session does something else, by default that of this process.
     Process(Ready),
     Other(Box<dyn Read + Send>),
 }
@@ -81,17 +84,47 @@ fn retry(mut action: impl FnMut() -> std::io::Result<usize>) -> std::io::Result<
     }
 }
 
-/// The standard input of this process.
-#[derive(Clone, Default)]
+/// Where input comes from.
+pub trait Source: Send + Sync {
+    /// Reads what is there, at most `count` bytes, without waiting. Returns `None` if nothing is yet,
+    /// and no bytes at the end.
+    fn read(&self, count: usize) -> Option<std::io::Result<Vec<u8>>>;
+}
+
+/// Input that may not be there yet.
+#[derive(Clone)]
 pub struct Ready {
     /// Whether the prompt reads from the same terminal now, so that nothing else may.
     pub at_prompt: Arc<AtomicBool>,
+    pub source: Arc<dyn Source>,
+}
+
+impl Default for Ready {
+    fn default() -> Self {
+        Self::new(Arc::new(Process))
+    }
 }
 
 impl Ready {
-    /// Reads what is there, without a buffer because of the prompt.
+    pub fn new(source: Arc<dyn Source>) -> Self {
+        Self { at_prompt: Arc::default(), source }
+    }
+
     pub fn read(&self, count: usize) -> Option<std::io::Result<Vec<u8>>> {
-        if self.at_prompt.load(Ordering::SeqCst) || !is_ready() {
+        if self.at_prompt.load(Ordering::SeqCst) {
+            return None;
+        }
+        self.source.read(count)
+    }
+}
+
+/// The standard input of this process.
+pub struct Process;
+
+impl Source for Process {
+    /// This has no buffer because of the prompt.
+    fn read(&self, count: usize) -> Option<std::io::Result<Vec<u8>>> {
+        if !is_ready() {
             return None;
         }
         let mut bytes = vec![0; count];
@@ -168,17 +201,20 @@ impl Streams {
             },
             "input_cancel" => CANCELLED,
             "can_wait_here" => 1,
+            // Writes are over at once, so an interrupt came before the program took note of this one.
+            // What it was writing is given up.
+            "poll_here" | "wait_here" => CLOSED,
             _ => unreachable!("nothing has to wait for these streams"),
         };
         Ok(Some(Val::I32(result as i32)))
     }
 }
 
-/// Puts what was read into memory. Returns what the canonical ABI does. After a failure, as at
-/// the end, there is nothing more to come.
+/// Puts what was read into memory. Returns what the canonical ABI does, except at the end. A failure
+/// is like the end.
 pub fn store_input(memory: &mut [u8], to: u32, read: &std::io::Result<Vec<u8>>) -> Result<u32> {
     let Some(bytes) = read.as_ref().ok().filter(|bytes| !bytes.is_empty()) else {
-        return Ok(CLOSED);
+        return Ok(ENDED);
     };
     let room = memory.get_mut(to as usize..).and_then(|room| room.get_mut(..bytes.len()));
     room.ok_or(wasmtime::Trap::MemoryOutOfBounds)?.copy_from_slice(bytes);

@@ -177,6 +177,7 @@ know. `protocol` changes when they can't go on as before.
 | `memory` | | What is in memory: `values`, `handles`, `circles` and what is `lost` |
 | `cancel` | | Cancels the session's tasks |
 | `interrupt` | | Stops what this client is evaluating. It isn't answered |
+| `subscribe` | maybe `after` | Brings what all clients do. See [below](#following-a-session) |
 
 All of them can have a `namespace`. Without it, a client stays in the one it was in, which starts as
 the prompt's and which `ns` and `load` change. The namespace must be loaded, unless the code
@@ -198,6 +199,32 @@ While something is evaluated, these come before the last answer:
 
 `suspends` is `never`, `may`, or `depends` if it is up to the functions that are passed. It is only
 there for functions.
+
+### Following a session
+
+A client that sends `subscribe` hears what the prompt and all other clients do, and what tasks write
+between requests. It doesn't wait for its turn.
+
+```json
+→ {"id": 3, "op": "subscribe", "after": 12}
+← {"id": 3, "done": true, "client": 4, "revision": 2, "last": 15, "complete": true}
+← {"client": 1, "submitted": "(def x 1)", "namespace": "user", "file": "…", "line": 1, "column": 1, "load": false, "position": 13}
+← {"client": 1, "defined": "x", "type": "s64", "position": 14}
+← {"client": 1, "done": true, "ok": true, "namespace": "user", "revision": 2, "position": 15}
+```
+
+- `position` counts what happens in the session. Messages with one come in that order, each once. Not
+  every position has a message. After a new connection, `after` is the last one that the client saw. With
+  0, it gets everything from the start, and without `after` only what is new. If `complete` is false,
+  the session no longer has all of it.
+- `client` is who did it, if it wasn't this client, whose messages have the `id` as always. Its own number
+  is in the answer. What nobody asked for has neither.
+- `submitted` is a form that is evaluated next, or with `load` the text of a file.
+
+`revision` is the number of the last change of definitions. `eval`, `load` and every other request can
+have an `expected` revision. If definitions have changed since, nothing is done, and the answer has
+`"ok": false`, a `problem` and the `revision` of now. So a client doesn't overwrite what somebody else
+changed.
 
 A `diagnostic` has a `severity`, which is `error` or `warning`, a `message`, `notes`, the text that
 the prompt would show as `rendered`, and `places`, with the most important one first. A place has

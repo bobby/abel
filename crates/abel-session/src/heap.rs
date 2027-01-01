@@ -281,6 +281,10 @@ impl Heap<'_> {
         let (mut links, mut weak) = (HashSet::new(), HashSet::new());
         let (mut handles, mut parts) = (HashSet::new(), HashMap::new());
         while let Some((address, contents)) = open.pop() {
+            // A value that wasn't computed yet when a trap came.
+            if address == 0 {
+                continue;
+            }
             let count = counts.entry(address).or_insert(0);
             *count += 1;
             if *count > 1 || freed.contains(&address) {

@@ -16,6 +16,13 @@ impl Drop for Session {
 }
 
 impl Session {
+    /// Ends the process at once.
+    #[allow(dead_code)]
+    pub fn kill(&mut self) {
+        self.process.kill().unwrap();
+        self.process.wait().unwrap();
+    }
+
     pub fn new(files: &[(&str, &str)], arguments: &[&str]) -> Self {
         let directory = tempfile::tempdir().unwrap();
         for (path, text) in files {

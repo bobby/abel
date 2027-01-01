@@ -5,9 +5,10 @@ use crate::{Access, Result, hint, plain, use_color, warn};
 use abel_compiler::NoLoader;
 use abel_repl::{
     Action, Answer, Broken, Client, Code, Command, Engine, Event, Listener, Outcome, Request, Role,
-    What, is_unfinished,
+    Stream, What, is_unfinished,
 };
 use abel_session::heap::{Memory, Usage};
+use abel_session::standard::{Process, Source};
 use abel_session::{Project, Session};
 use abel_wit::Packages;
 use rustyline::error::ReadlineError;
@@ -72,20 +73,29 @@ fn open_session(color: bool) -> Result<Session> {
 }
 
 /// Starts a session. With `listen`, editors can connect to that address, and with `web`, the
-/// session's handler answers HTTP requests there.
-pub fn run(access: &Access, listen: Option<&str>, web: Option<&str>) -> Result<ExitCode> {
+/// session's handler answers HTTP requests there. With `log`, all that happens is written to files.
+pub fn run(
+    access: &Access,
+    listen: Option<&str>,
+    web: Option<&str>,
+    log: bool,
+) -> Result<ExitCode> {
     let interactive = std::io::stdin().is_terminal();
     let color = use_color(std::io::stdout());
     let mut session = open_session(color)?;
     access.grant(session.host())?;
     let interrupter = session.interrupter();
     let mut engine = Engine::new(session);
+    if log {
+        let directory = engine.record(&project_directory()?);
+        let directory = directory.map_err(|e| plain(format!("can't write a log: {e}")))?;
+        eprintln!(
+            "All that is typed and printed is written to {}, also passwords.",
+            directory.display()
+        );
+    }
     let server = match listen {
-        Some(address) => {
-            let current = std::env::current_dir().map_err(plain)?;
-            let directory = Project::find(&current).unwrap_or(current);
-            Some(Server::new(address, &directory)?)
-        }
+        Some(address) => Some(Server::new(address, &project_directory()?)?),
         None => None,
     };
     let remover = server.as_ref().map(Server::remover);
@@ -153,6 +163,37 @@ pub fn run(access: &Access, listen: Option<&str>, web: Option<&str>) -> Result<E
     result.map(|()| ExitCode::SUCCESS)
 }
 
+/// The directory of the project, or else the current one.
+fn project_directory() -> Result<PathBuf> {
+    let current = std::env::current_dir().map_err(plain)?;
+    Ok(Project::find(&current).unwrap_or(current))
+}
+
+/// Shows what happened in a session whose log is in a directory. Without one, it is the last session
+/// of this project.
+pub fn show_log(directory: Option<PathBuf>) -> Result<ExitCode> {
+    let directory = match directory {
+        Some(directory) => directory,
+        None => abel_repl::last_log(&project_directory()?)
+            .map_err(plain)?
+            .ok_or_else(|| plain("no session has a log here; `abel repl --log` writes one"))?,
+    };
+    let events = abel_repl::read_log(&directory)
+        .map_err(|e| plain(format!("can't read the log in {}: {e}", directory.display())))?;
+    let mut screen = Screen { color: use_color(std::io::stdout()), ..Screen::default() };
+    for event in &events {
+        match &event.what {
+            What::Submitted(form) if form.is_file => println!("; loads {}", form.file),
+            What::Submitted(form) => println!("{}=> {}", form.namespace, form.text),
+            what => _ = screen.show(what.clone()),
+        }
+    }
+    if abel_repl::unfinished(&events).is_some() {
+        println!("; The session ended while this ran. It may have had effects.");
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 /// What is shown, and what waits for that.
 #[derive(Default)]
 struct Screen {
@@ -172,9 +213,16 @@ impl Screen {
         self.unseen.drain(..).for_each(|text| println!("{text}"));
     }
 
-    /// Shows what a request of the terminal led to.
-    fn show(&mut self, what: What) {
+    /// Shows what a request of the terminal led to. Returns whether that is still possible.
+    fn show(&mut self, what: What) -> bool {
         match what {
+            What::Output(stream, text) => {
+                let result = match stream {
+                    Stream::Output => print(std::io::stdout().lock(), &text),
+                    Stream::Error => print(std::io::stderr().lock(), &text),
+                };
+                return result.is_ok();
+            }
             What::Evaluated { outcome, broken } => {
                 match outcome {
                     Outcome::Value { text, .. } | Outcome::Type(text) => println!("{text}"),
@@ -188,6 +236,7 @@ impl Screen {
             What::Diagnostic(one) if one.is_warning => self.warnings.push(one.render(self.color)),
             what => self.describe(&what).iter().for_each(|text| println!("{text}")),
         }
+        true
     }
 
     fn show_broken(&self, broken: &[Broken]) {
@@ -212,15 +261,27 @@ impl Screen {
             What::NoHandler => {
                 "note: requests wait until there is a function with `^:http-handler`".to_owned()
             }
-            What::HandlerBroken(all) => {
+            What::HandlerBroken(all) | What::Rejected(all) | What::Failed(all) => {
                 all.iter().map(|one| one.render(self.color)).collect::<Vec<_>>().join("\n")
             }
             What::HandlerFailed(error) => {
                 plain(format!("the handler returned the error `{error}`"))
             }
-            What::Evaluated { .. } | What::Output(..) | What::Done(_) => return None,
+            What::LogFailed(problem) => plain(problem),
+            What::Started { .. }
+            | What::Submitted(_)
+            | What::Read { .. }
+            | What::Prepared { .. }
+            | What::Evaluated { .. }
+            | What::Output(..)
+            | What::Done(_) => return None,
         })
     }
+}
+
+fn print(mut to: impl std::io::Write, text: &str) -> std::io::Result<()> {
+    to.write_all(text.as_bytes())?;
+    to.flush()
 }
 
 /// What the terminal waits for.
@@ -243,7 +304,8 @@ impl Listener for Printer {
             (What::Done(result), _) => {
                 return self.signals.send(Signal::Done(Box::new(result))).is_ok();
             }
-            (what, Some(_)) => screen.show(what),
+            // What a task writes doesn't wait, as if it were a program of its own.
+            (what, Some(_)) | (what @ What::Output(..), None) => return screen.show(what),
             (what, None) => {
                 screen.has_failures |= matches!(&what, What::Diagnostic(one) if !one.is_warning);
                 let text = screen.describe(&what);
@@ -254,6 +316,10 @@ impl Listener for Printer {
             }
         }
         true
+    }
+
+    fn input(&mut self, count: usize) -> Option<std::io::Result<Vec<u8>>> {
+        Process.read(count)
     }
 
     fn rest(&mut self, namespace: &str) {

@@ -53,6 +53,7 @@ abel lint fact.abel                      # finds likely mistakes
 abel lsp                                 # helps your editor with all of that
 abel repl                                # evaluates forms as you type them
 abel repl --serve                        # and answers HTTP requests with what you define
+abel repl --log                          # and writes what happens to files, which `abel log` shows
 ```
 
 A program starts with the function that is marked `^:main`. It works wherever WASI 0.3 does:

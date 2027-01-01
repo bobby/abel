@@ -1,24 +1,69 @@
 //! What clients hear. All of it is data that can be stored and sent, and that can be shown without
 //! the session.
 
-use abel_compiler::{Description, Suspends};
+use crate::hub::Cause;
+use abel_compiler::{Description, Revision, Suspends};
 use abel_session::heap::Memory;
 use abel_session::wasi::Access;
 use abel_syntax::{Diagnostic, Located, Place, Sources};
 use serde::{Deserialize, Serialize};
 
+/// The place of an event in the log, counting from 1.
+pub type Position = u64;
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Event {
-    /// The request that led to it. Nobody asked for what has none, such as the failure of a task.
+    /// Answers to questions have none, because they change nothing and aren't in the log.
+    pub position: Option<Position>,
+    /// When it was logged, in milliseconds since 1970.
+    pub time: u64,
+    /// The client that led to it, and its request. Nobody asked for what has none, such as the failure
+    /// of a task.
+    pub client: Option<u64>,
     pub request: Option<String>,
     pub what: What,
 }
 
+/// What an event counts for, besides the texts in it.
+const SIZE: usize = 1 << 10;
+
+impl Event {
+    pub(crate) fn new(cause: Option<&Cause>, what: What) -> Self {
+        let client = cause.map(|cause| cause.client);
+        let request = cause.map(|cause| cause.request.clone());
+        Self { position: None, time: 0, client, request, what }
+    }
+
+    /// About how many bytes it takes.
+    pub(crate) fn size(&self) -> usize {
+        SIZE + match &self.what {
+            What::Output(_, text) | What::Read { text, .. } => text.len(),
+            What::Submitted(submitted) => submitted.text.len(),
+            What::Evaluated { outcome: Outcome::Value { text, .. }, .. } => text.len(),
+            _ => 0,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum What {
+    /// The session started, with this version of Abel.
+    Started { abel: String, revision: Revision, granted: Granted },
+    /// A form or file is next. `Evaluated`, `Rejected` or `Failed` says how it ended.
+    Submitted(Submitted),
+    /// A file was read because something needs it.
+    Read { file: String, text: String },
+    /// The code of a change is about to run. If the log is written to files, this has the hash of the
+    /// patch.
+    Prepared { revision: Revision, patch: Option<String> },
     /// A form was evaluated, or a file was loaded. That can break functions.
     Evaluated { outcome: Outcome, broken: Vec<Broken> },
-    /// An error or a warning. What may be a mistake in a form comes before its outcome.
+    /// It doesn't compile, and nothing has changed.
+    Rejected(Vec<Located>),
+    /// It was stopped while it ran. Definitions are as before, but it can have had effects.
+    Failed(Vec<Located>),
+    /// A failure that isn't the outcome of a form, or a warning. What may be a mistake in a form comes
+    /// before its outcome.
     Diagnostic(Located),
     /// The program wrote this.
     Output(Stream, String),
@@ -30,8 +75,44 @@ pub enum What {
     HandlerBroken(Vec<Located>),
     /// The handler returned this error.
     HandlerFailed(String),
+    /// Nothing more is written to the files of the log, for this reason.
+    LogFailed(String),
     /// The request is done. If it couldn't be done at all, this says why.
     Done(Result<Answer, String>),
+}
+
+impl What {
+    /// Whether it is only for those who want to know all that happens.
+    pub(crate) fn is_record(&self) -> bool {
+        use What::*;
+        matches!(self, Started { .. } | Submitted(_) | Read { .. } | Prepared { .. })
+    }
+
+    pub(crate) fn ends_form(&self) -> bool {
+        matches!(self, What::Evaluated { .. } | What::Rejected(_) | What::Failed(_))
+    }
+}
+
+/// What the session was given when it started. The values of variables aren't there.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Granted {
+    pub http: bool,
+    pub net: bool,
+    /// The path, the name for programs, and whether they can change it.
+    pub directories: Vec<(String, String, bool)>,
+    pub variables: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Submitted {
+    pub namespace: String,
+    pub file: String,
+    /// Where the text starts in the file, counting from 1.
+    pub line: usize,
+    pub column: usize,
+    pub text: String,
+    /// Whether the text is that of the whole file, which is loaded.
+    pub is_file: bool,
 }
 
 /// What a form did.
@@ -71,6 +152,20 @@ pub enum Answer {
         namespace: String,
         /// The command that ended the evaluation.
         command: Option<Command>,
+        /// The last change of definitions.
+        revision: Revision,
+    },
+    /// Nothing was done, because the request expected another revision than this one.
+    Stale(Revision),
+    /// All events come from now on. Old ones that were asked for are next.
+    Subscribed {
+        /// The number of this client in events.
+        client: u64,
+        revision: Revision,
+        /// The position of the last event so far.
+        last: Position,
+        /// Whether all old events that were asked for are still there.
+        is_complete: bool,
     },
     /// Nothing if the form has no type, such as `ns`.
     Type(Option<String>),

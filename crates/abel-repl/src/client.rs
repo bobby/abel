@@ -1,6 +1,7 @@
 //! How other threads reach the engine.
 
-use crate::event::Event;
+use crate::event::{Event, Position};
+use crate::hub::{Cause, Now};
 use crate::request::Request;
 use abel_session::Interrupter;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -12,6 +13,12 @@ pub trait Listener: Send {
     /// Returns whether the client still listens.
     fn hear(&mut self, event: Event) -> bool;
 
+    /// What the owner's programs read, as `abel_session::standard::Source` does. The session's input is
+    /// that of its owner, and by default there is none.
+    fn input(&mut self, _count: usize) -> Option<std::io::Result<Vec<u8>>> {
+        Some(Ok(Vec::new()))
+    }
+
     /// The engine has nothing more to say until something happens. `namespace` is the client's.
     fn rest(&mut self, _namespace: &str) {}
 }
@@ -19,13 +26,13 @@ pub trait Listener: Send {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
     /// The one who started the session, such as the terminal. Other clients start in its namespace.
-    /// Its code uses the standard streams of this process. The session ends when it leaves.
+    /// Its programs can read its input. The session ends when it leaves.
     Owner,
     Guest,
 }
 
 pub(crate) enum Message {
-    Joined(u64, Role, Box<dyn Listener>),
+    Joined(u64, Role),
     Request(u64, Request),
     Left(u64),
 }
@@ -35,13 +42,12 @@ pub(crate) enum Message {
 pub struct Door {
     pub(crate) sender: Sender<Message>,
     pub(crate) shared: Arc<Shared>,
+    pub(crate) now: Now,
     pub(crate) interrupter: Interrupter,
 }
 
 #[derive(Default)]
 pub(crate) struct Shared {
-    /// The client whose request is running.
-    pub running: Mutex<Option<u64>>,
     /// Whether the session only lets tasks go on. If it runs a form, waking it would stop that.
     pub is_idle: Mutex<bool>,
     /// Whether there is a message.
@@ -52,7 +58,11 @@ pub(crate) struct Shared {
 impl Door {
     pub fn join(&self, role: Role, listener: impl Listener + 'static) -> Client {
         let id = self.shared.clients.fetch_add(1, Ordering::SeqCst);
-        self.send(Message::Joined(id, role, Box::new(listener)));
+        self.now.hub.lock().unwrap().join(id, Box::new(listener));
+        if role == Role::Owner {
+            *self.now.owner.lock().unwrap() = Some(id);
+        }
+        self.send(Message::Joined(id, role));
         Client { id, door: self.clone() }
     }
 
@@ -74,6 +84,18 @@ pub struct Client {
 }
 
 impl Client {
+    /// Its number in events.
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// From now on, the client hears what all clients do, and first what happened after a position.
+    /// This doesn't wait for its turn. Without a position, it hears only what is new.
+    pub fn subscribe(&self, request: impl Into<String>, after: Option<Position>) {
+        let cause = Cause { client: self.id, request: request.into() };
+        self.door.now.hub.lock().unwrap().subscribe(&cause, after);
+    }
+
     /// Requests of all clients are done one after the other.
     pub fn send(&self, request: Request) {
         self.door.send(Message::Request(self.id, request));
@@ -81,8 +103,8 @@ impl Client {
 
     /// Stops what this client is evaluating. This doesn't wait for its turn.
     pub fn interrupt(&self) {
-        let running = self.door.shared.running.lock().unwrap();
-        if *running == Some(self.id) {
+        let running = self.door.now.running.lock().unwrap();
+        if running.as_ref().is_some_and(|cause| cause.client == self.id) {
             self.door.interrupter.interrupt();
         }
     }

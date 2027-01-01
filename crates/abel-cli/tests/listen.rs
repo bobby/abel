@@ -257,3 +257,78 @@ fn a_new_namespace_starts_with_its_form() {
     assert_eq!((&last["ok"], &last["namespace"]), (&json!(true), &json!("shop")));
     assert_eq!(client.ask(request("price"))[0]["value"], "3");
 }
+
+/// Clients that subscribe learn what others do, and can go on where they were.
+#[test]
+fn subscribers_hear_everything() {
+    let session = Session::new(&[], &[]);
+    let (mut watcher, mut other) = (session.connect(), session.connect());
+    other.eval("(def x 1)");
+    let next = |client: &mut Client| {
+        let mut line = String::new();
+        client.lines.read_line(&mut line).unwrap();
+        serde_json::from_str::<Value>(&line).unwrap()
+    };
+    let answer = watcher.ask(json!({"op": "subscribe", "after": 0})).remove(0);
+    assert_eq!((&answer["done"], &answer["complete"]), (&json!(true), &json!(true)));
+    let own = &answer["client"];
+    let submitted = next(&mut watcher);
+    assert_eq!((&submitted["submitted"], &submitted["line"]), (&json!("(def x 1)"), &json!(1)));
+    assert!(submitted["client"].is_u64() && submitted["client"] != *own);
+    assert_eq!(next(&mut watcher)["defined"], "x");
+    let done = next(&mut watcher);
+    assert_eq!((&done["done"], &done["revision"]), (&json!(true), &answer["revision"]));
+    let last = done["position"].as_u64().unwrap();
+    assert_eq!(last, answer["last"]);
+
+    // Someone who doesn't subscribe hears nothing of it.
+    watcher.send(json!({"op": "eval", "text": "(println 5)"}));
+    let mine = [next(&mut watcher), next(&mut watcher), next(&mut watcher), next(&mut watcher)];
+    assert!(mine.iter().all(|message| message["id"] == watcher.count), "{mine:?}");
+    assert_eq!((&mine[0]["submitted"], &mine[1]["out"]), (&json!("(println 5)"), &json!("5\n")));
+    assert_eq!(other.eval("(+ x 1)"), [json!({"value": "2", "type": "s64"})]);
+
+    // Definitions that someone else changed meanwhile aren't overwritten.
+    let revision = &answer["revision"];
+    other.eval("(def x 2)");
+    let request = json!({"op": "eval", "text": "(def x 3)", "expected": revision});
+    let refused = other.ask(request).remove(0);
+    assert_eq!((&refused["ok"], refused["problem"].is_string()), (&json!(false), true));
+    assert_eq!(other.eval("x")[0]["value"], "2");
+
+    drop(watcher);
+    let mut watcher = session.connect();
+    watcher.ask(json!({"op": "subscribe", "after": last}));
+    let again = next(&mut watcher);
+    assert_eq!((&again["submitted"], &again["client"]), (&json!("(println 5)"), own));
+}
+
+/// The log of a killed session can be read, and says what was running.
+#[test]
+fn killed_sessions_leave_a_log() {
+    let mut session = Session::new(&[], &["--log"]);
+    let mut client = session.connect();
+    client.eval("(println \"on\") (def x 41)");
+    client
+        .send(json!({"op": "eval", "text": "(inc x) (loop [i 0] (if (< i 0) i (recur (inc i))))"}));
+    let mut line = String::new();
+    client.lines.read_line(&mut line).unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    session.kill();
+    let shown = std::process::Command::new(env!("CARGO_BIN_EXE_abel"))
+        .arg("log")
+        .current_dir(session.directory.path())
+        .output()
+        .unwrap();
+    let expected = "user=> (println \"on\")
+on
+unit
+user=> (def x 41)
+; x : s64
+user=> (inc x)
+42
+user=> (loop [i 0] (if (< i 0) i (recur (inc i))))
+; The session ended while this ran. It may have had effects.
+";
+    assert_eq!(String::from_utf8(shown.stdout).unwrap(), expected);
+}

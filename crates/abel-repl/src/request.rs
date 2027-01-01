@@ -1,3 +1,5 @@
+use abel_compiler::Revision;
+
 /// What a client asks for.
 #[derive(Clone, Debug)]
 pub struct Request {
@@ -5,12 +7,14 @@ pub struct Request {
     pub id: String,
     /// The namespace for this request. Without one, the client stays in the one it was in.
     pub namespace: Option<String>,
+    /// If definitions have changed since this revision, nothing is done.
+    pub expected: Option<Revision>,
     pub action: Action,
 }
 
 impl Request {
     pub fn new(id: impl Into<String>, action: Action) -> Self {
-        Self { id: id.into(), namespace: None, action }
+        Self { id: id.into(), namespace: None, expected: None, action }
     }
 }
 

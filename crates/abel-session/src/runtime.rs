@@ -200,6 +200,8 @@ impl Outside {
             Some(running) => running,
             None => self.host.start(&self.packages)?,
         };
+        // An interrupt from before must not stop what starts now, such as a new component.
+        running.store.set_epoch_deadline(1);
         let result = action(&mut self.host, &mut running, &self.packages);
         // After a failure they can't be used again, so they aren't kept.
         match &result {
@@ -229,7 +231,6 @@ fn call_import(
     let mut values = vec![wasmtime::component::Val::Bool(false); signature.has_result() as usize];
     caller.data_mut().with(|host, running, _| {
         host.give(running, &signature, &mut args)?;
-        running.store.set_epoch_deadline(1);
         host.call(&mut running.store, func, &args, &mut values).map_err(|e| failed(import, e))?;
         values.iter_mut().try_for_each(|value| host.take(running, &signature, value))
     })?;

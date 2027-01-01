@@ -1,3 +1,4 @@
 target/
 .abel-repl
 node_modules/
+.abel/

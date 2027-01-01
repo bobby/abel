@@ -377,6 +377,11 @@ impl Compiler {
         }
     }
 
+    /// The last change that was kept.
+    pub fn revision(&self) -> Revision {
+        self.history.committed
+    }
+
     /// Keeps a change whose patch was applied.
     pub fn commit(&mut self, pending: Pending) -> Unit {
         let Pending { patch, unit, .. } = pending;

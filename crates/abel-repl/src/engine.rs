@@ -1,24 +1,27 @@
-use crate::client::{Door, Listener, Message, Role, Shared};
-use crate::event::{Answer, Broken, Command, Event, Found, Outcome, Stream, What, locate};
+use crate::client::{Door, Message, Role, Shared};
+use crate::event::{
+    Answer, Broken, Command, Found, Granted, Outcome, Stream, Submitted, What, locate,
+};
+use crate::files::Files;
+use crate::hub::{Cause, Hub, Now};
 use crate::request::{Action, Code, Request};
-use abel_session::standard::{Input, Streams};
-use abel_session::wasi::Access;
-use abel_session::{Error, Evaluated, Interrupter, Session};
+use abel_compiler::{Compiler, Patch, Revision};
+use abel_session::standard::{Input, Ready, Streams};
+use abel_session::wasi::{self, Access, Written};
+use abel_session::{Error, Evaluated, Session};
 use abel_syntax::{Diagnostic, FileId, Kind, Sources, Symbol, read_one};
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Write;
 use std::net::TcpListener;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, channel};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 /// The largest line or column that code can start at.
 const LAST: usize = 64 << 20;
 
 /// Something can't be done, and this says why.
 type Result<T> = std::result::Result<T, String>;
-
-type Ear = Arc<Mutex<Box<dyn Listener>>>;
 
 /// Owns a session, and does what its clients ask for, one request at a time. Tasks go on between
 /// them.
@@ -28,11 +31,22 @@ pub struct Engine {
     messages: Receiver<Message>,
     clients: BTreeMap<u64, Member>,
     serving: Option<Serving>,
+    /// The last change of definitions.
+    revision: Revision,
+    reading: Arc<Mutex<Reading>>,
+}
+
+/// Logs changes before they run.
+struct Reading {
+    now: Now,
+    /// How many sources were there when they were looked at last.
+    known: usize,
+    /// The file that is being loaded, which is logged already.
+    loads: Option<String>,
 }
 
 struct Member {
     role: Role,
-    ear: Ear,
     namespace: String,
 }
 
@@ -48,8 +62,49 @@ impl Engine {
         session.compiler.keep_last = true;
         let (sender, messages) = channel();
         let (shared, interrupter) = (Arc::<Shared>::default(), session.interrupter());
-        let door = Door { sender, shared, interrupter };
-        Self { session, door, messages, clients: BTreeMap::new(), serving: None }
+        let now = Now { hub: Arc::default(), running: Arc::default(), owner: Arc::default() };
+        let output = |stream| {
+            let (now, interrupter) = (now.clone(), interrupter.clone());
+            crate::hub::Output { now, stream, rest: Vec::new(), interrupter }
+        };
+        let input = Arc::new(crate::hub::Input { now: now.clone(), rest: Mutex::default() });
+        *session.streams() = Streams {
+            output: Box::new(output(Stream::Output)),
+            error: Box::new(output(Stream::Error)),
+            input: Input::Process(Ready::new(input.clone())),
+        };
+        let written = |stream| Written(Arc::new(Mutex::new(output(stream))));
+        session.host().grants.streams = Some(wasi::Streams {
+            input,
+            output: written(Stream::Output),
+            error: written(Stream::Error),
+        });
+
+        let revision = session.compiler.revision();
+        let (abel, granted) = (env!("CARGO_PKG_VERSION").to_owned(), granted(&session));
+        now.hub.lock().unwrap().revision = revision;
+        now.hub.lock().unwrap().log(None, What::Started { abel, revision, granted });
+        let mut reading = Reading { now: now.clone(), known: 0, loads: None };
+        reading.note(&session.compiler);
+        let reading = Arc::new(Mutex::new(reading));
+        let observer = reading.clone();
+        session.observer = Some(Box::new(move |compiler: &Compiler, patch: &Patch| {
+            observer.lock().unwrap().prepared(compiler, patch);
+        }));
+        let door = Door { sender, shared, now, interrupter };
+        Self { session, door, messages, clients: BTreeMap::new(), serving: None, revision, reading }
+    }
+
+    /// Also writes all events to files in the directory of a project. Returns where.
+    pub fn record(&mut self, project: &Path) -> std::io::Result<PathBuf> {
+        let files = Files::new(project)?;
+        let directory = files.directory().to_owned();
+        self.hub().log.write_to(files)?;
+        Ok(directory)
+    }
+
+    fn hub(&self) -> MutexGuard<'_, Hub> {
+        self.door.now.hub.lock().unwrap()
     }
 
     pub fn door(&self) -> Door {
@@ -69,14 +124,14 @@ impl Engine {
         let mut message = self.messages.recv().ok();
         loop {
             match message {
-                Some(Message::Joined(id, role, listener)) => {
+                Some(Message::Joined(id, role)) => {
                     let namespace = self.session.compiler.namespace().to_owned();
-                    let ear = Arc::new(Mutex::new(listener));
-                    self.clients.insert(id, Member { role, ear, namespace });
+                    self.clients.insert(id, Member { role, namespace });
                 }
                 Some(Message::Request(id, request)) => self.handle(id, request),
                 Some(Message::Left(id)) => {
                     let left = self.clients.remove(&id);
+                    self.hub().leave(id);
                     if left.is_some_and(|client| client.role == Role::Owner) {
                         return;
                     }
@@ -84,8 +139,8 @@ impl Engine {
                 None => {}
             }
             self.tell_news();
-            for member in self.clients.values() {
-                member.ear.lock().unwrap().rest(&member.namespace);
+            for (id, member) in &self.clients {
+                self.hub().rest(*id, &member.namespace);
             }
             message = self.next();
         }
@@ -140,70 +195,151 @@ impl Engine {
             locate(&self.session.compiler.sources, &failures).into_iter().map(What::Diagnostic),
         );
         for what in news {
-            self.tell(None, what);
-        }
-    }
-
-    /// Tells all clients except one.
-    fn tell(&self, except: Option<u64>, what: What) {
-        for (_, client) in self.clients.iter().filter(|(id, _)| Some(**id) != except) {
-            client.ear.lock().unwrap().hear(Event { request: None, what: what.clone() });
+            self.hub().log(None, what);
         }
     }
 
     fn handle(&mut self, id: u64, request: Request) {
         let Some(member) = self.clients.get(&id) else { return };
         let before = self.session.compiler.namespace().to_owned();
+        let cause = Cause { client: id, request: request.id };
         let mut reply = Reply {
-            request: request.id,
+            cause: cause.clone(),
             role: member.role,
-            ear: member.ear.clone(),
+            now: self.door.now.clone(),
             namespace: member.namespace.clone(),
-            interrupter: self.door.interrupter.clone(),
             denied: BTreeSet::new(),
+            revision: self.revision,
+            reading: self.reading.clone(),
         };
         let namespace = request.namespace.unwrap_or_else(|| reply.namespace.clone());
-        *self.door.shared.running.lock().unwrap() = Some(id);
-        let result = reply.answer(&mut self.session, &namespace, request.action);
-        *self.door.shared.running.lock().unwrap() = None;
+        *reply.now.running.lock().unwrap() = Some(cause);
+        let result = match request.expected.filter(|expected| *expected != self.revision) {
+            Some(_) => Ok(Answer::Stale(self.revision)),
+            None => reply.answer(&mut self.session, &namespace, request.action),
+        };
+        *reply.now.running.lock().unwrap() = None;
+        self.revision = reply.revision;
+        self.hub().revision = self.revision;
         reply.show_denied(&self.session);
         for access in std::mem::take(&mut reply.denied) {
-            self.tell(Some(id), What::Denied(access));
+            self.hub().tell_others(id, &What::Denied(access));
         }
         // New clients start in the owner's.
         let home = if reply.role == Role::Owner { &reply.namespace } else { &before };
         self.session.compiler.enter(home);
-        reply.send(What::Done(result));
+        // Questions change nothing, so they aren't in the log.
+        match &result {
+            Ok(Answer::Evaluated { .. } | Answer::Cancelled(_) | Answer::Finished(_)) => {
+                reply.send(What::Done(result));
+            }
+            _ => self.hub().tell(&reply.cause, What::Done(result)),
+        }
         if let Some(member) = self.clients.get_mut(&id) {
             member.namespace = reply.namespace;
         }
     }
 }
 
+impl Reading {
+    /// Logs the files of the project that were read since the last time.
+    fn note(&mut self, compiler: &Compiler) {
+        let sources = &compiler.sources;
+        for file in sources.files().skip(self.known) {
+            let name = sources.name(file);
+            let is_new = self.loads.as_deref() != Some(name) && !is_library(compiler, name);
+            if is_new && name.ends_with(".abel") {
+                let (file, text) = (name.to_owned(), sources.text(file).to_string());
+                self.log(What::Read { file, text });
+            }
+        }
+        self.skip(sources);
+    }
+
+    /// What is there now needs no mention.
+    fn skip(&mut self, sources: &Sources) {
+        self.known = sources.files().count();
+    }
+
+    fn log(&self, what: What) {
+        let cause = self.now.running.lock().unwrap().clone();
+        self.now.hub.lock().unwrap().log(cause.as_ref(), what);
+    }
+
+    fn prepared(&mut self, compiler: &Compiler, patch: &Patch) {
+        self.note(compiler);
+        let kept = match self.now.hub.lock().unwrap().log.files() {
+            // The event can't be written either then, which says why.
+            Some(files) => files.keep(&patch.to_bytes()).ok(),
+            None => None,
+        };
+        self.log(What::Prepared { revision: patch.revision, patch: kept });
+    }
+}
+
+fn is_library(compiler: &Compiler, name: &str) -> bool {
+    compiler.state().library_source(&compiler.sources, name).is_some()
+}
+
 /// Answers one request.
 struct Reply {
-    request: String,
+    cause: Cause,
     role: Role,
-    ear: Ear,
+    now: Now,
     /// That of the client after the request.
     namespace: String,
-    interrupter: Interrupter,
     /// What was used without being granted.
     denied: BTreeSet<Access>,
+    /// The last change of definitions.
+    revision: Revision,
+    reading: Arc<Mutex<Reading>>,
 }
 
 impl Reply {
     fn send(&self, what: What) {
-        self.ear.lock().unwrap().hear(Event { request: Some(self.request.clone()), what });
+        self.now.hub.lock().unwrap().log(Some(&self.cause), what);
+    }
+
+    /// Tells only the client.
+    fn tell(&self, sources: &Sources, all: &[Diagnostic]) {
+        let mut hub = self.now.hub.lock().unwrap();
+        locate(sources, all)
+            .into_iter()
+            .for_each(|one| hub.tell(&self.cause, What::Diagnostic(one)));
     }
 
     fn diagnostics(&self, sources: &Sources, all: &[Diagnostic]) {
         locate(sources, all).into_iter().for_each(|one| self.send(What::Diagnostic(one)));
     }
 
+    /// Logs what is about to be compiled, and where it is from.
+    fn submit(&self, session: &Session, (file, at): (FileId, usize), text: &str) {
+        let sources = &session.compiler.sources;
+        let (line, column) = sources.position(file, at as u32);
+        self.send(What::Submitted(Submitted {
+            namespace: session.compiler.namespace().to_owned(),
+            file: sources.name(file).to_owned(),
+            line,
+            column,
+            text: text.to_owned(),
+            is_file: false,
+        }));
+        self.reading.lock().unwrap().skip(sources);
+    }
+
+    /// Logs files that were read for something that didn't compile.
+    fn note_rest(&self, session: &Session) {
+        let mut reading = self.reading.lock().unwrap();
+        reading.note(&session.compiler);
+        reading.loads = None;
+    }
+
     fn error(&self, session: &Session, error: &Error) {
         let all = explain(&session.compiler.sources, error);
-        all.into_iter().for_each(|one| self.send(What::Diagnostic(one)));
+        self.send(match error {
+            Error::Compile(_) => What::Rejected(all),
+            Error::Trap(_) | Error::Exit(_) => What::Failed(all),
+        });
     }
 
     /// Does what a request asks for.
@@ -219,18 +355,30 @@ impl Reply {
         }
         Ok(match action {
             Action::Eval { code, goes_on, has_commands } => {
-                let (ok, command) = self.capture(session, |reply, session| {
+                let (ok, command) = self.without_input(session, |reply, session| {
                     reply.eval(session, &code, goes_on, has_commands)
                 })?;
-                Answer::Evaluated { ok, namespace: self.namespace.clone(), command }
+                let (namespace, revision) = (self.namespace.clone(), self.revision);
+                Answer::Evaluated { ok, namespace, command, revision }
             }
             Action::Load { file, text } => {
-                let ok = self.capture(session, |reply, session| {
+                let ok = self.without_input(session, |reply, session| {
+                    reply.reading.lock().unwrap().loads = Some(file.clone());
+                    reply.send(What::Submitted(Submitted {
+                        namespace: session.compiler.namespace().to_owned(),
+                        file: file.clone(),
+                        line: 1,
+                        column: 1,
+                        text: text.clone(),
+                        is_file: true,
+                    }));
                     let result = session.reload_file(&file, &text);
+                    reply.note_rest(session);
                     reply.show_problems(session);
                     match &result {
                         Ok(all) => {
                             let broken = broken(&session.compiler.sources, all);
+                            reply.revision = session.compiler.revision();
                             reply.send(What::Evaluated { outcome: Outcome::Loaded, broken });
                         }
                         Err(error) => reply.error(session, error),
@@ -240,7 +388,8 @@ impl Reply {
                 if ok {
                     self.namespace = session.compiler.namespace().to_owned();
                 }
-                Answer::Evaluated { ok, namespace: self.namespace.clone(), command: None }
+                let (namespace, revision) = (self.namespace.clone(), self.revision);
+                Answer::Evaluated { ok, namespace, command: None, revision }
             }
             Action::Type(code) => {
                 let (file, text, start) = add_source(session, &code)?;
@@ -248,14 +397,14 @@ impl Reply {
                     Ok(Some((form, _))) => form,
                     Ok(None) => return Err("there is no code in `text`".into()),
                     Err(error) => {
-                        self.diagnostics(&session.compiler.sources, &[error.diagnostic]);
+                        self.tell(&session.compiler.sources, &[error.diagnostic]);
                         return Ok(Answer::Nothing);
                     }
                 };
                 match session.compiler.type_of(&form) {
                     Ok(ty) => Answer::Type(ty),
                     Err(all) => {
-                        self.diagnostics(&session.compiler.sources, &all);
+                        self.tell(&session.compiler.sources, &all);
                         Answer::Nothing
                     }
                 }
@@ -293,8 +442,8 @@ impl Reply {
         })
     }
 
-    /// Lets the code of a guest use the client in place of the standard streams.
-    fn capture<T>(
+    /// Lets the code of a guest see the end of input, while tasks of the owner can still wait for it.
+    fn without_input<T>(
         &mut self,
         session: &mut Session,
         action: impl FnOnce(&mut Self, &mut Session) -> T,
@@ -302,19 +451,10 @@ impl Reply {
         if self.role == Role::Owner {
             return action(self, session);
         }
-        let output = |stream| {
-            let (request, ear) = (self.request.clone(), self.ear.clone());
-            let interrupter = self.interrupter.clone();
-            Box::new(Output { request, ear, stream, rest: Vec::new(), interrupter })
-        };
-        let streams = Streams {
-            output: output(Stream::Output),
-            error: output(Stream::Error),
-            input: Input::Other(Box::new(std::io::empty())),
-        };
-        let before = std::mem::replace(session.streams(), streams);
+        let none = Input::Other(Box::new(std::io::empty()));
+        let before = std::mem::replace(&mut session.streams().input, none);
         let result = action(self, session);
-        *session.streams() = before;
+        session.streams().input = before;
         result
     }
 
@@ -337,7 +477,11 @@ impl Reply {
                 }
                 Ok(None) => return Ok((ok, None)),
                 Err(error) => {
-                    self.diagnostics(&session.compiler.sources, &[error.diagnostic]);
+                    let rest = text[offset..].trim_start();
+                    let start = text.len() - rest.len();
+                    self.submit(session, (file, start), rest.trim_end());
+                    let all = locate(&session.compiler.sources, &[error.diagnostic]);
+                    self.send(What::Rejected(all));
                     return Ok((false, None));
                 }
             };
@@ -348,12 +492,19 @@ impl Reply {
                 let (name, end) = (keyword.name.to_string(), offset - before);
                 return Ok((ok, Some(Command { name, end })));
             }
+            let (start, end) = (form.span.start as usize, form.span.end as usize);
+            self.submit(session, (file, start), &text[start..end]);
             let result = session.eval(&form);
+            self.note_rest(session);
             let mut failed = self.show_problems(session);
             // `ns` changes it.
             self.namespace = session.compiler.namespace().to_owned();
             match result {
                 Ok(evaluated) => {
+                    use abel_session::Outcome as Found;
+                    if !matches!(evaluated.outcome, Found::Value(_) | Found::Type(_)) {
+                        self.revision = session.compiler.revision();
+                    }
                     let broken = broken(&session.compiler.sources, &evaluated.broken);
                     self.send(What::Evaluated { outcome: outcome(session, evaluated), broken });
                 }
@@ -386,38 +537,17 @@ impl Reply {
     }
 }
 
-/// Sends what a program writes to the client that started it.
-struct Output {
-    request: String,
-    ear: Ear,
-    stream: Stream,
-    /// The start of a character whose end hasn't been written.
-    rest: Vec<u8>,
-    interrupter: Interrupter,
-}
-
-impl Write for Output {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.rest.extend(bytes);
-        let whole = match std::str::from_utf8(&self.rest) {
-            Err(error) if error.error_len().is_none() => error.valid_up_to(),
-            _ => self.rest.len(),
-        };
-        let text: Vec<u8> = self.rest.drain(..whole).collect();
-        if !text.is_empty() {
-            let text = String::from_utf8_lossy(&text).into_owned();
-            let what = What::Output(self.stream, text);
-            let event = Event { request: Some(self.request.clone()), what };
-            if !self.ear.lock().unwrap().hear(event) {
-                // Nobody could stop a program that writes forever.
-                self.interrupter.interrupt();
-            }
-        }
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
+fn granted(session: &Session) -> Granted {
+    let grants = session.grants();
+    let directories = grants.dirs.iter().map(|directory| {
+        let wasi::Directory { path, name, writable } = directory;
+        (path.display().to_string(), name.clone(), *writable)
+    });
+    Granted {
+        http: grants.http,
+        net: grants.net,
+        directories: directories.collect(),
+        variables: grants.env.iter().map(|(name, _)| name.clone()).collect(),
     }
 }
 

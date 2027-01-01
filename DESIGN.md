@@ -1733,10 +1733,32 @@ how that looks.
   waits there may be waiting for an editor's code.
 - Each client has its own namespace. `*1` is the same for all.
 - A request says whether to go on with the next form after one fails. The prompt does, and editors don't.
-- The terminal gets its events on the engine's thread, and its code uses the standard streams directly,
-  so that both are in order. Others get them through a queue, and the session never waits for them. A
-  client that is 64 MB behind is disconnected, and what it was evaluating is stopped.
+- The terminal gets its events on the engine's thread. Others get them through a queue, and the session
+  never waits for them. A client that is 64 MB behind is disconnected, and what it was evaluating is
+  stopped.
+- What programs and components write is an event too, for the request that led to it. What tasks write
+  between requests belongs to none.
+- Input is that of the client that started the session. Programs get a line at a time, so that what
+  they don't use is there for the next. What others start sees the end of input, each time anew.
 - `abel test` uses a session without the engine.
+
+**What happens is in a log** (`log.rs` in `abel-repl`). Each event has a position, a time, and the client
+and request that led to it. A form is there before it is compiled, and again before it runs. Questions,
+such as for a type, change nothing and aren't in it.
+
+- A client that subscribes gets the events of all clients. If it was disconnected, it gets those after
+  the last position that it saw, or learns that some are gone: 64 MB stay in memory, and old output is
+  dropped first.
+- Each answer to a subscriber has the revision, which is the number of the last change of definitions.
+  A request can name the one that it expects, and isn't done if there is a later one.
+- `abel repl --log` also writes the events to `.abel/sessions`, a line for each, and the patches next to
+  them. Only the user can read these files. They have all that is typed and printed, so nothing is
+  written unless it is asked for. `abel log` shows them.
+- If the process is killed, the log says what was running. That is never evaluated again by itself,
+  because it may have had effects.
+
+An interrupt can come between any two steps of the library's code for printing. What was being written
+then is given up, and the next text is printed as always.
 
 The build script of `abel` compiles the library with the compiler itself and embeds three
 things, so that starting involves no compilation:

@@ -42,7 +42,7 @@ pub use expand::{Failure, Macros, NoMacros};
 pub use library::{Precompiled, bundled_namespaces, is_library_file, provide};
 pub use lower::suspend;
 pub use op::Unable;
-pub use patch::{Patch, Pending};
+pub use patch::{Patch, Pending, Revision};
 pub use state::{Broken, Case, Class, Def, DefKind, Export, Field, State, TypeDef, TypeKind};
 pub use types::{Collection, Collections, Con, Generic, Named, Prim, Signature, Type, TypeId};
 pub use watch::{Binding, Target, Uses};
