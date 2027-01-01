@@ -1,9 +1,9 @@
 size scalars 145
-size http 49846
+size http 49758
 size text 1116
 size parse 1485
-size programs 43093
-size programs naive 57324
+size programs 43226
+size programs naive 57097
 calls instructions 481589
 calls alloc 0
 calls retain 0
@@ -34,12 +34,12 @@ vector-updates retain 14529
 vector-updates release 18977
 vector-updates naive retain 37894
 vector-updates naive release 36345
-map-updates instructions 10877942
-map-updates alloc 2817
-map-updates retain 27773
-map-updates release 42207
-map-updates naive retain 85872
-map-updates naive release 96309
+map-updates instructions 11369282
+map-updates alloc 6818
+map-updates retain 25773
+map-updates release 44208
+map-updates naive retain 89872
+map-updates naive release 104310
 shared-versions instructions 796227
 shared-versions alloc 276
 shared-versions retain 1609
@@ -70,12 +70,12 @@ trees retain 126
 trees release 25331
 trees naive retain 72661
 trees naive release 96869
-words instructions 4751001
-words alloc 3734
-words retain 11589
-words release 17330
-words naive retain 41580
-words naive release 45325
+words instructions 4850858
+words alloc 4735
+words retain 10589
+words release 17331
+words naive retain 42579
+words naive release 47325
 dynamic-one instructions 6459249
 dynamic-one alloc 3954
 dynamic-one retain 31983

@@ -210,7 +210,7 @@ impl Compiler {
             self.finish_instances(recheck)?;
             for id in &inferred {
                 if self.state.def(*id).export.is_some() && self.state.def(*id).broken.is_none() {
-                    self.add_channels(&self.state.signature(*id).clone())?;
+                    self.add_converters(&self.state.signature(*id).clone())?;
                 }
             }
             changed.extend(self.check_owned(recheck)?);
@@ -226,7 +226,15 @@ impl Compiler {
         requests: Vec<Request>,
         parent: Option<DefId>,
     ) -> Result<()> {
-        for Request { generic, args } in requests {
+        let mut requests = VecDeque::from(requests);
+        while let Some(Request { generic, args }) = requests.pop_front() {
+            for (generic, args) in self.state.item_conversions(generic, &args) {
+                let is_known = self.state.instances.contains_key(&(generic, args.clone()))
+                    || requests.iter().any(|r| r.generic == generic && r.args == args);
+                if !is_known {
+                    requests.push_back(Request { generic, args });
+                }
+            }
             let id = DefId(self.state.defs.len() as u32);
             // A program can't use a function for endlessly many types, but redefining a
             // function in a session can make it part of a cycle that does.

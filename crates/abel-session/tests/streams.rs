@@ -65,7 +65,7 @@ impl App {
     }
 }
 
-const EXPECTED: [&str; 20] = [
+const EXPECTED: [&str; 24] = [
     "0 1 2 3 4 5 ",
     "0item 0;1item 1;2item 2;",
     "wait...",
@@ -86,6 +86,10 @@ const EXPECTED: [&str; 20] = [
     "40200",
     "nowHello now",
     "in...Hello in...",
+    "x5 y0 z9 3",
+    "222",
+    "3",
+    "873",
 ];
 
 #[test]

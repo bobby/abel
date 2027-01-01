@@ -360,6 +360,10 @@
       m
       (recur (map-conj m (array-nth entries i)) (+ i 1)))))
 
+;; What other components get for a map. `map-of` makes one of what they give.
+(defn ^:private give-map ^(Array (Tuple k v)) [^(Map k v) m]
+  (into-array m))
+
 ;;; Sets
 
 (defn ^:private set-count ^s64 [^(Set a) s]

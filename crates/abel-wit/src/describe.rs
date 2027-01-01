@@ -33,6 +33,7 @@ fn has(resolve: &Resolve, ty: &Type, is_wanted: &dyn Fn(TypeId) -> bool) -> bool
         TypeDefKind::Handle(Handle::Own(id) | Handle::Borrow(id)) => has(&Type::Id(*id)),
         TypeDefKind::Result(result) => [&result.ok, &result.err].into_iter().flatten().any(has),
         TypeDefKind::Tuple(tuple) => tuple.types.iter().any(has),
+        TypeDefKind::Map(key, value) => has(key) || has(value),
         TypeDefKind::Record(record) => record.fields.iter().any(|field| has(&field.ty)),
         TypeDefKind::Variant(all) => all.cases.iter().any(|case| case.ty.as_ref().is_some_and(has)),
         _ => false,
@@ -153,6 +154,22 @@ pub fn map_type(resolve: &Resolve, ty: &Type) -> Result<WitType, String> {
                 };
                 let home = home.ok_or_else(|| unsupported("types of interfaces without a name"))?;
                 WitType::Named(home, ty.name.clone().unwrap())
+            }
+            TypeDefKind::Map(key, value) => {
+                // Values with one owner can't be in a map. Shared ones could, but a map that
+                // is made anew from what was lent would have to give them back.
+                let is_handle = |id| {
+                    let kind = &resolve.types[id].kind;
+                    matches!(
+                        kind,
+                        TypeDefKind::Resource | TypeDefKind::Stream(_) | TypeDefKind::Future(_)
+                    )
+                };
+                if has(resolve, value, &is_handle) {
+                    return Err(unsupported("maps of resources, streams or futures"));
+                }
+                let part = |ty| map_type(resolve, ty).map(Box::new);
+                WitType::Map(part(key)?, part(value)?)
             }
             TypeDefKind::Stream(Some(item)) | TypeDefKind::Future(Some(item))
                 if has(resolve, item, &|id| {
@@ -290,7 +307,9 @@ fn mark_exported(ty: &mut WitType, all: &[(String, String)]) {
         | WitType::Option(inner)
         | WitType::Stream(inner)
         | WitType::Future(inner) => mark_exported(inner, all),
-        WitType::Result(ok, err) => [ok, err].into_iter().for_each(|ty| mark_exported(ty, all)),
+        WitType::Result(a, b) | WitType::Map(a, b) => {
+            [a, b].into_iter().for_each(|ty| mark_exported(ty, all))
+        }
         WitType::Tuple(parts) => parts.iter_mut().for_each(|ty| mark_exported(ty, all)),
         WitType::Prim(_) | WitType::String | WitType::Named(..) | WitType::Exported(..) => {}
     }
@@ -315,6 +334,7 @@ fn show(resolve: &Resolve, ty: &Type) -> String {
         TypeDefKind::List(item) => format!("list<{}>", show(item)),
         TypeDefKind::Option(some) => format!("option<{}>", show(some)),
         TypeDefKind::Tuple(tuple) => format!("tuple<{}>", list(&tuple.types)),
+        TypeDefKind::Map(key, value) => format!("map<{}>", list(&[*key, *value])),
         TypeDefKind::Result(result) => match (&result.ok, &result.err) {
             (None, None) => "result".into(),
             (Some(ok), None) => format!("result<{}>", show(ok)),
@@ -367,6 +387,7 @@ fn expand(resolve: &Resolve, ty: &Type) -> String {
         TypeDefKind::Type(ty) => expand(ty),
         TypeDefKind::List(item) => format!("list<{}>", expand(item)),
         TypeDefKind::Option(some) => format!("option<{}>", expand(some)),
+        TypeDefKind::Map(key, value) => format!("map<{}, {}>", expand(key), expand(value)),
         TypeDefKind::Stream(Some(item)) => format!("stream<{}>", expand(item)),
         TypeDefKind::Future(Some(item)) => format!("future<{}>", expand(item)),
         TypeDefKind::Tuple(tuple) => {

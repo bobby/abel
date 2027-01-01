@@ -87,3 +87,45 @@
 
 (defn ^:export forever [numbers]
   (match (read! numbers) (some _) (forever numbers) (none) 0))
+
+(defn more ^(Tuple string (Map string u32)) [^(Tuple string (Map string u32)) page]
+  (match page
+    (tuple name counts)
+      (tuple name (reduce (fn [all entry] (match entry (tuple k n) (assoc all k (inc n)))) counts counts))))
+
+(defn write-more
+  ^(~> unit)
+  [^(Reader (Tuple string (Map string u32))) from ^(Writer (Tuple string (Map string u32))) to]
+  (match (read! from)
+    (some all) (when (write! to (into (array) (map more all))) (recur from to))
+    (none) unit))
+
+(defn ^:export count-more [all]
+  (match (stream)
+    (tuple writer reader) (do (spawn (write-more all writer)) reader)))
+
+;; Counts the maps in which each number is found.
+(defn find-all
+  ^(~> (Map string u32))
+  [^(Reader (Array (Map u32 string))) pages ^(Map string u32) keys ^(Map string u32) found]
+  (match (read! pages)
+    (some all)
+      (let [look (fn [found page]
+                   (reduce
+                     (fn [found entry]
+                       (match entry
+                         (tuple name key)
+                           (if (contains? page key) (assoc found name (inc (get found name 0))) found)))
+                     found
+                     keys))]
+        (recur pages keys (reduce (fn [found maps] (reduce look found maps)) found all)))
+    (none) found))
+
+(defn ^:export look-up [pages key]
+  (match (promise)
+    (tuple promise future)
+      (do (spawn (deliver promise (find-all pages (await key) {}))) future)))
+
+(defn ^:export add-maps [a b wait]
+  (let [_ (await wait)]
+    (reduce (fn [all entry] (match entry (tuple k n) (assoc all k (+ n (get all k 0))))) a b)))

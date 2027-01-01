@@ -136,9 +136,12 @@ impl<'a> Layouts<'a> {
             // The index of its first method in the table, and what it holds.
             Con::Named(_) if self.state.dynamic_protocol(ty).is_some() => None,
             Con::Named(_) => {
+                // So a map has as many bytes as a list, which WIT's maps are in memory.
+                let is_map = self.state.is_map(ty);
                 let slot = |inner: &Type| Slot {
                     ty: inner.clone(),
-                    boxed: self.contains(inner, ty, &mut HashSet::new()),
+                    boxed: is_map && inner.named().is_some()
+                        || self.contains(inner, ty, &mut HashSet::new()),
                 };
                 match &*self.state.type_kind(ty)? {
                     _ if let Some(bits) = self.state.flags(ty) => {

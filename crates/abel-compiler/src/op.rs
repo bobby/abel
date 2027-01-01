@@ -185,10 +185,13 @@ pub enum Op {
     ChannelCancelWrite,
     ChannelDropReader,
     ChannelDropWriter,
-    /// The array to write from: the same, or for items with resources, one with their numbers.
+    /// The array to write from: the same, or for items with resources or maps, one with what
+    /// these are for other components.
     ChannelLend,
     /// Forgets the resources in the first items of an array, which others have now.
     ChannelGiven,
+    /// Drops what `ChannelLend` made for other components to read: lists in place of maps.
+    ChannelReturned,
     /// Like `ArrayFilled`, and takes over the resources whose numbers were put there.
     ChannelTaken,
     /// Asks for the result of such an operation, which is then put into an array after the
@@ -517,6 +520,7 @@ const INTERNAL: &[(&str, Builtin)] = &[
     ("array-filled", Builtin::Exact(Op::ArrayFilled, 2)),
     ("channel-lend", Builtin::Exact(Op::ChannelLend, 1)),
     ("channel-given", Builtin::Exact(Op::ChannelGiven, 2)),
+    ("channel-returned", Builtin::Exact(Op::ChannelReturned, 2)),
     ("channel-taken", Builtin::Exact(Op::ChannelTaken, 2)),
     ("channel-new", Builtin::Exact(Op::ChannelNew, 2)),
     ("channel-read", Builtin::Exact(Op::ChannelRead, 4)),
@@ -655,6 +659,7 @@ impl Op {
                     | Op::WaitableWatch
                     | Op::Standard(_)
                     | Op::ChannelGiven
+                    | Op::ChannelReturned
             )
             || self.is_channel()
     }
@@ -786,7 +791,7 @@ impl Op {
             Op::ArrayFits => (&[ARRAY, INDEX], INDEX),
             Op::ArrayRoom | Op::ArrayFilled | Op::ChannelTaken => (&[ARRAY, INDEX], ARRAY),
             Op::ChannelLend => (&[ARRAY], ARRAY),
-            Op::ChannelGiven => (&[ARRAY, INDEX], UNIT),
+            Op::ChannelGiven | Op::ChannelReturned => (&[ARRAY, INDEX], UNIT),
             Op::ChannelNew => (&[ARRAY, BOOL], Prim(crate::types::Prim::U64)),
             Op::ChannelRead | Op::ChannelWrite => (&[ARRAY, BOOL, TASK, INDEX], TASK),
             Op::ChannelCancelRead | Op::ChannelCancelWrite => (&[ARRAY, BOOL, TASK], TASK),

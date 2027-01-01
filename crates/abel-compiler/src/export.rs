@@ -20,7 +20,8 @@ impl WitType {
     fn has_exported(&self) -> bool {
         match self {
             WitType::Exported(..) => true,
-            WitType::Prim(_) | WitType::String | WitType::Named(..) => false,
+            // Maps can't have resources.
+            WitType::Prim(_) | WitType::String | WitType::Named(..) | WitType::Map(..) => false,
             WitType::List(ty)
             | WitType::Option(ty)
             | WitType::Stream(ty)
@@ -40,7 +41,7 @@ impl WitType {
             WitType::Option(ty) => WitType::Option(shared(ty)),
             WitType::Result(ok, err) => WitType::Result(shared(ok), shared(err)),
             WitType::Tuple(parts) => WitType::Tuple(parts.iter().map(WitType::shared).collect()),
-            // Streams of these aren't supported yet.
+            // Streams of these aren't supported yet, and maps can't have them.
             _ => self.clone(),
         }
     }

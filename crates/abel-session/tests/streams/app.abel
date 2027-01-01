@@ -21,6 +21,18 @@
 (defn beats ^(~> s64) [^(Reader unit) reader ^s64 n]
   (match (read! reader) (some items) (recur reader (+ n (count items))) (none) n))
 
+(defn total ^u32 [^(Map string u32) counts]
+  (reduce (fn [^u32 sum n] (+ sum n)) 0 (vals counts)))
+
+(defn totals ^(~> string) [^(Reader (Tuple string (Map string u32))) pages ^string text]
+  (match (read! pages)
+    (some all)
+      (recur pages
+        (reduce (fn [^string a page] (match page (tuple name counts) (str a name (total counts) " ")))
+          text
+          all))
+    (none) text))
+
 (defn ^:export run [what]
   (case what
     0 (all (s/count-up 6) "")
@@ -81,4 +93,49 @@
          (tuple promise future)
            (do (deliver promise "now") (str (await future) (s/greet future))))
     19 (let [text (s/later "in")] (str (await text) (s/greet text)))
+    ; Maps are lists for the other component, and maps here while that reads them.
+    20 (match (stream)
+         (tuple writer reader)
+           (let [counts {"a" 1 "b" 2}
+                 more (s/count-more reader)]
+             (spawn
+               (write! writer (array (tuple "x" counts) (tuple "y" {})))
+               (write! writer (array (tuple "z" (assoc counts "c" 3))))
+               (close! writer))
+             (str (totals more "") (total counts))))
+    21 (match (stream)
+         (tuple writer reader)
+           (match (promise)
+             (tuple promise future)
+               (let [page {1 "one" 2 "two"}
+                     found (s/look-up reader future)]
+                 (deliver promise {"first" 1 "last" 3})
+                 (write! writer (array (array page {3 "three"}) (array)))
+                 (write! writer (array (array (assoc page 3 "drei"))))
+                 (close! writer)
+                 (let [found (await found)]
+                   (str (count page) (get found "first" 0) (get found "last" 0))))))
+    ; A write of maps that is cancelled.
+    22 (match (stream)
+         (tuple writer reader)
+           (let [counts {"a" 1 "b" 2}
+                 more (s/count-more reader)]
+             (write! writer (array (tuple "x" counts)))
+             (select
+               [_ (write! writer (array (tuple "y" counts) (tuple "z" counts)))] unit
+               :default unit)
+             (read! more)
+             (str (total counts))))
+    ; One call with maps ends, and one is cancelled.
+    23 (match (promise)
+         (tuple ^(Promise string) never waiting)
+           (match (promise)
+             (tuple soon ready)
+               (let [counts {"a" 1 "b" 2}
+                     call (spawn (s/add-maps counts counts waiting))]
+                 (deliver soon "now")
+                 (let [sum (s/add-maps counts {"b" 5} ready)]
+                   (cancel call)
+                   (deliver never "late")
+                   (str (total sum) (get sum "b" 0) (total counts))))))
     (str "no case " what)))

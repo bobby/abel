@@ -25,6 +25,8 @@ enum Kind {
     Scalar(Type),
     String,
     List(Box<Layout>),
+    /// A list of tuples of a key and a value.
+    Map(Box<Layout>),
     /// A bit for each.
     Flags(Vec<String>),
     /// An end of a stream or future: a number for the session. Those of a function are counted.
@@ -104,6 +106,10 @@ impl Layout {
             Type::Float64 => scalar(8, Flat::F64),
             Type::String => pointer(Kind::String),
             Type::List(list) => pointer(Kind::List(Box::new(Self::new(&list.ty(), channels)?))),
+            Type::Map(map) => {
+                let parts = vec![vec![map.key(), map.value()]];
+                pointer(Kind::Map(Box::new(Self::cases(Shape::Tuple, parts, channels)?)))
+            }
             Type::Record(record) => {
                 let shape = Shape::Record(names(record.fields().map(|f| f.name).collect()));
                 Self::cases(shape, vec![record.fields().map(|f| f.ty).collect()], channels)?
@@ -169,7 +175,9 @@ impl Layout {
             Kind::Scalar(ty) => scalar(ty, bits[0]),
             Kind::Channel(_) | Kind::Handle(_) => Ok(Val::U32(bits[0] as u32)),
             Kind::Flags(names) => Ok(flags(names, bits[0])),
-            Kind::String | Kind::List(_) => self.lift_block(memory, bits[0] as u32, bits[1] as u32),
+            Kind::String | Kind::List(_) | Kind::Map(_) => {
+                self.lift_block(memory, bits[0] as u32, bits[1] as u32)
+            }
             Kind::Cases(shape, tag, cases) => {
                 let (case, mut rest) = match tag {
                     0 => (0, bits),
@@ -191,7 +199,7 @@ impl Layout {
             Kind::Scalar(ty) => scalar(ty, read(memory, at, self.size)?),
             Kind::Channel(_) | Kind::Handle(_) => Ok(Val::U32(read(memory, at, 4)? as u32)),
             Kind::Flags(names) => Ok(flags(names, read(memory, at, self.size)?)),
-            Kind::String | Kind::List(_) => {
+            Kind::String | Kind::List(_) | Kind::Map(_) => {
                 let (pointer, length) = (read(memory, at, 4)?, read(memory, at + 4, 4)?);
                 self.lift_block(memory, pointer as u32, length as u32)
             }
@@ -204,8 +212,16 @@ impl Layout {
         }
     }
 
-    /// Reads a string or list.
+    /// Reads a string, list or map.
     fn lift_block(&self, memory: &[u8], pointer: u32, length: u32) -> Result<Val> {
+        if let Kind::Map(entry) = &self.kind {
+            let pair = |entry| match entry {
+                Val::Tuple(parts) => <[Val; 2]>::try_from(parts).expect("it is a pair").into(),
+                _ => unreachable!("its type says so"),
+            };
+            let entries = entry.load_all(memory, pointer, length)?;
+            return Ok(Val::Map(entries.into_iter().map(pair).collect()));
+        }
         let Kind::List(item) = &self.kind else {
             let bytes = memory.get(pointer as usize..pointer as usize + length as usize);
             let text = bytes.and_then(|bytes| std::str::from_utf8(bytes).ok());
@@ -247,7 +263,8 @@ impl Layout {
                 let Val::List(items) = value else { unreachable!("its type says so") };
                 items.iter_mut().try_for_each(|value| item.parts(flows, value, convert))
             }
-            Kind::Scalar(_) | Kind::String | Kind::Flags(_) => Ok(()),
+            // Maps have none.
+            Kind::Scalar(_) | Kind::String | Kind::Flags(_) | Kind::Map(_) => Ok(()),
         }
     }
 
@@ -258,7 +275,7 @@ impl Layout {
                 write(memory.data(), at, self.size, scalar_bits(value))
             }
             Kind::Flags(names) => write(memory.data(), at, self.size, flag_bits(names, value)),
-            Kind::String | Kind::List(_) => {
+            Kind::String | Kind::List(_) | Kind::Map(_) => {
                 let (pointer, length) = self.lower_block(memory, value)?;
                 write(memory.data(), at, 4, pointer.into());
                 write(memory.data(), at + 4, 4, length.into());
@@ -279,7 +296,7 @@ impl Layout {
         Ok(match &self.kind {
             Kind::Scalar(_) | Kind::Channel(_) | Kind::Handle(_) => vec![scalar_bits(value)],
             Kind::Flags(names) => vec![flag_bits(names, value)],
-            Kind::String | Kind::List(_) => {
+            Kind::String | Kind::List(_) | Kind::Map(_) => {
                 let (pointer, length) = self.lower_block(memory, value)?;
                 vec![pointer.into(), length.into()]
             }
@@ -295,6 +312,14 @@ impl Layout {
         })
     }
 
+    /// Allocates room for values that follow each other.
+    fn allocate(&self, memory: &mut dyn Memory, count: usize) -> Result<u32> {
+        let Some(size) = (count as u32).checked_mul(self.size) else {
+            bail!("a list is too long");
+        };
+        memory.allocate(size, self.align)
+    }
+
     fn lower_block(&self, memory: &mut dyn Memory, value: &Val) -> Result<(u32, u32)> {
         match (&self.kind, value) {
             (Kind::String, Val::String(text)) => {
@@ -303,12 +328,21 @@ impl Layout {
                 Ok((at, text.len() as u32))
             }
             (Kind::List(item), Val::List(items)) => {
-                let Some(size) = (items.len() as u32).checked_mul(item.size) else {
-                    bail!("a list is too long");
-                };
-                let at = memory.allocate(size, item.align)?;
+                let at = item.allocate(memory, items.len())?;
                 item.store_all(memory, at, items)?;
                 Ok((at, items.len() as u32))
+            }
+            (Kind::Map(entry), Val::Map(entries)) => {
+                let at = entry.allocate(memory, entries.len())?;
+                let Kind::Cases(_, _, cases) = &entry.kind else { unreachable!("it is a tuple") };
+                let [(_, key), (value_at, value)] = &cases[0][..] else {
+                    unreachable!("it is a pair")
+                };
+                for (at, entry) in (at..).step_by(entry.size as usize).zip(entries) {
+                    key.store(memory, at, &entry.0)?;
+                    value.store(memory, at + value_at, &entry.1)?;
+                }
+                Ok((at, entries.len() as u32))
             }
             _ => unreachable!("Wasmtime checks the types of values"),
         }
@@ -431,6 +465,7 @@ fn expand(ty: &Type) -> String {
         Type::Float32 => "f32".into(),
         Type::Float64 => "f64".into(),
         Type::List(list) => format!("list<{}>", expand(&list.ty())),
+        Type::Map(map) => format!("map<{}, {}>", expand(&map.key()), expand(&map.value())),
         Type::Stream(stream) => match stream.ty() {
             Some(item) => format!("stream<{}>", expand(&item)),
             None => "stream".into(),

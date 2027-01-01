@@ -1,6 +1,7 @@
 //! Returns what it is given, by way of ordinary Rust values.
 
-use exports::demo::echo::echo::{Color, Guest, Mixed, Point, Shape};
+use exports::demo::echo::echo::{Color, Guest, Index, Mixed, Point, Shape};
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 wit_bindgen::generate!({ path: "../wit", world: "rust" });
@@ -63,6 +64,20 @@ impl Guest for Component {
         value
     }
     fn same_plain(value: Result<(), ()>) -> Result<(), ()> {
+        value
+    }
+    fn same_counts(value: BTreeMap<String, i64>) -> BTreeMap<String, i64> {
+        value
+    }
+    fn same_flags(
+        value: BTreeMap<bool, Option<BTreeMap<u64, Point>>>,
+    ) -> BTreeMap<bool, Option<BTreeMap<u64, Point>>> {
+        value
+    }
+    fn same_index(value: Index) -> Index {
+        value
+    }
+    fn same_indexes(value: BTreeMap<i8, Index>) -> BTreeMap<i8, Index> {
         value
     }
     fn same_pair(value: (u8, Shape, bool)) -> (u8, Shape, bool) {
