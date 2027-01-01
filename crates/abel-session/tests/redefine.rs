@@ -304,3 +304,40 @@ fn a_type_stays_the_same_next_to_a_new_protocol() {
         "(tuple 5 5) : (Tuple s64 s64)"
     );
 }
+
+/// Dynamic values with several methods use what is defined later, and keep their type if the
+/// protocol changes.
+#[test]
+fn dynamic_values_find_each_method_again() {
+    let s = &mut session();
+    for form in [
+        "(defprotocol Shape (width ^s64 [self]) (height ^s64 [self]) (name ^string [self]))",
+        "(defrecord Box [^string label ^s64 size])",
+        "(extend Shape Box (width [b] (:size b)) (height [b] 2) (name [b] (:label b)))",
+        "(extend Shape s64 (width [n] n) (height [n] n) (name [n] \"number\"))",
+        "(def all [(dyn Shape (->Box (str \"b\" \"ox\") 1)) (dyn Shape 7)])",
+        "(defn show-all [] (map (fn [^Shape s] (str (width s) (height s) (name s))) all))",
+    ] {
+        eval(s, form).unwrap();
+    }
+    let show = |s: &mut Session| eval(s, "(show-all)");
+    assert_eq!(show(s).unwrap(), "[\"12box\" \"77number\"] : (Vec string)");
+    eval(s, "(extend Shape Box (width [b] 3) (height [b] (:size b)) (name [b] \"new\"))").unwrap();
+    assert_eq!(show(s).unwrap(), "[\"31new\" \"77number\"] : (Vec string)");
+    // New values next to old ones.
+    eval(s, "(def more (conj all (dyn Shape (->Box \"c\" 5))))").unwrap();
+    assert_eq!(
+        eval(s, "(map (fn [^Shape s] (str (width s) (height s) (name s))) more)").unwrap(),
+        "[\"31new\" \"77number\" \"35new\"] : (Vec string)"
+    );
+    // The same protocol again, and then one with another method in front.
+    eval(s, "(defprotocol Shape (width ^s64 [self]) (height ^s64 [self]) (name ^string [self]))");
+    eval(s, "(defprotocol Shape (area ^s64 [self]) (width ^s64 [self]) (name ^string [self]))")
+        .unwrap();
+    eval(s, "(extend Shape Box (area [b] 9) (width [b] 4) (name [b] (:label b)))").unwrap();
+    eval(s, "(defn show-one [^Shape s] (str (area s) (width s) (name s)))").unwrap();
+    assert_eq!(eval(s, "(show-one (->Box \"d\" 1))").unwrap(), "\"94d\" : string");
+    // The old values are still there, but not as the new type.
+    assert_eq!(eval(s, "(show-one (nth all 0))"), None);
+    assert_eq!(eval(s, "(count more)").unwrap(), "3 : s64");
+}

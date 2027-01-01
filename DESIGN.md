@@ -335,9 +335,10 @@ when the program runs. A value becomes dynamic where a protocol was written as i
 - The type `Show` implements the protocol `Show` itself, so generic code works with it as with any other
   type. It implements no other protocol unless `extend` says so. To have several, a protocol
   can have the methods of all.
-- It is made of one function for each method, which hold the value. So suspension, memory and
-  the tags of section 4.4 work as they do for functions, and a method takes no more to call
-  than a function value.
+- For types, suspension and the tags of section 4.4, it is a record with one function for each
+  method, all of which hold the value. In memory it is two words, however many methods there are:
+  where the first one is in the function table, and what they hold (section 4.6). So it takes one
+  allocation to make, and a method takes no more to call than a function value.
 - A protocol has no dynamic values if a call would need a type that isn't known: if `Self` is in
   another place than the first parameter, or if a method has a type variable of its own. The
   error shows the method.
@@ -907,6 +908,15 @@ known type, so there any word that is a block's address counts as a reference.
 - A closure is a function-table index and a counted environment, which starts with the
   index of its drop function. A local function that is only called needs neither: what
   it captures is passed as arguments, so a recursive one doesn't refer to itself.
+- A dynamic value is a function-table index and an environment too. The methods of an
+  implementation are in consecutive places of the table, and the index is that of the first, so a
+  call adds the number of the method. All of them find the value in the same environment. That
+  needs no table of methods in memory, and a method can be taken out as a function value by
+  counting the environment once more. A module for a session adds such places for the dynamic
+  values that it makes, and never changes them. What is there calls the current implementation.
+  Before, a dynamic value was a record of closures, each with an environment of its own. With
+  five methods, making one took five allocations instead of one, and a loop that calls three of
+  them took half as many instructions again.
 - The allocator keeps freed blocks of up to 448 bytes on a list for each size, which makes most
   allocations a few instructions. It joins larger ones with their free neighbors at once, and
   finds and splits them with eight bins for each power of two, so at most a ninth of a block is

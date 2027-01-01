@@ -974,8 +974,13 @@ impl Walk<'_, '_> {
         let mut modes = self.modes.get(&place.local).cloned().unwrap_or_default();
         for (case, index) in &place.path {
             modes = self.field(&ty, *case, *index, &modes);
-            let cases = Layouts::new(state).cases(&ty).expect("it has parts").cases;
-            ty = cases[*case][*index].ty.clone();
+            ty = match state.dynamic_protocol(&ty) {
+                Some(_) => state.record(&ty).expect("it has methods")[*index].ty.clone(),
+                None => {
+                    let cases = Layouts::new(state).cases(&ty).expect("it has parts").cases;
+                    cases[*case][*index].ty.clone()
+                }
+            };
         }
         modes
     }
@@ -1243,6 +1248,7 @@ impl Walk<'_, '_> {
                 self.flow = None;
             }
             ExprKind::Drop(_, value) => self.expr(value, want),
+            ExprKind::Dynamic(..) => unreachable!("this comes before `lower`"),
             ExprKind::Unit
             | ExprKind::Bool(_)
             | ExprKind::Char(_)

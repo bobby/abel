@@ -109,6 +109,7 @@ fn parts_taken<'e>(expr: &'e mut Expr, visit: &mut impl FnMut(&mut Expr)) -> &'e
         | ExprKind::Array(args)
         | ExprKind::Call(_, args)
         | ExprKind::Closure(_, args)
+        | ExprKind::Dynamic(_, args)
         | ExprKind::Recur(_, _, args) = &mut expr.kind
         {
             args.iter_mut().take_while(|arg| is_name(arg)).for_each(visit);
@@ -180,6 +181,7 @@ impl Pass<'_> {
             | ExprKind::Call(_, all)
             | ExprKind::CallValue(all)
             | ExprKind::Closure(_, all)
+            | ExprKind::Dynamic(_, all)
             | ExprKind::Make(_, all)
             | ExprKind::Array(all)
             | ExprKind::Recur(_, _, all) => all,
@@ -295,11 +297,12 @@ impl Pass<'_> {
         rest.parts_mut(&mut |part| self.take_parts(part));
     }
 
-    /// Whether a box holds more than the part.
+    /// Whether a box holds more than the part, or the part is a method, which shares what the
+    /// others hold.
     fn is_in_box(&self, place: &Place) -> bool {
         let mut ty = self.code_locals[place.local.0 as usize].clone();
         for (step, (case, index)) in place.path.iter().enumerate() {
-            let mut cases = self.layouts.cases(&ty).unwrap();
+            let Some(mut cases) = self.layouts.cases(&ty) else { return true };
             let slot = cases.cases[*case].swap_remove(*index);
             if slot.boxed && step + 1 < place.path.len() {
                 return true;
@@ -370,6 +373,7 @@ impl Pass<'_> {
             }
             ExprKind::CallValue(args)
             | ExprKind::Closure(_, args)
+            | ExprKind::Dynamic(_, args)
             | ExprKind::Make(_, args)
             | ExprKind::Array(args) => self.all(args, live),
             ExprKind::Let(local, value, body) => {

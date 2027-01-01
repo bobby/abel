@@ -201,7 +201,8 @@ impl Heap<'_> {
     fn in_words(&self, ty: &Type, a: u32, b: u32, found: &mut Vec<(u32, Contents)>) {
         let Type::Con(con, parts) = ty else { unreachable!() };
         found.push(match con {
-            Con::Fn => (b, Contents::Environment),
+            // A function or a dynamic value.
+            Con::Fn | Con::Named(_) => (b, Contents::Environment),
             Con::Array => (a, Contents::Items(parts[0].clone(), b)),
             _ => (a, Contents::Nothing),
         });

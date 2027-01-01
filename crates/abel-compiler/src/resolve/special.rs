@@ -870,7 +870,8 @@ impl<'a> Resolver<'a> {
         ExprKind::Let(all, Box::new(put))
     }
 
-    /// Resolves `(dyn Protocol value)`, which makes a record of functions that hold the value.
+    /// Resolves `(dyn Protocol value)`, which makes a record of functions that hold the
+    /// value. `lower` gives it a shorter form.
     pub(super) fn dynamic(&mut self, form: &Form, args: &[Form]) -> ExprKind {
         let [protocol, value] = args else {
             let message = format!("`dyn` needs a protocol and a value, found {}", args.len());

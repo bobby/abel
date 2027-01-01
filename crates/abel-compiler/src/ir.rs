@@ -92,6 +92,10 @@ pub enum ExprKind {
     Await(Box<Await>),
     /// A function value. The expressions are what it captures.
     Closure(Callee, Vec<Expr>),
+    /// Makes a dynamic value from what its methods capture, which is the same for all of them.
+    /// Each comes with whether it may suspend. Only `lower` makes these: before, it is a record
+    /// of functions.
+    Dynamic(Vec<(Callee, bool)>, Vec<Expr>),
     /// A record or tuple, or the given case of a variant.
     Make(usize, Vec<Expr>),
     Array(Vec<Expr>),
@@ -202,6 +206,7 @@ impl Expr {
             | ExprKind::Call(_, all)
             | ExprKind::CallValue(all)
             | ExprKind::Closure(_, all)
+            | ExprKind::Dynamic(_, all)
             | ExprKind::Make(_, all)
             | ExprKind::Array(all)
             | ExprKind::Recur(_, _, all) => all.iter().for_each(visit),
@@ -245,6 +250,7 @@ impl Expr {
             | ExprKind::Call(_, all)
             | ExprKind::CallValue(all)
             | ExprKind::Closure(_, all)
+            | ExprKind::Dynamic(_, all)
             | ExprKind::Make(_, all)
             | ExprKind::Array(all)
             | ExprKind::Recur(_, _, all) => all.iter_mut().for_each(visit),

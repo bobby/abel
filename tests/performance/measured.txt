@@ -1,7 +1,7 @@
 size scalars 145
 size http 49871
-size programs 32668
-size programs naive 44352
+size programs 40673
+size programs naive 54144
 calls instructions 481589
 calls alloc 0
 calls retain 0
@@ -68,9 +68,33 @@ trees retain 126
 trees release 25331
 trees naive retain 72661
 trees naive release 96869
-words instructions 4751009
+words instructions 4751001
 words alloc 3734
 words retain 11589
 words release 17330
 words naive retain 41580
 words naive release 45325
+dynamic-one instructions 6458772
+dynamic-one alloc 3956
+dynamic-one retain 31983
+dynamic-one release 34594
+dynamic-one naive retain 104816
+dynamic-one naive release 105430
+dynamic-five instructions 7875272
+dynamic-five alloc 3956
+dynamic-five retain 51983
+dynamic-five release 54594
+dynamic-five naive retain 134816
+dynamic-five naive release 135430
+dynamic-grow instructions 346270
+dynamic-grow alloc 2001
+dynamic-grow retain 1
+dynamic-grow release 2003
+dynamic-grow naive retain 1
+dynamic-grow naive release 2003
+dynamic-known instructions 596010
+dynamic-known alloc 2000
+dynamic-known retain 4000
+dynamic-known release 6000
+dynamic-known naive retain 2000
+dynamic-known naive release 4000

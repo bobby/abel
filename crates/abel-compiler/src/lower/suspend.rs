@@ -114,6 +114,7 @@ fn save(expr: &mut Expr, live: &mut Live, loops: &mut HashMap<LoopId, Live>) {
         | ExprKind::Call(_, args)
         | ExprKind::CallValue(args)
         | ExprKind::Closure(_, args)
+        | ExprKind::Dynamic(_, args)
         | ExprKind::Make(_, args)
         | ExprKind::Array(args) => all(args, live, loops),
         ExprKind::Await(wait) => {

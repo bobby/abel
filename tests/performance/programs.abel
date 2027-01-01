@@ -90,3 +90,59 @@
   (let [text (string/join " " (map (fn [i] (str "word" (rem i 50))) (range 0 1000)))
         counts (frequencies (string/split text " "))]
     (+ (count counts) (get counts "word7" 0))))
+
+; Dynamic values.
+
+(defprotocol Area (area ^s64 [self]))
+(defprotocol Shape
+  (width ^s64 [self])
+  (height ^s64 [self])
+  (corners ^s64 [self])
+  (grow ^Shape [self ^s64 by])
+  (title ^string [self]))
+
+(defrecord Square [^s64 side]
+  Area
+  (area [s] (* (:side s) (:side s)))
+  Shape
+  (width [s] (:side s))
+  (height [s] (:side s))
+  (corners [_] 4)
+  (grow [s by] (->Square (+ (:side s) by)))
+  (title [_] "square"))
+
+(defrecord Box [^string name ^s64 w ^s64 h]
+  Area
+  (area [b] (* (:w b) (:h b)))
+  Shape
+  (width [b] (:w b))
+  (height [b] (:h b))
+  (corners [_] 4)
+  (grow [b by] (->Box (:name b) (+ (:w b) by) (:h b)))
+  (title [b] (:name b)))
+
+(defn ^:export dynamic-one []
+  (let [^(Vec Area) all (into [] (map (fn ^Area [i] (if (even? i) (->Square i) (->Box "b" i 2)))
+                                      (range 0 1000)))]
+    (reduce (fn [total i] (+ total (area (nth all (rem i 1000))))) 0 (range 0 10000))))
+
+(defn ^:export dynamic-five []
+  (let [^(Vec Shape) all (into [] (map (fn ^Shape [i] (if (even? i) (->Square i) (->Box "b" i 2)))
+                                       (range 0 1000)))]
+    (reduce (fn [total i]
+              (let [s (nth all (rem i 1000))]
+                (+ total (+ (width s) (+ (height s) (corners s))))))
+            0
+            (range 0 10000))))
+
+; Each step makes a new value.
+(defn ^:export dynamic-grow []
+  (loop [^Shape s (->Square 1) i 0]
+    (if (< i 2000) (recur (grow s 1) (inc i)) (+ (width s) (if (= (title s) "square") 1 0)))))
+
+; What the value is can be seen where it is used.
+(defn ^:export dynamic-known []
+  (loop [i 0 total 0]
+    (if (< i 2000)
+      (let [^Shape s (->Square i)] (recur (inc i) (+ total (* (width s) (height s)))))
+      total)))

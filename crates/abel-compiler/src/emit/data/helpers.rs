@@ -198,6 +198,7 @@ impl Emitter<'_> {
             }
             match &ty {
                 Type::Con(Con::Fn, _) | Type::Prim(_) | Type::Var(_) => {}
+                _ if self.state.dynamic_protocol(&ty).is_some() => {}
                 Type::Con(Con::Named(_), _) if !seen.insert(ty.clone()) => {}
                 Type::Con(Con::Named(_), _) => {
                     let cases = self.layouts().cases(&ty).unwrap().cases;

@@ -379,13 +379,11 @@ impl Reader<'_> {
                 let hidden = b as usize - items.len();
                 Data::Call("array".into(), items, hidden)
             }
-            Con::Named(_)
-            | Con::Option
-            | Con::Result
-            | Con::Tuple
-            | Con::Atom
-            | Con::Weak
-            | Con::Suspension(_) => unreachable!("`{ty}` has cases, or no values"),
+            // A dynamic value.
+            Con::Named(_) => self.call(ty, 0, Vec::new()),
+            Con::Option | Con::Result | Con::Tuple | Con::Atom | Con::Weak | Con::Suspension(_) => {
+                unreachable!("`{ty}` has cases, or no values")
+            }
         }
     }
 }

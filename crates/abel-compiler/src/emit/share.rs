@@ -57,8 +57,11 @@ impl Emitter<'_> {
                         I::ReturnCall(0).encode(&mut code);
                     }
                     I::RefFunc(slot) => {
-                        used.push(slots[(slot - first_slot) as usize]);
-                        I::RefFunc(0).encode(&mut code);
+                        // Those that follow it belong to the same value.
+                        let start = (slot - first_slot) as usize;
+                        let count = self.runs[&start];
+                        used.extend(&slots[start..start + count]);
+                        I::RefFunc(count as u32).encode(&mut code);
                     }
                     I::GlobalGet(index) if let Some(part) = work(*index) => {
                         I::GlobalGet(OWN_GLOBALS + own_count + part).encode(&mut code);
@@ -120,15 +123,21 @@ impl Emitter<'_> {
         classes.iter_mut().for_each(|class| *class = numbers[*class]);
         let new = |index: u32| classes[index as usize] as u32;
         let mut table = Vec::new();
-        let mut new_slots: HashMap<u32, u32> = HashMap::new();
-        let slot_of: Vec<u32> = (slots.iter().zip(&self.table))
-            .map(|(function, key)| {
-                *new_slots.entry(new(*function)).or_insert_with(|| {
-                    table.push(key.clone());
-                    first_slot + table.len() as u32 - 1
-                })
-            })
-            .collect();
+        let mut filled: Vec<u32> = Vec::new();
+        let mut slot_of: HashMap<usize, u32> = HashMap::new();
+        // The longest come first, since others can be a part of them.
+        let mut runs: Vec<_> = self.runs.iter().map(|(start, count)| (*start, *count)).collect();
+        runs.sort_by_key(|(start, count)| (std::cmp::Reverse(*count), *start));
+        for (start, count) in runs {
+            let run: Vec<u32> = slots[start..start + count].iter().map(|f| new(*f)).collect();
+            let found = filled.windows(count).position(|slots| slots == run);
+            let index = found.unwrap_or(filled.len());
+            if found.is_none() {
+                filled.extend(run);
+                table.extend_from_slice(&self.table[start..start + count]);
+            }
+            slot_of.insert(start, first_slot + index as u32);
+        }
         let mut kept: Vec<Option<_>> = (0..count).map(|_| None).collect();
         for (index, (ty, mut body)) in bodies.into_iter().enumerate() {
             if kept[classes[index]].is_some() {
@@ -137,7 +146,7 @@ impl Emitter<'_> {
             for instruction in &mut body.instructions {
                 match instruction {
                     I::Call(index) | I::ReturnCall(index) if *index < own => *index = new(*index),
-                    I::RefFunc(slot) => *slot = slot_of[(*slot - first_slot) as usize],
+                    I::RefFunc(slot) => *slot = slot_of[&((*slot - first_slot) as usize)],
                     _ => {}
                 }
             }

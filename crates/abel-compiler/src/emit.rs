@@ -460,6 +460,8 @@ struct Emitter<'a> {
     tags: BTreeMap<u32, String>,
     /// Functions in the table, apart from those of a session's definitions.
     table: Vec<Key>,
+    /// Where functions start that something refers to, and how many that follow each other.
+    runs: BTreeMap<usize, usize>,
     uses_table: bool,
     free_slot: u32,
     uses_memory: bool,
@@ -532,6 +534,7 @@ impl<'a> Emitter<'a> {
             options,
             tags: runtime::TAGS.map(|(tag, name)| (tag, name.to_owned())).into(),
             table: Vec::new(),
+            runs: BTreeMap::new(),
             uses_table: session,
             free_slot: 1,
             uses_memory: false,
@@ -604,11 +607,20 @@ impl<'a> Emitter<'a> {
 
     /// Puts a function in the table, returning an instruction that pushes its index.
     fn table_slot(&mut self, key: Key) -> I<'static> {
-        self.function(key.clone());
-        let index = self.table.iter().position(|k| *k == key).unwrap_or_else(|| {
-            self.table.push(key);
-            self.table.len() - 1
-        });
+        self.table_slots(vec![key])
+    }
+
+    /// Puts functions in the table one after another, returning an instruction that pushes the
+    /// index of the first.
+    fn table_slots(&mut self, keys: Vec<Key>) -> I<'static> {
+        keys.iter().for_each(|key| _ = self.function(key.clone()));
+        let index = self.table.windows(keys.len()).position(|slots| slots == keys);
+        let index = index.unwrap_or(self.table.len());
+        if index == self.table.len() {
+            self.table.extend_from_slice(&keys);
+        }
+        let run = self.runs.entry(index).or_default();
+        *run = keys.len().max(*run);
         self.uses_table = true;
         // This becomes a constant when it is encoded.
         I::RefFunc(self.free_slot + index as u32)
@@ -1346,9 +1358,9 @@ impl<'a> Emitter<'a> {
             }
             ExprKind::Await(wait) => self.wait(body, wait, tail),
             ExprKind::Closure(callee, captures) => {
-                let suspends = expr.ty.suspends() && !self.direct;
-                self.closure(body, (*callee, suspends), captures);
+                self.closure(body, &[(*callee, expr.ty.suspends())], captures);
             }
+            ExprKind::Dynamic(methods, captures) => self.closure(body, methods, captures),
             ExprKind::Make(case, args) => self.make(body, &expr.ty, *case, args),
             ExprKind::Array(items) => self.array(body, &expr.ty, items),
             ExprKind::Project(place) => self.project(body, place, &expr.ty),
