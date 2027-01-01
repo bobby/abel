@@ -2,7 +2,7 @@ error: `:tagg` means nothing before a form
  --> metadata.abel:3:18
 3 | (defn unknown [^{:tagg s64} x] x)
   |                  ^^^^^
-  = there are `:tag`, `:export`, `:borrow`, `:cyclic`, `:http-handler`, `:main`, `:owned`, `:private`, `:take`, `:test`
+  = there are `:tag`, `:export`, `:borrow`, `:cyclic`, `:dynamic`, `:http-handler`, `:main`, `:owned`, `:private`, `:take`, `:test`
 
 error: `:type` means nothing before a form
  --> metadata.abel:4:27
@@ -14,7 +14,7 @@ error: `:borow` means nothing before a form
  --> metadata.abel:5:22
 5 | (defn unknown-mark [^:borow x] x)
   |                      ^^^^^^
-  = there are `:tag`, `:export`, `:borrow`, `:cyclic`, `:http-handler`, `:main`, `:owned`, `:private`, `:take`, `:test`
+  = there are `:tag`, `:export`, `:borrow`, `:cyclic`, `:dynamic`, `:http-handler`, `:main`, `:owned`, `:private`, `:take`, `:test`
 
 error: `:tag` needs a type
  --> metadata.abel:6:23
@@ -55,10 +55,10 @@ error: `:doc` means nothing before a form
   --> metadata.abel:12:24
 12 | (defn expression [x] ^{:doc "x"} (inc x))
    |                        ^^^^
-   = there are `:tag`, `:export`, `:borrow`, `:cyclic`, `:http-handler`, `:main`, `:owned`, `:private`, `:take`, `:test`
+   = there are `:tag`, `:export`, `:borrow`, `:cyclic`, `:dynamic`, `:http-handler`, `:main`, `:owned`, `:private`, `:take`, `:test`
 
 error: `:pure` means nothing before a form
   --> metadata.abel:13:25
 13 | (defn result ^{:tag s64 :pure true} [x] (inc x))
    |                         ^^^^^
-   = there are `:tag`, `:export`, `:borrow`, `:cyclic`, `:http-handler`, `:main`, `:owned`, `:private`, `:take`, `:test`
+   = there are `:tag`, `:export`, `:borrow`, `:cyclic`, `:dynamic`, `:http-handler`, `:main`, `:owned`, `:private`, `:take`, `:test`

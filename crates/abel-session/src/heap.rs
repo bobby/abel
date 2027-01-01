@@ -218,6 +218,10 @@ impl Heap<'_> {
         }
         for fiber in fibers(memory, root) {
             found.push((fiber.address, Contents::Nothing));
+            let bound = word(fiber.address + fiber::BOUND);
+            if bound != 0 {
+                self.in_flat(&self.state.bound_type(), &[bound.into()], found);
+            }
             found.extend(fiber.scopes.iter().map(|scope| (*scope, Contents::Nothing)));
             let finally = |at: u32| {
                 let environment = word(at + word(at + guard::SIZE) + guard::AFTER_ENVIRONMENT);

@@ -58,8 +58,12 @@ layout! {
         /// The first block of each bin, or 0.
         BINS = BITS + BIT_COUNT / 8;
         BIN_COUNT = 216;
+        /// What `binding` has bound where no fiber runs: an atom with that, or 0.
+        BOUND = BINS + 4 * BIN_COUNT;
+        /// The fiber that is being stopped, or 0. What it does then sees what it has bound.
+        STOPPED = BOUND + 4;
         /// The first address after all of these, where blocks begin.
-        START = BINS + 4 * BIN_COUNT;
+        START = STOPPED + 4;
     }
 
     /// A block: a header, and a payload to which pointers refer.
@@ -160,7 +164,7 @@ layout! {
         /// It goes on when the call is cancelled, because others still need it.
         GOES_ON = 4;
         /// The frame that its code returns to. The words of it that aren't a frame's are never
-        /// used as such, so the next three are there.
+        /// used as such, so the next four are there.
         FRAME = 32;
         /// The function that hands over its result, or 0.
         DONE = 32;
@@ -168,6 +172,8 @@ layout! {
         GUARD = 36;
         /// The frame that is running, to find out where a trap was.
         RUNNING = 40;
+        /// What `binding` has bound in its code: an atom with that, or 0.
+        BOUND = 44;
         RESULT = FRAME + frame::RESULT;
     }
 

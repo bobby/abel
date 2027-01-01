@@ -1005,6 +1005,24 @@
     (call $free (local.get $fiber))
     (i32.store (i32.const %state.fiber) (local.get $current)))
 
+  ;; The same where `binding` can be used: what the fiber still does sees what it has bound.
+  (func (export "fiber_stop_bound") (param $fiber i32)
+    (local $outer i32)
+    (local.set $outer (i32.load (i32.const %state.stopped)))
+    (i32.store (i32.const %state.stopped) (local.get $fiber))
+    (call $fiber_stop (local.get $fiber))
+    (i32.store (i32.const %state.stopped) (local.get $outer)))
+
+  ;; The address of the word that refers to what `binding` has bound here.
+  (func (export "bound_place") (result i32)
+    (local $fiber i32)
+    (local.set $fiber (i32.load (i32.const %state.fiber)))
+    (if (i32.eqz (local.get $fiber))
+      (then
+        (local.set $fiber (i32.load (i32.const %state.stopped)))
+        (if (i32.eqz (local.get $fiber)) (then (return (i32.const %state.bound))))))
+    (i32.add (local.get $fiber) (i32.const %fiber.bound)))
+
   ;; Runs the fibers that are ready until all wait. Returns what the root's export and its
   ;; callback do. For a session, that is 1 once the form is done.
   (func $fiber_proceed (export "fiber_proceed") (param $root i32) (result i32)
@@ -1358,6 +1376,7 @@
     (local $guard i32) (local $root i32)
     (local.set $root (i32.load offset=%fiber.root (local.get $fiber)))
     (i32.store (i32.const %state.fiber) (i32.const 0))
+    (i32.store (i32.const %state.stopped) (local.get $fiber))
     (i32.store (i32.const %state.root) (local.get $root))
     (loop $guards
       (local.set $guard (i32.load offset=%fiber.guard (local.get $fiber)))
@@ -1365,6 +1384,7 @@
         (then
           (call $fiber_unguard (local.get $guard) (local.get $fiber))
           (br $guards))))
+    (i32.store (i32.const %state.stopped) (i32.const 0))
     (call $fiber_unlink (local.get $fiber))
     (if (i32.eq (local.get $fiber) (i32.load offset=%root.main (local.get $root)))
       (then (i32.store offset=%root.main (local.get $root) (i32.const 0))))

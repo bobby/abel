@@ -158,6 +158,11 @@ fn costs_stay_as_they_were() {
         "dynamic-five 7540000",
         "dynamic-grow 2002",
         "dynamic-known 2664667000",
+        "bound-never 30000",
+        "bound-elsewhere 30000",
+        "bound-read 40000",
+        "bound-second 40000",
+        "bound-often 1999000",
     ];
     let mut sorted = results.clone();
     sorted.sort();

@@ -20,6 +20,8 @@ use self::borrow::{Borrowed, analyze};
 use self::own::{Lent, own};
 use crate::DefId;
 use crate::ir::{Callee, Code, Expr, ExprKind};
+use crate::op::Op;
+use crate::types::Type;
 
 use crate::state::{Class, DefKind, State};
 use std::cell::RefCell;
@@ -38,6 +40,8 @@ pub(crate) struct Lowering<'a> {
     naive: bool,
     /// What the whole program borrows, unless the module is for a session.
     program: Option<Borrowed>,
+    /// What the program can bind with `binding`, unless the module is for a session.
+    bound: Option<BTreeSet<DefId>>,
     /// The code of the program after `known`.
     copies: HashMap<Owner, Arc<Code>>,
     done: RefCell<HashMap<Owner, Lowered>>,
@@ -58,6 +62,7 @@ impl<'a> Lowering<'a> {
             entry: None,
             naive,
             program: None,
+            bound: None,
             copies: HashMap::new(),
             done: RefCell::default(),
         }
@@ -79,13 +84,23 @@ impl<'a> Lowering<'a> {
             }
         }
         let mut all = Vec::new();
+        let mut found = HashSet::new();
+        let reachable = roots.iter().flat_map(|id| state.reachable(*id));
+        let reachable: Vec<_> =
+            reachable.filter(|id| found.insert(*id) && state.def(*id).kind.is_some()).collect();
+        let mut bound = BTreeSet::new();
+        for id in &reachable {
+            let code = typed(state, None, Some(*id));
+            code.functions.iter().for_each(|function| find_bound(&function.body, &mut bound));
+        }
+        let decided: HashMap<Owner, Arc<Code>> = (reachable.iter())
+            .filter_map(|id| Some((Some(*id), decide(typed(state, None, Some(*id)), &bound)?)))
+            .collect();
+        this.bound = Some(bound);
+        let typed = |owner| decided.get(&owner).unwrap_or_else(|| typed(state, None, owner));
         if !naive {
-            let mut found = HashSet::new();
-            let reachable = roots.iter().flat_map(|id| state.reachable(*id));
-            let reachable: Vec<_> = reachable
-                .filter(|id| found.insert(*id) && state.def(*id).kind.is_some())
-                .map(|id| (Some(id), typed(state, None, Some(id))))
-                .collect();
+            let reachable: Vec<_> =
+                reachable.into_iter().map(|id| (Some(id), typed(Some(id)))).collect();
             let mut budget = known::budget(reachable.iter().map(|(_, code)| *code));
             let mut once = known::called_once(reachable.iter().copied());
             known::leave_shared(state, reachable.iter().copied(), &mut once);
@@ -97,13 +112,7 @@ impl<'a> Lowering<'a> {
                 if state.def(id).kind.is_none() {
                     continue;
                 }
-                let code = known::specialize(
-                    state,
-                    &|owner| typed(state, None, owner),
-                    Some(id),
-                    &once,
-                    &mut budget,
-                );
+                let code = known::specialize(state, &typed, Some(id), &once, &mut budget);
                 let mut used = Vec::new();
                 code.uses(&mut used);
                 open.extend(used.into_iter().filter(|id| seen.insert(*id)));
@@ -111,9 +120,17 @@ impl<'a> Lowering<'a> {
                 all.push((Some(id), code));
             }
         }
+        for (owner, code) in &decided {
+            this.copies.entry(*owner).or_insert_with(|| code.clone());
+        }
         let roots = roots.into_iter().map(Some).collect();
         this.program = Some(analyze(state, &all, &roots, false));
         this
+    }
+
+    /// Whether `binding` can bind a definition, or any if there is none.
+    pub fn binds(&self, id: Option<DefId>) -> bool {
+        self.bound.as_ref().is_none_or(|bound| binds(bound, id))
     }
 
     fn typed(&self, owner: Owner) -> &Arc<Code> {
@@ -192,6 +209,45 @@ impl<'a> Lowering<'a> {
         suspend::plan(&mut code);
         Lowered { code: Arc::new(code), borrows }
     }
+}
+
+fn binds(bound: &BTreeSet<DefId>, id: Option<DefId>) -> bool {
+    id.map_or(!bound.is_empty(), |id| bound.contains(&id))
+}
+
+/// Finds the definitions that `binding` binds.
+fn find_bound(expr: &Expr, bound: &mut BTreeSet<DefId>) {
+    if let ExprKind::Op(Op::BoundKey(id), _) = expr.kind {
+        bound.insert(id);
+    }
+    expr.parts(&mut |part| find_bound(part, bound));
+}
+
+/// Chooses between the code for definitions that the program binds and that for others, if
+/// some code depends on it. Nothing of this is left where a program doesn't use `binding`.
+fn decide(code: &Arc<Code>, bound: &BTreeSet<DefId>) -> Option<Arc<Code>> {
+    fn depends(expr: &Expr) -> bool {
+        let mut found = matches!(expr.kind, ExprKind::Op(Op::Binds(_), _));
+        expr.parts(&mut |part| found = found || depends(part));
+        found
+    }
+    fn choose(expr: &mut Expr, bound: &BTreeSet<DefId>) {
+        if let ExprKind::If(test, then, other) = &mut expr.kind
+            && let ExprKind::Op(Op::Binds(id), _) = test.kind
+        {
+            let chosen = if binds(bound, id) { then } else { other };
+            let chosen =
+                std::mem::replace(&mut **chosen, Expr::new(Type::UNIT, expr.span, ExprKind::Unit));
+            *expr = chosen;
+            return choose(expr, bound);
+        }
+        expr.parts_mut(&mut |part| choose(part, bound));
+    }
+    code.functions.iter().any(|function| depends(&function.body)).then(|| {
+        let mut code = Code::clone(code);
+        code.functions.iter_mut().for_each(|function| choose(&mut function.body, bound));
+        Arc::new(code)
+    })
 }
 
 /// Makes dynamic values from what their methods capture, instead of from a function value for

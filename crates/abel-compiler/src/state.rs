@@ -190,6 +190,8 @@ pub struct Def {
     pub(crate) is_asleep: bool,
     /// Whether `^:test` marks it as a test.
     pub is_test: bool,
+    /// Whether `binding` can give it another value.
+    pub(crate) is_dynamic: bool,
     /// Whether a session gave up its value, which nothing uses any more.
     pub is_released: bool,
 }
@@ -253,6 +255,7 @@ impl Def {
             is_bundled: crate::library::is_bundled(ns),
             is_asleep: false,
             is_test: false,
+            is_dynamic: false,
             is_released: false,
         }
     }
@@ -324,6 +327,8 @@ pub enum DefKind {
         code: Arc<Code>,
         /// Position in initialization order.
         order: u32,
+        /// Whether code that reads it looks for what `binding` has bound.
+        is_dynamic: bool,
     },
     Type(TypeId),
     /// The names of its methods, with their definitions.
@@ -622,6 +627,22 @@ impl State {
             }
             _ => None,
         }
+    }
+
+    /// The type of what a task keeps in `fiber::BOUND`.
+    pub fn bound_type(&self) -> Type {
+        let bound = Type::new(self.core_con("Bound"), []);
+        Type::new(Con::Atom, [Type::new(Con::Array, [bound])])
+    }
+
+    /// The number by which code finds what `binding` has bound a definition to. In a session, a
+    /// task can still have what was bound before the definition got another type, so this
+    /// depends on the type too.
+    pub(crate) fn bound_key(&self, id: DefId) -> u64 {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut hasher = DefaultHasher::new();
+        self.value_type(id).hash(&mut hasher);
+        u64::from(id.0) << 32 | hasher.finish() >> 32
     }
 
     pub(crate) fn value_type(&self, id: DefId) -> &Type {

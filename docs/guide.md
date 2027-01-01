@@ -496,6 +496,23 @@ user=> (match (upgrade link) (some town) @town (none) "gone")
 "Oslo"
 ```
 
+Some values are the same for most of a program and need to differ for a part of it, such as how much
+to fetch at a time. `^:dynamic` marks a definition that `binding` can change for everything that is
+called in its body:
+
+```clojure repl
+user=> (def ^:dynamic *currency* "EUR")
+; *currency* : string
+user=> (defn price [n] (str n " " *currency*))
+; price : (Fn [a] string)
+user=> (binding [*currency* "NOK"] (price 5))
+"5 NOK"
+user=> (price 5)
+"5 EUR"
+```
+
+Tasks that are started in the body see the new value too, and all others keep their own.
+
 ## Waiting
 
 Functions that wait look like all others. There is nothing like `await` to write, and nothing to
@@ -897,6 +914,9 @@ user=> (into [] (comp (map inc) (filter even?) (take 2)) (range 1000000))
 the like are as in Clojure, but one that Abel doesn't know is an error. A function's result type goes before its parameters.
 
 **A function has one parameter vector.** There are no functions with several arities.
+
+**`binding` needs no conveyance.** It works as in Clojure, and every task starts with what is bound
+where it is started. There is no `set!`, so put an atom in the definition if it must change.
 
 **There are no threads, refs, agents or `core.async`.** Atoms never retry, since only one task runs at
 a time. `spawn`, `par` and `select` take the place of `future`, `pmap` and `alt!`, and a function that

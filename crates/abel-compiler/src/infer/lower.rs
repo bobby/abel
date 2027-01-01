@@ -232,6 +232,17 @@ impl<'a> Engine<'a> {
         suspend::await_if(suspends, call, ty, expr.span)
     }
 
+    /// Reads a dynamic definition, which `binding` may have bound.
+    fn dynamic_value(&mut self, id: DefId, ty: Type, span: Span) -> ir::Expr {
+        let own = || ir::Expr::new(ty.clone(), span, ir::ExprKind::Value(id, ir::Use::Copy));
+        let prim = |prim: Prim, kind| ir::Expr::new(prim.into(), span, kind);
+        let key = prim(Prim::U64, ir::ExprKind::Int(self.state.bound_key(id).into()));
+        let found = self.library_call("bound-or", vec![key, own()], ty.clone(), span);
+        let binds = prim(Prim::Bool, ir::ExprKind::Op(Op::Binds(Some(id)), Vec::new()));
+        let kind = ir::ExprKind::If(Box::new(binds), Box::new(found), Box::new(own()));
+        ir::Expr::new(ty.clone(), span, kind)
+    }
+
     /// Lowers an expression without converting its value.
     pub(super) fn lower_value(&mut self, expr: &'a Expr) -> ir::Expr {
         let ty = self.complete(self.types[self.current].exprs[expr.id]);
@@ -244,6 +255,9 @@ impl<'a> Engine<'a> {
             ExprKind::Float(text) => self.float(text, ty.prim(), span),
             ExprKind::String(text) => ir::ExprKind::String(text.clone()),
             ExprKind::Local(local) => ir::ExprKind::Local(*local, ir::Use::Copy),
+            ExprKind::Value(id) if self.state.def(*id).is_dynamic => {
+                return self.dynamic_value(*id, ty, span);
+            }
             ExprKind::Value(id) => ir::ExprKind::Value(*id, ir::Use::Copy),
             ExprKind::Function(id) => ir::ExprKind::Closure(self.callee(expr, *id), Vec::new()),
             ExprKind::LocalFunction(index) => {
@@ -533,7 +547,9 @@ impl<'a> Engine<'a> {
                 let read = self.read(local, span);
                 ir::ExprKind::Let(local, Box::new(value), Box::new(read))
             }
-            ExprKind::Ascribe(_, inner) | ExprKind::Steady(inner, ..) => return self.lower(inner),
+            ExprKind::Ascribe(_, inner)
+            | ExprKind::Steady(inner, ..)
+            | ExprKind::Bound(_, inner) => return self.lower(inner),
             ExprKind::Error => unreachable!(),
         };
         ir::Expr { ty, span, kind }

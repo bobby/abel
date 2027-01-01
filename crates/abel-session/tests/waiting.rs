@@ -352,6 +352,75 @@ fn async_imports_can_be_replaced() {
     }
 }
 
+const DYNAMIC: &str = "
+(def ^:dynamic *name* \"nobody\")
+(def ^:dynamic *names* [(str \"a\" 1)])
+(defn seen [] (str *name* (count *names*)))
+(defn ask [k] (let [before (seen)] (str before (source/fetch k) (seen))))
+(defn log-to [log] (defer (swap! log str (seen)) unit) (source/fetch \"d\"))";
+
+/// Whatever ends the wait, each task keeps what is bound for it, and the next form sees the
+/// definitions again.
+#[test]
+fn bindings_last_while_their_body_waits() {
+    let mut test = Test::with_app(DYNAMIC);
+    for (text, expected, calls) in [
+        ("(str (binding [*name* (str \"b\" 1)] (ask \"x\")) (ask \"y\"))",
+         "b11Xb11nobody1Ynobody1", 2),
+        ("(binding [*names* [(source/fetch \"n\") \"m\"]]
+            (str (ask \"x\") (binding [*name* (source/fetch \"i\")] (ask \"y\")) (ask \"z\")))",
+         "nobody2Xnobody2I2YI2nobody2Znobody2", 5),
+        // Tasks that overlap, whose calls aren't counted, and one that outlives the binding that it was started in.
+        ("(with-scope
+            (let [early (binding [*name* (str \"e\" 1)] (spawn (ask \"e\")))]
+              (par [a (binding [*name* (str \"a\" 1)] (ask \"a\"))
+                    b (binding [*names* []] (ask \"b\"))
+                    c (ask \"c\")]
+                (str a b c (join early) (seen)))))",
+         "a11Aa11nobody0Bnobody0nobody1Cnobody1e11Ee11nobody1", 0),
+        ("(binding [*name* (str \"o\" 1)]
+            (select [a (binding [*names* []] (ask \"a\"))] a [_ (source/fetch (source/fetch \"b\"))] \"b\"))",
+         "o10Ao10", 0),
+        ("(let [log (atom \"\")
+                t (spawn (binding [*name* (str \"t\" 1)] (log-to log)))]
+            (cancel t)
+            (str @log (seen)))",
+         "t11nobody1", 1),
+    ] {
+        // Those that overlap are stopped at some point between the calls.
+        for call in 1..=4 {
+            test.shared.interrupted.store(call, SeqCst);
+            test.calls();
+            let _ = test.eval(text);
+        }
+        test.shared.interrupted.store(0, SeqCst);
+        let (result, found) = match calls {
+            0 => (test.eval(text), 0),
+            _ => test.explore(text),
+        };
+        assert_eq!(result.unwrap(), format!("{expected:?} : string"), "{text}");
+        assert_eq!(found, calls, "{text}");
+        assert_eq!(test.eval("(seen)").unwrap(), "\"nobody1\" : string");
+        test.calls();
+    }
+    for text in [
+        "(binding [*name* (str \"t\" 1)] (nth *names* 7))",
+        "(binding [*name* (str \"t\" 1)] (source/fetch \"a\") (nth *names* 7))",
+        "(binding [*name* (str \"t\" 1)] (source/fetch \"bad\"))",
+        "(binding [*name* (str \"t\" 1)] (join (spawn (do (source/fetch \"a\") (nth *names* 7)))))",
+        "(binding [*name* (str \"t\" 1) *names* [(nth *names* 7)]] (seen))",
+    ] {
+        assert!(test.eval(text).is_err(), "{text}");
+        assert_eq!(test.eval("(ask \"a\")").unwrap(), "\"nobody1Anobody1\" : string", "{text}");
+    }
+    // What a form does at its end sees what was bound.
+    test.eval("(def log (atom \"\"))").unwrap();
+    test.eval("(defn fails [] (defer (swap! log str (seen)) unit) (source/fetch \"bad\"))")
+        .unwrap();
+    assert!(test.eval("(binding [*name* (str \"f\" 1)] (fails))").is_err());
+    assert_eq!(test.eval("@log").unwrap(), "\"f11\" : string");
+}
+
 /// It means the same in a component.
 #[test]
 fn async_imports_can_be_replaced_in_a_component() {

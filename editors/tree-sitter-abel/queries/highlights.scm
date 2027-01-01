@@ -49,7 +49,7 @@
 (list
   . (symbol) @keyword
   (#any-of? @keyword
-    "->" "->>" "?" "and" "as->" "assert" "atomic" "case" "comment" "cond" "cond->" "cond->>"
+    "->" "->>" "?" "and" "as->" "assert" "atomic" "binding" "case" "comment" "cond" "cond->" "cond->>"
     "condp" "defer" "do" "doseq" "dotimes" "doto" "dyn" "extend" "fn" "for" "if" "if-let"
     "if-not" "is" "let" "loop" "match" "or" "par" "quote" "recur" "select" "some->" "some->>"
     "spawn" "testing" "when" "when-let" "when-not" "while" "with-redefs" "with-scope"))

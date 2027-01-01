@@ -155,6 +155,13 @@ impl Compiler {
                 Some(diagnostic) => Err(one(diagnostic)),
                 None => infer(&self.state, &members),
             };
+            if let Ok(solved) = &result
+                && let ([id], [Inferred::Code(output)]) = (&group[..], &solved.all[..])
+                && self.state.def(*id).is_dynamic
+                && let Some(diagnostic) = self.owned_dynamic(*id, &output.signature.ret)
+            {
+                result = Err(one(diagnostic));
+            }
             if let Err(errors) = &mut result
                 && group.iter().any(|id| self.state.is_macro(*id))
             {
@@ -408,6 +415,18 @@ impl Compiler {
         Some(diagnostic)
     }
 
+    /// Reports a dynamic definition whose value has one owner: what is bound is shared with the
+    /// tasks that start meanwhile.
+    fn owned_dynamic(&self, id: DefId, ty: &Type) -> Option<Diagnostic> {
+        self.state.is_owned(ty).then(|| {
+            let (def, ty) = (self.state.def(id), self.state.show_type(ty));
+            let message = format!("a `{ty}` can't be a dynamic definition");
+            Diagnostic::at(def.span, message, "")
+                .note("it has one owner, but what `binding` binds can have several")
+                .note(format!("use a `(Shared {ty})` instead"))
+        })
+    }
+
     pub(super) fn mark_broken(&mut self, ids: &[DefId], mut diagnostics: Vec<Diagnostic>) {
         for diagnostic in &mut diagnostics {
             explain_expansion(diagnostic, &self.expansions);
@@ -463,18 +482,21 @@ impl Compiler {
             DefKind::Function { signature: output.signature, slot, code }
         } else {
             let ty = output.signature.ret;
-            let global = match old {
-                Some(DefKind::Value { ty: old, global, .. }) if old == ty => Some(global),
-                _ => None,
+            let is_dynamic = def.is_dynamic;
+            let (global, was_dynamic) = match old {
+                Some(DefKind::Value { ty: old, global, is_dynamic, .. }) if old == ty => {
+                    (Some(global), is_dynamic)
+                }
+                _ => (None, false),
             };
-            same = global.is_some();
+            same = global.is_some() && was_dynamic == is_dynamic;
             let global = global.unwrap_or_else(|| {
                 self.globals += 1;
                 self.globals - 1
             });
             self.unit.values.push(id);
             self.order += 1;
-            DefKind::Value { ty, global, code, order: self.order }
+            DefKind::Value { ty, global, code, order: self.order, is_dynamic }
         });
         if was_generic {
             self.forget_instances(id);

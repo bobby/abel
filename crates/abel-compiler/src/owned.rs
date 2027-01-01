@@ -37,7 +37,7 @@ const TRUSTED: &str = "trusted";
 pub(crate) const SHARED_VALUE: &str = "shared-value";
 
 /// Library functions that run a function they are given before they return.
-const NOW: &[&str] = &["with-scope*", "par*", "select*", "select-start"];
+const NOW: &[&str] = &["with-scope*", "binding*", "par*", "select*", "select-start"];
 /// Library functions that run it once, at some time.
 const ONCE: &[&str] = &["spawn*", "par-start", "par-try"];
 

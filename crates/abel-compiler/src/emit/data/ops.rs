@@ -434,6 +434,34 @@ impl Emitter<'_> {
                 body.push(I::LocalGet(atom));
                 body.free_word(atom);
             }
+            Op::BoundKey(id) => body.push(I::I64Const(self.state.bound_key(id) as i64)),
+            // `lower` has decided it, except in a session, where anything can follow.
+            Op::Binds(_) => body.push(I::I32Const(1)),
+            Op::BoundPlace => self.runtime_call(body, "bound_place"),
+            Op::BoundHide | Op::BoundShow => body.push_slots(slots[0], &self.flat(&args[0].ty)),
+            Op::Bound => {
+                let all = body.temp(ValType::I32);
+                word(body, &slots[0][0]);
+                body.extend([load_word(0), I::LocalTee(all), I::If(BlockType::Empty)]);
+                body.push(I::LocalGet(all));
+                self.counted_call(body, "retain");
+                body.extend([I::End, I::LocalGet(all), I::I32Const(0), I::I32Ne]);
+                body.push(I::LocalGet(all));
+                body.free_word(all);
+            }
+            Op::BoundSwap => {
+                // The place has a reference of its own.
+                let before = body.temp(ValType::I32);
+                word(body, &slots[0][0]);
+                body.extend([load_word(0), I::LocalSet(before)]);
+                word(body, &slots[0][0]);
+                word(body, &slots[1][1]);
+                body.push(I::I32Const(0));
+                word(body, &slots[1][0]);
+                body.extend([I::Select, store_word(0)]);
+                body.extend([I::LocalGet(before), I::I32Const(0), I::I32Ne, I::LocalGet(before)]);
+                body.free_word(before);
+            }
             Op::Replace(held) => {
                 let held = self.global(held);
                 body.push_slots(&held, &self.flat(&expr.ty));

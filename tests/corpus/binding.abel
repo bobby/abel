@@ -1,0 +1,134 @@
+; `binding` gives dynamic definitions other values while its body is evaluated.
+(def ^:dynamic *depth* 1)
+(def ^:dynamic *who* "nobody")
+(defn seen [] (str *who* " " *depth*))
+(tuple (seen) (binding [*depth* 2] (seen)) (seen))
+;=> (tuple "nobody 1" "nobody 2" "nobody 1") : (Tuple string string string)
+(binding [*depth* (+ *depth* 1) *who* (str "a" *depth*)]
+  (tuple (seen) (binding [*depth* (* *depth* 10)] (seen)) (seen)))
+;=> (tuple "a1 2" "a1 20" "a1 2") : (Tuple string string string)
+(binding [*depth* 5 *depth* 6] *depth*)
+;=> 6 : s64
+(binding [] (seen))
+;=> "nobody 1" : string
+(binding [*depth* 3])
+;=> unit : unit
+
+; The new value has the definition's type, as far as that decides what a literal is.
+(def ^:dynamic ^u8 *small* 1)
+(binding [*small* 255] *small*)
+;=> 255 : u8
+(binding [*small* 256] *small*)
+;=> error: 256 doesn't fit in `u8`
+(binding [*small* "1"] *small*)
+;=> error: expected `u8`, found `string`
+(def ^:dynamic ^(Option (Vec string)) *names* (none))
+(defn names [] (match *names* (some all) (reduce str "" all) (none) "-"))
+(tuple (names) (binding [*names* (some ["x" (str "y" 1)])] (names)) (names))
+;=> (tuple "-" "xy1" "-") : (Tuple string string string)
+(defprotocol Loud (loud ^string [self]))
+(extend Loud string (loud [s] (str s "!")))
+(extend Loud s64 (loud [n] (str n "!!")))
+(def ^:dynamic ^Loud *loud* 1)
+(tuple (loud *loud*) (binding [*loud* (str "a" 2)] (loud *loud*)))
+;=> (tuple "1!!" "a2!") : (Tuple string string)
+
+; A function as the value
+(def ^:dynamic *join* (fn [^string a ^string b] (str a b)))
+(defn joined [] (*join* "a" "b"))
+(let [between (str "-" 1)]
+  (tuple (joined) (binding [*join* (fn [a b] (str a between b))] (joined)) (joined)))
+;=> (tuple "ab" "a-1b" "ab") : (Tuple string string string)
+
+; A function value sees what is bound where it is called, not where it is made.
+(let [f (binding [*depth* 7] (fn [] *depth*))] (tuple (f) (binding [*depth* 8] (f))))
+;=> (tuple 1 8) : (Tuple s64 s64)
+(let [n (binding [*depth* 7] (let [d *depth*] (fn [] d)))] (n))
+;=> 7 : s64
+
+; `?` and `recur`
+(defn checked ^(Result s64 string) [^s64 n]
+  (ok (+ 1 (binding [*depth* n] (if (even? *depth*) *depth* (? (err (str *depth* " is odd"))))))))
+(tuple (checked 2) (checked 3) *depth*)
+;=> (tuple (ok 3) (err "3 is odd") 1) : (Tuple (Result s64 string) (Result s64 string) s64)
+(defn nested ^s64 [^s64 n] (if (= n 0) *depth* (binding [*depth* (+ *depth* n)] (nested (- n 1)))))
+(tuple (nested 100) *depth*)
+;=> (tuple 5051 1) : (Tuple s64 s64)
+(loop [i 0 sum 0]
+  (if (= i 3) (+ sum *depth*) (recur (inc i) (binding [*depth* i] (+ sum *depth*)))))
+;=> 4 : s64
+
+; What `defer` does inside sees the binding, and what it does outside doesn't.
+(defn logs-inside [^(Atom string) log]
+  (defer (swap! log str (seen) ";") unit)
+  (swap! log str (seen) ",")
+  unit)
+(defn logs-outside [^(Atom string) log]
+  (defer (swap! log str (seen)) unit)
+  (binding [*depth* 2] (logs-inside log)))
+(let [log (atom "")] (logs-outside log) @log)
+;=> "nobody 2,nobody 2;nobody 1" : string
+
+; A task has what was bound where it was started, and nothing that is bound later.
+(binding [*depth* 2]
+  (let [never (atom (none))
+        first (spawn (match @never (some t) (join t) (none) 0))
+        t (spawn (binding [*who* "t"] (let [before (seen)] (join first) (str before "," (seen)))))]
+    (binding [*depth* 3] (str (join t) ";" (seen)))))
+;=> "t 2,t 2;nobody 3" : string
+(let [t (binding [*who* (str "in" 1)] (spawn (join (spawn (seen)))))] (str (join t) "," (seen)))
+;=> "in1 1,nobody 1" : string
+
+; Tasks that overlap: each waits for the other while it has its own binding.
+(match (promise)
+  (tuple p1 f1)
+    (match (promise)
+      (tuple p2 f2)
+        (let [a (spawn (binding [*who* (str "a" 1)]
+                         (let [got (await f1)] (deliver p2 (str "from " *who*)) (str (seen) got))))
+              b (spawn (binding [*depth* 9] (deliver p1 (seen)) (str (seen) (await f2))))]
+          (tuple (join a) (join b) (seen)))))
+;=> (tuple "a1 1nobody 9" "nobody 9from a1" "nobody 1") : (Tuple string string string)
+(binding [*who* (str "p" 1)]
+  (par [a (binding [*depth* 2] (seen)) b (seen)] (tuple a b)))
+;=> (tuple "p1 2" "p1 1") : (Tuple string string)
+(binding [*who* (str "s" 1)] (select [a (seen)] a))
+;=> "s1 1" : string
+(reduce str (binding [*who* "m"] (pmap (fn [n] (binding [*depth* n] (seen))) [1 2])))
+;=> "m 1m 2" : string
+
+; A cancelled one puts back what it changed, and what it still does sees its bindings.
+(defn waits-inside [^(Atom string) log ^(Future s64) f]
+  (defer (swap! log str "in " (seen) ";") unit)
+  (binding [*depth* 4] (await f)))
+(defn waits-outside [^(Atom string) log ^(Future s64) f]
+  (defer (swap! log str "out " (seen) ";") unit)
+  (binding [*who* (str "c" 1)] (waits-inside log f)))
+(defn stopped []
+  (let [log (atom "")]
+    (match (promise)
+      (tuple p f)
+        (let [t (spawn (waits-outside log f))]
+          (binding [*who* "other"]
+            (cancel t)
+            (swap! log str (seen)))
+          (deliver p 1)
+          @log))))
+(stopped)
+;=> "in c1 1;out nobody 1;other 1" : string
+
+; A lazy value is the same whoever needs it first.
+(deflazy once (str "made by " (seen)))
+(tuple (binding [*who* "first"] (str once " " (seen))) once)
+;=> (tuple "made by nobody 1 first 1" "made by nobody 1") : (Tuple string string)
+
+; What has one owner can be used inside.
+(defrecord ^:owned Ticket [^s64 id])
+(defn ticket-id [^:borrow ^Ticket t] (:id t))
+(let [t (->Ticket 5)] (binding [*depth* 2] (+ (ticket-id t) *depth*)))
+;=> 7 : s64
+
+; Nothing is bound in the definition itself.
+(def doubled (* 2 *depth*))
+(binding [*depth* 50] doubled)
+;=> 2 : s64

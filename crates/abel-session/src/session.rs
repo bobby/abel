@@ -785,6 +785,8 @@ impl Session {
         }
         self.set_word(state::FIBER, 0);
         self.set_word(state::ROOT, 0);
+        self.set_word(state::BOUND, 0);
+        self.set_word(state::STOPPED, 0);
         self.set_word(state::RECOVERIES, self.word(state::RECOVERIES).wrapping_add(1));
         if self.fibers().iter().any(|fiber| fiber.leaf == 0) {
             // Their code needs valid memory.

@@ -199,6 +199,25 @@ fn tasks_wait_between_forms() {
     assert_eq!(shown, "; in user\n; t : (Task s64)\n2\n3\nunit\nlast\n");
 }
 
+/// A task that waits keeps what is bound in it, unless the definition gets another type.
+#[test]
+fn bindings_outlive_a_definition() {
+    let text = "(ns user (:require [abel.time :as time]))
+(def ^:dynamic *limit* 16)
+(defn limit [] (str *limit*))
+(defn later [] (binding [*limit* 5] (spawn (do (time/sleep (time/ms 30)) (limit)))))
+(def kept (later))
+(def ^:dynamic *limit* 20)
+(str (join kept) \" \" (limit))
+(def old (later))
+(def ^:dynamic *limit* [\"none\"])
+(str (join old) \" \" (limit))
+";
+    let output = stdout(Project::empty().abel_with(&["repl"], text));
+    assert!(output.contains("\"5 20\""), "{output}");
+    assert!(output.contains("\"[\\\"none\\\"] [\\\"none\\\"]\""), "{output}");
+}
+
 /// A form that fails takes nothing from the tasks that it started, although it was the first to
 /// print.
 #[test]

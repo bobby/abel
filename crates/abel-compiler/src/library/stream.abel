@@ -468,21 +468,21 @@
 (defn ^:private ^:trusted select-start
   ^(~> unit) [^SelectGroup group ^s64 index ^(SelectCell a) cell ^(Fn [] (~> a)) body]
   (when (= @(:first group) -1)
-    (task-start
-      (fn []
-        (let [me (task-current)]
-          (swap! (:tasks group) conj me)
-          (finally
-            (fn []
-              (let [value (body)]
-                (reset! (:value cell) (some value))
-                (reset! (:first group) index)
-                (swap! (:tasks group) without me)
-                (stop-all (:tasks group))))
-            (fn []
-              (when (= @(:first group) -1) (reset! (:first group) -2) unit)
-              (swap! (:tasks group) without me)
-              (wake-one (:waiting group)))))))))
+    (let [run (fn []
+                (let [me (task-current)]
+                  (swap! (:tasks group) conj me)
+                  (finally
+                    (fn []
+                      (let [value (body)]
+                        (reset! (:value cell) (some value))
+                        (reset! (:first group) index)
+                        (swap! (:tasks group) without me)
+                        (stop-all (:tasks group))))
+                    (fn []
+                      (when (= @(:first group) -1) (reset! (:first group) -2) unit)
+                      (swap! (:tasks group) without me)
+                      (wake-one (:waiting group))))))]
+      (task-start (if (binds?) (inherit run) run)))))
 
 ;; Waits until one is done.
 (defn ^:private select-wait ^(~> unit) [^SelectGroup group]

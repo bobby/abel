@@ -1,4 +1,51 @@
 
+;;; What `binding` binds
+
+;; A definition by its number, and a function that returns its value. Such functions have the
+;; same type whatever the value is.
+(defrecord ^:private Bound [^u64 key ^(Fn [] unit) value])
+
+;; What is bound here. Each task has its own, in one place while it runs.
+(defn ^:private bound-here ^(Array Bound) []
+  (match ^(Option (Atom (Array Bound))) (bound (bound-place))
+    (some all) @all
+    (none) (array)))
+
+(defn ^:private bound-at ^s64 [^(Array Bound) all ^u64 key]
+  (loop [i 0]
+    (cond
+      (= i (count all)) -1
+      (= (:key (nth all i)) key) i
+      :else (recur (inc i)))))
+
+(defn ^:private bind ^(Array Bound) [^(Array Bound) all ^u64 key ^a value]
+  (let [new (->Bound key (bound-hide (fn [] value)))
+        at (bound-at all key)]
+    (if (= at -1) (conj all new) (assoc all at new))))
+
+(defn ^:private bound-all ^(Option (Atom (Array Bound))) [^(Array Bound) all] (some (atom all)))
+
+;; What the name of a dynamic definition stands for.
+(defn ^:private bound-or ^a [^u64 key ^a other]
+  (match ^(Option (Atom (Array Bound))) (bound (bound-place))
+    (some all)
+      (let [at (bound-at @all key)]
+        (if (= at -1) other ((bound-show (:value (nth @all at))))))
+    (none) other))
+
+;; What `binding` stands for. The place is that of the task even while it is cancelled.
+(defn ^:private binding* [^(Option (Atom (Array Bound))) all body]
+  (let [place (bound-place)
+        before (bound-swap place all)]
+    (finally body (fn [] (bound-swap place before) unit))))
+
+;; What a new task does, with what is bound where it is started.
+(defn ^:private inherit ^(Fn [] (~> unit)) [^(Fn [] (~> unit)) body]
+  (let [all ^(Option (Atom (Array Bound))) (bound (bound-place))]
+    (match all
+      (none) body
+      _ (fn [] (binding* all body)))))
+
 ;;; Tasks
 
 ;; What a task does. While it runs, it has a number, which is zero until its code is
@@ -32,13 +79,13 @@
 
 ;; What `spawn` stands for.
 (defn ^:private ^:trusted spawn* ^(~> (Task a)) [^(Fn [] (~> a)) body]
-  (let [state (atom (task-running 0 (array)))]
-    (task-start
-      (fn []
-        (reset! state (task-running (task-current) (array)))
-        (finally
-          (fn [] (end-task state (task-finished (body))))
-          (fn [] (end-task state (task-cancelled))))))
+  (let [state (atom (task-running 0 (array)))
+        run (fn []
+              (reset! state (task-running (task-current) (array)))
+              (finally
+                (fn [] (end-task state (task-finished (body))))
+                (fn [] (end-task state (task-cancelled)))))]
+    (task-start (if (binds?) (inherit run) run))
     (->Task state)))
 
 ;; What `with-scope` stands for.
@@ -130,7 +177,11 @@
           (do
             (reset! state (lazy-running (if waits (task-current) (recoveries)) (array)))
             (finally
-              (fn [] (let [value (init)] (end (lazy-done value)) value))
+              (fn []
+                ;; All that use the value see it, so it doesn't depend on who is the first.
+                (let [value (if (binds?) (binding* (none) init) (init))]
+                  (end (lazy-done value))
+                  value))
               ;; If it was cancelled, the next one that needs it starts again.
               (fn [] (end (lazy-new)))))))))
 

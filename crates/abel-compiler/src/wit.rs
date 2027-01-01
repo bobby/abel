@@ -415,7 +415,8 @@ impl Compiler {
             body: Expr::new(ty.clone(), span, ExprKind::Make(0, Vec::new())),
         };
         let code = Arc::new(Code::of(none, Vec::new()));
-        let kind = DefKind::Value { ty, global: self.new_global(), code, order: 0 };
+        let kind =
+            DefKind::Value { ty, global: self.new_global(), code, order: 0, is_dynamic: false };
         let form = Form::new(Kind::Vector(Vec::new()), span);
         let def = Def { kind: Some(kind), ..Def::new(&namespace, &name, span, form, Class::Value) };
         let id = DefId(self.state.defs.len() as u32);

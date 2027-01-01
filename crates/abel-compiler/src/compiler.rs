@@ -613,6 +613,7 @@ impl Compiler {
             expanded: scope.expanded,
             is_private: has_mark(form, "private"),
             is_test: test.is_some(),
+            is_dynamic: dynamic_mark(form).is_some(),
             docs: documentation(form),
             ..Def::new(ns, syntax.name, syntax.span, form.clone(), class)
         };

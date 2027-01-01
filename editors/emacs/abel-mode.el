@@ -45,7 +45,7 @@
   "What defines something.")
 
 (defconst abel--forms
-  '("->" "->>" "?" "and" "as->" "assert" "atomic" "case" "comment" "cond" "cond->" "cond->>"
+  '("->" "->>" "?" "and" "as->" "assert" "atomic" "binding" "case" "comment" "cond" "cond->" "cond->>"
     "condp" "defer" "do" "doseq" "dotimes" "doto" "dyn" "extend" "fn" "for" "if" "if-let"
     "if-not" "is" "let" "loop" "match" "or" "par" "quote" "recur" "select" "some->" "some->>"
     "spawn" "testing" "when" "when-let" "when-not" "while" "with-redefs" "with-scope")
@@ -106,7 +106,7 @@
 ;;; Indentation
 
 (defconst abel--bodies
-  '("as->" "assert" "case" "comment" "cond" "cond->" "cond->>" "condp" "def" "deflazy" "defer"
+  '("as->" "assert" "binding" "case" "comment" "cond" "cond->" "cond->>" "condp" "def" "deflazy" "defer"
     "defmacro" "defn" "defprotocol" "defrecord" "deftest" "defvariant" "do" "doseq" "dotimes"
     "doto" "extend" "fn" "for" "if" "if-let" "if-not" "let" "loop" "match" "ns" "par" "select" "spawn"
     "testing" "when" "when-let" "when-not" "while" "with-redefs" "with-scope" "finally")

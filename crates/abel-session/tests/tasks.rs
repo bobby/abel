@@ -23,6 +23,7 @@ use self::random::{Generator, TYPES};
 
 const WIT: &str = include_str!("suspend/wait.wit");
 const TASKS: &str = include_str!("suspend/tasks.abel");
+const BINDING: &str = include_str!("suspend/binding.abel");
 const STREAMS: &str = include_str!("suspend/streams.abel");
 
 const STARTING: i32 = 0;
@@ -841,6 +842,28 @@ fn deferred_cleanup_always_runs() {
     explore(&app, &[22, 20], &mut check);
     println!("{cancelled} cancelled, {begun:?} began");
     assert!(cancelled > 100 && begun.iter().filter(|count| **count > 0).count() > 2);
+}
+
+/// Each task sees what is bound for it, also while it is cancelled.
+#[test]
+fn bindings_in_any_order() {
+    let app = compile(BINDING);
+    let check = |expected: &'static [&str]| {
+        move |outcome: &Outcome| {
+            assert!(outcome.notes.iter().all(|note| note == "right"), "{:?}", outcome.notes);
+            for (result, expected) in outcome.results.iter().zip(expected) {
+                assert!(result == expected || result == "(cancelled)", "{result}");
+            }
+        }
+    };
+    const AROUND: &str = "b11Kb11,b12Kb12,b11Kb11,nobody1Knobody1,";
+    const TOGETHER: &str = "t10Kt10,t11Kt11,c11Kc11,t11";
+    explore(&app, &[0], check(&[AROUND]));
+    explore(&app, &[1], check(&[TOGETHER]));
+    explore(&app, &[2], check(&["U1U1"]));
+    explore(&app, &[3], check(&["one nobody2"]));
+    explore(&app, &[0, 1], check(&[AROUND, TOGETHER]));
+    explore(&app, &[3, 2], check(&["one nobody2", "U1U1"]));
 }
 
 #[test]

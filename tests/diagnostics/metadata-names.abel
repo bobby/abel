@@ -1,6 +1,6 @@
 (ns metadata-names)
 
-(def ^{:dynamic true} level 1)
+(def ^{:const true} level 1)
 (defrecord Item [^{:tag s64 :key true} id])
 (defvariant State (^:first on) (off))
 (defprotocol Size

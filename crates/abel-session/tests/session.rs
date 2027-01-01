@@ -940,3 +940,21 @@ fn a_protocol_is_a_type_elsewhere() {
     assert_eq!(eval(s, "(sh/by-area b) (b (dyn Shape 6))"), "6 : s64");
     assert!(fail(s, "(defrecord Shape [^s64 x])").contains("`Shape` is already"));
 }
+
+#[test]
+fn dynamic_definitions_can_be_replaced() {
+    let s = &mut session(&[]);
+    eval(s, "(def ^:dynamic *limit* 16)");
+    eval(s, "(defn limit [] *limit*)");
+    eval(s, "(defn four [f] (binding [*limit* 4] (f)))");
+    assert_eq!(eval(s, "(tuple (limit) (four limit))"), "(tuple 16 4) : (Tuple s64 s64)");
+    eval(s, "(def ^:dynamic *limit* 20)");
+    assert_eq!(eval(s, "(tuple (limit) (four limit))"), "(tuple 20 4) : (Tuple s64 s64)");
+
+    // It can stop being dynamic, and be so again.
+    eval(s, "(def *limit* 3)");
+    assert!(fail(s, "(four limit)").contains("isn't dynamic"));
+    assert_eq!(eval(s, "(limit)"), "3 : s64");
+    eval(s, "(def ^:dynamic *limit* 16)");
+    assert_eq!(eval(s, "(tuple (limit) (four limit))"), "(tuple 16 4) : (Tuple s64 s64)");
+}

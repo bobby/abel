@@ -208,6 +208,8 @@ pub enum ExprKind {
     /// Changes what is called instead of an import, which this value holds, and returns
     /// what was before.
     Replace(DefId, Box<Expr>),
+    /// What a dynamic definition is bound to, which has its type.
+    Bound(DefId, Box<Expr>),
     /// Reported already.
     Error,
 }
@@ -667,11 +669,17 @@ impl<'a> Resolver<'a> {
         self.new_expr(span, ExprKind::CallDef(id, args))
     }
 
-    /// Calls such a function with a body, which `?` can leave.
-    fn call_with_body(&mut self, form: &Form, name: &str, body: &[Form]) -> ExprKind {
+    /// Calls such a function with arguments and then a body, which `?` can leave.
+    fn call_with_body(
+        &mut self,
+        form: &Form,
+        name: &str,
+        mut args: Vec<Expr>,
+        body: &[Form],
+    ) -> ExprKind {
         let (index, is_left) = self.inner(name, form.span, |this| this.body(body, form.span, None));
-        let body = self.new_expr(form.span, ExprKind::LocalFunction(index));
-        let call = self.library_call(form.span, name, vec![body]);
+        args.push(self.new_expr(form.span, ExprKind::LocalFunction(index)));
+        let call = self.library_call(form.span, name, args);
         if is_left { ExprKind::Left(Box::new(call)) } else { call.kind }
     }
 
