@@ -9,6 +9,7 @@
 
 use crate::state::{State, TypeKind};
 use crate::types::{Con, Prim, Type};
+use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use wasm_encoder::ValType;
 
@@ -30,13 +31,75 @@ pub struct Cases {
     pub cases: Vec<Vec<Slot>>,
 }
 
-#[derive(Clone, Copy)]
-pub struct Layouts<'a> {
-    pub state: &'a State,
+/// How the values of a type are made that a program or the library defines.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Shape {
+    /// The index of its first method in the table, and what it holds.
+    Dynamic,
+    /// A number with a bit for each flag.
+    Flags(Prim),
+    Record,
+    /// The number of its cases.
+    Variant(usize),
+}
+
+/// What is known about the types that have definitions. The compiler knows all about them. Whoever
+/// runs its code knows only what patches say.
+pub trait Types {
+    /// The shape of a type, or nothing if it has no definition.
+    fn shape(&self, ty: &Type) -> Option<Shape>;
+
+    /// Gives `visit` the type of each field in order, with the index of its case. The arguments of
+    /// `ty` are in place of its parameters.
+    fn fields(&self, ty: &Type, visit: &mut dyn FnMut(usize, &Type));
+}
+
+impl Types for State {
+    fn shape(&self, ty: &Type) -> Option<Shape> {
+        let named = ty.named()?;
+        if self.is_dynamic(named.id) {
+            return Some(Shape::Dynamic);
+        }
+        if let Some(bits) = self.flags(ty) {
+            return Some(Shape::Flags(bits));
+        }
+        Some(match &self.type_def(named.id).kind {
+            TypeKind::Record(_) => Shape::Record,
+            TypeKind::Variant(cases) => Shape::Variant(cases.len()),
+        })
+    }
+
+    fn fields(&self, ty: &Type, visit: &mut dyn FnMut(usize, &Type)) {
+        let Type::Con(Con::Named(named), args) = ty else { return };
+        let mut visit = |case, field: &Type| match args.is_empty() {
+            true => visit(case, field),
+            false => visit(case, &field.substitute(args)),
+        };
+        match &self.type_def(named.id).kind {
+            TypeKind::Record(fields) => fields.iter().for_each(|field| visit(0, &field.ty)),
+            TypeKind::Variant(cases) => {
+                for (index, case) in cases.iter().enumerate() {
+                    case.fields.iter().for_each(|field| visit(index, &field.ty));
+                }
+            }
+        }
+    }
+}
+
+pub struct Layouts<'a, T = State> {
+    pub types: &'a T,
     /// Whether atoms have room for what their weak references share. It comes after the value,
     /// so whoever looks only at that needn't know.
     pub weak: bool,
 }
+
+impl<T> Clone for Layouts<'_, T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T> Copy for Layouts<'_, T> {}
 
 /// What an atom and its weak references share: a block with the atom's address, or zero once
 /// the atom is gone. The type is `Weak` of nothing, which can't be written.
@@ -121,9 +184,9 @@ pub fn align_to(offset: u32, align: u32) -> u32 {
     offset.next_multiple_of(align)
 }
 
-impl<'a> Layouts<'a> {
-    pub fn new(state: &'a State) -> Self {
-        Self { state, weak: false }
+impl<'a, T: Types> Layouts<'a, T> {
+    pub fn new(types: &'a T) -> Self {
+        Self { types, weak: false }
     }
 
     /// The parts of a type made of fields. Dynamic values have none.
@@ -133,27 +196,22 @@ impl<'a> Layouts<'a> {
         let with_tag =
             |cases: Vec<Vec<Slot>>| Some(Cases { tag: abi::tag_size(cases.len()), cases });
         match con {
-            // The index of its first method in the table, and what it holds.
-            Con::Named(_) if self.state.dynamic_protocol(ty).is_some() => None,
             Con::Named(_) => {
-                let slot = |inner: &Type| Slot {
-                    ty: inner.clone(),
-                    boxed: self.contains(inner, ty, &mut HashSet::new()),
+                let slots = |count: usize| {
+                    let mut cases = vec![Vec::new(); count];
+                    self.types.fields(ty, &mut |case, inner| {
+                        let boxed = self.contains(inner, ty, &mut HashSet::new());
+                        cases[case].push(Slot { ty: inner.clone(), boxed });
+                    });
+                    cases
                 };
-                match &*self.state.type_kind(ty)? {
-                    _ if let Some(bits) = self.state.flags(ty) => {
+                match self.types.shape(ty)? {
+                    Shape::Dynamic => None,
+                    Shape::Flags(bits) => {
                         Some(Cases { tag: 0, cases: vec![vec![plain(&bits.into())]] })
                     }
-                    TypeKind::Record(fields) => {
-                        let slots = fields.iter().map(|f| slot(&f.ty)).collect();
-                        Some(Cases { tag: 0, cases: vec![slots] })
-                    }
-                    TypeKind::Variant(cases) => with_tag(
-                        cases
-                            .iter()
-                            .map(|c| c.fields.iter().map(|f| slot(&f.ty)).collect())
-                            .collect(),
-                    ),
+                    Shape::Record => Some(Cases { tag: 0, cases: slots(1) }),
+                    Shape::Variant(count) => with_tag(slots(count)),
                 }
             }
             Con::Tuple => Some(Cases { tag: 0, cases: vec![parts.iter().map(plain).collect()] }),
@@ -182,15 +240,13 @@ impl<'a> Layouts<'a> {
         match con {
             _ if ty == other => true,
             Con::Named(_) => {
-                seen.insert(ty.clone())
-                    && match &*self.state.type_kind(ty).unwrap() {
-                        TypeKind::Record(fields) => {
-                            fields.iter().any(|f| self.contains(&f.ty, other, seen))
-                        }
-                        TypeKind::Variant(cases) => cases
-                            .iter()
-                            .any(|c| c.fields.iter().any(|f| self.contains(&f.ty, other, seen))),
-                    }
+                let mut found = false;
+                if seen.insert(ty.clone()) {
+                    self.types.fields(ty, &mut |_, field| {
+                        found = found || self.contains(field, other, seen);
+                    });
+                }
+                found
             }
             Con::Tuple | Con::Option | Con::Result => {
                 parts.iter().any(|part| self.contains(part, other, seen))
@@ -225,7 +281,7 @@ impl<'a> Layouts<'a> {
             let Type::Con(con, parts) = &ty else { continue };
             match con {
                 Con::Fn => return true,
-                Con::Named(_) if self.state.dynamic_protocol(&ty).is_some() => return true,
+                Con::Named(_) if self.types.shape(&ty) == Some(Shape::Dynamic) => return true,
                 // Atoms are compared by identity.
                 Con::Atom | Con::Weak if or_atom => return true,
                 Con::Atom | Con::Weak => {}
@@ -263,10 +319,8 @@ impl<'a> Layouts<'a> {
             }
             let Type::Con(_, parts) = &ty else { continue };
             open.extend(parts.iter().cloned());
-            if let Some(kind) = self.state.type_kind(&ty)
-                && seen.insert(ty.clone())
-            {
-                open.extend(kind.field_types());
+            if ty.named().is_some() && seen.insert(ty.clone()) {
+                self.types.fields(&ty, &mut |_, field| open.push(field.clone()));
             }
         }
         false

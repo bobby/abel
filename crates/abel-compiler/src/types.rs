@@ -317,6 +317,12 @@ pub struct Named {
     pub name: String,
 }
 
+impl Named {
+    pub(crate) fn new(id: TypeId, name: &str) -> Self {
+        Self { id, name: name.to_owned() }
+    }
+}
+
 impl PartialEq for Named {
     fn eq(&self, other: &Self) -> bool {
         self.id == other.id

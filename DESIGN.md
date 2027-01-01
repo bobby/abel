@@ -1709,6 +1709,19 @@ A session has **two Wasmtime stores**: one for session code, and one for compone
 containing components after any trap or interrupt, so with one store, an overflow at
 the prompt would end the session.
 
+**The compiler gives a running session patches.** A patch is data: the module to add, which slots of
+the table and which globals it fills, what to run, and what must be known about types that are new.
+The part that runs the code (`runtime.rs` in `abel-session`) knows nothing else about the program. It
+returns values without the names of their constructors, and says where a trap was. The other side
+turns that into text. Builds with debug assertions, and so the tests, write each patch to bytes and
+apply what they read from these.
+
+The compiler is ahead while a patch is applied. If the patch fails, the compiler goes back to the
+definitions before it, and the runtime puts back the functions that were in the table and the values
+that were replaced. So old values are dropped last, when nothing can fail any more. Two things stay:
+values of the library, because tasks that go on can use them, and the numbers of slots, globals and
+types, which are never used for something else.
+
 The build script of `abel` compiles the library with the compiler itself and embeds three
 things, so that starting involves no compilation:
 

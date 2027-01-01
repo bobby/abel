@@ -1,11 +1,12 @@
 //! Checks and repairs reference counts from outside, by finding all references.
 
-use crate::value::number;
+use crate::read::number;
 use abel_compiler::emit::Holder;
 use abel_compiler::layout::{Layouts, Slot, weak_block};
+use abel_compiler::patch::{Role, TypeTable};
 use abel_compiler::runtime::layout::{block, fiber, frame, guard, leaf, scope, state, waits};
 use abel_compiler::runtime::{self, Block};
-use abel_compiler::{Con, State, Type};
+use abel_compiler::{Con, Type};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// What the block at the end of a reference holds.
@@ -139,20 +140,20 @@ pub struct Memory {
 }
 
 pub struct Heap<'a> {
-    pub state: &'a State,
+    pub types: &'a TypeTable,
     /// What each function that drops a block expects in it, by table index.
     pub holders: &'a HashMap<u32, Holder>,
     pub tags: &'a BTreeMap<u32, String>,
 }
 
 impl Heap<'_> {
-    fn layouts(&self) -> Layouts<'_> {
-        Layouts { state: self.state, weak: true }
+    fn layouts(&self) -> Layouts<'_, TypeTable> {
+        Layouts { types: self.types, weak: true }
     }
 
     /// Finds the references in a flat value.
     fn in_flat(&self, ty: &Type, bits: &[u64], found: &mut Vec<(u32, Contents)>) {
-        if self.state.resource(ty).is_some() {
+        if self.types.role(ty) == Role::Resource {
             return found.push((bits[0] as u32, Contents::Resource));
         }
         let Some(cases) = self.layouts().cases(ty) else {
@@ -179,7 +180,7 @@ impl Heap<'_> {
         if !self.layouts().is_counted(ty) {
             return;
         }
-        if self.state.resource(ty).is_some() {
+        if self.types.role(ty) == Role::Resource {
             return found.push((number(memory, at, 4) as u32, Contents::Resource));
         }
         let Some(cases) = self.layouts().cases(ty) else {
@@ -220,7 +221,7 @@ impl Heap<'_> {
             found.push((fiber.address, Contents::Nothing));
             let bound = word(fiber.address + fiber::BOUND);
             if bound != 0 {
-                self.in_flat(&self.state.bound_type(), &[bound.into()], found);
+                self.in_flat(self.types.bound_type(), &[bound.into()], found);
             }
             found.extend(fiber.scopes.iter().map(|scope| (*scope, Contents::Nothing)));
             let finally = |at: u32| {
@@ -296,7 +297,7 @@ impl Heap<'_> {
                 // An atom holds an option. This is `some`, and the other end is in a component.
                 Contents::Value(ref ty @ Type::Con(Con::Tuple, ref parts))
                     if let [Type::Con(Con::Option, held), shared] = &parts[..]
-                        && self.state.is_link(&held[0]) =>
+                        && self.types.role(&held[0]) == Role::Link =>
                 {
                     handles.insert(address);
                     let at = address as usize;

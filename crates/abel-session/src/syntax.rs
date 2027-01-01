@@ -3,9 +3,9 @@
 //! The layouts are those of the Abel types in `abel.syntax`. Memory is read as untyped
 //! trees first, which are then turned into forms.
 
-use crate::value::number;
-use abel_compiler::layout::{Cases, Layouts};
-use abel_compiler::{Con, State, Type};
+use crate::read::number;
+use abel_compiler::layout::{Cases, Layouts, Types};
+use abel_compiler::{Con, Type};
 use abel_syntax::{Form, Kind, Sources, Span, Symbol};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -45,14 +45,14 @@ pub struct Layout {
 }
 
 /// The layouts of the types in a value. Each is needed many times.
-pub struct Known<'a> {
-    layouts: Layouts<'a>,
+pub struct Known<'a, T> {
+    layouts: Layouts<'a, T>,
     known: HashMap<Type, Rc<Layout>>,
 }
 
-impl<'a> Known<'a> {
-    pub fn new(state: &'a State) -> Self {
-        Self { layouts: Layouts::new(state), known: HashMap::new() }
+impl<'a, T: Types> Known<'a, T> {
+    pub fn new(types: &'a T) -> Self {
+        Self { layouts: Layouts::new(types), known: HashMap::new() }
     }
 
     pub fn get(&mut self, ty: &Type) -> Rc<Layout> {
@@ -72,17 +72,17 @@ impl<'a> Known<'a> {
 }
 
 /// Reads values, up to a number of parts.
-pub struct Reader<'a> {
-    known: Known<'a>,
+pub struct Reader<'a, T> {
+    known: Known<'a, T>,
     memory: &'a [u8],
     left: usize,
 }
 
 type Result<T> = std::result::Result<T, Problem>;
 
-impl<'a> Reader<'a> {
-    pub fn new(state: &'a State, memory: &'a [u8], left: usize) -> Self {
-        Self { known: Known::new(state), memory, left }
+impl<'a, T: Types> Reader<'a, T> {
+    pub fn new(types: &'a T, memory: &'a [u8], left: usize) -> Self {
+        Self { known: Known::new(types), memory, left }
     }
 
     fn count(&mut self) -> Result<()> {

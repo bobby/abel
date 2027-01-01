@@ -60,6 +60,8 @@ There are five parts, each useful without the later ones:
 | Undoing a form that failed | `Session::run` with `Compiler::save` and `restore` | Compiles the old functions again |
 | Calling imports | `bridge.rs`, `caller.rs`, `calls.rs`, `flow.rs` | A second implementation of the canonical ABI |
 
+That was before R1, which changed emitting, undoing, and what values, leaks and traps need.
+
 These properties must stay:
 
 - One memory and one table for a session. Nothing is evaluated again, so effects happen once.
@@ -71,41 +73,30 @@ These properties must stay:
 ## 4. The patch
 
 A patch is **data**: it can be stored, sent and compared. It has everything that a runtime needs to
-apply one change, given the patches before it.
+apply one change, given the patches before it. It is `Patch` in `abel-compiler/src/patch.rs`:
 
-```rust
-pub struct Patch {
-    /// The patch before this one. Applying it to any other state is an error.
-    pub base: Revision,
-    pub revision: Revision,
-    /// The module to add, if any code is new.
-    pub wasm: Option<Arc<[u8]>>,
-    /// Modules compiled with the library that it uses for the first time.
-    pub library: BTreeSet<u32>,
-    /// How large the table must be, and which slots the module fills.
-    pub table: TableChange,
-    /// New globals with their types, and those whose old values must be dropped.
-    pub globals: GlobalChange,
-    /// What the module imports, with the type of each function and where streams come from.
-    pub imports: Vec<ImportNeed>,
-    /// What to run: nothing, initializers in order, or an expression.
-    pub run: Run,
-    /// What the runtime must know about types that it hasn't seen.
-    pub layouts: Vec<LayoutInfo>,
-    /// For traps and repairs: sites, tags, holders and restores, as `emit::Output` has now.
-    pub debug: Debug,
-    /// What changed, for people: what is defined, what broke and why, warnings.
-    pub report: Report,
-}
-```
+| Field | What it says |
+|---|---|
+| `base`, `revision` | The patch before this one, and its own number. Applying it to any other state is an error |
+| `wasm` | The module to add, if any code is new |
+| `library` | Modules compiled with the library that it needs |
+| `table`, `functions` | How large the table must be, and which slots the module fills |
+| `values`, `replaced` | The globals that it computes, and those whose old values must be dropped |
+| `steps`, `old`, `run` | What to run: initializers in turn, then an expression or nothing, then dropping old values |
+| `types` | The shapes of types that no earlier patch described |
+| `channels` | Which imports have which streams and futures, if that changed |
+| `details` | For traps and repairs: sites, tags, holders and restores |
+
+What changed for people (what is defined, what broke and why, warnings) is still in the `Unit` that
+the compiler keeps next to the patch. The log (section 6) needs it as data, so R3 adds it.
 
 ### 4.1 Who needs what
 
 | Used now | By | Afterwards |
 |---|---|---|
-| Flat forms, layouts, which types are counted | Globals, `heap.rs`, reading values | `layouts` |
-| Resources, links of lists, the type of bindings | `heap.rs` | Properties in `layouts` |
-| Replacements of imports | Repairs after a trap | Marked in `globals` |
+| Flat forms, layouts, which types are counted | Globals, `heap.rs`, reading values | `types` |
+| Resources, links of lists, the type of bindings | `heap.rs` | A role of each type in `types` |
+| Replacements of imports | Repairs after a trap | Marked in `values` |
 | Names of fields and cases, aliases of the namespace | Printing | Not in the runtime: see below |
 | Spans, names of functions, whether a file is the library's | `trap.rs` | The runtime reports a site. The engine explains it |
 | Tests, the HTTP handler | `test.rs`, `serve.rs` | Questions to the compiler, asked by the engine |
@@ -122,18 +113,19 @@ The compiler is ahead of the runtime while a patch is applied, so they must agre
 1. `compiler.prepare(change)` gives a pending change with its patch. Any error ends it here, and
    nothing has changed.
 2. `runtime.apply(&patch)` adds the module and runs it.
-3. If that works, `pending.commit()`. If not, `pending.abort(kept)`.
+3. If that works, `compiler.commit(pending)`. If not, `compiler.abort(pending, &kept)`.
 
-Only one change can be pending. Two details of today's behavior must survive:
+Only one change can be pending. Some details matter:
 
 - **Old functions come back without compiling.** Before the runtime fills slots, it keeps the
-  references that are in them, and puts them back if the form fails. That replaces the `Unit` that
-  `restore` makes.
+  references that are in them, and puts them back if the form fails.
+- **Old values are dropped last.** An expression that comes after a definition in the same form can
+  still fail, and then the old value must be there.
 - **The library's values stay,** even if the form that used them first failed, because tasks can use
   them. `kept` tells the compiler which.
 
-Slots and globals of a failed patch aren't used again. That wastes a few words and means that a
-number always stands for the same thing in a log.
+Slots, globals and types of a failed patch aren't used again. That wastes a few words and means that
+a number always stands for the same thing, in a log and for tasks that go on after the failure.
 
 ### 4.3 Emission
 
@@ -598,7 +590,7 @@ Each can be merged by itself and leaves `abel repl` working.
 | | Step | Done when |
 |---|---|---|
 | R0 | Prototypes: adapters (10.5), and an image that is restored in a new store | The findings are written down, with a decision for each |
-| R1 | The patch, with commit and abort | The runtime doesn't name `State` or `Compiler`. All tests pass, and the times of 10.2 in DESIGN.md hold |
+| R1 (done) | The patch, with commit and abort | The runtime doesn't name `State` or `Compiler`. All tests pass, and the times of 10.2 in DESIGN.md hold |
 | R2 | The engine. Terminal and editors use it | There is one evaluation loop. The tests of protocol 1 pass unchanged |
 | R3 | The log, subscriptions, `--log` | A client that reconnects misses nothing. A process that is killed leaves a log that can be read |
 | R4 | The shadow, `:repl/build` | The time to evaluate a form is the same with and without it |
@@ -627,7 +619,7 @@ nREPL isn't a step: once R2 and R6 are done, it is an adapter that anybody can w
 
 | Risk | Response |
 |---|---|
-| A patch must carry so much about types that it is slow or large | Send only what is new. Measure in R1, before anything depends on it |
+| A patch must carry so much about types that it is slow or large | It has only what is new. Measured in R1: the patch for `(+ 1 2)` has about 250 bytes, 160 of them code, and the one for `(conj v 4)` 2.3 KB, 2.1 of them code. Forms take as long as before |
 | Images miss state that a module hides | A list of all mutable globals of a module, checked when it is emitted |
 | Restoring gets slow with thousands of patches | Leave out modules whose functions nothing can reach. First measure whether it matters |
 | The shadow's notes distract | Each is shown once, and `:repl/shadow off` exists |

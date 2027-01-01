@@ -1,7 +1,7 @@
 //! `abel.time` and `abel.random`, in a session and in a component.
 
 use abel_compiler::{Compiler, NoLoader};
-use abel_session::{MacroHost, Program, Session};
+use abel_session::{Error, MacroHost, Program, Session};
 use abel_syntax::read_all;
 use abel_wit::Packages;
 use wasmtime::component::Val;
@@ -185,4 +185,40 @@ fn random_values() {
             ),
         ],
     );
+}
+
+/// A task that a failed form started goes on. It can hold values of types that the failure removed, so
+/// nothing may take their place.
+#[test]
+fn tasks_keep_what_a_failed_form_defined() {
+    let mut session = Session::new(Box::new(NoLoader), Packages::wasi()).unwrap();
+    let eval = |session: &mut Session, text: &str| {
+        let file = session.compiler.sources.add("test", text);
+        let form = read_all(file, text).unwrap().remove(0);
+        let result = session.eval(&form);
+        session.check_memory().unwrap_or_else(|e| panic!("{text}: {e}"));
+        result
+    };
+    for text in [
+        "(ns user (:require [abel.time :as time]))",
+        "(def ^(Atom string) kept (atom \"\"))",
+        "(defmacro all [& forms] (ok `(do ~@forms)))",
+    ] {
+        eval(&mut session, text).unwrap();
+    }
+    let failing = "(all
+        (defrecord Gone [^string name ^(Array string) more])
+        (defn start [] (let [gone (->Gone (str \"n\" 1) (array (str \"m\" 2)))]
+          (spawn (do (time/sleep (time/ms 30)) (reset! kept (str (:name gone) (count (:more gone))))))
+          1))
+        (let [n (start)] (time/sleep (time/ms 1)) (quot n 0)))";
+    let Err(Error::Trap(_)) = eval(&mut session, failing) else { panic!("it works") };
+    assert!(session.has_tasks());
+    // This would get the number of the type that is gone.
+    eval(&mut session, "(defrecord Other [^s64 a ^s64 b ^s64 c])").unwrap();
+    eval(&mut session, "(def other (->Other 1 2 3))").unwrap();
+    assert!(eval(&mut session, "(quot 1 0)").is_err());
+    eval(&mut session, "(time/sleep (time/ms 60))").unwrap();
+    assert!(!session.has_tasks());
+    assert_eq!(eval(&mut session, "@kept").unwrap().to_string(), "\"n11\"");
 }

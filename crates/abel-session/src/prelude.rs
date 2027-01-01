@@ -5,11 +5,12 @@
 //! compiled when it is needed.
 
 use crate::{Host, MacroHost};
-use abel_compiler::emit::{self, Holder, Output, Site};
-use abel_compiler::{Precompiled, snapshot};
+use abel_compiler::emit::{self, Details};
+use abel_compiler::patch::TypeInfo;
+use abel_compiler::{Precompiled, TypeId, snapshot};
 use abel_wit::Packages;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeSet, HashMap};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use wasmtime::component::Component;
@@ -36,11 +37,10 @@ struct Written<'a> {
 
 /// What a session must know about a module that it loads.
 #[derive(Serialize, Deserialize)]
-pub(crate) struct Details {
-    pub sites: Vec<Site>,
-    pub tags: BTreeMap<u32, String>,
-    pub holders: Vec<(u32, Holder)>,
-    pub restores: Vec<u32>,
+pub(crate) struct Known {
+    pub details: Details,
+    /// The types of what the module's blocks hold.
+    pub types: Vec<(TypeId, TypeInfo)>,
 }
 
 struct Prelude {
@@ -63,17 +63,11 @@ pub unsafe fn provide(bytes: &'static [u8]) -> bool {
     PRELUDE.set(Prelude { modules: written.modules, native }).is_ok()
 }
 
-/// The number of modules that the library has.
-pub(crate) fn module_count() -> usize {
-    PRELUDE.get().map_or(0, |prelude| prelude.modules.len())
-}
-
 /// One of the library's modules.
-pub(crate) fn library(engine: &Engine, index: u32) -> Result<(Module, Details)> {
-    let (wasm, details) = PRELUDE.get().expect("the compiler has it too").modules[index as usize];
-    let details =
-        postcard::from_bytes(details).map_err(|e| format_err!("the library is damaged: {e}"))?;
-    Ok((module(engine, wasm)?, details))
+pub(crate) fn library(engine: &Engine, index: u32) -> Result<(Module, Known)> {
+    let (wasm, known) = PRELUDE.get().expect("the compiler has it too").modules[index as usize];
+    let known = snapshot::read(known).ok_or_else(|| format_err!("the library is damaged"))?;
+    Ok((module(engine, wasm)?, known))
 }
 
 /// How many modules and components of the library this process loaded, and how many it had to
@@ -157,10 +151,12 @@ pub fn build(native: Native) -> Result<Vec<u8>> {
     };
     let of_session = |wasm: &[u8]| sessions.precompile_module(wasm);
     let mut modules = Vec::new();
-    for Output { wasm, sites, tags, holders, restores, .. } in library.modules {
-        add(&wasm, &of_session)?;
-        let details = Details { sites, tags, holders, restores };
-        modules.push((wasm, snapshot::write(&details)));
+    for mut output in library.modules {
+        add(&output.wasm, &of_session)?;
+        let details = output.take_details();
+        let held = details.holders.iter().flat_map(|(_, holder)| holder.types());
+        let types = compiler.state().describe_types(held, &BTreeSet::new());
+        modules.push((output.wasm, snapshot::write(&Known { details, types })));
     }
     add(&emit::support(emit::Options::default()), &of_session)?;
     let state = compiler.state();

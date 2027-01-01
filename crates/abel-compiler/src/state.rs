@@ -656,9 +656,8 @@ impl State {
     }
 
     /// The type of what a task keeps in `fiber::BOUND`.
-    pub fn bound_type(&self) -> Type {
-        let bound = Type::new(self.core_con("Bound"), []);
-        Type::new(Con::Atom, [Type::new(Con::Array, [bound])])
+    pub(crate) fn bound_type(&self) -> Type {
+        crate::patch::bound_type(self.core_con("Bound"))
     }
 
     /// The number by which code finds what `binding` has bound a definition to. In a session, a

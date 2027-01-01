@@ -244,7 +244,7 @@ impl Compiler {
             (None, Some(id)) => Some(self.state.show_definition(id)),
             (None, None) => None,
         };
-        self.restore(saved, &unit);
+        self.restore(saved);
         Ok(ty)
     }
 }

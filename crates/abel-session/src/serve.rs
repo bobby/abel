@@ -241,6 +241,11 @@ struct Exchange {
 }
 
 impl Exchanges {
+    /// Whether a handler has returned an error since the last time.
+    pub(crate) fn has_failures(&self) -> bool {
+        !self.failures.lock().unwrap().is_empty()
+    }
+
     /// Notes that no task asks for requests any more, or that a certain one doesn't.
     pub(crate) fn stop_asking(&self, only: Option<u64>) {
         self.asking.send_if_modified(|asking| {
@@ -407,10 +412,6 @@ impl Session {
             Err(_) => self.exchanges().stop_asking(None),
         }
         result.map(|()| true)
-    }
-
-    pub(crate) fn has_handler_failures(&self) -> bool {
-        !self.exchanges().failures.lock().unwrap().is_empty()
     }
 
     /// The errors that the handler returned since the last call.
