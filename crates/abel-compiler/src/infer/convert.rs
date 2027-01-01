@@ -166,7 +166,7 @@ impl<'a> Engine<'a> {
                 self.declared(then, to, declared);
                 self.declared(other, to, declared);
             }
-            ExprKind::Match(value, arms) => {
+            ExprKind::Match(value, arms, _) => {
                 let ty = self.expr(value);
                 for (pattern, body) in arms {
                     self.pattern(pattern, ty);

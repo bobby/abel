@@ -344,6 +344,22 @@ error: this `match` doesn't cover `(full-price)`
   = add a case for it, or `_` for everything else
 ```
 
+A pattern that always matches can also take a value apart where you give it a name: in `let`,
+`loop`, parameters, `for` and `doseq`. A record's fields are named, and a tuple's are in order:
+
+```clojure repl
+user=> (let [{:name name :cents cents} tea] (str name " costs " cents))
+"tea costs 450"
+user=> (for [(tuple name cents) {"tea" 450 "milk" 120} :when (> cents 200)] name)
+["tea"]
+user=> (let [(some price) (get {"tea" 450} "milk")] price)
+error: this pattern doesn't match `(none)`
+ --> repl:1:7
+1 | (let [(some price) (get {"tea" 450} "milk")] price)
+  |       ^^^^^^^^^^^^
+  = use `match` or `if-let`, which can say what happens then
+```
+
 You rarely have to write types, since they follow from what the code does. They do help readers, and
 make the messages about mistakes better. `^Item item` is the type of a parameter, and what a
 function returns goes before the parameters: `(defn price ^s64 [^Item item discount] ...)`. A type
@@ -593,8 +609,9 @@ user=> (defn add-all [reader]
              (some items) (recur (reduce + sum items))
              (none) sum)))
 ; add-all : (Fn [^:borrow (Reader s64)] (~> s64))
-user=> (match (stream)
-         (tuple writer reader) (do (spawn (write-numbers writer 4)) (add-all reader)))
+user=> (let [(tuple writer reader) (stream)]
+         (spawn (write-numbers writer 4))
+         (add-all reader))
 10
 ```
 
@@ -889,11 +906,11 @@ error: expected `bool`, found `(Option number)`
   = Abel has no truthiness: compare the value explicitly
 ```
 
-**`let` and parameters take only names.** There is no destructuring there. Patterns in `match` and
-`if-let` take apart tuples, records and variants:
+**Destructuring is for tuples and records.** It uses the patterns of `match`. `[a b]` isn't one,
+because nobody knows how long a vector is before the program runs. There is no `:keys` or `:as`:
 
 ```clojure repl
-user=> (match (tuple 1 "one") (tuple n text) (str text n))
+user=> (let [(tuple n text) (tuple 1 "one")] (str text n))
 "one1"
 ```
 

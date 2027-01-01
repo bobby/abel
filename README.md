@@ -163,13 +163,11 @@ A stream has an end that is written to and one that is read from, which another 
 have. `select` goes on with the first of several operations and cancels the others:
 
 ```clojure
-(match (stream)
-  (tuple writer reader)
-    (do
-      (spawn (write! writer (array 1 2 3)))
-      (select
-        [items (read! reader)] (str items)       ; (some (array 1 2 3))
-        [_ (pause 1000)] "nothing came")))
+(let [(tuple writer reader) (stream)]
+  (spawn (write! writer (array 1 2 3)))
+  (select
+    [items (read! reader)] (str items)       ; (some (array 1 2 3))
+    [_ (pause 1000)] "nothing came"))
 ```
 
 A buffer is a mutable array with one owner. `freeze` turns it into an immutable one without

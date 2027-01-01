@@ -531,6 +531,20 @@ fn completion_and_parameters() {
     let found = help("(shapes/->Point 1 ", "Point 1 |");
     assert_eq!(found, ("(->Point ^s64 x ^s64 y)".into(), Some(1)));
     assert_eq!(help("(shapes/twice half)", "(shapes/tw|ice").1, None);
+
+    // Parameters that are taken apart.
+    let pair = "(defn add [(tuple ^s64 a b) c] (+ a b c))\n\n(defn four";
+    editor.change(CORE_FILE, "(defn four", pair);
+    assert_eq!(editor.problems(CORE_FILE), [""; 0]);
+    assert!(editor.hover(CORE_FILE, "(+ |a b c)").contains("a : s64"));
+    assert_eq!(
+        editor.rename(CORE_FILE, "(+ |a b c)", "first")[CORE_FILE].matches("first").count(),
+        2
+    );
+    editor.change(CORE_FILE, "(shapes/twice half)", "(add (tuple 1 2) ");
+    let found = editor.at("signatureHelp", CORE_FILE, "(tuple 1 2) |", json!({}));
+    let label = "(add ^(Tuple s64 s64) (tuple ^s64 a b) ^s64 c)";
+    assert_eq!(found["signatures"][0]["label"], label);
 }
 
 #[test]

@@ -39,7 +39,7 @@
 
 (defn ^:private entries "All items, ordered by number." ^(Vec Entry) []
   (->> (:items @stock)
-       (map (fn [pair] (match pair (tuple id item) (->Entry id item))))
+       (map (fn [(tuple id item)] (->Entry id item)))
        (sort-by (fn [^Entry entry] (:id entry)))))
 
 ;;; Handlers
@@ -128,10 +128,9 @@
 
 (defn ^:private export "All items as a stream, with one in each line."
   ^(~> (Result http/Response Failure)) [^Call _call]
-  (match (stream)
-    (tuple writer reader)
-      (do (spawn (write-lines writer (entries)))
-          (ok (http/content-type (http/response reader) "application/x-ndjson")))))
+  (let [(tuple writer reader) (stream)]
+    (spawn (write-lines writer (entries)))
+    (ok (http/content-type (http/response reader) "application/x-ndjson"))))
 
 (def ^:private routes
   [(route :get "/items" list-items)

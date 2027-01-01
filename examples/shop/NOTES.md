@@ -5,22 +5,6 @@ the code that was needed. The worst come first. What has been fixed since is at 
 
 ## The language
 
-### Nothing can be taken apart in `let` or a parameter (`32c73ea`)
-
-```clojure
-;; wanted
-(let [(tuple writer reader) (stream)] …)
-(map (fn [(tuple id item)] (->Entry id item)) items)
-
-;; needed
-(match (stream) (tuple writer reader) …)
-(map (fn [pair] (match pair (tuple id item) (->Entry id item))) items)
-```
-
-Each `match` is one more level. A reader that returns a value and the rest of its input would need
-one at each step, so the JSON reader has its position in an atom. The guide said that destructuring
-worked. That is corrected.
-
 ### A type that has to be written inside functions that return functions
 
 ```clojure
@@ -152,3 +136,12 @@ A strict `parse-long` is the first thing to try: it would save up to a tenth her
   (def ^:http-handler app (-> dispatch wrap-failures wrap-log))
   (def ^:dynamic *send* http/request)
   ```
+- **Nothing could be taken apart in `let` or a parameter** (`32c73ea`), so each tuple needed a `match`
+  and another level. Now this works:
+
+  ```clojure
+  (let [(tuple writer reader) (stream)] …)
+  (map (fn [(tuple id item)] (->Entry id item)) items)
+  ```
+
+  The JSON reader still has its position in an atom. It is to become part of the library (`93fe966`).

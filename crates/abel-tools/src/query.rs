@@ -159,7 +159,10 @@ impl Analysis {
             text.push(' ');
             let start = text.len();
             match types.get(i).filter(|_| param.meta.is_empty()) {
-                Some(ty) => text += &format!("^{} {}", self.state.show_type(ty), param.text),
+                Some(ty) => {
+                    let name = &whole[param.range.clone()];
+                    text += &format!("^{} {name}", self.state.show_type(ty));
+                }
                 None => {
                     let from = param.meta.first().map_or(param.range.start, |m| m.range.start - 1);
                     text += &whole[from..param.range.end];

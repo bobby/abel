@@ -21,6 +21,8 @@ const CASES: &[Case] = &[
             ("(defn f [^(Option s64) a] (match a (some b) 1 (none) 2))", ""),
             ("(defn f [] (map (fn [x] 1) [1 2]))", ""),
             ("(defn f [] (fn g [^s64 x] x))", ""),
+            ("(defn f ^s64 [(tuple ^s64 a ^s64 b)] a)", ""),
+            ("(defn f [] (let [(tuple a b) (tuple 1 2)] b))", ""),
             ("(defn f ^s64 [^s64 a ^(Option s64) b] (match b (some a) a (none) 1))", ""),
         ],
         &[

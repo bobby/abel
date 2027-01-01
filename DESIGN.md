@@ -160,6 +160,18 @@ anything, or `_`. A missing case is an error with an example of what isn't cover
 so is a pattern that can never match. Constructors and built-in operations can be
 passed as functions.
 
+The same patterns take values apart in `let`, `loop`, `for`, `doseq` and the parameters of functions:
+
+```clojure
+(let [(tuple writer reader) (stream)] ...)
+(defn length [^Line {:from {:x a} :to {:x b}}] (- b a))
+(for [(tuple name cents) prices] ...)
+```
+
+- One that doesn't always match is an error there, since nothing could follow.
+- Clojure's `[a b]` was rejected. It suggests a vector, whose length the compiler can't check.
+- `recur` gives the whole value again, so that it has as many arguments as there are patterns.
+
 #### Numbers
 
 The numbers are WIT's ten types, with WIT's sizes and nothing added at run time: a `u8`
@@ -1121,11 +1133,9 @@ Reads and writes move `Array` chunks, suspend for backpressure, and report the e
 the stream as `none`.
 
 ```clojure
-(match (stream)
-  (tuple writer reader)
-    (do
-      (spawn (write! writer (array 1 2)) (close! writer))
-      (read! reader)))                     ; (some (array 1 2)), and later (none)
+(let [(tuple writer reader) (stream)]
+  (spawn (write! writer (array 1 2)) (close! writer))
+  (read! reader))                          ; (some (array 1 2)), and later (none)
 ```
 
 | Form | Does |

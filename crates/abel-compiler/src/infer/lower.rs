@@ -452,9 +452,8 @@ impl<'a> Engine<'a> {
                 };
                 let_all(bindings, make)
             }),
-            ExprKind::Match(value, arms) => {
-                self.with_local(value, |this, local| this.lower_match(local, arms, &ty, span))
-            }
+            ExprKind::Match(value, arms, is_let) => self
+                .with_local(value, |this, local| this.lower_match(local, arms, *is_let, &ty, span)),
             ExprKind::Try(value, convert, _, stop) => self.with_local(value, |this, local| {
                 let (value_ty, span) = (this.locals[local.0 as usize].clone(), value.span);
                 let Type::Con(con, parts) = &value_ty else { unreachable!() };
@@ -577,6 +576,7 @@ impl<'a> Engine<'a> {
         &mut self,
         local: LocalId,
         arms: &'a [(Pattern, Expr)],
+        is_let: bool,
         ty: &Type,
         span: Span,
     ) -> ir::Expr {
@@ -592,7 +592,7 @@ impl<'a> Engine<'a> {
         let patterns: Vec<_> =
             lowered.iter().map(|(test, span, _)| (test.clone(), *span)).collect();
         let layouts = Layouts::new(self.state);
-        self.diagnostics.extend(matching::check(layouts, &value_ty, &patterns, span));
+        self.diagnostics.extend(matching::check(layouts, &value_ty, &patterns, is_let, span));
         let mut result = lowered.pop().unwrap().2;
         while let Some((pattern, pattern_span, body)) = lowered.pop() {
             let place = ir::Place::new(local, Vec::new());
