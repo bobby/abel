@@ -47,6 +47,7 @@ abel build fact.abel                     # writes the component fact.wasm
 abel build fact.abel --sizes             # also shows what makes it large
 abel check fact.abel                     # only reports errors
 abel test fact.abel                      # runs the tests in it
+abel serve app.abel                      # answers HTTP requests
 abel fmt fact.abel                       # formats it
 abel lint fact.abel                      # finds likely mistakes
 abel lsp                                 # helps your editor with all of that
@@ -354,8 +355,9 @@ of clients at the same time:
 ```
 
 ```sh
-abel build app.abel
-wasmtime serve app.wasm
+abel serve app.abel          # answers on http://localhost:8080
+abel build app.abel          # and any server for WASI 0.3 can run the result
+wasmtime serve -S p3=y -W component-model-async=y app.wasm
 ```
 
 At the REPL, `(app (http/->request :get "/"))` calls it. The same namespace makes requests,
@@ -423,7 +425,8 @@ leaves behind. `with-redefs` replaces what is imported from other components:
 - **Components need WASI 0.3**, which few runtimes have so far. Wasmtime does, with the flags that are
   shown above.
 - **The library is small.** It has no regular expressions and no dates with time zones.
-- **`abel` can't serve HTTP itself.** `wasmtime serve` runs what it builds.
+- **`abel serve` is for trying things.** Use a server that is made for it, such as Wasmtime, for anything
+  that others depend on.
 - **WIT's `map` type isn't supported**, and a few combinations of resources, streams and lists
   aren't either. [DESIGN.md](DESIGN.md#61-type-mapping) lists them.
 - **Functions have a fixed number of arguments.** There are no `& rest` parameters and no `apply`.

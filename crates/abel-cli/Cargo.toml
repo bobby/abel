@@ -18,6 +18,7 @@ ctrlc = "3.5"
 getrandom = "0.4"
 rustyline = { version = "19", features = ["derive"] }
 serde_json = "1.0"
+tokio.workspace = true
 
 [build-dependencies]
 abel-session.workspace = true

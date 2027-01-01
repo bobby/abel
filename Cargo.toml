@@ -31,7 +31,7 @@ wac-graph = "=0.12.1"
 futures = "0.3"
 postcard = { version = "1.2", default-features = false, features = ["alloc"] }
 serde = { version = "1.0", features = ["derive", "rc"] }
-tokio = { version = "1.53", features = ["rt", "sync", "time"] }
+tokio = { version = "1.53", features = ["net", "rt", "sync", "time"] }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

@@ -672,8 +672,20 @@ a [project](#projects-and-tests), so that the prompt finds it:
     _ (http/not-found "No such page")))
 ```
 
-`abel build` makes a component that any server for WASI can run, such as
-`wasmtime serve app.wasm`. To try it, you need no server:
+`abel serve` answers requests on `http://localhost:8080` until you press Ctrl-C. `--addr` chooses
+another address:
+
+```text
+$ abel serve
+Listening on http://localhost:8080
+```
+
+All requests have the same instance of your program, so `visits` goes on counting. If the program
+stops because of a mistake, the requests that were open then fail too. You see where the mistake is,
+and the next request starts the program again.
+
+`abel build` makes a component that any server for WASI 0.3 can run. At the prompt and in tests, you
+need no server, because a handler is only a function:
 
 ```clojure repl
 user=> (ns user (:require [app :as app] [abel.http :as http]))

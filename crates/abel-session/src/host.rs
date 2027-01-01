@@ -12,7 +12,7 @@ use abel_wit::Packages;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use tokio::runtime::{Builder, Runtime};
-use wasmtime::component::{Component, Func, Instance, Linker, ResourceAny, Val};
+use wasmtime::component::{Component, Func, Instance, InstancePre, Linker, ResourceAny, Val};
 use wasmtime::{Engine, Result, Store, format_err};
 use wit_component::DecodedWasm;
 use wit_parser::Resolve;
@@ -158,6 +158,16 @@ impl Host {
         let callers = self.forwarders.values().chain(self.callers.values());
         let callers = callers.map(|(_, caller)| &caller.bytes[..]);
         callers.chain(self.flows.values().map(|(_, bytes)| &bytes[..]))
+    }
+
+    /// A component that is ready to be started many times.
+    pub(crate) fn prepare(&self, component: &Component) -> Result<InstancePre<Wasi>> {
+        self.linker.instantiate_pre(component)
+    }
+
+    /// Runs something that waits.
+    pub(crate) fn block_on<T>(&self, future: impl Future<Output = T>) -> T {
+        self.runtime.block_on(future)
     }
 
     /// How many components were added. None is ever removed.

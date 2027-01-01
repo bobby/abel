@@ -1916,6 +1916,7 @@ editing handles, and only the highlighting would gain.
 |---|---|
 | `abel repl` | Start a session, loading the project if there is one |
 | `abel run <file or component>` | Build if needed, then run the function marked `^:main`, with the arguments after `--`. `--invoke 'add(1, 2)'` calls another function |
+| `abel serve` | Answer HTTP requests with the function marked `^:http-handler`, or with any component that exports `wasi:http/handler`. `--addr` says where, and is `127.0.0.1:8080` otherwise |
 | `abel build` | Produce a component. `--sizes` shows which namespaces and definitions its code comes from |
 | `abel check` | Type-check only |
 | `abel test` | Run the tests of a project or file in a session. `--filter` chooses them by name |
@@ -1923,7 +1924,7 @@ editing handles, and only the highlighting would gain.
 | `abel lint` | Find likely mistakes and needless code. `--fix` changes what it can |
 | `abel fmt` | Format a project, or the files and directories that are named. `--check` only says what would change, and `-` formats standard input |
 
-`repl`, `run` and `test` have the same flags for what programs can use:
+`repl`, `run`, `serve` and `test` have the same flags for what programs can use:
 
 | Flag | Allows |
 |---|---|
@@ -1934,6 +1935,17 @@ editing handles, and only the highlighting would gain.
 | `--net` | Connections to other computers, name lookup, and listening |
 
 Without them, a program has its arguments, the standard streams, clocks and random values.
+
+`abel serve` is for trying a service, and not for running one that others depend on:
+
+- It is a command of its own, though a component says what it exports. `run` does something until it is
+  done, and `serve` answers until it is stopped.
+- All requests have one instance, so that they share the values of atoms, as they do at the prompt.
+  Those that wait go on at the same time. Wasmtime's own server can start several instances, and each
+  has atoms of its own.
+- A trap ends the instance, with all requests that are open in it: the component model has no smaller
+  unit. It is explained, those requests get 500, and the next one starts a new instance.
+- After Ctrl-C, open requests have two seconds.
 
 The author decides where lines end, and `abel fmt` decides the rest: indentation, the space between
 forms, and that no more than one line in a row is empty. It has no options, so that all Abel looks

@@ -13,13 +13,14 @@
 
 ```console
 $ abel test
-$ abel run -- post /items '{"name":"tea","price":{"cents":450,"currency":"EUR"},"tags":["hot"]}'
-$ abel build
-$ wasmtime serve -S cli --env RATES=http://localhost:8081 target/shop.wasm
+$ abel serve --http --env RATES=http://localhost:8081
+$ curl localhost:8080/items -d '{"name":"tea","price":{"cents":450,"currency":"EUR"},"tags":["hot"]}'
 ```
 
-`abel run` answers one request and ends. With `wasmtime serve`, the items are in the memory of an
-instance, which Wasmtime replaces after 128 requests, or when it is idle. It can also start several.
-`--max-instance-reuse-count` changes the first. A real shop would keep its items in a database.
+The items are in the memory of one instance, and are gone when it stops. A real shop would keep them in
+a database. `abel run -- get /items` answers one request and ends.
+
+`abel build` makes `target/shop.wasm`, which other servers can run. Wasmtime's replaces an instance
+after 128 requests, or when it is idle, and can start several.
 
 `RATES` is a server that answers `GET /EUR/NOK` with `{"rate": 11.7}`.

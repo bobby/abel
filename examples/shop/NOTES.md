@@ -95,7 +95,6 @@ project of the same person can use `json.abel` with `:deps`. Somebody else would
 
 ## The library (`3b65adc`)
 
-- `abel run` can't serve. `^:main` in `core.abel` answers one request instead.
 - Tests can't answer a request to another server by redefining the import: `with-redefs` of
   `client/send` with `http/serve` fails with "cannot read from and write to intra-component
   future/stream with non-numeric payload". `*send*` exists for that.
@@ -148,3 +147,4 @@ its five routes. "Hello" keeps its 50 KB. The second number matters more, becaus
   `abel.json` and a part of `abel.http` (`93fe966`). The service has 148,749 bytes of code. `defjson`
   also makes the conversions for a record from WIT, but its fields must be written again, because a
   macro doesn't see them.
+- **Only Wasmtime could serve** (`a7b31bf`), with two flags that nobody can guess. Now `abel serve` does.
