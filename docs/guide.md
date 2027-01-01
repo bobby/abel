@@ -416,6 +416,18 @@ user=> (quarter 6)
 (err "3 is odd")
 ```
 
+`or-else` has a value for when there is none, both for a `Result` and an `Option`. `parse-long` and
+`parse-double` make numbers of texts that people write:
+
+```clojure repl
+user=> (or-else (half 3) 0)
+0
+user=> (parse-long "42")
+(some 42)
+user=> (or-else (parse-long "a lot") 1)
+1
+```
+
 At the prompt you can use `?` without a function. A failure then ends the form:
 
 ```clojure repl

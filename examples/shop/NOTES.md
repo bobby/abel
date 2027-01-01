@@ -96,8 +96,6 @@ project of the same person can use `json.abel` with `:deps`. Somebody else would
 ## The library (`3b65adc`)
 
 - JSON, percent-decoding, and the parameters of a query: 359 and 84 lines here.
-- `parse-long`. `read-string` takes ` 5 ` and `0x10` for an `s64`, and costs 16 KB.
-- `or-else` is only for an `Option`, and a `Result` needs a `match`.
 - `abel run` can't serve. `^:main` in `core.abel` answers one request instead.
 - Tests can't answer a request to another server by redefining the import: `with-redefs` of
   `client/send` with `http/serve` fails with "cannot read from and write to intra-component
@@ -123,7 +121,6 @@ measured on a version that was 2 KB larger.
 
 **Proposed budget:** 175 KB of code for this service, and 40 KB for each further kind of thing with
 its five routes. "Hello" keeps its 50 KB. The second number matters more, because services grow by it.
-A strict `parse-long` is the first thing to try: it would save up to a tenth here.
 
 ## Fixed since
 
@@ -145,3 +142,6 @@ A strict `parse-long` is the first thing to try: it would save up to a tenth her
   ```
 
   The JSON reader still has its position in an atom. It is to become part of the library (`93fe966`).
+- **Only `read-string` made a number of a text** (`bb8754e`). It took ` 5 ` and `0x10` for an `s64`. Now
+  `parse-long` and `parse-double` do that, and a `Result` works with `or-else`. The service has 153,969
+  bytes of code without `read-string`, 9% less.

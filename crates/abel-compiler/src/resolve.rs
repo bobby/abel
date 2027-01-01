@@ -18,7 +18,7 @@ use crate::library::{CORE, is_bundled};
 use crate::modes::{Declared, Mark, Modes, mark, no_mark};
 use crate::op::{Builtin, Maker, Op, Printed, builtin, internal};
 use crate::quote::core_name;
-use crate::state::{Class, DefKind, Dynamic, Field, Scope, State, TypeKind};
+use crate::state::{Class, DefKind, Dynamic, Field, INSIDE, Scope, State, TypeKind};
 use crate::types::{Con, Prim, Type};
 use crate::{DefId, LocalId};
 use abel_syntax::{Diagnostic, Form, Kind, Span, Symbol};
@@ -786,6 +786,26 @@ impl<'a> Resolver<'a> {
         self.diagnostics.extend(twice);
     }
 
+    /// Resolves `(or-else value default)` as a `match`, since the value can be an `Option` or a
+    /// `Result`, which no type of a function says.
+    fn or_else(&mut self, form: &Form, value: &Form, default: &Form) -> ExprKind {
+        let value_span = value.span;
+        let (value, default_value) = (self.expr(value, None), self.expr(default, None));
+        let other = self.new_local("", default.span, None);
+        let inside = self.new_local("", value_span, None);
+        self.exprs += 3;
+        let pattern = |id, span, kind| Pattern { id, span, kind };
+        let bind = pattern(self.exprs - 1, value_span, PatternKind::Bind(inside));
+        let case = PatternKind::Case(INSIDE.into(), value_span, None, vec![bind]);
+        let case = pattern(self.exprs - 2, value_span, case);
+        let any = pattern(self.exprs - 3, form.span, PatternKind::Any);
+        let inside = self.new_expr(value_span, ExprKind::Local(inside));
+        let default = self.new_expr(default.span, ExprKind::Local(other));
+        let arms = vec![(case, inside), (any, default)];
+        let choice = self.new_expr(form.span, ExprKind::Match(Box::new(value), arms, false));
+        ExprKind::Let(vec![(other, default_value)], Box::new(choice))
+    }
+
     /// Resolves the body of a form as a function without parameters, returning its index and
     /// whether `?` leaves it, and the form.
     fn inner(
@@ -1168,6 +1188,10 @@ impl<'a> Resolver<'a> {
             }
             Ok(Found::Builtin(builtin)) => self.builtin(form, head, builtin, args, target),
             Ok(Found::Lambda(index)) => self.call_local(form, index, args),
+            Ok(Found::Def(id)) if args.len() == 2 && self.state.core_def("or-else") == Some(id) => {
+                self.deps.insert(id);
+                self.or_else(form, &args[0], &args[1])
+            }
             Ok(Found::Def(id)) if self.state.is_function(id) => {
                 let id = self.state.overload(id, args.len()).unwrap_or(id);
                 self.deps.insert(id);

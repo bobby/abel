@@ -50,8 +50,8 @@
 
 (defn ^:private find-entry ^(Result Entry Failure) [^Call call]
   (let [text (get (:params call) "id" "")
-        ^(Result s64 ReadError) id (read-string text)
-        id (? id (fn [_] (->Failure 404 (str "`" text "` is not the number of an item"))))]
+        problem (->Failure 404 (str "`" text "` is not the number of an item"))
+        id (? (ok-or (parse-long text) problem))]
     (match (get (:items @stock) id)
       (some item) (ok (->Entry id item))
       (none) (err (->Failure 404 (str "there is no item " id))))))

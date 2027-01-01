@@ -2,6 +2,7 @@
 //! the end: defaults, type variables, and errors for what is still open.
 
 use super::*;
+use crate::state::INSIDE;
 
 impl<'a> Engine<'a> {
     /// Checks a requirement now if possible, and otherwise later.
@@ -262,9 +263,13 @@ impl<'a> Engine<'a> {
         };
         let Some((con, case)) = case else {
             let found = self.describe(&shape);
-            let mut diagnostic =
-                Diagnostic::at(*name_span, format!("{found} has no case `{name}`"), "");
+            let message = match name == INSIDE {
+                true => format!("expected an `Option` or `Result`, found {found}"),
+                false => format!("{found} has no case `{name}`"),
+            };
+            let mut diagnostic = Diagnostic::at(*name_span, message, "");
             if let Shape::Con(con, _) = &shape
+                && name != INSIDE
                 && self.state.case_count(con) > 0
             {
                 let names: Vec<_> = (0..self.state.case_count(con))

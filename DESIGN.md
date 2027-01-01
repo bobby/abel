@@ -267,7 +267,8 @@ function:
     (parse-config text)))
 ```
 
-Error types must match. `(? expr f)` applies `f` to the error first. `if-let` and
+Error types must match. `(? expr f)` applies `f` to the error first. `(or-else expr default)` works for both types. The compiler
+makes a `match` of it, since no type of a function says "an `Option` or a `Result`". `if-let` and
 `when-let` match `some`, and accept a pattern for what is inside. `when` and `when-let`
 return nothing.
 
@@ -522,6 +523,9 @@ A trap in the library is reported at the call that led to it.
   expected, as in `(let [^(Result (Vec u8) ReadError) v (read-string text)] ...)`. It only
   makes data and calls nothing. A mistake in the text is a `ReadError`, with a message and
   the characters to blame.
+
+`parse-long` and `parse-double` are for numbers that people write. They return an `Option`, take no
+space and no other notation, and need a fraction of the code.
 
 Text has no types: a `(Vec u8)` is written `[1]`. That is no loss to `read-string`, which
 knows the type. At the REPL, `*1` is the last value with its exact type.

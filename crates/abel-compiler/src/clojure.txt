@@ -94,7 +94,7 @@ bit-clear: write `(bit-and n (bit-not (bit-shift-left 1 i)))`
 bit-flip: write `(bit-xor n (bit-shift-left 1 i))`
 bit-set: write `(bit-or n (bit-shift-left 1 i))`
 bit-test: write `(not= 0 (bit-and n (bit-shift-left 1 i)))`
-parse-long parse-double parse-boolean: write `(read-string text)`, which returns a `Result` with the type that is expected
+parse-boolean: compare with `"true"`
 parse-uuid random-uuid: there is no type for UUIDs
 rand rand-int rand-nth shuffle: require `abel.random`
 random-sample: require `abel.random`, and filter with `random/rand`

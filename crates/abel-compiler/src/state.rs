@@ -364,6 +364,9 @@ pub enum DefKind {
     },
 }
 
+/// How a pattern names the case of an `Option` or `Result` that has a value.
+pub(crate) const INSIDE: &str = "(inside)";
+
 impl State {
     pub fn def(&self, id: DefId) -> &Def {
         &self.defs[id.0 as usize]
@@ -550,6 +553,11 @@ impl State {
 
     /// Finds a case of a type by name.
     pub(crate) fn case_index(&self, con: &Con, name: &str) -> Option<usize> {
+        let name = match con {
+            Con::Option if name == INSIDE => "some",
+            Con::Result if name == INSIDE => "ok",
+            _ => name,
+        };
         (0..self.case_count(con)).find(|i| self.case_name(con, *i) == name)
     }
 

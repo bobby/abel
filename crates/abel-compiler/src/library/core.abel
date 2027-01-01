@@ -1190,7 +1190,8 @@
   (match x (some _) false (none) true))
 
 (defn or-else
-  "What is inside of an option, or `default` if there is nothing."
+  "What is inside of an option or a result, or `default` if there is nothing or an error. As
+  a value, it only takes options."
   ^a [^(Option a) x ^a default]
   (match x (some x) x (none) default))
 

@@ -153,16 +153,14 @@
                      (skip-digits in))
                  1)
         source (or-else (bytes->string (slice (:all in) start @(:at in))) "")
-        ^(Result s64 ReadError) small (if (or point power) (err (->ReadError "" 0 0))
-                                        (read-string source))]
+        small (if (or point power) (none) (parse-long source))]
     (if (or (= whole 0) (and zero (> whole 1)) (= part 0) (= digits 0))
       (wrong in "this isn't a number")
       (match small
-        (ok value) (ok (int value))
-        (err _) (let [^(Result f64 ReadError) large (read-string source)]
-                  (match large
-                    (ok value) (ok (number value))
-                    (err _) (wrong in "this number is too large")))))))
+        (some value) (ok (int value))
+        (none) (match (parse-double source)
+                 (some value) (ok (number value))
+                 (none) (wrong in "this number is too large"))))))
 
 (defn ^:private read-hex "Four hexadecimal digits." ^(Result u32 Problem) [^Input in]
   (loop [left 4 ^u32 value 0]

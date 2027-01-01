@@ -17,8 +17,8 @@ use super::{Engine, Node, Pending, Reason, Shape, Ty, result_span};
 use crate::DefId;
 use crate::ir;
 use crate::op::Op;
-use crate::resolve::{Expr, ExprKind};
-use crate::state::Dynamic;
+use crate::resolve::{Expr, ExprKind, PatternKind};
+use crate::state::{Dynamic, INSIDE};
 use crate::types::{Con, Mask, Prim, ProtocolName, Type};
 use abel_syntax::{Diagnostic, Span};
 use std::collections::BTreeMap;
@@ -656,6 +656,23 @@ impl<'a> Engine<'a> {
             if let Some(index) = self.pending.iter().position(is_deref) {
                 let pending = self.pending.remove(index);
                 self.deref(&pending);
+                continue;
+            }
+            let is_inside = |pending: &Pending| match pending {
+                Pending::Case { pattern, .. } => {
+                    matches!(&pattern.kind, PatternKind::Case(name, ..) if name == INSIDE)
+                }
+                _ => false,
+            };
+            if let Some(index) = self.pending.iter().position(is_inside) {
+                let Pending::Case { value, pattern } = self.pending.remove(index) else {
+                    unreachable!()
+                };
+                // If nothing says what it is, it is an option.
+                let inside = self.any();
+                let option = self.new_type(Shape::Con(Con::Option, vec![inside]), None);
+                self.unify(option, value, pattern.span);
+                self.require(Pending::Case { value, pattern });
                 continue;
             }
             let mut joins = Vec::new();
