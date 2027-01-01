@@ -11,6 +11,7 @@ use crate::wasi::Wasi;
 use abel_compiler::wit::Import;
 use std::collections::HashMap;
 use std::future::{Future, poll_fn};
+use std::ops::Bound::{Excluded, Included, Unbounded};
 use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -171,21 +172,29 @@ impl Host {
 
     /// Runs the components until one of the calls that `is_wanted` accepts has ended.
     /// Returns `None` if `signal` is sent before that.
+    ///
+    /// Calls have turns. New ones get the lowest free numbers, so if the lowest number always went
+    /// first, a busy session would never get to the others, and would keep what they returned.
     pub fn next_ended(
         &self,
         running: &mut Running,
         is_wanted: impl Fn(u32, &Call) -> bool,
         (signal, count): (&Signal, u64),
     ) -> Result<Option<Ended>> {
-        let Running { store, calls, .. } = running;
+        let Running { store, calls, last_ended, .. } = running;
         store.set_epoch_deadline(1);
         let next = store.run_concurrent(async |_| {
             let mut stopped = pin!(signal.after(count));
             poll_fn(|cx| {
-                for (id, call) in calls.iter_mut().filter(|(id, call)| is_wanted(**id, call)) {
-                    if let Poll::Ready(result) = Pin::new(&mut call.result).poll(cx) {
-                        let result = result.unwrap_or_else(|_| Err(format_err!("it was lost")));
-                        return Poll::Ready(Some((*id, result)));
+                let last = *last_ended;
+                for range in [(Excluded(last), Unbounded), (Unbounded, Included(last))] {
+                    let calls = calls.range_mut(range);
+                    for (id, call) in calls.filter(|(id, call)| is_wanted(**id, call)) {
+                        if let Poll::Ready(result) = Pin::new(&mut call.result).poll(cx) {
+                            let result = result.unwrap_or_else(|_| Err(format_err!("it was lost")));
+                            *last_ended = *id;
+                            return Poll::Ready(Some((*id, result)));
+                        }
                     }
                 }
                 stopped.as_mut().poll(cx).map(|()| None)
@@ -236,7 +245,10 @@ impl Host {
         if let Some(stop) = running.calls.get_mut(&id).and_then(|call| call.stop.take()) {
             let _ = stop.send(());
         }
-        match self.next_ended(running, |other, _| other == id, (signal, count))? {
+        let turn = running.last_ended;
+        let ended = self.next_ended(running, |other, _| other == id, (signal, count))?;
+        running.last_ended = turn;
+        match ended {
             Some((_, result)) => result,
             None => Err(Trap::Interrupt.into()),
         }
@@ -372,5 +384,37 @@ mod tests {
         result.unwrap();
         assert_eq!(host.cancel(running, quick, signal).unwrap(), Some(text("C")));
         assert_eq!(host.stops.lock().unwrap().len(), 0);
+    }
+
+    /// A call that has ended gets its turn, even if others start and end all the time.
+    #[test]
+    fn calls_have_turns() {
+        let (mut host, _) = host(&wasmtime::Engine::default());
+        let packages = Packages::parse(WIT, None).unwrap();
+        let running = &mut host.start(&packages).unwrap();
+        let signal = (&Signal::default(), 0);
+        let begin = |host: &mut Host, running: &mut Running, name: &str, arg| {
+            let module = "demo:wait/source".into();
+            let import = Import { module, name: name.into(), suspends: true };
+            let found = host.find(running, &import, &packages).unwrap();
+            host.begin(running, &import, found, vec![arg], 0).unwrap()
+        };
+        let all: Vec<_> = (0..4).map(|_| begin(&mut host, running, "fetch", text("a"))).collect();
+        let mut ended = Vec::new();
+        for _ in &all {
+            // After this, all others have ended.
+            let turn = running.last_ended;
+            let pause = begin(&mut host, running, "pause", Val::U32(30));
+            host.next_ended(running, |id, _| id == pause, signal).unwrap().unwrap().1.unwrap();
+            running.calls.remove(&pause);
+            running.last_ended = turn;
+
+            let (id, _) = host.next_ended(running, |_, _| true, signal).unwrap().unwrap();
+            running.calls.remove(&id);
+            ended.push(id);
+            // A new one has the number of the last one.
+            assert_eq!(begin(&mut host, running, "fetch", text("b")), id);
+        }
+        assert_eq!(ended, all);
     }
 }
