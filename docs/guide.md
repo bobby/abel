@@ -537,6 +537,14 @@ user=> (pmap brew ["tea" "milk" "cocoa"])
 ["hot tea" "hot milk" "hot cocoa"]
 ```
 
+`pmap` makes at most 16 calls at once. The next one starts as soon as one ends, so a call must not
+wait for that of a later item. If a server allows fewer, or you want more, change `*pmap-limit*`:
+
+```clojure repl
+user=> (binding [*pmap-limit* 2] (pmap brew ["tea" "milk" "cocoa"]))
+["hot tea" "hot milk" "hot cocoa"]
+```
+
 `spawn` starts a task that goes on while you do something else. `join` waits for its result:
 
 ```clojure repl

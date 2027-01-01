@@ -1262,6 +1262,8 @@ impl Session {
             }
         };
         let value = value.expect("only the session cancels calls");
+        // An interrupt that came with it must not stop this. It is noticed after it.
+        self.store.set_epoch_deadline(1);
         let [event, code] = write_result(self.store.as_context_mut(), call, value)?;
         let deliver = self.store.data().support.unwrap().deliver;
         self.step(deliver, &[event, call as i32, code]).map(Some)

@@ -862,6 +862,9 @@ fn bindings_in_any_order() {
     explore(&app, &[1], check(&[TOGETHER]));
     explore(&app, &[2], check(&["U1U1"]));
     explore(&app, &[3], check(&["one nobody2"]));
+    const LIMITED: &str = r#"["P0-" "P1-" "P2-" "P3-" "P4-"]"#;
+    explore(&app, &[4], check(&[LIMITED]));
+    explore(&app, &[4, 4], check(&[LIMITED, LIMITED]));
     explore(&app, &[0, 1], check(&[AROUND, TOGETHER]));
     explore(&app, &[3, 2], check(&["one nobody2", "U1U1"]));
 }

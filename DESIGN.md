@@ -1043,8 +1043,15 @@ Calls run in order unless the program asks otherwise.
   They can't use each other's names. All of them start. If `?` fails in one, the enclosing function returns
   that failure and the others are cancelled. If several have failed by then, the first in
   the source counts.
-- **`(pmap f coll)`** does this for a collection and keeps its order. All calls run at the
-  same time, without a limit.
+- **`(pmap f coll)`** does this for a collection and keeps its order. At most `*pmap-limit*`
+  calls go on at once, and the next one starts as soon as one ends. That is 16 unless `binding`
+  changes it (section 3.7), and less than 1 is a trap. 16 is a guess: more than one, and few
+  enough for most servers and for the files that a process may open. The number of processors
+  doesn't matter, because the calls mostly wait.
+  - The limit is for each `pmap`. If the calls use `pmap` too, both limits multiply.
+  - A call that waits for that of a later item can wait forever, because the later one may not
+    have started. Without a limit, it couldn't.
+  - For no limit, bind the number of items.
 
 `par` ends the scope of its tasks before the body begins, so the body is like that of `let`:
 what it starts belongs to the scope around it, and `recur` works there.
@@ -2018,5 +2025,4 @@ checks need no import and work in any code.
 - Cleanup that waits, such as flushing a stream when a task is cancelled, and cleanup that
   belongs to a value and runs when that is dropped.
 - Named scopes, for starting a task in an outer scope.
-- A limit for `pmap`.
 - Anonymous records, for data that doesn't deserve a named type. Reconsider after M3.

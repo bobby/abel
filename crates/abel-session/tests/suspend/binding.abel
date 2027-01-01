@@ -41,6 +41,18 @@
     (select [a (binding [*name* (str "l" 1)] (ask "l12"))] (str "one " (seen))
             [b (ask "nobody2")] (str "one " (seen)))))
 
+; At most two calls go on at once.
+(defn limited []
+  (let [begun (atom 0)
+        ended (atom 0)
+        call (fn [n]
+               (swap! begun inc)
+               (log/note (if (<= @begun (+ @ended 2)) "right" "too many"))
+               (let [answer (source/fetch (str "p" n))]
+                 (swap! ended inc)
+                 (str answer *name*)))]
+    (str (binding [*pmap-limit* 2 *name* "-"] (pmap call (range 0 5))))))
+
 (defn ^:export run [n]
-  (let [result (match n 0 (around) 1 (together) 2 (stops) _ (chooses))]
+  (let [result (match n 0 (around) 1 (together) 2 (stops) 3 (chooses) _ (limited))]
     (if (= (seen) "nobody1") result "wrong at the end")))

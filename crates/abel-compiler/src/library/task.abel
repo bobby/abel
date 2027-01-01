@@ -225,12 +225,15 @@
           _ unit)
         result))))
 
-;; Waits until all are done, or one has failed.
-(defn ^:private par-wait ^(~> unit) [^ParGroup group]
-  (when (and (> @(:left group) 0) (not @(:failed group)))
+;; Waits until at most some are left, or one has failed.
+(defn ^:private par-room ^(~> unit) [^ParGroup group ^s64 most]
+  (when (and (> @(:left group) most) (not @(:failed group)))
     (reset! (:waiting group) (task-current))
     (finally (fn [] (task-wait)) (fn [] (reset! (:waiting group) 0) unit))
-    (recur group)))
+    (recur group most)))
+
+;; Waits until all are done, or one has failed.
+(defn ^:private par-wait ^(~> unit) [^ParGroup group] (par-room group 0))
 
 (defn ^:private ^:trusted par-check ^unit [^(Task a) task]
   (match (deref (:state task))
@@ -242,10 +245,26 @@
     (task-finished (err _)) true
     _ false))
 
+(def ^:dynamic *pmap-limit*
+  "How many calls `pmap` makes at once, at most. `binding` changes it for what its body calls."
+  16)
+
+;; Waits until another task can start, and counts it.
+(defn ^:private par-turn ^(~> unit) [^ParGroup group ^s64 limit]
+  (par-room group (dec limit))
+  (when @(:failed group) ^unit (fail-cancelled))
+  (swap! (:left group) inc)
+  unit)
+
 (defn pmap
-  "Calls `f` with each item at the same time, and returns a vector of the results in the
-  order of the items. There is no limit to how many calls go on at once."
+  "Calls `f` with each item, several at the same time, and returns a vector of the results in the
+  order of the items. At most `*pmap-limit*` calls go on at once, and the next one starts as soon
+  as one ends. So a call must not wait for that of a later item, which may not have started."
   [f items]
-  (with-scope
-    (let [tasks (map (fn [item] (spawn (f item))) items)]
-      (map join tasks))))
+  (let [limit *pmap-limit*
+        group (par-group 0)]
+    (when (< limit 1) ^unit (fail-limit))
+    (with-scope
+      (let [start (fn [item] (par-turn group limit) (par-start group (fn [] (f item))))
+            tasks (map start items)]
+        (map join tasks)))))

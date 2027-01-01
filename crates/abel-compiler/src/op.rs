@@ -227,6 +227,8 @@ pub enum Unable {
     Busy,
     /// A promise that is gone without its value.
     Undelivered,
+    /// A limit of `pmap` that allows no call.
+    Limit,
     /// A resource that others use as well was given to another component.
     Given,
     /// Something that needs a task to go on after the function is done.
@@ -507,6 +509,7 @@ const INTERNAL: &[(&str, Builtin)] = &[
     ("fail-needs-itself", Builtin::Exact(Op::Fail(Unable::NeedsItself), 0)),
     ("fail-busy", Builtin::Exact(Op::Fail(Unable::Busy), 0)),
     ("fail-undelivered", Builtin::Exact(Op::Fail(Unable::Undelivered), 0)),
+    ("fail-limit", Builtin::Exact(Op::Fail(Unable::Limit), 0)),
     ("fail-no-task", Builtin::Exact(Op::Fail(Unable::NoTask), 0)),
     ("on-drop", Builtin::Exact(Op::OnDrop, 1)),
     ("array-fits", Builtin::Exact(Op::ArrayFits, 2)),

@@ -91,6 +91,7 @@ pub fn explain<'a>(
             Trap::Unable(Unable::Undelivered) => {
                 "the promise of this future is gone without a value".to_owned()
             }
+            Trap::Unable(Unable::Limit) => "`*pmap-limit*` must be at least 1".to_owned(),
             Trap::Unable(Unable::NoTask) => {
                 "what this gives away needs a task to finish it, and only async exports have one"
                     .to_owned()
