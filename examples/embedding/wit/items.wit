@@ -1,0 +1,22 @@
+package demo:store;
+
+/// Texts by key. Whoever changes one says which version that replaces. If somebody else was faster,
+/// nothing changes, and the answer is the version that is there now.
+interface items {
+  record item {
+    key: string,
+    value: string,
+    /// Every change has a higher one, also if the key was deleted before.
+    version: u64,
+  }
+
+  get: async func(key: string) -> option<item>;
+  list-all: async func() -> list<item>;
+  /// Returns the new version. `replaces` is 0 for a new item.
+  put: async func(key: string, value: string, replaces: u64) -> result<u64, u64>;
+  delete: async func(key: string, version: u64) -> result<_, u64>;
+}
+
+world store {
+  export items;
+}

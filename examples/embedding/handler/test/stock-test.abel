@@ -1,0 +1,49 @@
+(ns stock-test
+  (:require [abel.test :refer [deftest is]]
+            [abel.http :as http]
+            [stock :as stock]
+            ["demo:store/items" :as items]))
+
+(defn ^:private ask "The status and the body of an answer."
+  ^(~> (Tuple u16 string)) [^Keyword method ^string path ^string content]
+  (let [response (stock/app (http/body (http/->request method path) content))]
+    (tuple (:status response) (or-else (http/body-string response) "?"))))
+
+(deftest what-is-there
+  (with-redefs [items/get (fn [key]
+                            (if (= key "green tea") (some (items/->item key "5" 2)) (none)))
+                items/list-all (fn [] (array (items/->item "cup" "1" 1) (items/->item "tea" "5" 2)))]
+    (is (= (tuple 200 "5\n") (ask :get "/green%20tea" "")))
+    (is (= (tuple 404 "There is no such thing.\n") (ask :get "/milk" "")))
+    (is (= (tuple 200 "cup 1\ntea 5\n") (ask :get "/" "")))))
+
+(deftest changes
+  (let [puts (atom [])]
+    (with-redefs [items/get (fn [key]
+                              (if (= key "tea") (some (items/->item key "5" 2)) (none)))
+                  items/put (fn [key value replaces]
+                              (swap! puts conj (str key " " value " " replaces))
+                              (ok (+ replaces 1)))]
+      (is (= (tuple 200 "3\n") (ask :post "/tea" "-2")))
+      (is (= (tuple 200 "4\n") (ask :post "/cup" "4")))
+      (is (= (tuple 409 "There are only 5.\n") (ask :post "/tea" "-6")))
+      (is (= (tuple 400 "The body must be a number.\n") (ask :post "/tea" "some"))))
+    (is (= ["tea 3 2" "cup 4 0"] @puts))))
+
+(deftest somebody-else-was-faster
+  (let [now (atom (items/->item "tea" "5" 2))]
+    (with-redefs [items/get (fn [_]
+                              (let [found @now]
+                                ;; After the first look, another instance sells one.
+                                (when (= (:version found) 2) (reset! now (items/->item "tea" "4" 3)))
+                                (some found)))
+                  items/put (fn [key value replaces]
+                              (if (= replaces (:version @now))
+                                (do (reset! now (items/->item key value (+ replaces 1)))
+                                    (ok (+ replaces 1)))
+                                (err (:version @now))))
+                  items/delete (fn [_ version]
+                                 (if (= version (:version @now)) (ok unit) (err (:version @now))))]
+      (is (= (tuple 200 "3\n") (ask :post "/tea" "-1")))
+      (reset! now (items/->item "tea" "5" 2))
+      (is (= (tuple 204 "") (ask :delete "/tea" ""))))))

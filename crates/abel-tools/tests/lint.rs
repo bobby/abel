@@ -258,8 +258,8 @@ fn findings(found: &Analysis) -> String {
 #[test]
 fn nothing_is_wrong_with_the_examples() {
     let examples = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
-    for entry in examples.read_dir().unwrap() {
-        let path = entry.unwrap().path();
+    let all = examples.read_dir().unwrap().map(|entry| entry.unwrap().path());
+    for path in all.chain([examples.join("embedding/handler")]) {
         let found = if path.join("abel.edn").is_file() {
             Analysis::project(&path, &Unsaved::default()).unwrap()
         } else if path.extension().is_some_and(|extension| extension == "abel") {

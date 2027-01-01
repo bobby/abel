@@ -24,6 +24,7 @@ tokio.workspace = true
 abel-session.workspace = true
 
 [dev-dependencies]
+embedding = { path = "../../examples/embedding" }
 tempfile = "3"
 
 [lints]

@@ -1,0 +1,8 @@
+package demo:stock;
+
+world handler {
+  import demo:store/items;
+  /// So that nobody can choose keys that make maps slow.
+  import wasi:random/insecure-seed@0.3.0;
+  export wasi:http/handler@0.3.0;
+}

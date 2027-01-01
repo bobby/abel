@@ -262,9 +262,12 @@ A file can use the macros of the namespaces that it requires. In the REPL, a mac
 in the next form.
 
 [examples/shop](examples/shop) is an HTTP service with JSON, routes and tests, and
-[examples/math](examples/math) is a project that implements a WIT world. In its
-directory, the same commands work without a file name. A project can also use other
-components: `(:require ["demo:shop/stock" :as stock])` imports a WIT interface, and
+[examples/math](examples/math) is a project that implements a WIT world.
+[examples/embedding](examples/embedding) is a host in Rust that answers each request with a new
+instance of a handler, and all of them share a store.
+
+In a project's directory, the same commands work without a file name. A project can also use
+other components: `(:require ["demo:shop/stock" :as stock])` imports a WIT interface, and
 `:components` in `abel.edn` lists what implements it. They can import from each other, and
 their functions can be async. `abel build` makes them a part of the result, unless
 `--no-components` is there. `:deps ["../pricing"]` lets a project use the namespaces of another.
@@ -455,11 +458,11 @@ worked on name it as a co-author, and the issues record what was decided and why
 
 ## Development
 
-Abel needs Rust 1.99 or later. The tests also build a Rust component. Run every check
+Abel needs Rust 1.99 or later. The tests also build components in Rust. Run every check
 with:
 
 ```sh
-rustup target add wasm32-unknown-unknown
+rustup target add wasm32-unknown-unknown wasm32-wasip2
 ./check.sh
 ```
 
