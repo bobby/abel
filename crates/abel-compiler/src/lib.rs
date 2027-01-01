@@ -36,7 +36,7 @@ pub mod wit;
 pub use compiler::{Compiler, Loader, NoLoader, Saved, Unit};
 pub use describe::{Description, Suspends};
 pub use expand::{Failure, Macros, NoMacros};
-pub use library::{Precompiled, is_library_file, provide};
+pub use library::{Precompiled, bundled_namespaces, is_library_file, provide};
 pub use lower::suspend;
 pub use op::Unable;
 pub use state::{Broken, Case, Class, Def, DefKind, Export, Field, State, TypeDef, TypeKind};

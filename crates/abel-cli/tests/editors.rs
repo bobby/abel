@@ -97,6 +97,35 @@ fn emacs_can_use_a_session() {
 }
 
 #[test]
+fn emacs_can_use_the_language_server() {
+    if !is_installed("emacs") {
+        return;
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("main.abel");
+    std::fs::write(&file, "(ns main)\n\n(defn twice [^s64 n] (* n 2))\n").unwrap();
+    let emacs = root().join("editors/emacs");
+    run(Command::new("emacs")
+        .args(["--batch", "-l"])
+        .arg(emacs.join("abel-mode.el"))
+        .arg("-l")
+        .arg(emacs.join("test.el"))
+        .args(["--eval", &format!("(setq abel-program {:?})", env!("CARGO_BIN_EXE_abel"))])
+        .args(["-f", "abel-test-server"])
+        .arg(file)
+        .env("XDG_CACHE_HOME", directory.path())
+        .current_dir(directory.path()));
+}
+
+/// Zed only reads queries that are next to its settings.
+#[test]
+fn zed_has_the_same_queries() {
+    let read = |path: &str| std::fs::read_to_string(root().join("editors").join(path)).unwrap();
+    let all = read("tree-sitter-abel/queries/highlights.scm");
+    assert_eq!(read("zed/languages/abel/highlights.scm"), all);
+}
+
+#[test]
 fn vscode_can_use_a_session() {
     if !is_installed("node") {
         return;

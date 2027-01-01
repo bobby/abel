@@ -1,5 +1,6 @@
 //! Everything that the compiler finds out about a project or a file.
 
+use crate::text::{Node, namespace};
 use abel_compiler::{Compiler, State, Uses, is_library_file};
 use abel_session::{Directory, MacroHost, Project, Unsaved};
 use abel_syntax::{Diagnostic, FileId, Sources};
@@ -29,8 +30,8 @@ impl Analysis {
             Ok(project) => project,
             Err(diagnostic) => {
                 let (compiler, diagnostics) = (new_compiler()?, vec![diagnostic]);
-                let mut failed = Self::new(compiler, diagnostics, root, BTreeSet::new());
-                failed.files = files(&sources, root);
+                let mut failed = Self::new(compiler, diagnostics, root, BTreeSet::new(), unsaved);
+                failed.files = files(&sources, root, |path| unsaved.contains_key(path));
                 failed.sources = sources;
                 return Ok(failed);
             }
@@ -49,7 +50,7 @@ impl Analysis {
         project.finds_tests = true;
         compiler.set_loader(Box::new(project));
         require(&mut compiler, tests, &mut all);
-        Ok(Self::new(compiler, all, root, own))
+        Ok(Self::new(compiler, all, root, own, unsaved))
     }
 
     /// Checks a file that isn't in a project, with the files that it needs.
@@ -68,7 +69,7 @@ impl Analysis {
             Err(errors) => errors,
         };
         let own = BTreeSet::from([path.to_owned()]);
-        Ok(Self::new(compiler, diagnostics, Path::new(""), own))
+        Ok(Self::new(compiler, diagnostics, Path::new(""), own, unsaved))
     }
 
     /// Checks Abel's own library.
@@ -76,7 +77,8 @@ impl Analysis {
         let macros = Box::new(MacroHost::new().map_err(|e| format!("{e:#}"))?);
         let compiler = Compiler::watched_library(Box::new(Packages::wasi()), macros);
         let compiler = compiler.map_err(|errors| format!("{errors:#?}"))?;
-        let mut found = Self::new(compiler, Vec::new(), Path::new(""), BTreeSet::new());
+        let mut found =
+            Self::new(compiler, Vec::new(), Path::new(""), BTreeSet::new(), &Unsaved::default());
         let all = found.sources.files().map(|file| (found.sources.name(file).into(), file));
         found.files = all.collect();
         found.own = found.files.keys().cloned().collect();
@@ -88,6 +90,7 @@ impl Analysis {
         mut diagnostics: Vec<Diagnostic>,
         root: &Path,
         own: BTreeSet<PathBuf>,
+        unsaved: &Unsaved,
     ) -> Self {
         let uses = compiler.take_uses();
         let (sources, state) = (compiler.sources.clone(), compiler.state().clone());
@@ -98,11 +101,25 @@ impl Analysis {
             let places: Vec<_> = places.map(|label| sources.location(label.span)).collect();
             seen.insert((diagnostic.message.clone(), places))
         });
-        Self { files: files(&sources, root), sources, state, uses, diagnostics, own }
+        let files = files(&sources, root, |path| own.contains(path) || unsaved.contains_key(path));
+        Self { files, sources, state, uses, diagnostics, own }
     }
 
     pub fn has_errors(&self) -> bool {
         self.diagnostics.iter().any(|diagnostic| !diagnostic.is_warning)
+    }
+
+    /// The files that have no errors, and need none that does.
+    pub fn good(&self) -> Vec<(&Path, FileId)> {
+        let errors = self.diagnostics.iter().filter(|diagnostic| !diagnostic.is_warning);
+        let places = errors.flat_map(|diagnostic| diagnostic.labels.first());
+        let broken: HashSet<_> = places.filter_map(|label| self.path(label.span.file)).collect();
+        let is_good = |(path, file): &(&Path, FileId)| {
+            // What needs a file with an error isn't compiled either.
+            let text = self.sources.text(*file);
+            !broken.contains(path) && self.state.has_namespace(namespace(&Node::read(&text)))
+        };
+        self.files.iter().map(|(path, file)| (&**path, *file)).filter(is_good).collect()
     }
 
     /// Where a file is, unless it is part of Abel's library.
@@ -140,8 +157,15 @@ fn new_compiler() -> Result<Compiler, String> {
     Ok(compiler)
 }
 
-fn files(sources: &Sources, root: &Path) -> BTreeMap<PathBuf, FileId> {
-    let own = sources.files().filter(|file| !is_library_file(sources.name(*file)));
+fn files(
+    sources: &Sources,
+    root: &Path,
+    is_known: impl Fn(&Path) -> bool,
+) -> BTreeMap<PathBuf, FileId> {
+    let all = sources.files().filter(|file| !is_library_file(sources.name(*file)));
+    let all = all.map(|file| (abel_session::tidy(&root.join(sources.name(file))), file));
+    // Some are made by the compiler, such as for WIT interfaces.
+    let all = all.filter(|(path, _)| is_known(path) || path.is_file());
     // Later ones replace earlier ones.
-    own.map(|file| (abel_session::tidy(&root.join(sources.name(file))), file)).collect()
+    all.collect()
 }

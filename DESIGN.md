@@ -1635,6 +1635,7 @@ such as the chain of calls that makes a function suspend.
 | `abel-compiler` | Expansion through Wasm emission; no Wasmtime dependency |
 | `abel-wit` | WIT resolution, type mapping, component output |
 | `abel-session` | Wasmtime host for the REPL, macros and tests |
+| `abel-tools` | The linter and the language server |
 | `abel-cli` | The `abel` binary |
 
 The compiler reaches macros through a trait that `abel-session` implements. Versions
@@ -1821,6 +1822,22 @@ can disagree with the real one, so every test runs through both (section 11).
 
 ### 8.5 Editors
 
+`abel lsp` is a language server. `docs/editors.md` says what it does and how editors start it.
+
+- It is in `abel` and shares the compiler, the formatter and the linter, so that an editor never
+  says anything else than the command line.
+- It asks for the analysis of a whole project after each change. That takes a fraction of a second,
+  so remembering parts of it isn't worth the mistakes that could cause.
+- The compiler notes what each name stands for. Finding uses by their text was rejected: it can't
+  tell a local name from a definition.
+- A renaming is tried first. The project is checked with the new name, and every name in it must
+  still stand for the same.
+- If there are errors, the server also checks the code without the definitions that have them.
+  A compiler that goes on inside a broken definition would know more, but each of its parts would
+  have to deal with code that makes no sense.
+- It doesn't use a session. What was evaluated at a prompt can differ from the files, and an editor
+  should show what is in those.
+
 `abel repl --listen` lets editors evaluate code in the session of the prompt, and ask it for
 types, definitions and completions. `docs/editors.md` describes the protocol.
 
@@ -1854,6 +1871,7 @@ editing handles, and only the highlighting would gain.
 | `abel build` | Produce a component. `--sizes` shows which namespaces and definitions its code comes from |
 | `abel check` | Type-check only |
 | `abel test` | Run the tests of a project or file in a session. `--filter` chooses them by name |
+| `abel lsp` | Help an editor, as a language server over standard input and output |
 | `abel lint` | Find likely mistakes and needless code. `--fix` changes what it can |
 | `abel fmt` | Format a project, or the files and directories that are named. `--check` only says what would change, and `-` formats standard input |
 

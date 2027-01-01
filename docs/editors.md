@@ -1,12 +1,40 @@
 # Editors
 
+Abel helps editors in two ways:
+
+- `abel lsp` is a language server. It knows the code of a project without running it: problems while
+  you type, also those that `abel lint` finds, types, definitions, uses, renaming, completion,
+  parameters, symbols, formatting and fixes. Any editor that speaks the Language Server Protocol can use it.
+- `abel repl --listen` is a session in which an editor can evaluate code. See [the
+  protocol](#the-protocol).
+
 `editors/` has what editors need for Abel:
 
 | Directory | For | Has |
 |---|---|---|
-| `editors/emacs` | Emacs 29 or later | highlighting, indentation, lists, and a client for sessions |
+| `editors/emacs` | Emacs 29 or later | highlighting, indentation, lists, the language server, and a client for sessions |
 | `editors/vscode` | VS Code | the same |
+| `editors/zed` | Zed | highlighting and the language server |
 | `editors/tree-sitter-abel` | Neovim, Helix, Zed and others | a grammar, with queries for highlighting, folding and definitions |
+
+`abel` must be in the `PATH` that the editor sees.
+
+## The language server
+
+It checks the whole project that a file belongs to, with its tests, shortly after each change and
+with what isn't saved yet. A file outside of a project is checked with those that it needs.
+
+- In a file with errors, names are found in what is left without the definitions that have them, or
+  in what was known before.
+- A renaming changes every use in the project, or nothing. It is refused if a use can't be changed,
+  such as one that a macro makes, if the new name would make any code mean something else, if the
+  name is exported, and while there are errors. Namespaces, aliases and fields can't be renamed yet.
+- To open a definition in Abel's library, the server writes that file to the user's cache
+  directory. Changing it has no effect.
+- Checking code runs the macros of a project. They can't reach anything outside, and one that runs
+  for too long is stopped.
+
+There is nothing to configure.
 
 ## Emacs
 
@@ -16,7 +44,13 @@
 ```
 
 Emacs' commands for lists, such as `C-M-f` and `C-M-u`, and packages such as Paredit work in
-`abel-mode`. `M-x abel-start` starts a session for the project, and `M-x abel-connect` uses one that
+`abel-mode`. `M-x eglot` starts the language server. To always have it:
+
+```elisp
+(add-hook 'abel-mode-hook #'eglot-ensure)
+```
+
+`M-x abel-start` starts a session for the project, and `M-x abel-connect` uses one that
 already runs. `C-x C-e` then evaluates the form before point, `C-c C-k` loads the file, `C-c C-t`
 shows a type, and `M-.` goes to a definition. The start of `abel-mode.el` lists all keys.
 
@@ -26,17 +60,26 @@ The extension isn't in the marketplace. This makes a package of it and installs 
 
 ```sh
 cd editors/vscode
+npm install
 npx @vscode/vsce package --skip-license --out /tmp/abel.vsix
 code --install-extension /tmp/abel.vsix
 ```
+
+It starts the language server in folders that are trusted. If `abel` isn't in the `PATH`, the setting
+`abel.program` says where it is.
 
 “Abel: Start a Session” starts one in a terminal. `ctrl+enter` evaluates the form before the cursor,
 `alt+enter` the definition around it, and `ctrl+alt+enter` loads the file. Expanding the selection
 selects forms, and `ctrl+alt+.` and `ctrl+alt+,` move the end of a list past the next or last form.
 
+## Zed
+
+Zed compiles the extension, for which it needs Rust from `rustup`. Use the command “zed: install dev
+extension” and choose `editors/zed`. It gets the grammar from Abel's repository.
+
 ## Neovim, Helix and others
 
-These need the grammar in `editors/tree-sitter-abel`. Its parser is included, so that a C compiler
+The language server works without more. Highlighting needs the grammar in `editors/tree-sitter-abel`. Its parser is included, so that a C compiler
 is all that is needed. For Neovim:
 
 ```sh
@@ -56,13 +99,23 @@ vim.api.nvim_create_autocmd("FileType", {
     vim.bo.lisp = true
   end,
 })
+
+-- Neovim 0.11 or later.
+vim.lsp.config("abel", { cmd = { "abel", "lsp" }, filetypes = { "abel" }, root_markers = { "abel.edn" } })
+vim.lsp.enable("abel")
 ```
 
 For Helix, in `languages.toml`:
 
 ```toml
+[language-server.abel]
+command = "abel"
+args = ["lsp"]
+
 [[language]]
 name = "abel"
+language-servers = ["abel"]
+roots = ["abel.edn"]
 scope = "source.abel"
 file-types = ["abel"]
 comment-token = ";"

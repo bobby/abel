@@ -3,7 +3,7 @@
 //! What compiles the code notes this, so a tool knows exactly what the compiler knows, also about
 //! code that macros make. It is noted for code with errors too.
 
-use crate::{Compiler, DefId, State};
+use crate::{Compiler, DefId, DefKind, State, TypeKind};
 use abel_syntax::{Sources, Span, Symbol};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
@@ -64,6 +64,8 @@ pub(crate) struct Log {
     names: BTreeSet<(Span, Box<str>, Target)>,
     locals: BTreeMap<Span, Binding>,
     expansions: BTreeSet<Span>,
+    /// Whether nothing is noted for now.
+    is_quiet: bool,
 }
 
 /// Where the compiler notes what it finds, if anybody wants to know.
@@ -77,8 +79,24 @@ impl Watch {
 
     fn with(&self, change: impl FnOnce(&mut Log)) {
         if let Some(log) = &self.0 {
-            change(&mut log.lock().unwrap());
+            let mut log = log.lock().unwrap();
+            if !log.is_quiet {
+                change(&mut log);
+            }
         }
+    }
+
+    /// Looks something up that the code doesn't use by that.
+    pub fn quietly<T>(&self, look: impl FnOnce() -> T) -> T {
+        let set = |is_quiet| {
+            if let Some(log) = &self.0 {
+                log.lock().unwrap().is_quiet = is_quiet;
+            }
+        };
+        set(true);
+        let found = look();
+        set(false);
+        found
     }
 
     pub fn local(&self, span: Span, binding: Span, name: &str) {
@@ -119,6 +137,30 @@ impl Watch {
 }
 
 impl State {
+    /// The cases of a variant, with where each is.
+    pub fn cases(&self, id: DefId) -> Vec<(String, Span)> {
+        let Some(DefKind::Type(ty)) = &self.def(id).kind else { return Vec::new() };
+        match &self.type_def(*ty).kind {
+            TypeKind::Variant(cases) => {
+                cases.iter().map(|case| (case.name.clone(), case.span)).collect()
+            }
+            TypeKind::Record(_) => Vec::new(),
+        }
+    }
+
+    /// The fields of all records that programs see.
+    pub fn field_names(&self) -> impl Iterator<Item = &str> {
+        let written = self.defs().filter(|(_, def)| def.is_written() && !def.is_private());
+        let fields = written.filter_map(|(_, def)| match &def.kind {
+            Some(DefKind::Type(ty)) => match &self.type_def(*ty).kind {
+                TypeKind::Record(fields) => Some(fields),
+                TypeKind::Variant(_) => None,
+            },
+            _ => None,
+        });
+        fields.flatten().map(|field| &*field.name)
+    }
+
     pub(crate) fn note_def(&self, span: Span, name: &str, id: DefId) {
         self.watch.with(|log| {
             let def = self.def(id);
@@ -128,6 +170,11 @@ impl State {
     }
 
     pub(crate) fn note_case(&self, span: Span, name: &str, id: DefId) {
+        // What makes a record has no name of its own.
+        if let Some(record) = name.strip_prefix("->").filter(|record| *record == self.def(id).name)
+        {
+            return self.note_def(span, record, id);
+        }
         self.watch.with(|log| {
             let def = self.def(id);
             let (namespace, variant) = (def.namespace.clone(), def.name.clone());

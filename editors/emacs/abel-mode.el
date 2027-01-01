@@ -21,6 +21,9 @@
 ;;   C-M-i    completes the name at point
 ;;
 ;; and the type of the name at point is shown in the echo area, with whether it can suspend.
+;;
+;; `eglot' starts the language server, `abel lsp', which knows the code of a project without a
+;; session.  While it is used, names are found with it.
 
 ;;; Code:
 
@@ -570,6 +573,11 @@ If the session is busy, give up soon."
   (add-hook 'eldoc-documentation-functions #'abel--eldoc nil t)
   (add-hook 'completion-at-point-functions #'abel--complete nil t)
   (add-hook 'xref-backend-functions #'abel--xref nil t))
+
+;;;###autoload
+(with-eval-after-load 'eglot
+  (defvar eglot-server-programs)
+  (add-to-list 'eglot-server-programs (cons 'abel-mode (lambda (&rest _) (list abel-program "lsp")))))
 
 ;;;###autoload
 (add-to-list 'auto-mode-alist '("\\.abel\\'" . abel-mode))

@@ -1151,7 +1151,8 @@ impl<'a> Resolver<'a> {
             Kind::Symbol(_) if form.name() == Some("_") => PatternKind::Any,
             Kind::Symbol(_) if form.name() == Some(UNIT) => PatternKind::Unit,
             Kind::Symbol(_) => {
-                if let Ok(Found::Make(maker)) = self.lookup(form)
+                // A new name hides what had it before.
+                if let Ok(Found::Make(maker)) = self.state.watch.quietly(|| self.lookup(form))
                     && self.arity(maker) == Some(0)
                 {
                     let message = format!("`{form}` is a case, so it can't be a new name");

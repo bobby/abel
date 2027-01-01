@@ -95,6 +95,8 @@ enum Command {
         #[arg(long)]
         fix: bool,
     },
+    /// Help an editor, as a language server over standard input and output
+    Lsp,
     /// Report errors without writing anything
     Check {
         /// An `.abel` file
@@ -238,6 +240,13 @@ fn run(command: Command) -> Result<ExitCode> {
         }
         Command::Fmt { files, check } => return fmt::run(&files, check),
         Command::Lint { file, fix } => return lint::run(file.as_deref(), fix),
+        Command::Lsp => {
+            let input = std::io::BufReader::new(std::io::stdin());
+            let version = env!("CARGO_PKG_VERSION");
+            let has_left = abel_tools::server::serve(input, std::io::stdout(), version);
+            let has_left = has_left.map_err(|e| plain(e.to_string()))?;
+            return Ok(ExitCode::from(!has_left as u8));
+        }
         Command::Check { file } => {
             Built::new(file.as_deref())?;
         }

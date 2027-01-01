@@ -160,10 +160,12 @@ impl State {
             else {
                 return Vec::new();
             };
-            let names = home.defs.keys().chain(home.cases.keys());
+            let constructors: Vec<_> = self.constructors(home, start).collect();
+            let names = home.defs.keys().chain(home.cases.keys()).chain(&constructors);
             for name in names.filter(|name| name.starts_with(start)) {
                 let symbol = Symbol { namespace: Some(alias.into()), name: name.as_str().into() };
-                let is_hidden = home.defs.get(name).is_some_and(|id| self.def(*id).is_private);
+                let plain = name.strip_prefix("->").unwrap_or(name);
+                let is_hidden = home.defs.get(plain).is_some_and(|id| self.def(*id).is_private);
                 if !is_hidden && let Some(description) = self.describe(namespace, &symbol) {
                     found.insert(format!("{alias}/{name}"), description);
                 }
@@ -173,6 +175,8 @@ impl State {
         let own = current.defs.keys().chain(current.cases.keys()).chain(current.refers.keys());
         let language = SPECIAL.iter().chain(BUILTINS.iter().map(|(name, _)| name));
         let library: Vec<_> = self.library_names().collect();
+        let constructors: Vec<_> = self.constructors(current, prefix).collect();
+        let own = own.chain(&constructors);
         let names = own.chain(&library).map(String::as_str).chain(language.copied());
         for name in names {
             if name.starts_with(prefix)
@@ -187,6 +191,21 @@ impl State {
             found.entry(format!("{alias}/")).or_insert(description);
         }
         found.into_iter().collect()
+    }
+
+    /// What makes the records of a namespace. They are offered once their name begins, or with
+    /// those of another namespace.
+    fn constructors(
+        &self,
+        home: &crate::state::Namespace,
+        prefix: &str,
+    ) -> impl Iterator<Item = String> {
+        let is_record = |id: &DefId| match &self.def(*id).kind {
+            Some(DefKind::Type(ty)) => matches!(self.type_def(*ty).kind, TypeKind::Record(_)),
+            _ => false,
+        };
+        let records = home.defs.iter().filter(move |(_, id)| is_record(id));
+        records.map(|(name, _)| format!("->{name}")).filter(move |name| name.starts_with(prefix))
     }
 }
 

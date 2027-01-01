@@ -66,6 +66,11 @@ pub fn is_library_file(name: &str) -> bool {
         .any(|f| *f == name)
 }
 
+/// Abel's namespaces that programs can require.
+pub fn bundled_namespaces() -> impl Iterator<Item = &'static str> {
+    BUNDLED.iter().map(|(name, ..)| *name)
+}
+
 /// Whether a namespace is one of those.
 pub(crate) fn is_bundled(namespace: &str) -> bool {
     BUNDLED.iter().any(|(name, ..)| *name == namespace)
