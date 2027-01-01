@@ -152,7 +152,8 @@ encrypted: to use a session on another computer, forward the port with SSH.
 Each message is a JSON object on a line of its own, in UTF-8. A request has an `op` and an `id`
 that the client chooses. Everything that answers it has the same `id`, and the last answer has
 `"done": true`. If a request can't be done at all, that one has a `problem`. Requests of all
-clients and the prompt are done one after the other. Clients must ignore fields that they don't
+clients and the prompt are done one after the other. A client that is more than 64 MB behind with
+reading is disconnected, and what it was evaluating is stopped. Clients must ignore fields that they don't
 know. `protocol` changes when they can't go on as before.
 
 ```json

@@ -60,7 +60,8 @@ There are five parts, each useful without the later ones:
 | Undoing a form that failed | `Session::run` with `Compiler::save` and `restore` | Compiles the old functions again |
 | Calling imports | `bridge.rs`, `caller.rs`, `calls.rs`, `flow.rs` | A second implementation of the canonical ABI |
 
-That was before R1, which changed emitting, undoing, and what values, leaks and traps need.
+That was before R1, which changed emitting, undoing, and what values, leaks and traps need, and before
+R2, which made one loop of the two.
 
 These properties must stay:
 
@@ -140,13 +141,17 @@ the crate.
 ## 5. The engine
 
 The engine owns the compiler, the runtime and the log, on one thread. It takes one request at a time,
-and lets tasks go on between them, as `Events::next` does now.
+and lets tasks go on between them. R2 built it in `abel-repl`, without the log.
+
+**The goal is one interface for all uses:** the prompt, piped input, editors, `abel test` and later
+frontends. Two parts are still missing. Code from the terminal uses the standard streams directly until
+R3 is done, and `abel test` uses `Session`.
 
 ### 5.1 Requests
 
 | Request | Does |
 |---|---|
-| `eval` | Evaluates the forms of a text until one fails |
+| `eval` | Evaluates the forms of a text. The client chooses whether to go on after one fails |
 | `load` | Loads a file, also again |
 | `type`, `describe`, `complete`, `source`, `memory` | Questions. They change nothing and aren't in the log |
 | `interrupt` | Stops an evaluation of the same client. It doesn't wait for its turn |
@@ -170,7 +175,7 @@ A client has a namespace and a queue of events. `*1` stays one value for the ses
 - `subscribe(after)` gives the events after a position, first old ones and then new ones. A client that
   reconnects passes the last position that it saw.
 - A queue has a limit. A client that is too slow is disconnected, and can come back with its position.
-  It never holds up the session.
+  It never holds up the session. What it was evaluating is stopped, because nobody else could do that.
 
 ### 5.3 Frontends
 
@@ -591,7 +596,7 @@ Each can be merged by itself and leaves `abel repl` working.
 |---|---|---|
 | R0 | Prototypes: adapters (10.5), and an image that is restored in a new store | The findings are written down, with a decision for each |
 | R1 (done) | The patch, with commit and abort | The runtime doesn't name `State` or `Compiler`. All tests pass, and the times of 10.2 in DESIGN.md hold |
-| R2 | The engine. Terminal and editors use it | There is one evaluation loop. The tests of protocol 1 pass unchanged |
+| R2 (done) | The engine. Terminal and editors use it | There is one evaluation loop. The tests of protocol 1 pass unchanged |
 | R3 | The log, subscriptions, `--log` | A client that reconnects misses nothing. A process that is killed leaves a log that can be read |
 | R4 | The shadow, `:repl/build` | The time to evaluate a form is the same with and without it |
 | R5 | Images, forks, undo | The corpus gives the same results if each session is restored from an image after every form |

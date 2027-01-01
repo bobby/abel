@@ -1,6 +1,5 @@
 //! The `abel` command.
 
-mod events;
 mod fmt;
 mod lint;
 mod listen;
@@ -309,12 +308,15 @@ fn arguments(file: Option<&Path>, args: Vec<String>) -> Vec<String> {
 }
 
 /// Says which flags allow what was denied since the last time.
-fn hints(grants: &wasi::Grants) -> Vec<String> {
-    let hint = |access| match access {
+fn hints(grants: &wasi::Grants) -> Vec<&'static str> {
+    grants.denied.take().into_iter().map(hint).collect()
+}
+
+fn hint(access: wasi::Access) -> &'static str {
+    match access {
         wasi::Access::Http => "note: an HTTP request was denied; `--http` allows them",
         wasi::Access::Net => "note: the use of the network was denied; `--net` allows it",
-    };
-    grants.denied.take().into_iter().map(|access| hint(access).to_owned()).collect()
+    }
 }
 
 /// Uses a component, or what a source file or the current project is compiled to.

@@ -1683,6 +1683,7 @@ such as the chain of calls that makes a function suspend.
 | `abel-compiler` | Expansion through Wasm emission; no Wasmtime dependency |
 | `abel-wit` | WIT resolution, type mapping, component output |
 | `abel-session` | Wasmtime host for the REPL, macros and tests |
+| `abel-repl` | The engine that the prompt and editors share; no terminal or connections |
 | `abel-tools` | The linter and the language server |
 | `abel-cli` | The `abel` binary |
 
@@ -1721,6 +1722,21 @@ definitions before it, and the runtime puts back the functions that were in the 
 that were replaced. So old values are dropped last, when nothing can fail any more. Two things stay:
 values of the library, because tasks that go on can use them, and the numbers of slots, globals and
 types, which are never used for something else.
+
+**An engine evaluates for everybody.** `Engine` in `abel-repl` has the only loop that reads forms and
+evaluates them. The prompt and editors are its clients: they send requests, and get events that are
+data, such as a value with its type, or a diagnostic with its places and the lines there. They decide
+how that looks.
+
+- The engine does one request at a time and lets tasks go on between them. Only an interrupt doesn't
+  wait, and it stops nothing that another client started. Ctrl-C at the terminal does: whoever
+  waits there may be waiting for an editor's code.
+- Each client has its own namespace. `*1` is the same for all.
+- A request says whether to go on with the next form after one fails. The prompt does, and editors don't.
+- The terminal gets its events on the engine's thread, and its code uses the standard streams directly,
+  so that both are in order. Others get them through a queue, and the session never waits for them. A
+  client that is 64 MB behind is disconnected, and what it was evaluating is stopped.
+- `abel test` uses a session without the engine.
 
 The build script of `abel` compiles the library with the compiler itself and embeds three
 things, so that starting involves no compilation:

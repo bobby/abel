@@ -1,0 +1,21 @@
+[package]
+name = "abel-repl"
+description = "The engine of Abel's sessions, which the prompt and editors use"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+abel-compiler.workspace = true
+abel-session.workspace = true
+abel-syntax.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+abel-wit.workspace = true
+postcard.workspace = true
+
+[lints]
+workspace = true

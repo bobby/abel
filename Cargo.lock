@@ -7,6 +7,7 @@ name = "abel-cli"
 version = "0.1.0"
 dependencies = [
  "abel-compiler",
+ "abel-repl",
  "abel-session",
  "abel-syntax",
  "abel-tools",
@@ -32,6 +33,18 @@ dependencies = [
  "wasmparser 0.258.0",
  "wasmtime",
  "wat",
+]
+
+[[package]]
+name = "abel-repl"
+version = "0.1.0"
+dependencies = [
+ "abel-compiler",
+ "abel-session",
+ "abel-syntax",
+ "abel-wit",
+ "postcard",
+ "serde",
 ]
 
 [[package]]

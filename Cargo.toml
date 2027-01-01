@@ -16,6 +16,7 @@ abel-syntax = { path = "crates/abel-syntax" }
 abel-compiler = { path = "crates/abel-compiler" }
 abel-wit = { path = "crates/abel-wit" }
 abel-session = { path = "crates/abel-session" }
+abel-repl = { path = "crates/abel-repl" }
 abel-tools = { path = "crates/abel-tools" }
 
 # These versions are proven together in Suss. Upgrade them as a set.

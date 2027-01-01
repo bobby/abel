@@ -14,6 +14,12 @@ for crate in abel-syntax abel-compiler abel-wit; do
     fi
 done
 
+# The terminal is a client of the engine like others.
+if cargo tree --locked -p abel-repl --edges normal,build --prefix none | grep -q '^rustyline'; then
+    echo "error: abel-repl must not depend on the terminal" >&2
+    exit 1
+fi
+
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace
 cargo bench --locked -p abel-cli

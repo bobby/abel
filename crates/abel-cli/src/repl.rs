@@ -1,12 +1,14 @@
-//! The interactive session.
+//! The prompt: shows what the engine does, and turns what the user types into requests.
 
-use crate::events::{Bell, Event, Events};
 use crate::listen::Server;
-use crate::{Access, Result, hints, plain, use_color, warn};
+use crate::{Access, Result, hint, plain, use_color, warn};
 use abel_compiler::NoLoader;
+use abel_repl::{
+    Action, Answer, Broken, Client, Code, Command, Engine, Event, Listener, Outcome, Request, Role,
+    What, is_unfinished,
+};
 use abel_session::heap::{Memory, Usage};
-use abel_session::{Evaluated, Project, Session};
-use abel_syntax::{Diagnostic, Kind, Sources, read_all, read_one};
+use abel_session::{Project, Session};
 use abel_wit::Packages;
 use rustyline::error::ReadlineError;
 use rustyline::history::DefaultHistory;
@@ -17,8 +19,8 @@ use std::fmt::Write;
 use std::io::{IsTerminal, Read};
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
 
 const HELP: &str = "\
 Type an expression or a definition to evaluate it.
@@ -42,11 +44,9 @@ struct Unfinished;
 
 impl Validator for Unfinished {
     fn validate(&self, context: &mut ValidationContext) -> rustyline::Result<ValidationResult> {
-        let text = context.input();
-        let file = Sources::default().add("", text);
-        Ok(match read_all(file, text) {
-            Err(error) if error.incomplete => ValidationResult::Incomplete,
-            _ => ValidationResult::Valid(None),
+        Ok(match is_unfinished(context.input()) {
+            true => ValidationResult::Incomplete,
+            false => ValidationResult::Valid(None),
         })
     }
 }
@@ -78,21 +78,21 @@ pub fn run(access: &Access, listen: Option<&str>, web: Option<&str>) -> Result<E
     let color = use_color(std::io::stdout());
     let mut session = open_session(color)?;
     access.grant(session.host())?;
-    session.compiler.keep_last = true;
-    let events = Events::new(session.interrupter());
-    let mut server = match listen {
+    let interrupter = session.interrupter();
+    let mut engine = Engine::new(session);
+    let server = match listen {
         Some(address) => {
             let current = std::env::current_dir().map_err(plain)?;
             let directory = Project::find(&current).unwrap_or(current);
-            Some(Server::new(address, &directory, &events, session.interrupter())?)
+            Some(Server::new(address, &directory)?)
         }
         None => None,
     };
-    let interrupter = session.interrupter();
     let remover = server.as_ref().map(Server::remover);
     let leave = move || remover.iter().for_each(|remove| remove());
     let leave_at_signal = leave.clone();
-    // While a line is being edited, the terminal doesn't send this signal.
+    // While a line is being edited, the terminal doesn't send this signal. Otherwise the user waits,
+    // maybe for something that an editor started.
     ctrlc::set_handler(move || {
         if interactive {
             interrupter.interrupt();
@@ -103,164 +103,285 @@ pub fn run(access: &Access, listen: Option<&str>, web: Option<&str>) -> Result<E
     })
     .map_err(plain)?;
     if let Some(address) = web {
-        let listener = crate::serve::listen(address)?;
-        session.serve(listener).map_err(plain)?;
+        engine.serve(crate::serve::listen(address)?).map_err(plain)?;
     }
+
+    let (signals, answers) = channel();
+    let screen = Arc::new(Mutex::new(Screen { color, ..Screen::default() }));
+    let printer = Printer { screen: screen.clone(), signals };
+    let client = engine.door().join(Role::Owner, printer);
+    let mut terminal = Terminal { client, answers, screen, mark: None };
     if !interactive && server.is_none() && web.is_none() {
         let mut text = String::new();
         std::io::stdin().read_to_string(&mut text).map_err(plain)?;
-        let mut ok = evaluate(&mut session, "stdin", &text, color, &mut None) != Some(false);
-        // As in a component, tasks can take longer than the code that starts them.
-        session.run_tasks(&AtomicBool::new(false));
-        session.cancel_tasks();
-        ok &= !show_failures(&mut session, color);
+        let ok = std::thread::scope(|scope| {
+            let evaluates = scope.spawn(move || {
+                let ok = terminal.evaluate("stdin", text) != Some(false);
+                // As in a component, tasks can take longer than the code that starts them.
+                let finished = terminal.ask(Action::Finish);
+                let had_failures = terminal.screen.lock().unwrap().has_failures;
+                ok && !had_failures && matches!(finished, Ok(Answer::Finished(true)))
+            });
+            engine.run();
+            evaluates.join().unwrap()
+        });
         return Ok(if ok { ExitCode::SUCCESS } else { ExitCode::FAILURE });
     }
 
     println!("Abel {}. Type :repl/help for help.", env!("CARGO_PKG_VERSION"));
-    if let Some(server) = &server {
+    if let Some(server) = server {
         let (address, file) = (server.address, server.file.display());
         println!("Editors can connect to {address}, as {file} tells them.");
         if !address.ip().is_loopback() {
             println!("Other computers can too. Nothing that they send or receive is encrypted.");
         }
+        server.start(engine.door());
     }
     let result = match interactive {
         true => std::thread::scope(|scope| {
-            // This ends once nothing asks for another line.
-            let (ask, prompts) = channel();
-            let bell = events.bell();
-            let lines = scope.spawn(move || read_lines(&prompts, &bell));
-            let server = server.as_mut();
-            let result = serve(&mut session, &events, server, Some(ask), web.is_some(), color);
-            lines.join().unwrap();
-            result
+            let lines = scope.spawn(move || terminal.read_lines());
+            engine.run();
+            lines.join().unwrap()
         }),
-        false => serve(&mut session, &events, server.as_mut(), None, web.is_some(), color),
+        false => {
+            // Nothing is typed, so the terminal never leaves.
+            engine.run();
+            Ok(())
+        }
     };
     leave();
     result.map(|()| ExitCode::SUCCESS)
 }
 
-/// Does what the user and editors ask for, until the user leaves. `ask` starts reading a line
-/// at the terminal, if there is one.
-fn serve(
-    session: &mut Session,
-    events: &Events,
-    mut server: Option<&mut Server>,
-    ask: Option<Sender<String>>,
-    answers_requests: bool,
+/// What is shown, and what waits for that.
+#[derive(Default)]
+struct Screen {
     color: bool,
-) -> Result<()> {
-    let (mut mark, mut is_reading) = (None, false);
-    // Why requests can't be answered, and whether the user knows that there is no handler.
-    let (mut broken, mut is_told) = (String::new(), false);
-    // Failures that the user hasn't seen, because that would disturb what they type.
-    let mut unseen = Vec::new();
-    loop {
-        if answers_requests {
-            let problem = match session.keep_serving() {
-                Ok(true) => String::new(),
-                Ok(false) if is_told => String::new(),
-                Ok(false) => {
-                    is_told = true;
-                    "note: requests wait until there is a function with `^:http-handler`".into()
+    /// Whether the user types, or waits for something that they typed.
+    is_busy: bool,
+    /// What no request led to, while showing it would disturb the user.
+    unseen: Vec<String>,
+    /// Warnings about a form, which come after its result.
+    warnings: Vec<String>,
+    /// Whether a task failed that no request waited for.
+    has_failures: bool,
+}
+
+impl Screen {
+    fn show_unseen(&mut self) {
+        self.unseen.drain(..).for_each(|text| println!("{text}"));
+    }
+
+    /// Shows what a request of the terminal led to.
+    fn show(&mut self, what: What) {
+        match what {
+            What::Evaluated { outcome, broken } => {
+                match outcome {
+                    Outcome::Value { text, .. } | Outcome::Type(text) => println!("{text}"),
+                    Outcome::Defined { name, ty, .. } => println!("; {name} : {ty}"),
+                    Outcome::Namespace(name) => println!("; in {name}"),
+                    Outcome::Loaded => {}
                 }
-                Err(error) => error.render(&session.compiler.sources, color),
-            };
-            // The same problem is there after each form.
-            if problem != broken && !problem.is_empty() {
-                unseen.push(problem.clone());
+                self.show_broken(&broken);
+                self.warnings.drain(..).for_each(|text| println!("\n{text}"));
             }
-            broken = problem;
-            for failure in session.take_handler_failures() {
-                let message = format!("the handler returned the error `{failure}`");
-                unseen.push(plain(message));
+            What::Diagnostic(one) if one.is_warning => self.warnings.push(one.render(self.color)),
+            what => self.describe(&what).iter().for_each(|text| println!("{text}")),
+        }
+    }
+
+    fn show_broken(&self, broken: &[Broken]) {
+        if broken.is_empty() {
+            return;
+        }
+        let names: Vec<_> = broken.iter().map(|one| format!("`{}`", one.name)).collect();
+        println!(
+            "\nThis change breaks {}. Calling them will fail until they are fixed.\n",
+            names.join(", ")
+        );
+        for reason in broken.iter().flat_map(|one| &one.reasons) {
+            println!("{}", reason.render(self.color));
+        }
+    }
+
+    /// What goes wrong, with or without a request.
+    fn describe(&self, what: &What) -> Option<String> {
+        Some(match what {
+            What::Diagnostic(one) => one.render(self.color),
+            What::Denied(access) => hint(*access).to_owned(),
+            What::NoHandler => {
+                "note: requests wait until there is a function with `^:http-handler`".to_owned()
+            }
+            What::HandlerBroken(all) => {
+                all.iter().map(|one| one.render(self.color)).collect::<Vec<_>>().join("\n")
+            }
+            What::HandlerFailed(error) => {
+                plain(format!("the handler returned the error `{error}`"))
+            }
+            What::Evaluated { .. } | What::Output(..) | What::Done(_) => return None,
+        })
+    }
+}
+
+/// What the terminal waits for.
+enum Signal {
+    Done(Box<std::result::Result<Answer, String>>),
+    /// Everything was shown, and the next prompt can have this namespace.
+    Rest(String),
+}
+
+/// Shows events at once, so that they are in order with what programs write.
+struct Printer {
+    screen: Arc<Mutex<Screen>>,
+    signals: Sender<Signal>,
+}
+
+impl Listener for Printer {
+    fn hear(&mut self, event: Event) -> bool {
+        let mut screen = self.screen.lock().unwrap();
+        match (event.what, event.request) {
+            (What::Done(result), _) => {
+                return self.signals.send(Signal::Done(Box::new(result))).is_ok();
+            }
+            (what, Some(_)) => screen.show(what),
+            (what, None) => {
+                screen.has_failures |= matches!(&what, What::Diagnostic(one) if !one.is_warning);
+                let text = screen.describe(&what);
+                screen.unseen.extend(text);
+                if !screen.is_busy {
+                    screen.show_unseen();
+                }
             }
         }
-        for failure in failures(session) {
-            unseen.push(failure.render(&session.compiler.sources, color));
-            if let Some(server) = &server {
-                server.tell(&session.compiler.sources, &failure);
+        true
+    }
+
+    fn rest(&mut self, namespace: &str) {
+        let _ = self.signals.send(Signal::Rest(namespace.to_owned()));
+    }
+}
+
+struct Terminal {
+    client: Client,
+    answers: Receiver<Signal>,
+    screen: Arc<Mutex<Screen>>,
+    /// What was in memory when that was last remembered.
+    mark: Option<Memory>,
+}
+
+impl Terminal {
+    /// Sends a request and waits until it is done.
+    fn ask(&self, action: Action) -> std::result::Result<Answer, String> {
+        self.client.send(Request::new("", action));
+        loop {
+            match self.answers.recv() {
+                Ok(Signal::Done(result)) => return *result,
+                Ok(Signal::Rest(_)) => {}
+                Err(_) => return Err("the session ended".into()),
             }
         }
-        if !is_reading {
-            unseen.drain(..).for_each(|failure| println!("{failure}"));
-        }
-        if let Some(ask) = ask.as_ref().filter(|_| !is_reading) {
-            is_reading = ask.send(format!("{}=> ", session.compiler.namespace())).is_ok();
-        }
-        match (events.next(session), &mut server) {
-            (Event::Line(line), _) => {
-                is_reading = false;
-                match line {
-                    Ok(text) => {
-                        if evaluate(session, "repl", &text, color, &mut mark).is_none() {
-                            return Ok(());
-                        }
+    }
+
+    /// Evaluates each form and does what commands say. Returns whether all of that worked, or `None`
+    /// if one asked to leave.
+    fn evaluate(&mut self, name: &str, text: String) -> Option<bool> {
+        let (mut code, mut all_ok) = (Code::new(name, text), true);
+        loop {
+            let action = Action::Eval { code: code.clone(), goes_on: true, has_commands: true };
+            match self.ask(action) {
+                Ok(Answer::Evaluated { ok, command, .. }) => {
+                    all_ok &= ok;
+                    let Some(Command { name, end }) = command else { return Some(all_ok) };
+                    if name == "quit" {
+                        return None;
                     }
-                    Err(ReadlineError::Interrupted) => {}
-                    Err(ReadlineError::Eof) => return Ok(()),
-                    Err(error) => return Err(plain(error)),
+                    self.command(&name);
+                    code.start = end;
+                }
+                Ok(_) => unreachable!("that is no answer to this"),
+                Err(problem) => {
+                    println!("{}", plain(problem));
+                    return Some(false);
                 }
             }
-            (Event::Connected(client, stream), Some(server)) => {
-                server.connected(client, stream, session.compiler.namespace());
+        }
+    }
+
+    fn command(&mut self, name: &str) {
+        match name {
+            "help" => println!("{HELP}"),
+            "mark" | "memory" => match self.ask(Action::Memory) {
+                Ok(Answer::Memory(memory)) if name == "mark" => {
+                    self.mark = Some(memory);
+                    println!("`:repl/memory` will show what changes from now on.");
+                }
+                Ok(Answer::Memory(memory)) => {
+                    print!("{}", describe_memory(&memory, self.mark.as_ref()));
+                }
+                Ok(_) => unreachable!("that is no answer to this"),
+                Err(problem) => println!("{}", plain(problem)),
+            },
+            "cancel" => match self.ask(Action::Cancel) {
+                Ok(Answer::Cancelled(true)) => println!("All tasks are cancelled."),
+                _ => println!("There are no tasks."),
+            },
+            _ => println!("{}", plain(format!("unknown command `:repl/{name}`"))),
+        }
+    }
+
+    /// Waits until everything was shown. Returns the namespace.
+    fn rest(&self) -> String {
+        loop {
+            match self.answers.recv() {
+                Ok(Signal::Rest(namespace)) => return namespace,
+                Ok(Signal::Done(_)) => {}
+                // Reading the next line will lead to the same.
+                Err(_) => return String::new(),
             }
-            (Event::Request(client, request), Some(server)) => {
-                server.handle(session, client, &request);
+        }
+    }
+
+    /// Evaluates what the user types, until they leave.
+    fn read_lines(mut self) -> Result<()> {
+        let mut editor = Editor::<Unfinished, DefaultHistory>::new().map_err(plain)?;
+        editor.set_helper(Some(Unfinished));
+        let history = history_file();
+        if let Some(path) = &history {
+            // There is none on the first run.
+            let _ = editor.load_history(path);
+        }
+        let mut namespace = self.rest();
+        let result = loop {
+            {
+                let mut screen = self.screen.lock().unwrap();
+                screen.show_unseen();
+                screen.is_busy = true;
             }
-            (Event::Gone(client), Some(server)) => server.gone(client),
-            (Event::Failure, _) => {}
-            _ => unreachable!("only a server has clients"),
+            match editor.readline(&format!("{namespace}=> ")) {
+                Ok(text) => {
+                    if !text.trim().is_empty() {
+                        let _ = editor.add_history_entry(&text);
+                    }
+                    if self.evaluate("repl", text).is_none() {
+                        break Ok(());
+                    }
+                    namespace = self.rest();
+                }
+                Err(ReadlineError::Interrupted) => {}
+                Err(ReadlineError::Eof) => break Ok(()),
+                Err(error) => break Err(plain(error)),
+            }
+        };
+        if let Some(path) = history {
+            let saved =
+                path.parent().map_or(Ok(()), std::fs::create_dir_all).map_err(|e| e.to_string());
+            let saved = saved.and_then(|()| editor.save_history(&path).map_err(|e| e.to_string()));
+            if let Err(e) = saved {
+                eprintln!("{}", plain(format!("can't save history: {e}")));
+            }
         }
+        result
     }
-}
-
-/// Reads a line for each prompt.
-fn read_lines(prompts: &Receiver<String>, bell: &Bell) {
-    let mut editor = match Editor::<Unfinished, DefaultHistory>::new() {
-        Ok(editor) => editor,
-        Err(error) => return bell.ring(Event::Line(Err(error))),
-    };
-    editor.set_helper(Some(Unfinished));
-    let history = history_file();
-    if let Some(path) = &history {
-        // There is none on the first run.
-        let _ = editor.load_history(path);
-    }
-    for prompt in prompts {
-        let line = editor.readline(&prompt);
-        if let Ok(text) = &line
-            && !text.trim().is_empty()
-        {
-            let _ = editor.add_history_entry(text);
-        }
-        bell.ring(Event::Line(line));
-    }
-    if let Some(path) = history {
-        let saved =
-            path.parent().map_or(Ok(()), std::fs::create_dir_all).map_err(|e| e.to_string());
-        if let Err(e) = saved.and_then(|()| editor.save_history(&path).map_err(|e| e.to_string())) {
-            eprintln!("{}", plain(format!("can't save history: {e}")));
-        }
-    }
-}
-
-/// The problems that no form reports.
-fn failures(session: &mut Session) -> Vec<Diagnostic> {
-    let mut failures = session.take_failures();
-    failures.extend(session.take_task_failures());
-    failures
-}
-
-/// Shows the problems that no form reports. Returns whether there are any.
-fn show_failures(session: &mut Session, color: bool) -> bool {
-    let failures = failures(session);
-    for failure in &failures {
-        println!("{}", failure.render(&session.compiler.sources, color));
-    }
-    !failures.is_empty()
 }
 
 fn history_file() -> Option<PathBuf> {
@@ -269,89 +390,6 @@ fn history_file() -> Option<PathBuf> {
         None => PathBuf::from(std::env::var_os("HOME")?).join(".local/state"),
     };
     Some(state.join("abel/history"))
-}
-
-/// Evaluates each form and prints its result. Returns whether all of them worked, or
-/// `None` if one asked to leave. `mark` is what was in memory when that was last remembered.
-fn evaluate(
-    session: &mut Session,
-    name: &str,
-    text: &str,
-    color: bool,
-    mark: &mut Option<Memory>,
-) -> Option<bool> {
-    let file = session.compiler.sources.add(name, text);
-    let (mut offset, mut ok) = (0, true);
-    loop {
-        let form = match read_one(file, text, offset) {
-            Ok(Some((form, end))) => {
-                offset = end;
-                form
-            }
-            Ok(None) => return Some(ok),
-            Err(error) => {
-                println!("{}", error.diagnostic.render(&session.compiler.sources, color));
-                return Some(false);
-            }
-        };
-        if let Kind::Keyword(keyword) = &form.kind
-            && keyword.namespace.as_deref() == Some("repl")
-        {
-            match &*keyword.name {
-                "quit" => return None,
-                "help" => println!("{HELP}"),
-                "mark" | "memory" => match session.memory() {
-                    Ok(memory) if &*keyword.name == "mark" => {
-                        *mark = Some(memory);
-                        println!("`:repl/memory` will show what changes from now on.");
-                    }
-                    Ok(memory) => print!("{}", describe_memory(&memory, mark.as_ref())),
-                    Err(error) => println!("{}", plain(error)),
-                },
-                "cancel" if session.has_tasks() => {
-                    session.cancel_tasks();
-                    println!("All tasks are cancelled.");
-                }
-                "cancel" => println!("There are no tasks."),
-                _ => println!("{}", plain(format!("unknown command `{form}`"))),
-            }
-            continue;
-        }
-        let result = session.eval(&form);
-        ok &= !show_failures(session, color);
-        match result {
-            Ok(evaluated) => {
-                print(session, &evaluated, color);
-                for warning in session.take_warnings() {
-                    println!("\n{}", warning.render(&session.compiler.sources, color));
-                }
-            }
-            Err(error) => {
-                ok = false;
-                println!("{}", error.render(&session.compiler.sources, color));
-            }
-        }
-        for hint in hints(session.grants()) {
-            println!("{hint}");
-        }
-    }
-}
-
-fn print(session: &Session, evaluated: &Evaluated, color: bool) {
-    println!("{evaluated}");
-    if evaluated.broken.is_empty() {
-        return;
-    }
-    let names: Vec<_> = evaluated.broken.iter().map(|(name, _)| format!("`{name}`")).collect();
-    println!(
-        "\nThis change breaks {}. Calling them will fail until they are fixed.\n",
-        names.join(", ")
-    );
-    for (_, diagnostics) in &evaluated.broken {
-        for diagnostic in diagnostics {
-            println!("{}", diagnostic.render(&session.compiler.sources, color));
-        }
-    }
 }
 
 /// Lists what is in memory, the largest first, with what changed since `mark`.

@@ -5,11 +5,12 @@ use crate::resolve::{SPECIAL, UNIT};
 use crate::state::{DefKind, State, TypeKind};
 use crate::{Compiler, DefId, Type};
 use abel_syntax::{Span, Symbol};
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// Whether calling a function can wait.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Suspends {
     Never,
     May,

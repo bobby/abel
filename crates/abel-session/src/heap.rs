@@ -7,6 +7,7 @@ use abel_compiler::patch::{Role, TypeTable};
 use abel_compiler::runtime::layout::{block, fiber, frame, guard, leaf, scope, state, waits};
 use abel_compiler::runtime::{self, Block};
 use abel_compiler::{Con, Type};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// What the block at the end of a reference holds.
@@ -111,7 +112,7 @@ struct References {
 }
 
 /// How many blocks there are of some kind, and their size with their headers.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Usage {
     pub count: usize,
     pub bytes: usize,
@@ -119,7 +120,7 @@ pub struct Usage {
 
 /// Values that refer to each other in circles, which always lead through atoms or something
 /// that contains one.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Circles {
     /// The types of the values in each.
     pub types: Vec<String>,
@@ -129,7 +130,7 @@ pub struct Circles {
 }
 
 /// What is in a session's memory.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Memory {
     pub values: BTreeMap<String, Usage>,
     /// Resources, and ends of streams and futures.

@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 abel-compiler.workspace = true
+abel-repl.workspace = true
 abel-session.workspace = true
 abel-syntax.workspace = true
 abel-tools.workspace = true
