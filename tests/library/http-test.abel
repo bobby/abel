@@ -1,0 +1,83 @@
+(ns http-test
+  (:require [abel.test :refer [deftest is testing]]
+            [abel.http :as http]
+            [abel.time :as time]
+            ["wasi:http/types@0.3.0" :as wasi]))
+
+;; Code as a program has it, which knows nothing of tests.
+
+(defn ^:private text-at ^(~> (Result string wasi/error-code)) [^string path]
+  (http/body-string (? (http/get (str "http://names.test" path)))))
+
+(defn ^:private rename ^(~> (Result u16 wasi/error-code)) [^string id ^(Reader u8) name]
+  (let [request (-> (http/->request :put (str "http://names.test/" id "?force=1"))
+                    (http/header "X-Who" "me")
+                    (http/body name))]
+    (ok (:status (? (http/request request))))))
+
+(deftest answers
+  (let [sent (atom [])]
+    (binding [http/*send* (fn [request]
+                            (swap! sent conj (str (:request-method request) " " (:uri request)))
+                            (match (:uri request)
+                              "/1" (ok (http/response "Ada"))
+                              "/2" (err (wasi/connection-timeout))
+                              _ (ok (http/not-found "nobody"))))]
+      (is (= (ok "Ada") (text-at "/1")))
+      (is (err? (text-at "/2")))
+      (is (= (ok "nobody") (text-at "/3"))))
+    (is (= [":get /1" ":get /2" ":get /3"] @sent))))
+
+(deftest what-was-sent
+  (let [sent (atom [])
+        (tuple out in) (stream)]
+    (spawn (do (write! out (bytes "Gr"))
+               (time/sleep (time/ms 1))
+               (write! out (bytes "ace"))
+               (close! out)))
+    (binding [http/*send* (fn [request]
+                            (let [body (or-else (http/body-string request) "")]
+                              (reset! sent [(:server-name request) (str (:server-port request))
+                                            (or-else (:query-string request) "")
+                                            (or-else (http/get-header request "x-who") "") body])
+                              (ok (http/status (http/response unit) 204))))]
+      (is (= (ok (u16 204)) (rename "7" in))))
+    (is (= ["names.test" "80" "force=1" "me" "Grace"] @sent))))
+
+(deftest streams
+  (testing "an answer can come in parts"
+    (binding [http/*send* (fn [_]
+                            (let [(tuple out in) (stream)]
+                              (spawn (do (write! out (bytes "A"))
+                                         (time/sleep (time/ms 1))
+                                         (write! out (bytes "da"))
+                                         (close! out)))
+                              (ok (http/response in))))]
+      (is (= (ok "Ada") (text-at "/1")))))
+  (testing "and can break off"
+    (binding [http/*send* (fn [_]
+                            (let [(tuple out in) (stream)
+                                  (tuple failure end) (promise)]
+                              (spawn (do (write! out (bytes "A"))
+                                         (close! out)
+                                         (deliver failure (err (wasi/connection-terminated)))))
+                              (ok (http/response (http/stream-body (share in)
+                                                                   (some (share end)))))))]
+      (is (err? (text-at "/1"))))))
+
+(deftest late-answers
+  (let [answered (atom 0)]
+    (binding [http/*send* (fn [request]
+                            (time/sleep (if (= (:uri request) "/slow") (time/minutes 1) (time/ms 1)))
+                            (swap! answered inc)
+                            (ok (http/response (:uri request))))]
+      (is (= "too late"
+             (select
+               [name (text-at "/slow")] (or-else name "broken")
+               [_ (time/sleep (time/ms 20))] "too late")))
+      (testing "tasks have it too"
+        (let [a (spawn (text-at "/a"))
+              b (spawn (text-at "/b"))]
+          (is (= (ok "/a") (join a)))
+          (is (= (ok "/b") (join b))))))
+    (is (= 2 @answered))))

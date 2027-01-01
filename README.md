@@ -370,6 +370,9 @@ which `abel run`, `abel repl` and `abel test` allow with `--http`:
   (err error) (println "failed:" error))
 ```
 
+Tests need no server: `(binding [http/*send* (fn [request] (ok (http/response "Hello")))] …)` answers
+what its body asks for.
+
 ## More about WASI
 
 WASI 0.3's own interfaces need no setup. A resource has one owner and is dropped straight after its
