@@ -11,7 +11,7 @@ on 2026-12-29. `DESIGN.md` has the resulting design; this file has the evidence.
 | Can it use streams of types unknown when the host was compiled? | Yes, through a generated stream component | `tests/bridge.rs` |
 | Does one core module behave the same in the REPL and as a component? | Yes, for the cases tested | `tests/bridge.rs` |
 | Can compiled state machines be cancelled without leaks? | Yes, at each of five suspension points | `tests/cancel.rs` |
-| Can a session start from precompiled code in under 100 ms? | Yes, in about 10 ms once warm | `../startup` |
+| Can a session start from precompiled code in under 100 ms? | Yes, in about 10 ms once warm | Section "Startup" |
 
 ## Sessions
 
@@ -57,7 +57,9 @@ on 2026-12-29. `DESIGN.md` has the resulting design; this file has the evidence.
 ## Startup
 
 Measured on an M3 Pro under heavy load from other work, so these are pessimistic.
-The library is synthetic: 4,000 functions, 470 KB of Wasm, 4 MB of native code.
+The library is synthetic: 4,000 functions, 470 KB of Wasm, 4 MB of native code. The program that
+measured this is no longer here, because `crates/abel-session/src/prelude.rs` does the same with the
+real library, and `cargo bench -p abel-cli` measures it. Commit `6243963` has the program.
 
 | Step | Warm | First run of a new binary |
 |---|---|---|
