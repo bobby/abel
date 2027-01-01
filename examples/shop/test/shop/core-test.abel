@@ -76,7 +76,7 @@
 
 (deftest other-currencies
   (fill)
-  (binding [shop/*send* (some (fn [request] (ok (rates request))))]
+  (binding [shop/*send* (fn [request] (ok (rates request)))]
     (is (= (tuple 200 "{\"cents\":5175,\"currency\":\"NOK\"}") (ask :get "/items/1/price/NOK" "")))
     (is (= (tuple 502 "{\"error\":\"the rates are not available\"}")
            (ask :get "/items/1/price/XXX" "")))

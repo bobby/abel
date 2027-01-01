@@ -582,7 +582,19 @@ Buffers are mutable arrays for low-level code. Like resources, they have one own
 ### 3.7 Top-level values
 
 `def` initializers run once, in dependency order, when the component is
-instantiated. They can't suspend or call WIT imports.
+instantiated. They can't suspend or call WIT imports, but their values can hold functions that
+do, such as the handlers in a table of routes:
+
+```clojure
+(def routes [(route :get "/items" list-items)])
+(def ^:http-handler app (-> dispatch wrap-log))
+(def ^:dynamic *send* http/request)
+```
+
+What may be called is found from the code that runs to compute the value. A function in it counts
+as called if that code calls any function value of the same type. Only the methods of dynamic values
+are told apart. So a program that would work can be refused, but only if the code calls another
+function of that type. Following everything that is named refused all of the above.
 
 `(deflazy config (load-config))` runs its initializer once, on first use, and may do
 both. Tasks that need the value while it is being computed wait for it. Reading it counts as
@@ -1550,8 +1562,7 @@ It follows Ring. A handler is a function from a request to a response, both of t
 
 - `^:http-handler` exports the function as `wasi:http/handler`, which `wasmtime serve` and
   other hosts call. It can also mark a `def` whose value is a function, such as the result of
-  middleware, unless that function uses an import: values in files are computed before imports can
-  be called. A handler can also return a `Result` whose error is WASI's `error-code`.
+  middleware. A handler can also return a `Result` whose error is WASI's `error-code`.
 - Requests and responses are ordinary values, so a handler can be called at the REPL and in
   tests: `(app (http/->request :get "/users?id=1"))`. `->request` takes a URL or only a path,
   and is also how requests for the client are built.
