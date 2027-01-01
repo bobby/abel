@@ -57,6 +57,15 @@ pub(crate) const BUNDLED: &[(&str, &str, &str)] = &[
     ),
 ];
 
+/// Whether a file with this name is part of Abel's library.
+pub fn is_library_file(name: &str) -> bool {
+    FILES
+        .iter()
+        .map(|(file, _)| file)
+        .chain(BUNDLED.iter().map(|(_, file, _)| file))
+        .any(|f| *f == name)
+}
+
 /// Whether a namespace is one of those.
 pub(crate) fn is_bundled(namespace: &str) -> bool {
     BUNDLED.iter().any(|(name, ..)| *name == namespace)
@@ -116,11 +125,10 @@ static COMPILED: LazyLock<Library> = LazyLock::new(|| {
     if let Some(library) = SNAPSHOT.get().and_then(|bytes| crate::snapshot::read(bytes)) {
         return library;
     }
-    compile()
+    compile(Compiler::empty())
 });
 
-fn compile() -> Library {
-    let mut compiler = Compiler::empty();
+fn compile(mut compiler: Compiler) -> Library {
     for (name, text) in FILES {
         if let Err(errors) = compiler.load_file(name, text) {
             let errors = errors.iter().map(|e| e.render(&compiler.sources, false));
@@ -162,6 +170,19 @@ pub struct Precompiled {
 const COMMON: &str = include_str!("library/common.abel");
 
 impl Compiler {
+    /// Compiles all namespaces that come with Abel again, and notes where names are used.
+    pub fn watched_library(
+        wit: Box<dyn Wit>,
+        macros: Box<dyn Macros>,
+    ) -> Result<Self, Vec<Diagnostic>> {
+        let mut empty = Compiler::empty();
+        empty.watch();
+        let mut compiler = Compiler::with_library(compile(empty), Box::new(NoLoader), wit);
+        compiler.macros = macros;
+        compiler.require_all()?;
+        Ok(compiler)
+    }
+
     /// Loads all namespaces that come with Abel.
     pub fn require_all(&mut self) -> Result<(), Vec<Diagnostic>> {
         BUNDLED.iter().try_for_each(|(name, ..)| self.require(name).map(|_| ()))
@@ -174,7 +195,8 @@ impl Precompiled {
     pub fn new(wit: Box<dyn Wit>, macros: Box<dyn Macros>) -> Result<Self, Vec<Diagnostic>> {
         // This doesn't use the library that other compilers start with, which could come from
         // here.
-        let mut compiler = Compiler::with_library(compile(), Box::new(NoLoader), wit);
+        let mut compiler =
+            Compiler::with_library(compile(Compiler::empty()), Box::new(NoLoader), wit);
         compiler.macros = macros;
         compiler.require_all()?;
         compiler.load_file("abel/common.abel", COMMON)?;
@@ -589,7 +611,10 @@ impl State {
         }
         // A case hides it like a definition does.
         match symbol.namespace.is_none() && self.lookup_case(scope, symbol, span)?.is_none() {
-            true => Ok(self.library_def(&symbol.name)),
+            true => {
+                let found = self.library_def(&symbol.name);
+                Ok(found.inspect(|id| self.note_def(span, &symbol.name, *id)))
+            }
             false => Ok(None),
         }
     }

@@ -2,14 +2,15 @@
 
 mod events;
 mod fmt;
+mod lint;
 mod listen;
 mod repl;
 mod sizes;
 mod test;
 
-use abel_compiler::{Compiler, Loader};
-use abel_session::{Error, Host, MacroHost, Program, Project, Source, prelude, wasi};
-use abel_syntax::{Kind, Sources, read_one};
+use abel_compiler::Compiler;
+use abel_session::{Directory, Error, Host, MacroHost, Program, Project, Source, prelude, wasi};
+use abel_syntax::Sources;
 use abel_wit::{Component, Packages};
 use clap::{Parser, Subcommand};
 use std::io::IsTerminal;
@@ -84,6 +85,15 @@ enum Command {
         /// Change nothing, and fail if something would change
         #[arg(long)]
         check: bool,
+    },
+    /// Find what compiles but is likely a mistake, or has a simpler form, in a source file or
+    /// the current project
+    Lint {
+        /// An `.abel` file
+        file: Option<PathBuf>,
+        /// Change what can be changed without changing what the code does
+        #[arg(long)]
+        fix: bool,
     },
     /// Report errors without writing anything
     Check {
@@ -227,6 +237,7 @@ fn run(command: Command) -> Result<ExitCode> {
             }
         }
         Command::Fmt { files, check } => return fmt::run(&files, check),
+        Command::Lint { file, fix } => return lint::run(file.as_deref(), fix),
         Command::Check { file } => {
             Built::new(file.as_deref())?;
         }
@@ -317,20 +328,6 @@ struct Built {
     output: PathBuf,
 }
 
-/// Finds namespaces next to a source file that isn't in a project.
-struct Directory(PathBuf);
-
-impl Loader for Directory {
-    fn load(&self, namespace: &str) -> std::result::Result<Option<(String, String)>, String> {
-        let path = self.0.join(namespace.replace('.', "/")).with_extension("abel");
-        match std::fs::read_to_string(&path) {
-            Ok(text) => Ok(Some((path.display().to_string(), text))),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(format!("{}: {e}", path.display())),
-        }
-    }
-}
-
 impl Built {
     /// Compiles a file, or the project around the current directory.
     fn new(file: Option<&Path>) -> Result<Self> {
@@ -350,9 +347,8 @@ impl Built {
 
     fn file(file: &Path) -> Result<Self> {
         let text = read_source(file)?;
-        let directory = source_root(file, &text);
-        let mut compiler =
-            Compiler::new(Box::new(Directory(directory)), Box::new(Packages::wasi()));
+        let directory = Directory::around(file, &text);
+        let mut compiler = Compiler::new(Box::new(directory), Box::new(Packages::wasi()));
         compiler.macros = Box::new(MacroHost::new().map_err(plain)?);
         let unit = compiler
             .load_file(&file.display().to_string(), &text)
@@ -383,20 +379,9 @@ fn warn(sources: &Sources, warnings: Vec<abel_syntax::Diagnostic>) {
 }
 
 fn render(compiler: &Compiler, errors: Vec<abel_syntax::Diagnostic>) -> String {
-    Error::Compile(errors).render(&compiler.sources, use_color(std::io::stderr()))
+    render_all(&compiler.sources, errors)
 }
 
-/// The directory that a file's namespace is relative to: `src` for `src/a/b.abel` if it
-/// defines `a.b`.
-fn source_root(file: &Path, text: &str) -> PathBuf {
-    let id = Sources::default().add("", text);
-    let first = read_one(id, text, 0).ok().flatten().map(|(form, _)| form);
-    let namespace = first.and_then(|form| match &form.kind {
-        Kind::List(items) if items.first()?.name() == Some("ns") => {
-            Some(items.get(1)?.name()?.to_owned())
-        }
-        _ => None,
-    });
-    let depth = namespace.map_or(1, |ns| ns.split('.').count());
-    file.ancestors().nth(depth).unwrap_or(Path::new("")).to_owned()
+fn render_all(sources: &Sources, errors: Vec<abel_syntax::Diagnostic>) -> String {
+    Error::Compile(errors).render(sources, use_color(std::io::stderr()))
 }

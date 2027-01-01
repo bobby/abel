@@ -9,10 +9,10 @@
   "Why `read-string` can't make a value, and which characters of the text are to blame."
   [^string message ^u32 start ^u32 end])
 
-(defn ^:private write-value ^(Array u8) [^(Array u8) out ^a value]
+(defn ^:private write-value ^(Array u8) [^(Array u8) out ^a _value]
   out)
 
-(defn ^:private read-value ^(Result a ReadError) [^Syntax form]
+(defn ^:private read-value ^(Result a ReadError) [^Syntax _form]
   (err (->ReadError "" 0 0)))
 
 (defn ^:private write-text ^(Array u8) [^(Array u8) out ^string text]
@@ -860,10 +860,9 @@
   "Goes to the end of a symbol, number or name."
   ^unit [^TextReader reader]
   (match (peek reader)
-    (some c) (if (ends-token c)
-               unit
-               (do (skip-char reader)
-                   (recur reader)))
+    (some c) (when (not (ends-token c))
+               (skip-char reader)
+               (recur reader))
     (none) unit))
 
 (defn ^:private text-from ^string [^TextReader reader ^s64 start]
@@ -1172,8 +1171,7 @@
     (match (? (read-next reader 0))
       (none) (err (error-from reader 0 "expected a value, found nothing"))
       (some form)
-        (let [value (read-value form)
-              start (deref (:at reader))]
+        (let [value (read-value form)]
           (match (? (read-next reader 0))
             (some more) (err (form-error more "expected only one value"))
             (none) value)))))

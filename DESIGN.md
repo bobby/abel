@@ -1854,6 +1854,7 @@ editing handles, and only the highlighting would gain.
 | `abel build` | Produce a component. `--sizes` shows which namespaces and definitions its code comes from |
 | `abel check` | Type-check only |
 | `abel test` | Run the tests of a project or file in a session. `--filter` chooses them by name |
+| `abel lint` | Find likely mistakes and needless code. `--fix` changes what it can |
 | `abel fmt` | Format a project, or the files and directories that are named. `--check` only says what would change, and `-` formats standard input |
 
 `repl`, `run` and `test` have the same flags for what programs can use:
@@ -1884,6 +1885,21 @@ alike and nobody has to discuss it.
   To know more, it would have to compile the code, but it must work while that has errors.
 
 The Emacs mode and the VS Code extension have the same rules for indentation. A test compares them.
+
+`abel lint` finds code that compiles but is likely a mistake, or that has a simpler form.
+`docs/lint.md` has its rules.
+
+- A warning that is often wrong teaches people to ignore all of them. So each rule must find nothing
+  in Abel's library and examples that isn't worth changing, and is silent if it can't be sure.
+- The compiler notes what each name stands for while it checks the code, and the linter asks that. It
+  knows what macros do with names, and never guesses from text. What a macro of the program contains
+  is only looked at where the compiler knows that it is code.
+- Nothing can be configured, except that a comment turns a rule off for a form. What counts as a
+  mistake shouldn't depend on the project.
+- `--fix` only changes what can't be the sign of another mistake. An unused name can be, so that
+  one stays until somebody looks at it.
+- The compiler itself doesn't report any of this. While code is being written, much is unused for a
+  moment.
 
 A project is a directory with an `abel.edn` file naming its source paths, WIT
 world and dependencies:

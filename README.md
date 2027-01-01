@@ -22,6 +22,7 @@ abel build fact.abel --sizes             # also shows what makes it large
 abel check fact.abel                     # only reports errors
 abel test fact.abel                      # runs the tests in it
 abel fmt fact.abel                       # formats it
+abel lint fact.abel                      # finds likely mistakes
 abel repl                                # evaluates forms as you type them
 ```
 

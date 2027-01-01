@@ -51,6 +51,10 @@ impl Sources {
         FileId(self.files.len() as u32 - 1)
     }
 
+    pub fn files(&self) -> impl Iterator<Item = FileId> + use<> {
+        (0..self.files.len() as u32).map(FileId)
+    }
+
     pub fn name(&self, file: FileId) -> &str {
         &self.files[file.0 as usize].name
     }

@@ -56,6 +56,7 @@ impl State {
             name: self.def(id).name.clone(),
             body: Body {
                 functions: vec![main],
+                named: Vec::new(),
                 locals: builder.locals,
                 exprs: builder.exprs,
                 deps: builder.deps,

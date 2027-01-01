@@ -9,6 +9,7 @@ dependencies = [
  "abel-compiler",
  "abel-session",
  "abel-syntax",
+ "abel-tools",
  "abel-wit",
  "clap",
  "ctrlc",
@@ -62,6 +63,18 @@ name = "abel-syntax"
 version = "0.1.0"
 dependencies = [
  "serde",
+]
+
+[[package]]
+name = "abel-tools"
+version = "0.1.0"
+dependencies = [
+ "abel-compiler",
+ "abel-session",
+ "abel-syntax",
+ "abel-wit",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

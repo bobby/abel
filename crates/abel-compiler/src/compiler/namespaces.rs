@@ -390,6 +390,7 @@ impl Compiler {
                                 None => diagnostic,
                             }));
                         };
+                        self.state.note_def(name.span, &text, *id);
                         if refers.insert(text.clone(), *id).is_some_and(|old| old != *id) {
                             let message = format!("`{text}` is already referred");
                             return Err(one(Diagnostic::at(name.span, message, "")));

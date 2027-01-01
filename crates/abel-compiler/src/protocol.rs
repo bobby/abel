@@ -40,6 +40,12 @@ pub(crate) enum Part {
     Implementation(DefId, Arc<Form>),
 }
 
+impl Part {
+    pub fn is_method(&self) -> bool {
+        matches!(self, Part::Method(_))
+    }
+}
+
 /// A type without its arguments. Each has at most one implementation of a protocol.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub(crate) enum Head {
@@ -691,6 +697,7 @@ impl Compiler {
                 let message = format!("duplicate method `{name}`");
                 return Err(Diagnostic::at(name_form.span, message, ""));
             }
+            self.state.note_def(name_form.span, name, declared[name]);
             let syntax = fn_syntax(form.span, rest)?;
             let Kind::Vector(params) = &syntax.params.kind else { unreachable!() };
             let expected = self.state.arity(declared[name]);

@@ -989,3 +989,40 @@ fn formatting() {
     let read = |name| std::fs::read_to_string(project.path().join(name)).unwrap();
     assert_eq!([read("a.abel"), read("b.abel")], ["(a   b", "(a b)\n"]);
 }
+
+#[test]
+fn likely_mistakes() {
+    let project = Project::math();
+    let parity = "(ns math.parity (:require [abel.string :as string]))\n\
+                  (defn even? [n]\n  (let [half (quot n 2)]\n    (not (= (mod n 2) 1))))\n";
+    project.write("src/math/parity.abel", parity);
+    let output = project.abel(&["lint"]);
+    assert_eq!(output.status.code(), Some(1));
+    let text = String::from_utf8(output.stdout).unwrap();
+    for part in [
+        "warning: nothing uses `abel.string`\n --> src/math/parity.abel:1:28",
+        "warning: nothing uses `half`",
+        "= the rule is `simpler-comparison`",
+    ] {
+        assert!(text.contains(part), "{text}");
+    }
+
+    // What needs a look stays.
+    let output = project.abel(&["lint", "--fix"]);
+    assert_eq!(output.status.code(), Some(1));
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(text.matches("warning").count(), 1, "{text}");
+    let path = project.path().join("src/math/parity.abel");
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "(ns math.parity)\n(defn even? [n]\n  (let [half (quot n 2)]\n    (not= (mod n 2) 1)))\n"
+    );
+    project
+        .write("src/math/parity.abel", "(ns math.parity)\n(defn even? [n] (not= (mod n 2) 1))\n");
+    assert_eq!(stdout(project.abel(&["lint"])), "");
+
+    project.write("a.abel", "(defn f [] (do 1))");
+    assert_eq!(stdout(project.abel(&["lint", "--fix", "a.abel"])), "fixed a.abel\n");
+    project.write("a.abel", "(defn f [] x)");
+    assert!(stderr(project.abel(&["lint", "a.abel"])).contains("unknown name `x`"));
+}

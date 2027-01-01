@@ -405,6 +405,9 @@ fn solve<'a>(
             generics = engine.generalize();
         }
     }
+    if state.watch.is_on() {
+        engine.note_locals();
+    }
     match engine.diagnostics.is_empty() {
         true => Ok((engine, generics)),
         false => Err(engine.diagnostics),
@@ -558,6 +561,26 @@ impl<'a> Engine<'a> {
                     Con::Named(named) if !self.state.is_current(named.id) => format!("old {shown}"),
                     _ => shown,
                 }
+            }
+        }
+    }
+
+    /// Notes the types of local names.
+    fn note_locals(&self) {
+        for (input, types) in self.inputs.iter().zip(&self.types) {
+            for (local, ty) in input.body.locals.iter().zip(&types.locals) {
+                let show = || self.show(self.shape(*ty));
+                self.state.watch.local_type(local.span, show);
+            }
+            for (index, span) in &input.body.named {
+                let function = &input.body.functions[*index];
+                let params = function.params.iter().map(|param| types.locals[param.0 as usize]);
+                let show = |ty: Ty| self.show(self.shape(ty));
+                let text = || {
+                    let params: Vec<_> = params.map(show).collect();
+                    format!("(Fn [{}] {})", params.join(" "), show(types.returns[*index]))
+                };
+                self.state.watch.local_type(*span, text);
             }
         }
     }

@@ -727,6 +727,11 @@ error: this check failed
 
 The second one is wrong: ten percent off 450 is 405. A failed check shows both values.
 
+Two more commands look after the code itself. `abel fmt` indents it and decides the space between
+forms, while you decide where lines end. `abel lint` finds what compiles but is likely a mistake,
+such as a name that nothing uses, and `abel lint --fix` writes some things in a simpler way.
+[lint.md](lint.md) lists all that it looks for.
+
 ## Interfaces in WIT
 
 Components in different languages agree on what they have in common with WIT, a language for

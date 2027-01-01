@@ -1,9 +1,10 @@
 use crate::{Host, MacroHost, Session};
 use abel_compiler::{Compiler, Loader};
-use abel_syntax::{Diagnostic, Form, Kind, Sources, Span, read_all};
+use abel_syntax::{Diagnostic, Form, Kind, Sources, Span, read_all, read_one};
 use abel_wit::Packages;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 pub const FILE: &str = "abel.edn";
 
@@ -29,6 +30,18 @@ pub struct Project {
     pub packages: Packages,
     /// Their names and contents.
     components: Vec<(String, Vec<u8>)>,
+    /// What editors have that isn't saved.
+    pub unsaved: Unsaved,
+}
+
+/// The text of files that replaces what is on disk.
+pub type Unsaved = Arc<HashMap<PathBuf, Arc<str>>>;
+
+fn read(path: &Path, unsaved: &Unsaved) -> std::io::Result<String> {
+    match unsaved.get(path) {
+        Some(text) => Ok(text.to_string()),
+        None => std::fs::read_to_string(path),
+    }
 }
 
 /// Another project, without what only matters when that is built itself.
@@ -121,7 +134,7 @@ impl Settings {
 }
 
 /// A path without needless steps, such as `../b` for `../a/../b`. It is only for messages.
-fn tidy(path: &Path) -> PathBuf {
+pub fn tidy(path: &Path) -> PathBuf {
     let mut tidy = PathBuf::new();
     for part in path.components() {
         match (part, tidy.components().next_back()) {
@@ -152,7 +165,8 @@ impl Project {
         Self::read(root, &mut sources).map_err(|d| d.render(&sources, color))
     }
 
-    fn read(root: &Path, sources: &mut Sources) -> Result<Self, Diagnostic> {
+    /// The same, with the error and the files that it is about.
+    pub fn read(root: &Path, sources: &mut Sources) -> Result<Self, Diagnostic> {
         let own = Settings::read(root, sources, true)?;
         if let ([], Some((_, span))) = (&own.wit[..], &own.world) {
             let message = "`:world` needs `:wit`, which names WIT packages";
@@ -200,6 +214,7 @@ impl Project {
             finds_tests: false,
             packages,
             components,
+            unsaved: Unsaved::default(),
         };
         project.check_namespaces().map_err(Diagnostic::new)?;
         Ok(project)
@@ -323,7 +338,7 @@ impl Loader for Project {
     fn load(&self, namespace: &str) -> Result<Option<(String, String)>, String> {
         let Some((path, _)) = self.locate(namespace) else { return Ok(None) };
         let name = shown(&self.root, &path);
-        match std::fs::read_to_string(&path) {
+        match read(&path, &self.unsaved) {
             Ok(text) => Ok(Some((name, text))),
             Err(e) => Err(format!("{name}: {e}")),
         }
@@ -331,5 +346,40 @@ impl Loader for Project {
 
     fn is_dependency(&self, namespace: &str) -> bool {
         self.locate(namespace).is_some_and(|(_, is_other)| is_other)
+    }
+}
+
+/// Finds namespaces next to a source file that isn't in a project.
+pub struct Directory {
+    root: PathBuf,
+    pub unsaved: Unsaved,
+}
+
+impl Directory {
+    /// The directory that a file's namespace is relative to: `src` for `src/a/b.abel` if it
+    /// defines `a.b`.
+    pub fn around(file: &Path, text: &str) -> Self {
+        let id = Sources::default().add("", text);
+        let first = read_one(id, text, 0).ok().flatten().map(|(form, _)| form);
+        let namespace = first.and_then(|form| match &form.kind {
+            Kind::List(items) if items.first()?.name() == Some("ns") => {
+                Some(items.get(1)?.name()?.to_owned())
+            }
+            _ => None,
+        });
+        let depth = namespace.map_or(1, |ns| ns.split('.').count());
+        let root = file.ancestors().nth(depth).unwrap_or(Path::new("")).to_owned();
+        Self { root, unsaved: Unsaved::default() }
+    }
+}
+
+impl Loader for Directory {
+    fn load(&self, namespace: &str) -> Result<Option<(String, String)>, String> {
+        let path = self.root.join(namespace.replace('.', "/")).with_extension("abel");
+        match read(&path, &self.unsaved) {
+            Ok(text) => Ok(Some((path.display().to_string(), text))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format!("{}: {e}", path.display())),
+        }
     }
 }

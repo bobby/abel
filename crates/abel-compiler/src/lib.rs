@@ -30,16 +30,18 @@ pub mod runtime;
 pub mod snapshot;
 mod state;
 mod types;
+mod watch;
 pub mod wit;
 
 pub use compiler::{Compiler, Loader, NoLoader, Saved, Unit};
 pub use describe::{Description, Suspends};
 pub use expand::{Failure, Macros, NoMacros};
-pub use library::{Precompiled, provide};
+pub use library::{Precompiled, is_library_file, provide};
 pub use lower::suspend;
 pub use op::Unable;
 pub use state::{Broken, Case, Class, Def, DefKind, Export, Field, State, TypeDef, TypeKind};
 pub use types::{Collection, Collections, Con, Generic, Named, Prim, Signature, Type, TypeId};
+pub use watch::{Binding, Target, Uses};
 pub use wit::{NoWit, Wit};
 
 use serde::{Deserialize, Serialize};

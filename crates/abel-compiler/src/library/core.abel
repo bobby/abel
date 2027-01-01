@@ -26,7 +26,7 @@
 (defn ^:private vec-count ^s64 [^(Vec a) v]
   (s64 (:size v)))
 
-(defn ^:private vec-empty ^(Vec a) [^(Vec a) v]
+(defn ^:private vec-empty ^(Vec a) [^(Vec a) _v]
   (->Vec 0 5 (array) (array)))
 
 (defn ^:private position
@@ -227,7 +227,7 @@
 (defn ^:private map-count ^s64 [^(Map k v) m]
   (s64 (:size m)))
 
-(defn ^:private map-empty ^(Map k v) [^(Map k v) m]
+(defn ^:private map-empty ^(Map k v) [^(Map k v) _m]
   (->Map 0 (no-node)))
 
 (defn ^:private node-get
@@ -365,7 +365,7 @@
 (defn ^:private set-count ^s64 [^(Set a) s]
   (map-count (:items s)))
 
-(defn ^:private set-empty ^(Set a) [^(Set a) s]
+(defn ^:private set-empty ^(Set a) [^(Set a) _s]
   (->Set (->Map 0 (no-node))))
 
 (defn ^:private set-contains ^bool [^(Set a) s ^a item]
@@ -406,7 +406,7 @@
 (defn ^:private array-contains ^bool [^(Array a) items ^s64 at]
   (and (>= at 0) (< at (array-count items))))
 
-(defn ^:private array-empty ^(Array a) [^(Array a) items]
+(defn ^:private array-empty ^(Array a) [^(Array a) _items]
   (array))
 
 ;;; Traversal
@@ -1218,7 +1218,7 @@
 
 (defmacro comment
   "Ignores its body, which must still be readable, and returns nothing."
-  [& body]
+  [& _body]
   (ok `(do)))
 
 (defmacro while
