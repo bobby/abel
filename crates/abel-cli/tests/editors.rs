@@ -97,6 +97,35 @@ fn emacs_can_use_a_session() {
 }
 
 #[test]
+fn emacs_can_use_the_language_server() {
+    if !is_installed("emacs") {
+        return;
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("main.abel");
+    std::fs::write(&file, "(ns main)\n\n(defn twice [^s64 n] (* n 2))\n").unwrap();
+    let emacs = root().join("editors/emacs");
+    run(Command::new("emacs")
+        .args(["--batch", "-l"])
+        .arg(emacs.join("abel-mode.el"))
+        .arg("-l")
+        .arg(emacs.join("test.el"))
+        .args(["--eval", &format!("(setq abel-program {:?})", env!("CARGO_BIN_EXE_abel"))])
+        .args(["-f", "abel-test-server"])
+        .arg(file)
+        .env("XDG_CACHE_HOME", directory.path())
+        .current_dir(directory.path()));
+}
+
+/// Zed only reads queries that are next to its settings.
+#[test]
+fn zed_has_the_same_queries() {
+    let read = |path: &str| std::fs::read_to_string(root().join("editors").join(path)).unwrap();
+    let all = read("tree-sitter-abel/queries/highlights.scm");
+    assert_eq!(read("zed/languages/abel/highlights.scm"), all);
+}
+
+#[test]
 fn vscode_can_use_a_session() {
     if !is_installed("node") {
         return;
@@ -106,27 +135,38 @@ fn vscode_can_use_a_session() {
     run(Command::new("node").arg(test).args(files()).current_dir(session.directory.path()));
 }
 
-/// Both have the same rules, written twice.
+/// The rules of `abel fmt` are written again for each editor.
 #[test]
-fn editors_indent_alike() {
-    if !is_installed("emacs") || !is_installed("node") {
-        return;
+fn editors_indent_like_the_formatter() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut formatted = String::new();
+    let mut names = Vec::new();
+    for (i, file) in files().iter().enumerate() {
+        let text = abel_syntax::format(&std::fs::read_to_string(file).unwrap()).unwrap();
+        let name = directory.path().join(format!("{i}.abel"));
+        std::fs::write(&name, &text).unwrap();
+        formatted += &text;
+        names.push(name);
     }
-    let emacs = root().join("editors/emacs");
-    let from_emacs = run(Command::new("emacs")
-        .args(["--batch", "-l"])
-        .arg(emacs.join("abel-mode.el"))
-        .arg("-l")
-        .arg(emacs.join("test.el"))
-        .args(["-f", "abel-test-indentation"])
-        .args(files()));
-    let from_node = run(Command::new("node")
-        .arg(root().join("editors/vscode/test.js"))
-        .arg("--indentation")
-        .args(files()));
-    assert!(from_emacs.lines().count() > 1000);
-    for (number, (a, b)) in from_emacs.lines().zip(from_node.lines()).enumerate() {
-        assert_eq!(a, b, "line {number}");
+    let check = |editor: &str, text: String| {
+        for (number, (found, expected)) in text.lines().zip(formatted.lines()).enumerate() {
+            assert_eq!(found, expected, "{editor}, line {number}");
+        }
+        assert_eq!(text.len(), formatted.len());
+    };
+    if is_installed("emacs") {
+        let emacs = root().join("editors/emacs");
+        let text = run(Command::new("emacs")
+            .args(["--batch", "-l"])
+            .arg(emacs.join("abel-mode.el"))
+            .arg("-l")
+            .arg(emacs.join("test.el"))
+            .args(["-f", "abel-test-indentation"])
+            .args(&names));
+        check("emacs", text);
     }
-    assert_eq!(from_emacs.len(), from_node.len());
+    if is_installed("node") {
+        let test = root().join("editors/vscode/test.js");
+        check("node", run(Command::new("node").arg(test).arg("--indentation").args(&names)));
+    }
 }

@@ -78,12 +78,12 @@
   ^(Option (Tuple string (Array Syntax))) [^Syntax form]
   (match (:kind form)
     (abel.syntax/list items)
-    (if (> (count items) 2)
-      (match (:kind (nth items 0))
-        (abel.syntax/symbol (none) name)
-        (if (contains? #{"=" "not=" "<" ">" "<=" ">="} name) (some (tuple name items)) (none))
-        _ (none))
-      (none))
+      (if (> (count items) 2)
+        (match (:kind (nth items 0))
+          (abel.syntax/symbol (none) name)
+            (if (contains? #{"=" "not=" "<" ">" "<=" ">="} name) (some (tuple name items)) (none))
+          _ (none))
+        (none))
     _ (none)))
 
 (defmacro is
@@ -105,23 +105,23 @@
       (match (compared condition)
         (none) (ok `(if ~condition true ~(report (array))))
         (some (tuple name items))
-        (loop [i 1
-               bindings (array)
-               names (array (nth items 0))
-               shown (array)]
-          (if (= i (count items))
-            (ok `(let [~@bindings] (if (~@names) true ~(report shown))))
-            (let [item (nth items i)
-                  ;; Every expansion makes other names from these.
-                  value (assoc (abel.syntax/named (str "value__" i "#")) :span (:span item))
-                  is-pair (and (= name "=") (= (count items) 3))
-                  label (cond
-                          (and is-pair (= i 1)) "expected"
-                          is-pair "actual"
-                          :else (source-text item))
-                  text (abel.syntax/make (abel.syntax/string label))
-                  shows (or is-pair (not (is-literal item)))]
-              (recur (+ i 1)
-                     (conj bindings value item)
-                     (conj names value)
-                     (if shows (conj shown `(->Shown ~text (pr-str ~value))) shown)))))))))
+          (loop [i 1
+                 bindings (array)
+                 names (array (nth items 0))
+                 shown (array)]
+            (if (= i (count items))
+              (ok `(let [~@bindings] (if (~@names) true ~(report shown))))
+              (let [item (nth items i)
+                    ;; Every expansion makes other names from these.
+                    value (assoc (abel.syntax/named (str "value__" i "#")) :span (:span item))
+                    is-pair (and (= name "=") (= (count items) 3))
+                    label (cond
+                            (and is-pair (= i 1)) "expected"
+                            is-pair "actual"
+                            :else (source-text item))
+                    text (abel.syntax/make (abel.syntax/string label))
+                    shows (or is-pair (not (is-literal item)))]
+                (recur (+ i 1)
+                       (conj bindings value item)
+                       (conj names value)
+                       (if shows (conj shown `(->Shown ~text (pr-str ~value))) shown)))))))))

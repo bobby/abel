@@ -44,6 +44,9 @@ pub struct State {
     pub(crate) asleep: BTreeMap<String, Arc<Asleep>>,
     /// The value of the last expression, which `*1` names, if a session keeps it.
     pub(crate) last: Option<DefId>,
+    /// Where tools learn how names are used.
+    #[serde(skip)]
+    pub(crate) watch: crate::watch::Watch,
 }
 
 /// A namespace that nobody can see until it is required.
@@ -281,6 +284,21 @@ impl Def {
 
     pub fn is_macro(&self) -> bool {
         self.macro_params.is_some()
+    }
+
+    /// Whether only its namespace should use it.
+    pub fn is_private(&self) -> bool {
+        self.is_private
+    }
+
+    /// Whether it is a definition of its own, as it is written in the source.
+    pub fn is_written(&self) -> bool {
+        self.part.as_ref().is_none_or(Part::is_method) && self.instance.is_none() && !self.expanded
+    }
+
+    /// Everything that defines it.
+    pub fn whole(&self) -> Span {
+        self.form.span
     }
 
     /// Where the names in it are looked up.
@@ -652,6 +670,16 @@ impl State {
         }
     }
 
+    /// A definition by its full name.
+    pub fn find(&self, namespace: &str, name: &str) -> Option<DefId> {
+        self.namespaces.get(namespace)?.defs.get(name).copied()
+    }
+
+    /// The full name of what stands in front of a slash in a namespace.
+    pub fn alias(&self, namespace: &str, alias: &str) -> Option<&str> {
+        self.namespaces.get(namespace)?.aliases.get(alias).map(String::as_str)
+    }
+
     pub fn has_namespace(&self, name: &str) -> bool {
         self.namespaces.contains_key(name)
     }
@@ -666,10 +694,14 @@ impl State {
         let scope @ Scope { ns, .. } = scope.into();
         let current = &self.namespaces[ns];
         let name = &*symbol.name;
-        if symbol.namespace.is_none() {
-            return Ok(current.defs.get(name).or(current.refers.get(name)).copied());
+        let found = match symbol.namespace {
+            None => current.defs.get(name).or(current.refers.get(name)).copied(),
+            Some(_) => self.required(scope, symbol, span)?.defs.get(name).copied(),
+        };
+        if let Some(id) = found {
+            self.note_def(span, name, id);
         }
-        Ok(self.required(scope, symbol, span)?.defs.get(name).copied())
+        Ok(found)
     }
 
     /// Finds the type that a WIT interface has another name for.
@@ -706,8 +738,11 @@ impl State {
         let scope @ Scope { ns, .. } = scope.into();
         let current = &self.namespaces[ns];
         let name = &*symbol.name;
+        let note = |found: Option<(DefId, usize)>| {
+            found.inspect(|(id, _)| self.note_case(span, name, *id))
+        };
         if symbol.namespace.is_some() {
-            return Ok(self.required(scope, symbol, span)?.cases.get(name).copied());
+            return Ok(note(self.required(scope, symbol, span)?.cases.get(name).copied()));
         }
         let referred = || {
             current.refers.values().find_map(|id| {
@@ -715,7 +750,7 @@ impl State {
                 home.cases.get(name).copied().filter(|(def, _)| def == id)
             })
         };
-        Ok(current.cases.get(name).copied().or_else(referred))
+        Ok(note(current.cases.get(name).copied().or_else(referred)))
     }
 
     /// The namespace that a qualified symbol names.
@@ -747,6 +782,17 @@ impl State {
 
     /// The whole name of the namespace that a qualified symbol names.
     pub(crate) fn full_namespace<'a, 'b>(
+        &'a self,
+        scope: impl Into<Scope<'b>>,
+        symbol: &Symbol,
+        span: Span,
+    ) -> Result<&'a str, Diagnostic> {
+        let full = self.find_namespace(scope, symbol, span)?;
+        self.watch.namespace(span, symbol, full);
+        Ok(full)
+    }
+
+    fn find_namespace<'a, 'b>(
         &'a self,
         scope: impl Into<Scope<'b>>,
         symbol: &Symbol,

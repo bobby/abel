@@ -1,0 +1,16 @@
+id = "abel"
+name = "Abel"
+description = "Abel, a small Lisp for WebAssembly components"
+version = "0.1.0"
+schema_version = 1
+authors = ["The authors of Abel"]
+repository = "https://github.com/bobby/abel"
+
+[grammars.abel]
+repository = "https://github.com/bobby/abel"
+rev = "9ddfbab4f6f03df1902d7837f3989ce38db4fe77"
+path = "editors/tree-sitter-abel"
+
+[language_servers.abel]
+name = "Abel"
+languages = ["Abel"]

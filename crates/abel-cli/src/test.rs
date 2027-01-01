@@ -1,9 +1,6 @@
 //! Runs tests.
 
-use crate::{
-    Access, Directory, Result, hints, open_project, plain, read_source, source_root, use_color,
-    warn,
-};
+use crate::{Access, Directory, Result, hints, open_project, plain, read_source, use_color, warn};
 use abel_session::Session;
 use abel_wit::Packages;
 use std::path::Path;
@@ -55,7 +52,7 @@ fn load(file: Option<&Path>) -> Result<Session> {
     let error = |e| plain(format!("{e:#}"));
     if let Some(file) = file {
         let text = read_source(file)?;
-        let directory = Directory(source_root(file, &text));
+        let directory = Directory::around(file, &text);
         let mut session = Session::new(Box::new(directory), Packages::wasi()).map_err(error)?;
         return match session.load_file(&file.display().to_string(), &text) {
             Ok(()) => {

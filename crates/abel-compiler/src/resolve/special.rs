@@ -276,6 +276,7 @@ impl<'a> Resolver<'a> {
                             self.diagnostics.push(diagnostic);
                         }
                         if let Some(index) = self.fn_form(value, local_name) {
+                            self.name_function(index, local_name, binding.span);
                             self.scope.push((local_name.to_owned(), Binding::Lambda(index)));
                         }
                         continue;
@@ -779,7 +780,7 @@ impl<'a> Resolver<'a> {
         let run = self.new_expr(span, ExprKind::LocalFunction(index));
         let run = self.library_call(span, "select*", vec![run]);
         let mut result = default.map(|form| self.expr(form, target));
-        for (number, ((name, _, value, body, cell), can_fail)) in
+        for (number, ((name, binding, value, body, cell), can_fail)) in
             all.into_iter().zip(fails).enumerate().rev()
         {
             let args = vec![read(self, cell)];
@@ -788,7 +789,7 @@ impl<'a> Resolver<'a> {
                 taken = self.new_expr(value.span, ExprKind::Left(Box::new(taken)));
             }
             let scope = self.scope.len();
-            let local = self.new_local(name, value.span, None);
+            let local = self.new_local(name, binding.span, None);
             self.scope.push((name.to_owned(), Binding::Local(local)));
             let body = self.expr(body, target);
             self.scope.truncate(scope);

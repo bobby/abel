@@ -5,12 +5,14 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const vscode = require("vscode");
+const { LanguageClient } = require("vscode-languageclient/node");
 const forms = require("./forms");
-const { FILE, Session, project, summary, suspends } = require("./session");
+const { FILE, Session, project, suspends } = require("./session");
 
-const NAME = /[^\s,()[\]{}";@^`~\\]+/;
 const LIBRARY = "abel-library";
 
+/** The language server, which knows the code without running it. */
+let server;
 /** The session that is used, if there is one. */
 let session;
 let output;
@@ -40,12 +42,10 @@ function activate(context) {
     command("evalTop", (editor) => evaluate(editor, forms.top)),
     command("load", load),
     command("type", showType),
+    command("restart", restart),
     command("interrupt", () => session?.interrupt()),
     command("slurp", (editor) => moveBracket(editor, forms.slurp)),
     command("barf", (editor) => moveBracket(editor, forms.barf)),
-    languages.registerHoverProvider("abel", { provideHover }),
-    languages.registerDefinitionProvider("abel", { provideDefinition }),
-    languages.registerCompletionItemProvider("abel", { provideCompletionItems }, "/"),
     languages.registerSelectionRangeProvider("abel", { provideSelectionRanges }),
     languages.registerOnTypeFormattingEditProvider("abel", { provideOnTypeFormattingEdits }, "\n"),
     languages.registerDocumentRangeFormattingEditProvider("abel", {
@@ -57,7 +57,38 @@ function activate(context) {
         (await session?.ask({ op: "source", file: uri.path.slice(1) }))?.text ?? "",
     }),
     { dispose: () => session?.close() },
+    // Macros run while code is checked.
+    vscode.workspace.onDidGrantWorkspaceTrust(restart),
+    vscode.workspace.onDidChangeConfiguration((change) => {
+      if (change.affectsConfiguration("abel.program")) return restart();
+    }),
   );
+  return restart();
+}
+
+// The language server
+
+function program() {
+  return vscode.workspace.getConfiguration("abel").get("program");
+}
+
+async function restart() {
+  const old = server;
+  server = undefined;
+  await old?.dispose().catch(() => {});
+  if (!vscode.workspace.isTrusted) return;
+  const next = new LanguageClient(
+    "abel",
+    "Abel Language Server",
+    { command: program(), args: ["lsp"] },
+    { documentSelector: ["file", "untitled"].map((scheme) => ({ language: "abel", scheme })) },
+  );
+  server = next;
+  try {
+    await next.start();
+  } catch (error) {
+    vscode.window.showErrorMessage(`Abel: \`${program()} lsp\` didn't start: ${error.message}`);
+  }
 }
 
 // Sessions
@@ -93,16 +124,15 @@ async function start() {
   const file = path.join(root, FILE);
   const time = () => fs.statSync(file, { throwIfNoEntry: false })?.mtimeMs;
   const before = time();
-  const program = vscode.workspace.getConfiguration("abel").get("program");
   const terminal = vscode.window.createTerminal({
     name: "Abel",
     cwd: root,
-    shellPath: program,
+    shellPath: program(),
     shellArgs: ["repl", "--listen"],
   });
   terminal.show(true);
   for (let tries = 0; time() === undefined || time() === before; tries++) {
-    if (tries === 100 || terminal.exitStatus) throw new Error(`\`${program}\` didn't start a session`);
+    if (tries === 100 || terminal.exitStatus) throw new Error(`\`${program()}\` didn't start a session`);
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
   await connect();
@@ -211,41 +241,6 @@ function locate(file) {
   return fs.existsSync(full) ? vscode.Uri.file(full) : vscode.Uri.from({ scheme: LIBRARY, path: `/${file}` });
 }
 
-// Names
-
-async function describe(document, position) {
-  const word = document.getWordRangeAtPosition(position, NAME);
-  if (!word || !session) return;
-  const name = document.getText(word);
-  return (await session.ask({ op: "describe", name, namespace: namespace(document) })).found;
-}
-
-async function provideHover(document, position) {
-  const found = await describe(document, position);
-  if (!found) return;
-  const text = new vscode.MarkdownString().appendCodeblock(summary(found), "abel");
-  if (found.docs) text.appendMarkdown("\n").appendText(found.docs);
-  return new vscode.Hover(text);
-}
-
-async function provideDefinition(document, position) {
-  const place = (await describe(document, position))?.place;
-  return place && new vscode.Location(locate(place.file), range(place));
-}
-
-async function provideCompletionItems(document, position) {
-  const word = document.getWordRangeAtPosition(position, NAME);
-  if (!word || !session) return;
-  const prefix = document.getText(word.with({ end: position }));
-  const { all } = await session.ask({ op: "complete", prefix, namespace: namespace(document) });
-  const kinds = vscode.CompletionItemKind;
-  const kind = { type: kinds.Class, case: kinds.EnumMember, namespace: kinds.Module, protocol: kinds.Interface };
-  return (all ?? []).map((one) => {
-    const item = new vscode.CompletionItem(one.text, kind[one.kind] ?? kinds.Function);
-    return Object.assign(item, { detail: one.type ?? one.kind, documentation: one.docs, range: word });
-  });
-}
-
 // Forms
 
 function provideSelectionRanges(document, positions) {
@@ -297,4 +292,9 @@ async function moveBracket(editor, change) {
   });
 }
 
-module.exports = { activate, deactivate: () => session?.close() };
+function deactivate() {
+  session?.close();
+  return server?.dispose();
+}
+
+module.exports = { activate, deactivate };

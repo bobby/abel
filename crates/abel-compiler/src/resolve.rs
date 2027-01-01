@@ -139,6 +139,8 @@ pub struct Body {
     /// The definition is the first function, and is the only one for a value.
     pub functions: Vec<Lambda>,
     pub locals: Vec<Local>,
+    /// Where local functions got their names.
+    pub(crate) named: Vec<(usize, Span)>,
     pub exprs: usize,
     pub deps: BTreeSet<DefId>,
     /// The type variables that annotations use, with where each was first.
@@ -291,6 +293,8 @@ pub struct Resolver<'a> {
     pub diagnostics: Vec<Diagnostic>,
     scope: Vec<(String, Binding)>,
     locals: Vec<Local>,
+    /// Where local functions got their names, of which one can have two.
+    named: HashMap<(usize, String), Span>,
     functions: Vec<Option<Lambda>>,
     /// The local functions around the current expression, innermost last.
     active: Vec<usize>,
@@ -351,6 +355,7 @@ impl<'a> Resolver<'a> {
             diagnostics: Vec::new(),
             scope: Vec::new(),
             locals: Vec::new(),
+            named: HashMap::new(),
             functions: Vec::new(),
             active: Vec::new(),
             captures: Vec::new(),
@@ -479,6 +484,7 @@ impl<'a> Resolver<'a> {
         Ok(Body {
             functions,
             locals: self.locals,
+            named: self.named.into_iter().map(|((index, _), span)| (index, span)).collect(),
             exprs: self.exprs,
             deps: self.deps,
             vars: self.vars,
@@ -504,6 +510,7 @@ impl<'a> Resolver<'a> {
         annotation: Option<Annotation>,
     ) -> LocalId {
         let owner = *self.active.last().unwrap();
+        self.state.watch.binding(span, name);
         self.locals.push(Local { name: name.to_owned(), span, annotation, mark: None, owner });
         LocalId(self.locals.len() as u32 - 1)
     }
@@ -571,14 +578,20 @@ impl<'a> Resolver<'a> {
         self.annotation(params)
     }
 
+    fn name_function(&mut self, index: usize, name: &str, span: Span) {
+        self.state.watch.binding(span, name);
+        self.named.insert((index, name.to_owned()), span);
+    }
+
     /// Resolves a function, returning its index.
-    fn lambda(&mut self, name: &str, own_name: Option<&str>, syntax: &FnSyntax) -> usize {
+    fn lambda(&mut self, name: &str, own: Option<(&str, Span)>, syntax: &FnSyntax) -> usize {
         let index = self.functions.len();
         self.functions.push(None);
         self.captures.push(Default::default());
         self.active.push(index);
         let scope = self.scope.len();
-        if let Some(own) = own_name {
+        if let Some((own, span)) = own {
+            self.name_function(index, own, span);
             self.scope.push((own.to_owned(), Binding::Lambda(index)));
         }
         let Kind::Vector(names) = &syntax.params.kind else { unreachable!() };
@@ -1138,7 +1151,8 @@ impl<'a> Resolver<'a> {
             Kind::Symbol(_) if form.name() == Some("_") => PatternKind::Any,
             Kind::Symbol(_) if form.name() == Some(UNIT) => PatternKind::Unit,
             Kind::Symbol(_) => {
-                if let Ok(Found::Make(maker)) = self.lookup(form)
+                // A new name hides what had it before.
+                if let Ok(Found::Make(maker)) = self.state.watch.quietly(|| self.lookup(form))
                     && self.arity(maker) == Some(0)
                 {
                     let message = format!("`{form}` is a case, so it can't be a new name");
@@ -1228,11 +1242,14 @@ impl<'a> Resolver<'a> {
         let mut rest = &form.list().unwrap()[1..];
         let mut own_name = None;
         if let Some(first) = rest.first().filter(|f| f.symbol().is_some()) {
-            own_name = Some(self.binding_name(first)?);
+            own_name = Some((self.binding_name(first)?, first.span));
             rest = &rest[1..];
         }
         match fn_syntax(form.span, rest) {
-            Ok(syntax) => Some(self.lambda(own_name.unwrap_or(default_name), own_name, &syntax)),
+            Ok(syntax) => {
+                let name = own_name.map_or(default_name, |(name, _)| name);
+                Some(self.lambda(name, own_name, &syntax))
+            }
             Err(diagnostic) => {
                 self.diagnostics.push(diagnostic);
                 None

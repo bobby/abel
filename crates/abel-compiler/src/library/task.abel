@@ -1,4 +1,3 @@
-
 ;;; What `binding` binds
 
 ;; A definition by its number, and a function that returns its value. Such functions have the

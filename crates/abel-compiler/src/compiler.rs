@@ -215,6 +215,11 @@ impl Compiler {
         &self.state
     }
 
+    /// Finds namespaces in another way from now on.
+    pub fn set_loader(&mut self, loader: Box<dyn Loader>) {
+        self.loader = loader;
+    }
+
     /// What `restore` needs to undo later changes.
     pub fn save(&self) -> Saved {
         Saved { state: self.state.clone(), namespace: self.namespace.clone() }

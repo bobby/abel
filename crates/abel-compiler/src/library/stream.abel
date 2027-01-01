@@ -99,7 +99,7 @@
   (atom (->End flow (on-drop (fn [] (close-writer flow))))))
 
 ;; An end is dropped after its last use, which must therefore come after what is done with it.
-(defn ^:private ^:trusted keep-end ^unit [end] unit)
+(defn ^:private ^:trusted keep-end ^unit [_end] unit)
 
 (defn ^:private ^:trusted flow-of ^(Flow a) [^(Atom (End a)) end] (:flow @end))
 

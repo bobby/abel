@@ -11,6 +11,7 @@ publish.workspace = true
 abel-compiler.workspace = true
 abel-session.workspace = true
 abel-syntax.workspace = true
+abel-tools.workspace = true
 abel-wit.workspace = true
 clap = { version = "4.6", features = ["derive"] }
 ctrlc = "3.5"

@@ -126,6 +126,22 @@
   (abel-test--session)
   (kill-emacs 0))
 
+(defun abel-test-server ()
+  "Use the language server in the file that is named."
+  (require 'eglot)
+  (setq eglot-sync-connect t)
+  (find-file (car command-line-args-left))
+  (let ((buffer-save-without-query t)) (apply #'eglot (eglot--guess-contact)))
+  (goto-char (point-max))
+  (let ((xref (car (xref-backend-definitions
+                    (run-hook-with-args-until-success 'xref-backend-functions)
+                    (progn (insert "\n(twice \"a\")") (backward-char 7)
+                           (xref-backend-identifier-at-point 'eglot))))))
+    (abel-test--equal (xref-location-line (xref-item-location xref)) 3))
+  (abel-test--wait (lambda () (flymake-start) (flymake-diagnostics)))
+  (set-buffer-modified-p nil)
+  (kill-emacs 0))
+
 (defun abel-test-indentation ()
   "Print the files that are named, indented."
   (let ((coding-system-for-write 'utf-8))

@@ -6,14 +6,15 @@
   "publisher": "abel",
   "private": true,
   "repository": { "type": "git", "url": "https://github.com/bobby/abel" },
-  "engines": { "vscode": "^1.90.0" },
+  "engines": { "vscode": "^1.91.0" },
   "categories": ["Programming Languages"],
   "main": "./extension.js",
   "activationEvents": [],
+  "dependencies": { "vscode-languageclient": "^12.0.0" },
   "capabilities": {
     "untrustedWorkspaces": {
       "supported": "limited",
-      "description": "Sessions run the project's code, so they need a trusted folder."
+      "description": "Sessions and the language server run the project's code or its macros, so they need a trusted folder."
     }
   },
   "contributes": {
@@ -55,6 +56,7 @@
       { "command": "abel.evalTop", "title": "Evaluate the Definition at the Cursor", "category": "Abel" },
       { "command": "abel.load", "title": "Load This File Again", "category": "Abel" },
       { "command": "abel.type", "title": "Show the Type of the Form Before the Cursor", "category": "Abel" },
+      { "command": "abel.restart", "title": "Restart the Language Server", "category": "Abel" },
       { "command": "abel.interrupt", "title": "Interrupt", "category": "Abel" },
       { "command": "abel.slurp", "title": "Take the Next Form Into This One", "category": "Abel" },
       { "command": "abel.barf", "title": "Put the Last Form Out of This One", "category": "Abel" }

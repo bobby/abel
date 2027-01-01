@@ -21,6 +21,9 @@ abel build fact.abel                     # writes the component fact.wasm
 abel build fact.abel --sizes             # also shows what makes it large
 abel check fact.abel                     # only reports errors
 abel test fact.abel                      # runs the tests in it
+abel fmt fact.abel                       # formats it
+abel lint fact.abel                      # finds likely mistakes
+abel lsp                                 # helps your editor with all of that
 abel repl                                # evaluates forms as you type them
 ```
 
@@ -57,7 +60,7 @@ Records and variants are checked, and pass to other components as they are:
 (defn ^:export price [^Item item ^Discount discount]
   (match discount
     (full-price) (:cents item)
-    (percent p)  (- (:cents item) (quot (* (:cents item) p) 100))))
+    (percent p) (- (:cents item) (quot (* (:cents item) p) 100))))
 ```
 
 ```sh
@@ -246,7 +249,7 @@ Clocks and random values are there too:
 (ns user (:require [abel.time :as time] [abel.random :as random]))
 (time/format (time/plus (time/now) (time/minutes 5)))   ; "2026-12-30T17:05:00.120Z"
 (select
-  [page (fetch url)]              page                  ; a function of yours that waits
+  [page (fetch url)] page                  ; a function of yours that waits
   [_ (time/sleep (time/seconds 2))] "too slow")
 (random/rand-nth ["red" "green"])
 ```
@@ -308,13 +311,13 @@ of clients at the same time:
 
 (defn ^:http-handler app [^http/Request request]
   (match (:uri request)
-    "/"      (-> (http/response "Hello") (http/content-type "text/plain"))
+    "/" (-> (http/response "Hello") (http/content-type "text/plain"))
     "/count" (match (stream)
                (tuple out in)
                  (do
                    (spawn (count-down out 1000))   ; goes on after the response is returned
                    (http/response in)))
-    _        (http/not-found "No such page")))
+    _ (http/not-found "No such page")))
 ```
 
 ```sh
@@ -328,7 +331,7 @@ which `abel run`, `abel repl` and `abel test` allow with `--http`:
 ```clojure
 (match (http/get "https://example.com/")
   (ok response) (println (:status response) (http/body-string response))
-  (err error)   (println "failed:" error))
+  (err error) (println "failed:" error))
 ```
 
 ## More about WASI
@@ -383,9 +386,10 @@ leaves behind. `with-redefs` replaces what is imported from other components:
 
 ## Editors
 
-There is support for Emacs and VS Code, and a tree-sitter grammar for others. With
-`abel repl --listen`, they evaluate code in a running session, show types and whether functions
-suspend, and find definitions. See [docs/editors.md](docs/editors.md).
+`abel lsp` is a language server: it shows problems while you type, types, definitions and uses, and
+completes, renames, formats and fixes. There is support for Emacs, VS Code and Zed, and a
+tree-sitter grammar for others. With `abel repl --listen`, Emacs and VS Code also evaluate code in a running
+session. See [docs/editors.md](docs/editors.md).
 
 ## Development
 

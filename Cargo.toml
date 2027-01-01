@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
 members = ["crates/*", "prototypes/m0"]
+# Zed compiles this one.
+exclude = ["editors/zed"]
 
 [workspace.package]
 version = "0.1.0"
@@ -14,6 +16,7 @@ abel-syntax = { path = "crates/abel-syntax" }
 abel-compiler = { path = "crates/abel-compiler" }
 abel-wit = { path = "crates/abel-wit" }
 abel-session = { path = "crates/abel-session" }
+abel-tools = { path = "crates/abel-tools" }
 
 # These versions are proven together in Suss. Upgrade them as a set.
 wasm-encoder = { version = "=0.258.0", features = ["wasmparser"] }

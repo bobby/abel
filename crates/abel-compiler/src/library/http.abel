@@ -287,7 +287,7 @@
 (defn serve
   "Answers a request of WASI with a handler. This is what `^:http-handler` exports."
   ^(~> (Result wasi/response wasi/error-code)) [^(Fn [Request] (~> a)) handler
-                                               ^wasi/request request]
+                                                ^wasi/request request]
   (let [method (method-name (wasi/request.get-method request))
         scheme (match (wasi/request.get-scheme request)
                  (some (wasi/HTTPS)) :https

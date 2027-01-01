@@ -24,7 +24,7 @@ pub mod wasi;
 pub use component::{Program, Source};
 pub use host::{Host, ImportFailed};
 pub use macros::MacroHost;
-pub use project::Project;
+pub use project::{Directory, FILE, Project, Unsaved, tidy};
 pub use session::{Broken, Error, Evaluated, Interrupter, Outcome, Session};
 pub use trap::explain;
 pub use value::Value;

@@ -280,6 +280,9 @@ impl<'a> Engine<'a> {
             }
             return true;
         };
+        if let Con::Named(named) = &con {
+            self.state.note_case(*name_span, name, self.state.type_def(named.id).def);
+        }
         let fields = self.case_fields(value, case);
         if fields.len() != args.len() {
             let what = if con == Con::Tuple { "value" } else { "field" };

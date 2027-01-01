@@ -21,6 +21,9 @@
 ;;   C-M-i    completes the name at point
 ;;
 ;; and the type of the name at point is shown in the echo area, with whether it can suspend.
+;;
+;; `eglot' starts the language server, `abel lsp', which knows the code of a project without a
+;; session.  While it is used, names are found with it.
 
 ;;; Code:
 
@@ -105,51 +108,129 @@
 
 ;;; Indentation
 
+;; This is how `abel fmt' indents, which `crates/abel-syntax/src/format.rs' explains.
+
 (defconst abel--bodies
-  '("as->" "assert" "binding" "case" "comment" "cond" "cond->" "cond->>" "condp" "def" "deflazy" "defer"
-    "defmacro" "defn" "defprotocol" "defrecord" "deftest" "defvariant" "do" "doseq" "dotimes"
-    "doto" "extend" "fn" "for" "if" "if-let" "if-not" "let" "loop" "match" "ns" "par" "select" "spawn"
-    "testing" "when" "when-let" "when-not" "while" "with-redefs" "with-scope" "finally")
-  "Forms whose contents are indented by two, however many are on the first line.")
+  '("as->" "assert" "atomic" "binding" "case" "comment" "cond->" "cond->>" "condp"
+    "defer" "doseq" "dotimes" "doto" "extend" "finally" "fn" "for" "if" "if-let"
+    "if-not" "let" "loop" "match" "ns" "par" "spawn" "testing" "when" "when-let"
+    "when-not" "while")
+  "Forms whose contents are indented by two, whatever is on the first line.")
 
-(defun abel-indent-function (indent-point state)
-  "The column for the line at INDENT-POINT, given the STATE of the parser.
-Arguments are below the first one.  What is in a vector or map is below its start."
-  (let ((open (elt state 1)))
+(defconst abel--aligned
+  '("and" "cond" "do" "or" "select")
+  "Forms whose contents are always below the first one, if that is on the first line.")
+
+(defconst abel--binding
+  '("binding" "doseq" "dotimes" "for" "if-let" "let" "loop" "par" "when-let"
+    "with-redefs")
+  "Forms whose vector has names and values.")
+
+(defconst abel--pairs
+  '(("cond" . 1) ("select" . 1) ("match" . 2) ("case" . 2) ("cond->" . 2) ("cond->>" . 2)
+    ("condp" . 3))
+  "Where pairs start in forms that have them.")
+
+(defun abel--head (open)
+  "The name that the list at OPEN starts with, or nothing."
+  (save-excursion
+    (goto-char open)
+    (and (eq (char-after) ?\()
+         (progn (forward-char) (looking-at abel--name))
+         (match-string-no-properties 0))))
+
+(defun abel--items (open end)
+  "Where the forms in the list at OPEN start that are before END.
+It is a list with how many are complete, without those after `#_', and the second start."
+  (save-excursion
     (goto-char (1+ open))
-    (let ((column (current-column)))
-      (cond
-       ((not (eq (char-after open) ?\()) column)
-       ;; A list that doesn't start with a name is data, such as a case of `match'.
-       ((not (looking-at abel--name)) column)
-       ((or (member (match-string-no-properties 0) abel--bodies)
-            (abel--in-definition-p open))
-        (1+ column))
-       (t
-        (goto-char (match-end 0))
-        (skip-chars-forward " \t,")
-        (if (or (eolp) (eq (char-after) ?\;) (>= (point) indent-point))
-            column
-          (current-column)))))))
+    (let ((count 0) (starts 0) start second (needs nil))
+      (while (progn (forward-comment (buffer-size)) (< (point) end))
+        (unless start
+          (setq start (point) starts (1+ starts))
+          (when (= starts 2) (setq second start)))
+        (cond
+         ((looking-at "#_") (push 'left-out needs) (forward-char 2))
+         ((eq (char-after) ?^) (push 'form needs) (push 'type needs) (forward-char))
+         ((looking-at "['`@]\\|~@\\|~[^>]")
+          (push 'form needs)
+          (forward-char (if (looking-at "~@") 2 1)))
+         (t
+          (when (looking-at "#{") (forward-char))
+          (goto-char (or (ignore-errors (scan-sexps (point) 1)) end))
+          ;; This can complete what is in front of it.
+          (let ((done nil))
+            (while (not done)
+              (pcase (pop needs)
+                ('form nil)
+                ('nil (setq count (1+ count) start nil done t))
+                ('left-out (unless needs (setq start nil)) (setq done t))
+                (_ (setq done t))))))))
+      (list count second))))
 
-;; `lisp-indent-line' would move comments that start with one semicolon to the right.
+(defun abel--hangs-p (open second line)
+  "Whether the list at OPEN goes on with an indentation of two after its SECOND form.
+The first line after that form decides, up to the one at LINE."
+  (save-excursion
+    (goto-char open)
+    (let ((column (+ 2 (current-column))) (found nil))
+      (goto-char second)
+      (while (and (not found) (zerop (forward-line)) (<= (point) line))
+        (let ((state (save-excursion (syntax-ppss (point)))))
+          (when (and (eq (nth 1 state) open) (not (nth 3 state)))
+            (skip-chars-forward " \t,")
+            (unless (or (eolp) (memq (char-after) '(?\) ?\] ?})))
+              (setq found (if (= (current-column) column) 'yes 'no))))))
+      (eq found 'yes))))
+
+(defun abel--column (line)
+  "The column for the line that starts at LINE, or nothing in a string."
+  (save-excursion
+    (let* ((state (syntax-ppss line)) (open (nth 1 state)))
+      (cond
+       ((nth 3 state) nil)
+       ((not open) 0)
+       (t
+        (let* ((inside (progn (goto-char open) (1+ (current-column))))
+               (items (abel--items open line))
+               (count (car items))
+               (second (cadr items))
+               (head (abel--head open))
+               (outer (nth 1 (syntax-ppss open)))
+               (outer-head (and outer (abel--head outer)))
+               (value (lambda (from)
+                        (if (and (>= count from) (= 1 (% (- count from) 2))) 2 0)))
+               (pairs (cdr (assoc head abel--pairs)))
+               (extra (if pairs (funcall value pairs) 0)))
+          (cond
+           ((or (and (eq (char-after open) ?{) (not (eq (char-before open) ?#)))
+                (and (eq (char-after open) ?\[)
+                     (member outer-head abel--binding)
+                     (= 1 (car (abel--items outer open)))))
+            (+ inside (funcall value 0)))
+           ((not head) inside)
+           ((or (member head abel--bodies)
+                (string-match-p "\\`\\(?:def\\|with-\\)" head)
+                (member outer-head '("extend" "defprotocol" "defrecord" "defvariant"))
+                (not second)
+                (> second (progn (goto-char open) (line-end-position)))
+                (and (not (member head abel--aligned)) (abel--hangs-p open second line)))
+            (+ inside 1 extra))
+           (t (goto-char second) (+ (current-column) extra)))))))))
+
+(defun abel-indent-function (_indent-point _state)
+  "The column for the current line, for commands that are made for Lisp."
+  (or (abel--column (line-beginning-position)) (current-indentation)))
+
 (defun abel-indent-line ()
   "Indent this line."
-  (let* ((from-end (- (point-max) (point)))
-         (indent (save-excursion (beginning-of-line) (calculate-lisp-indent)))
-         (column (if (listp indent) (car indent) indent)))
+  (let ((from-end (- (point-max) (point)))
+        (column (abel--column (line-beginning-position))))
     ;; Lines in strings stay as they are.
     (when column
       (indent-line-to column)
       (when (> (- (point-max) from-end) (point))
         (goto-char (- (point-max) from-end))))))
-
-(defun abel--in-definition-p (open)
-  "Whether the list at OPEN is a method in a protocol, an implementation or a type."
-  (save-excursion
-    (let ((outer (nth 1 (syntax-ppss open))))
-      (and outer
-           (progn (goto-char outer) (looking-at "(\\(?:extend\\|def\\(?:protocol\\|record\\|variant\\)\\)\\_>"))))))
 
 ;;; Sessions
 
@@ -463,6 +544,7 @@ If the session is busy, give up soon."
 (defvar abel-mode-map
   (let ((map (make-sparse-keymap)))
     (set-keymap-parent map lisp-mode-shared-map)
+    (define-key map (kbd "C-M-q") #'prog-indent-sexp)
     (define-key map (kbd "C-x C-e") #'abel-eval-last-sexp)
     (define-key map (kbd "C-M-x") #'abel-eval-defun)
     (define-key map (kbd "C-c C-r") #'abel-eval-region)
@@ -491,6 +573,11 @@ If the session is busy, give up soon."
   (add-hook 'eldoc-documentation-functions #'abel--eldoc nil t)
   (add-hook 'completion-at-point-functions #'abel--complete nil t)
   (add-hook 'xref-backend-functions #'abel--xref nil t))
+
+;;;###autoload
+(with-eval-after-load 'eglot
+  (defvar eglot-server-programs)
+  (add-to-list 'eglot-server-programs (cons 'abel-mode (lambda (&rest _) (list abel-program "lsp")))))
 
 ;;;###autoload
 (add-to-list 'auto-mode-alist '("\\.abel\\'" . abel-mode))

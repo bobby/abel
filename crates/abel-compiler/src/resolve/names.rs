@@ -67,6 +67,13 @@ impl<'a> Resolver<'a> {
         let symbol = form.symbol().unwrap();
         if let Some(name) = form.name() {
             if let Some((_, binding)) = self.scope.iter().rev().find(|(n, _)| n == name) {
+                let bound = match binding {
+                    Binding::Local(local) => Some(&self.locals[local.0 as usize].span),
+                    Binding::Lambda(index) => self.named.get(&(*index, name.to_owned())),
+                };
+                if let Some(bound) = bound {
+                    self.state.watch.local(form.span, *bound, name);
+                }
                 return Ok(match binding {
                     Binding::Local(local) => Found::Local(*local),
                     Binding::Lambda(index) => Found::Lambda(*index),
@@ -115,12 +122,15 @@ impl<'a> Resolver<'a> {
                 return Ok(found);
             }
             if let Some(id) = self.state.library_def(name) {
+                self.state.note_def(form.span, name, id);
                 return Ok(Found::Def(id));
             }
             if let Some((id, case)) = self.state.library_case(name) {
+                self.state.note_case(form.span, name, id);
                 return Ok(Found::Make(Maker::Case(id, case)));
             }
             if let Some(id) = self.state.library_record(name) {
+                self.state.note_def(form.span, name.trim_start_matches("->"), id);
                 return Ok(Found::Make(Maker::Case(id, 0)));
             }
         }

@@ -131,7 +131,7 @@
   (close! writer))
 
 (defn ^:private export "All items as a stream, with one in each line."
-  ^(~> (Result http/Response Failure)) [^Call call]
+  ^(~> (Result http/Response Failure)) [^Call _call]
   (match (stream)
     (tuple writer reader)
       (do (spawn (write-lines writer (entries)))

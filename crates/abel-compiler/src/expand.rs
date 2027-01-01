@@ -137,6 +137,7 @@ impl Expander<'_> {
         }
         let expanded = self.macros.expand(state, self.sources, id, form.span, args)?;
         self.count.set(self.count.get() + 1);
+        state.watch.expansion(form.span);
         Ok(with_unique_names(expanded, self.count.get()))
     }
 }

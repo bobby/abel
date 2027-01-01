@@ -70,8 +70,8 @@ the `.abel` extension.
 
 (defrecord Item
   [^string name
-   ^s64    cents
-   ^s64    quantity])
+   ^s64 cents
+   ^s64 quantity])
 
 (defvariant Discount
   (full-price)
@@ -84,8 +84,8 @@ the `.abel` extension.
 (defn apply-discount [total d]
   (match d
     (full-price) total
-    (percent p)  (- total (quot (* total p) 100))
-    (fixed c)    (max 0 (- total c))))
+    (percent p) (- total (quot (* total p) 100))
+    (fixed c) (max 0 (- total c))))
 ```
 
 Type annotations use Clojure's metadata syntax, on parameters and fields, and on the
@@ -1545,7 +1545,7 @@ It follows Ring. A handler is a function from a request to a response, both of t
 (defn ^:http-handler app [^http/Request request]
   (match (:uri request)
     "/" (-> (http/response "Hello") (http/content-type "text/plain"))
-    _   (http/not-found "No such page")))
+    _ (http/not-found "No such page")))
 ```
 
 - `^:http-handler` exports the function as `wasi:http/handler`, which `wasmtime serve` and
@@ -1635,6 +1635,7 @@ such as the chain of calls that makes a function suspend.
 | `abel-compiler` | Expansion through Wasm emission; no Wasmtime dependency |
 | `abel-wit` | WIT resolution, type mapping, component output |
 | `abel-session` | Wasmtime host for the REPL, macros and tests |
+| `abel-tools` | The linter and the language server |
 | `abel-cli` | The `abel` binary |
 
 The compiler reaches macros through a trait that `abel-session` implements. Versions
@@ -1821,6 +1822,22 @@ can disagree with the real one, so every test runs through both (section 11).
 
 ### 8.5 Editors
 
+`abel lsp` is a language server. `docs/editors.md` says what it does and how editors start it.
+
+- It is in `abel` and shares the compiler, the formatter and the linter, so that an editor never
+  says anything else than the command line.
+- It asks for the analysis of a whole project after each change. That takes a fraction of a second,
+  so remembering parts of it isn't worth the mistakes that could cause.
+- The compiler notes what each name stands for. Finding uses by their text was rejected: it can't
+  tell a local name from a definition.
+- A renaming is tried first. The project is checked with the new name, and every name in it must
+  still stand for the same.
+- If there are errors, the server also checks the code without the definitions that have them.
+  A compiler that goes on inside a broken definition would know more, but each of its parts would
+  have to deal with code that makes no sense.
+- It doesn't use a session. What was evaluated at a prompt can differ from the files, and an editor
+  should show what is in those.
+
 `abel repl --listen` lets editors evaluate code in the session of the prompt, and ask it for
 types, definitions and completions. `docs/editors.md` describes the protocol.
 
@@ -1854,6 +1871,9 @@ editing handles, and only the highlighting would gain.
 | `abel build` | Produce a component. `--sizes` shows which namespaces and definitions its code comes from |
 | `abel check` | Type-check only |
 | `abel test` | Run the tests of a project or file in a session. `--filter` chooses them by name |
+| `abel lsp` | Help an editor, as a language server over standard input and output |
+| `abel lint` | Find likely mistakes and needless code. `--fix` changes what it can |
+| `abel fmt` | Format a project, or the files and directories that are named. `--check` only says what would change, and `-` formats standard input |
 
 `repl`, `run` and `test` have the same flags for what programs can use:
 
@@ -1866,6 +1886,38 @@ editing handles, and only the highlighting would gain.
 | `--net` | Connections to other computers, name lookup, and listening |
 
 Without them, a program has its arguments, the standard streams, clocks and random values.
+
+The author decides where lines end, and `abel fmt` decides the rest: indentation, the space between
+forms, and that no more than one line in a row is empty. It has no options, so that all Abel looks
+alike and nobody has to discuss it.
+
+- It never changes what code means. It checks that each time, by comparing everything but space.
+- Names such as `let` and `match` indent their contents by two. In other calls, arguments are below
+  the first one. If a call hangs, with its next line indented by two, it stays so, because long
+  arguments need the room.
+- In forms with pairs, a value on a line of its own is indented two further than what it belongs
+  to. Otherwise a long `match` or `cond` doesn't show which of its lines are cases.
+- It doesn't break or join lines. Where a line should end depends on what matters in it, which a
+  formatter can't know.
+- Macros of programs are indented like functions, unless their names start with `def` or `with-`.
+  To know more, it would have to compile the code, but it must work while that has errors.
+
+The Emacs mode and the VS Code extension have the same rules for indentation. A test compares them.
+
+`abel lint` finds code that compiles but is likely a mistake, or that has a simpler form.
+`docs/lint.md` has its rules.
+
+- A warning that is often wrong teaches people to ignore all of them. So each rule must find nothing
+  in Abel's library and examples that isn't worth changing, and is silent if it can't be sure.
+- The compiler notes what each name stands for while it checks the code, and the linter asks that. It
+  knows what macros do with names, and never guesses from text. What a macro of the program contains
+  is only looked at where the compiler knows that it is code.
+- Nothing can be configured, except that a comment turns a rule off for a form. What counts as a
+  mistake shouldn't depend on the project.
+- `--fix` only changes what can't be the sign of another mistake. An unused name can be, so that
+  one stays until somebody looks at it.
+- The compiler itself doesn't report any of this. While code is being written, much is unused for a
+  moment.
 
 A project is a directory with an `abel.edn` file naming its source paths, WIT
 world and dependencies:
