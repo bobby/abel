@@ -358,9 +358,7 @@
           (ok _) (ok out)
           (err _) (err (wasi/internal-error (some "the status is invalid")))))))
 
-(defn request
-  "Sends a request, such as one that `->request` makes, and waits for the response, whose body
-  can still be on its way. Any status is `ok`; an `err` says why there is no response."
+(defn ^:private send-to-server
   ^(~> (Result Response wasi/error-code)) [^Request request]
   (let [body (:body request)
         fields (? (write-headers (:headers request) body))
@@ -391,6 +389,17 @@
                   headers (read-headers (wasi/response.get-headers found))]
               (ok (->Response status headers
                     (incoming-body (wasi/response.consume-body found (abel.core/ready-future (ok unit)))))))))))
+
+(def ^:dynamic *send*
+  "What `request` and the others here send requests with. A test can `binding` it to a function
+  that answers them itself."
+  send-to-server)
+
+(defn request
+  "Sends a request, such as one that `->request` makes, and waits for the response, whose body
+  can still be on its way. Any status is `ok`; an `err` says why there is no response."
+  ^(~> (Result Response wasi/error-code)) [^Request request]
+  (*send* request))
 
 (defn get "Sends a `GET` request." ^(~> (Result Response wasi/error-code)) [^string url]
   (request (->request :get url)))

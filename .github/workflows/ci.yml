@@ -25,7 +25,7 @@ jobs:
       - name: Install Rust
         run: |
           rustup toolchain install 1.99.0 --profile minimal \
-            --component clippy,rustfmt --target wasm32-unknown-unknown
+            --component clippy,rustfmt --target wasm32-unknown-unknown --target wasm32-wasip2
           rustup default 1.99.0
       - uses: Swatinem/rust-cache@v2
       # Tests that need these are skipped without them.

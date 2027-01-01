@@ -932,6 +932,29 @@ ok     shop.core-test/prices
 1 passed, 0 failed
 ```
 
+Requests to other servers are simpler still. `http/get` and the others send them with `http/*send*`,
+which a test can bind to a function that answers:
+
+```clojure test/app-test.abel
+(ns app-test
+  (:require [abel.test :refer [deftest is]]
+            [abel.http :as http]))
+
+(defn greeting [^string url]
+  (or-else (http/body-string (or-else (http/get url) (http/response "nobody is there"))) "?"))
+
+(deftest greetings
+  (let [sent (atom [])]
+    (binding [http/*send* (fn [request]
+                            (swap! sent conj (:uri request))
+                            (ok (http/response "Hello")))]
+      (is (= "Hello" (greeting "http://example.com/hi"))))
+    (is (= ["/hi"] @sent))))
+```
+
+The function gets the request as your code made it. It can wait, answer with a stream, or return an
+`err`, as a server that can't be reached would.
+
 ## Differences from Clojure
 
 The syntax is the same, and so are `let`, `loop`, `->`, `for`, `#(...)`, transducers, atoms and macros.

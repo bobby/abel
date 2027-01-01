@@ -1,0 +1,18 @@
+# The store, as a component. It stands in for a database.
+[package]
+name = "store"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+wit-bindgen = "=0.62.0"
+
+[profile.release]
+panic = "abort"
+strip = true
+
+[workspace]

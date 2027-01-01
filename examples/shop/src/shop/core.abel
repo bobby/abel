@@ -92,14 +92,10 @@
     (swap! stock (fn [^Stock stock] (assoc stock :items (dissoc (:items stock) (:id entry)))))
     (ok (http/status (http/response unit) 204))))
 
-(def ^:dynamic *send* "What sends requests to other services. Tests bind it." http/request)
-
 (defn ^:private ask-rate
   "Asks another service for the rate between two currencies. It answers `{\"rate\": 11.7}`."
   ^(~> (Result http/Response wasi/error-code)) [^string from ^string to]
-  (let [server (or-else (cli/env "RATES") "http://localhost:8081")
-        request (http/->request :get (str server "/" from "/" to))]
-    (*send* request)))
+  (http/get (str (or-else (cli/env "RATES") "http://localhost:8081") "/" from "/" to)))
 
 (defn ^:private unavailable "What any problem with the rates is to a client." ^Failure [_]
   (->Failure 502 "the rates are not available"))

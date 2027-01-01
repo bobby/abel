@@ -2121,6 +2121,12 @@ for the check. Async imports can be replaced too, by functions that suspend or d
 body can wait. Other tasks of the same component see the replacement meanwhile. It ends with
 the body even if `?` leaves that for the enclosing function, or if the task is cancelled there.
 
+That isn't enough for an HTTP client. A component can't read a future that it wrote itself unless it
+holds only numbers, so an answer that the program makes for WASI's `send` can't be read by the same program.
+`abel.http` therefore sends all requests with the dynamic `http/*send*`, and a test binds that to a
+function from a `Request` to a `(Result Response error-code)`. Nothing of WASI runs then. It costs programs
+that send requests about 200 bytes, and others nothing.
+
 Failures are kept in an atom of `abel.test`, which the host reads after each test, so
 checks need no import and work in any code.
 

@@ -4,6 +4,7 @@ use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::process::{Child, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 const APP: &str = r#"(ns app (:require [abel.http :as http] [abel.time :as time] ["wasi:http/types@0.3.0" :as wasi]))
@@ -90,25 +91,29 @@ impl Session {
         self.ask(json!({ "op": "eval", "namespace": "app", "text": text }))
     }
 
-    /// The status and the body, as they are sent.
     fn send(&self, path: &str, body: &str) -> (u16, String) {
-        let mut stream = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
-        stream.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
-        let size = body.len();
-        write!(
-            stream,
-            "POST {path} HTTP/1.1\r\nHost: a\r\nConnection: close\r\nContent-Length: {size}\r\n\r\n{body}"
-        )
-        .unwrap();
-        let mut text = String::new();
-        stream.read_to_string(&mut text).unwrap();
-        let (head, body) = text.split_once("\r\n\r\n").unwrap();
-        (head.split(' ').nth(1).unwrap().parse().unwrap(), body.to_owned())
+        request(self.port, path, body)
     }
 
     fn get(&self, path: &str) -> (u16, String) {
         self.send(path, "")
     }
+}
+
+/// The status and the body of a response, as they are sent.
+fn request(port: u16, path: &str, body: &str) -> (u16, String) {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+    let size = body.len();
+    write!(
+            stream,
+            "POST {path} HTTP/1.1\r\nHost: a\r\nConnection: close\r\nContent-Length: {size}\r\n\r\n{body}"
+        )
+        .unwrap();
+    let mut text = String::new();
+    stream.read_to_string(&mut text).unwrap();
+    let (head, body) = text.split_once("\r\n\r\n").unwrap();
+    (head.split(' ').nth(1).unwrap().parse().unwrap(), body.to_owned())
 }
 
 /// The first line with a text.
@@ -173,4 +178,31 @@ fn requests_wait_for_a_handler() {
         session.eval("(defn ^:http-handler app [^http/Request _request] (http/response \"late\"))");
         assert!(answer.join().unwrap().ends_with("\r\n\r\nlate"));
     });
+}
+
+/// What was needed to answer a request isn't kept, even while others keep coming.
+#[test]
+fn many_requests_leave_nothing() {
+    let mut session = Session::new(APP);
+    let port = session.port;
+    let (answered, is_over) = (AtomicUsize::new(0), AtomicBool::new(false));
+    let memory = std::thread::scope(|scope| {
+        for _ in 0..20 {
+            scope.spawn(|| {
+                while !is_over.load(Ordering::SeqCst) {
+                    assert_eq!(request(port, "/", "").0, 200);
+                    answered.fetch_add(1, Ordering::SeqCst);
+                }
+            });
+        }
+        while answered.load(Ordering::SeqCst) < 2000 {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let memory = session.ask(json!({ "op": "memory" }));
+        is_over.store(true, Ordering::SeqCst);
+        memory
+    });
+    let handles = memory[0]["handles"].as_array().unwrap();
+    let count: u64 = handles.iter().map(|all| all["count"].as_u64().unwrap()).sum();
+    assert!(count < 200, "{count} streams and futures are open");
 }

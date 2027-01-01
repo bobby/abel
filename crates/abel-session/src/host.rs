@@ -69,6 +69,8 @@ pub struct Running {
     /// Async calls that haven't ended, by number.
     pub calls: BTreeMap<u32, Call>,
     last_call: u32,
+    /// The call that had its turn last.
+    pub(crate) last_ended: u32,
     pub(crate) flows: HashMap<Source, Arc<Flow>>,
     /// The ends of streams and futures that the session has, by numbers that no call has.
     pub ends: BTreeMap<u32, End>,
@@ -263,6 +265,7 @@ impl Host {
             found: HashMap::new(),
             calls: BTreeMap::new(),
             last_call: 0,
+            last_ended: 0,
             flows: HashMap::new(),
             ends: BTreeMap::new(),
             resources: BTreeMap::new(),

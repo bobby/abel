@@ -1,0 +1,61 @@
+(ns stock
+  "How many of each thing a shop has. All of it is in the store, and nothing in this program, so any
+  number of instances can answer requests."
+  (:require [abel.http :as http]
+            [abel.string :as string]
+            ["demo:store/items" :as items]))
+
+(defn ^:private number-in
+  "The number in a request's body."
+  ^(~> (Option s64)) [^http/Request request]
+  (match (http/body-string request)
+    (ok text) (parse-long (string/trim text))
+    (err _) (none)))
+
+(defn ^:private show "An item, with its version as an `etag`." ^http/Response [^items/item item]
+  (-> (http/response (str (:value item) "\n"))
+      (http/header "etag" (str "\"" (:version item) "\""))))
+
+(defn ^:private list-all ^(~> http/Response) []
+  (http/response
+    (string/join "" (map (fn [item] (str (:key item) " " (:value item) "\n")) (items/list-all)))))
+
+(defn ^:private show-one ^(~> http/Response) [^string key]
+  (match (items/get key)
+    (some item) (show item)
+    (none) (http/not-found "There is no such thing.\n")))
+
+(defn ^:private add
+  "Changes how many there are, and starts again if somebody else was faster."
+  ^(~> http/Response) [^string key ^s64 change]
+  (let [(tuple old version) (match (items/get key)
+                              (some item) (tuple (or-else (parse-long (:value item)) 0)
+                                                 (:version item))
+                              (none) (tuple 0 (u64 0)))
+        new (+ old change)
+        value (str new)]
+    (if (< new 0)
+      (http/status (http/response (str "There are only " old ".\n")) 409)
+      (match (items/put key value version)
+        (ok version) (show (items/->item key value version))
+        (err _) (recur key change)))))
+
+(defn ^:private remove ^(~> http/Response) [^string key]
+  (match (items/get key)
+    (none) (http/not-found "There is no such thing.\n")
+    (some item) (match (items/delete key (:version item))
+                  (ok _) (http/status (http/response unit) 204)
+                  (err _) (recur key))))
+
+(defn ^:http-handler app
+  ^(~> http/Response) [^http/Request request]
+  (let [path (:uri request)
+        key (http/url-decode (subs path 1 (byte-count path)))]
+    (match (tuple (:request-method request) key)
+      (tuple :get "") (list-all)
+      (tuple :get _) (show-one key)
+      (tuple :post _) (match (number-in request)
+                        (some change) (add key change)
+                        (none) (http/bad-request "The body must be a number.\n"))
+      (tuple :delete _) (remove key)
+      _ (http/status (http/response unit) 405))))

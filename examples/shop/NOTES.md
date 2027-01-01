@@ -95,10 +95,6 @@ project of the same person can use `json.abel` with `:deps`. Somebody else would
 
 ## The library (`3b65adc`)
 
-- Tests can't answer a request to another server by redefining the import: `with-redefs` of
-  `client/send` with `http/serve` fails with "cannot read from and write to intra-component
-  future/stream with non-numeric payload". `*send*` exists for that.
-
 What needed nothing: `select` for the timeout, `spawn` for the stream, atoms, middleware
 as functions, and calling the handler in tests.
 
@@ -122,6 +118,10 @@ its five routes. "Hello" keeps its 50 KB. The second number matters more, becaus
 
 ## Fixed since
 
+- **Tests couldn't answer a request to another server** (`c453b4f`): `with-redefs` of `client/send` with
+  `http/serve` fails with "cannot read from and write to intra-component future/stream with
+  non-numeric payload". So the service sent its requests with a definition that only tests bound. Now
+  tests bind `http/*send*`, and the service calls `http/get`.
 - **A `def` couldn't refer to a function that uses an import** (`4f85a06`), so the routes and the
   middleware were made again for each request, and `*send*` was an `Option`. Now they are what was
   wanted:
@@ -129,7 +129,6 @@ its five routes. "Hello" keeps its 50 KB. The second number matters more, becaus
   ```clojure
   (def routes [(route :get "/items" list-items) …])
   (def ^:http-handler app (-> dispatch wrap-failures wrap-log))
-  (def ^:dynamic *send* http/request)
   ```
 - **Nothing could be taken apart in `let` or a parameter** (`32c73ea`), so each tuple needed a `match`
   and another level. Now this works:
