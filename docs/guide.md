@@ -372,6 +372,17 @@ user=> (map show [tea (->Item "milk" 120)])
 ["tea: 450" "milk: 120"]
 ```
 
+A record or variant can also implement protocols where it is defined, as in Clojure:
+
+```clojure repl
+user=> (defrecord Shelf [^string name ^(Vec Item) items]
+         Show
+         (show [self] (str (:name self) " with " (count (:items self)) " items")))
+; Shelf : type
+user=> (show (->Shelf "top" [tea]))
+"top with 1 items"
+```
+
 ### Failures
 
 What can fail returns a `Result`: `ok` with a value, or `err` with a reason. `?` takes the value
@@ -897,14 +908,12 @@ in `dyn`:
 ```clojure repl
 user=> (defprotocol Area (area ^f64 [self]))
 ; Area : protocol
-user=> (defrecord Square [^f64 side])
+user=> (defrecord Square [^f64 side]
+         Area (area [self] (* (:side self) (:side self))))
 ; Square : type
-user=> (defrecord Circle [^f64 radius])
+user=> (defrecord Circle [^f64 radius]
+         Area (area [self] (* 3.0 (:radius self) (:radius self))))
 ; Circle : type
-user=> (extend Area Square (area [self] (* (:side self) (:side self))))
-; Area for Square : implementation
-user=> (extend Area Circle (area [self] (* 3.0 (:radius self) (:radius self))))
-; Area for Circle : implementation
 user=> (map area [(dyn Area (->Square 2.0)) (dyn Area (->Circle 1.0))])
 [4.0 3.0]
 ```

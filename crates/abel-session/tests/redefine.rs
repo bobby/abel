@@ -18,8 +18,23 @@ const DEFINITIONS: &[&[&str]] = &[
         "(defrecord Item [^string name])",
         "(defrecord Item [^string name ^s64 count])",
         "(defrecord Item [^s64 name])",
+        "(defrecord Item [^string name] Label (label [self] (help (:name self))))",
+        "(defrecord Item [^string name ^s64 count] Label (label [_] \"item\"))",
     ],
-    &["(defrecord Box [^a in])", "(defrecord Box [^s64 id ^a in])"],
+    &[
+        "(defrecord Box [^a in])",
+        "(defrecord Box [^s64 id ^a in])",
+        "(defrecord Box [^a in] Label (label [self] (label (:in self))))",
+    ],
+    &[
+        "(defprotocol Label (label ^string [self]))",
+        "(defprotocol Label (label ^s64 [self]))",
+        "(defprotocol Label (label ^string [self]) (other ^string [self]))",
+    ],
+    &[
+        "(defvariant Light (red) Label (label [self] (match self (red) \"red\")))",
+        "(defvariant Light (red) (green) Label (label [self] (str self)))",
+    ],
     &[
         "(extend Show s64 (show [self] \"n\"))",
         "(extend Show s64 (show [self] (str \"n\" (help self))))",
@@ -69,6 +84,12 @@ const DEFINITIONS: &[&[&str]] = &[
         "(defn d [] (str (mark (dyn Show (->Box (dyn Show 1)))) (show (:any (held)))))",
         "(defn d [] (map (fn [s] (show s)) (:all (held))))",
     ],
+    &[
+        "(defn e [] (label (red)))",
+        "(defn e [] (label (->Item \"i\")))",
+        "(defn e [] (label (some-box (red))))",
+        "(defn e [] (label (dyn Label (->Item \"i\"))))",
+    ],
 ];
 
 struct Random(u64);
@@ -115,7 +136,7 @@ fn sessions_agree_with_new_ones() {
             }
             let mut new = session();
             let is_fit = new.load_file("current", &current.join("\n")).is_ok();
-            for call in ["(a)", "(b)", "(c)", "(d)"] {
+            for call in ["(a)", "(b)", "(c)", "(d)", "(e)"] {
                 let result = eval(&mut old, call);
                 if is_fit {
                     let expected = eval(&mut new, call);
@@ -161,7 +182,7 @@ fn files_can_be_loaded_again() {
                 panic!("{error}after\n{}", history.join("\n\n"))
             });
             assert!(broken.is_empty(), "{broken:?} after\n{}", history.join("\n\n"));
-            for call in ["(a)", "(b)", "(c)", "(d)"] {
+            for call in ["(a)", "(b)", "(c)", "(d)", "(e)"] {
                 let expected = eval(&mut new, call);
                 assert_eq!(
                     eval(&mut old, call),
@@ -222,4 +243,62 @@ fn what_didnt_change_keeps_its_state() {
     assert_eq!(eval(s, "@other").unwrap(), "2 : s64");
     assert_eq!(eval(s, "(size)").unwrap(), "4 : s64");
     assert!(eval(s, "late").is_none());
+}
+
+/// A type loses the implementations in its definition that a new one leaves out, but not those
+/// that were added with `extend`.
+#[test]
+fn implementations_go_with_the_definition() {
+    let s = &mut session();
+    for form in [
+        "(defprotocol Show (show ^string [self]))",
+        "(defprotocol Size (size ^s64 [self]))",
+        "(defrecord Item [^string name] Show (show [self] (:name self)) Size (size [_] 1))",
+        "(def tea (->Item \"tea\"))",
+        "(def shown (dyn Show tea))",
+    ] {
+        eval(s, form).unwrap();
+    }
+    assert_eq!(
+        eval(s, "(tuple (show tea) (size tea))").unwrap(),
+        "(tuple \"tea\" 1) : (Tuple string s64)"
+    );
+    // The same fields, so `tea` is still an `Item`.
+    eval(s, "(defrecord Item [^string name] Show (show [self] \"new\"))").unwrap();
+    assert_eq!(
+        eval(s, "(tuple (show tea) (show shown))").unwrap(),
+        "(tuple \"new\" \"new\") : (Tuple string string)"
+    );
+    assert_eq!(eval(s, "(size tea)"), None);
+    eval(s, "(extend Show Item (show [self] \"outside\"))").unwrap();
+    eval(s, "(defrecord Item [^string name])").unwrap();
+    assert_eq!(eval(s, "(show tea)").unwrap(), "\"outside\" : string");
+    // A mistake in one method changes nothing.
+    let wrong = "(defrecord Item [^s64 name] Size (size [_] 2) Show (show [self] 1))";
+    assert_eq!(eval(s, wrong), None);
+    assert_eq!(
+        eval(s, "(tuple (:name tea) (show tea))").unwrap(),
+        "(tuple \"tea\" \"outside\") : (Tuple string string)"
+    );
+    assert_eq!(eval(s, "(size tea)"), None);
+}
+
+/// A type that stays the same keeps its values, also if a protocol in the file changes.
+#[test]
+fn a_type_stays_the_same_next_to_a_new_protocol() {
+    let s = &mut session();
+    let file = |label: &str, result: &str| {
+        format!(
+            "(ns shop)
+             (defrecord Item [^string name] Label (label [self] {label}))
+             (def tea (->Item \"tea\"))
+             (defprotocol Label (label ^{result} [self]))"
+        )
+    };
+    s.load_file("shop", &file("(:name self)", "string")).unwrap();
+    s.reload_file("shop", &file("5", "s64")).unwrap();
+    assert_eq!(
+        eval(s, "(tuple (label tea) (label (dyn Label tea)))").unwrap(),
+        "(tuple 5 5) : (Tuple s64 s64)"
+    );
 }

@@ -145,11 +145,11 @@ Arguments are below the first one.  What is in a vector or map is below its star
         (goto-char (- (point-max) from-end))))))
 
 (defun abel--in-definition-p (open)
-  "Whether the list at OPEN is a method in a protocol or an implementation."
+  "Whether the list at OPEN is a method in a protocol, an implementation or a type."
   (save-excursion
     (let ((outer (nth 1 (syntax-ppss open))))
       (and outer
-           (progn (goto-char outer) (looking-at "(\\(?:extend\\|defprotocol\\)\\_>"))))))
+           (progn (goto-char outer) (looking-at "(\\(?:extend\\|def\\(?:protocol\\|record\\|variant\\)\\)\\_>"))))))
 
 ;;; Sessions
 

@@ -204,6 +204,10 @@ Protocols are implemented for types, and calls are resolved when compiling:
   (show [self] (match self (some x) (show x) (none) "nothing")))
 
 (show (some "tea"))  ;=> "tea"
+
+(defrecord Item [^string name]
+  Show
+  (show [self] (:name self)))
 ```
 
 `dyn` makes values of different types fit in one collection. Calls then find the

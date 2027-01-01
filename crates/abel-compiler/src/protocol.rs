@@ -10,7 +10,7 @@
 //! out what that means for type variables, or that an implementation is missing.
 
 use crate::DefId;
-use crate::compiler::{Compiler, Result, def_name, export_mark, head, one};
+use crate::compiler::{Compiler, Result, def_name, export_mark, head, implementations, one};
 use crate::infer::{Input, Output};
 use crate::layout::Layouts;
 use crate::library::CORE;
@@ -710,6 +710,44 @@ impl Compiler {
         self.state.implementations.insert((protocol, head), new);
         self.unit.extended = Some(format!("{protocol_name} for {shown}"));
         Ok(Extended { methods: ids, is_new, protocol })
+    }
+
+    /// Removes the implementations that were in the definition of a type and aren't in the new
+    /// one. Gives the methods of their protocols, whose uses may be for this type.
+    pub(crate) fn leave_out(&mut self, scope: Scope, form: &Form) -> Vec<DefId> {
+        let name = form.list().and_then(|items| items.get(1)?.name());
+        let namespace = self.state.namespaces.get(scope.ns);
+        let Some(id) = name.and_then(|name| namespace?.defs.get(name).copied()) else {
+            return Vec::new();
+        };
+        let old = self.state.def(id).form.clone();
+        if self.state.def(id).class != Class::Type || implementations(&old).next().is_none() {
+            return Vec::new();
+        }
+        let find = |parts: &[Form]| {
+            let protocol = &parts[0];
+            self.state.lookup(scope, protocol.symbol()?, protocol.span).ok()?
+        };
+        let kept: Vec<_> = implementations(form).filter_map(find).collect();
+        // One that `extend` has replaced since isn't from the definition.
+        let is_own = |span: Span| {
+            let all = old.span;
+            span.file == all.file && all.start <= span.start && span.end <= all.end
+        };
+        let gone = self.state.implementations.iter().filter(|((protocol, head), found)| {
+            *head == Head::Named(id) && is_own(found.span) && !kept.contains(protocol)
+        });
+        let gone: Vec<_> = gone.map(|(key, _)| key.clone()).collect();
+        let mut changed = Vec::new();
+        for key in gone {
+            let old = self.state.implementations.remove(&key).expect("it was found");
+            for method in old.methods.into_values() {
+                // Nothing new can call it.
+                self.state.def_mut(method).deps.clear();
+            }
+            changed.extend(self.methods(key.0).into_values());
+        }
+        changed
     }
 
     /// Names a method of an implementation without its namespace, if it has one. Syntax

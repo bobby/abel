@@ -212,3 +212,32 @@
 (def label (show \c))
 label
 ;=> "char " : string
+
+; A type can implement protocols in its own definition.
+(defprotocol Extent (extent ^f64 [self]) (grown ^Self [self ^f64 by]))
+(defrecord Tile "Four equal sides." [^f64 side]
+  Extent
+  (extent [self] (* (:side self) (:side self)))
+  (grown [self by] (->Tile (* by (:side self))))
+  Show
+  (show [self] (str "a tile of " (extent self))))
+(let [square (grown (->Tile 1.5) 2.0)] (tuple (show square) (extent square)))
+;=> (tuple "a tile of 9.0" 9.0) : (Tuple string f64)
+
+; With type variables, it does so for all of their types.
+(defrecord Named [^string name ^(Array a) items]
+  Show
+  (show [self] (reduce (fn [text item] (str text " " (show item))) (:name self) (:items self))))
+(show (->Named "chars:" (array \a \b)))
+;=> "chars: char  char " : string
+(show (->Named "?" (array (atom 1))))
+;=> error: `(Atom s64)` doesn't implement `Show`
+
+(defvariant Light (red) (green [^s64 seconds])
+  Show
+  (show [self] (match self (red) "red" (green n) (str "green for " n))))
+(tuple (show (red)) (show (green 5)))
+;=> (tuple "red" "green for 5") : (Tuple string string)
+
+(defrecord Wrong [^s64 n] Show (show [self] (:n self)))
+;=> error: expected `string`, found `s64`

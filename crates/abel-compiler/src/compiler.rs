@@ -4,7 +4,7 @@ mod syntax;
 mod types;
 
 use self::syntax::*;
-pub(crate) use self::syntax::{def_name, export_mark, head, is_definition};
+pub(crate) use self::syntax::{def_name, export_mark, head, implementations, is_definition};
 use crate::DefId;
 use crate::derive::READ;
 use crate::expand::{
@@ -362,7 +362,14 @@ impl Compiler {
             c.at_prompt = true;
             let mut forms = forms.iter().enumerate();
             let result = forms.try_for_each(|(index, (form, expanded))| {
-                c.eval_expanded(&ns, form, *expanded, index + 1 == count)
+                c.eval_expanded(&ns, form, *expanded, index + 1 == count)?;
+                let defined = c.unit.defined;
+                for form in extensions(form) {
+                    c.eval_expanded(&ns, &form, *expanded, false)?;
+                    // They are a part of the type.
+                    (c.unit.defined, c.unit.extended) = (defined, None);
+                }
+                Ok(())
             });
             c.at_prompt = false;
             result
@@ -407,18 +414,16 @@ impl Compiler {
                     let methods = c.implement_dynamics(&[id])?;
                     c.compile(&methods, false)?;
                     let mut changed = vec![id];
-                    let is_its_type =
-                        |def: &Def| matches!(def.part, Some(Part::Dynamic(p)) if p == id);
-                    let types = c.state.defs().filter(|(_, def)| is_its_type(def));
-                    changed.extend(types.map(|(id, _)| id));
+                    changed.extend(c.dynamic_types(&[id]));
                     changed.extend(old.into_values().chain(new.into_values()));
                     c.recheck_dependents(&changed, &[])?;
                 }
             }
             _ if is_definition(form) => {
+                let left_out = c.leave_out(scope, form);
                 let id = c.declare(scope, form, true)?;
                 c.unit.defined = Some(id);
-                let changed = match c.state.def(id).class {
+                let mut changed = match c.state.def(id).class {
                     Class::Type => {
                         let changed = c.define_types(&[id])?;
                         c.warn_of_cycles(&[id]);
@@ -426,6 +431,7 @@ impl Compiler {
                     }
                     _ => c.compile(&[id], false)?,
                 };
+                changed.extend(left_out);
                 let errors = c.check_macros(&[id]);
                 if !errors.is_empty() {
                     return Err(errors);
@@ -627,8 +633,16 @@ impl Compiler {
         Ok(id)
     }
 
+    /// The types of protocols' dynamic values. What defines a protocol defines them too, so
+    /// they count as changed with it.
+    fn dynamic_types(&self, protocols: &[DefId]) -> Vec<DefId> {
+        let is_one =
+            |def: &Def| matches!(def.part, Some(Part::Dynamic(p)) if protocols.contains(&p));
+        self.state.defs().filter(|(_, def)| is_one(def)).map(|(id, _)| id).collect()
+    }
+
     /// The methods of a protocol, or nothing if it is something else.
-    fn methods(&self, id: DefId) -> BTreeMap<String, DefId> {
+    pub(crate) fn methods(&self, id: DefId) -> BTreeMap<String, DefId> {
         match &self.state.def(id).kind {
             Some(DefKind::Protocol { methods }) => methods.clone(),
             _ => BTreeMap::new(),

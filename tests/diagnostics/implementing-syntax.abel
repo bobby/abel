@@ -1,0 +1,9 @@
+(ns implementing-syntax)
+
+(defprotocol Show (show ^string [self]))
+
+(defrecord NoProtocol [^s64 x] (show [self] ""))
+(defrecord Twice [^s64 x] Show (show [self] "") Show (show [self] ""))
+(defrecord TwoVectors [^s64 x] [^s64 y])
+(defvariant Names red green)
+(defvariant LastName (red) green)

@@ -227,6 +227,90 @@ impl Entry {
     }
 }
 
+/// Where the protocols start that a type implements in its own definition, in what follows
+/// its name.
+fn implementations_start(keyword: &str, rest: &[Form]) -> usize {
+    if keyword == "defrecord" {
+        return rest.len().min(1);
+    }
+    // A case is a list. A name alone is a case without its parentheses, unless methods follow.
+    let is_protocol = |pair: &[Form]| {
+        let method = pair[1].list().and_then(|items| items.get(1));
+        pair[0].symbol().is_some() && method.is_some_and(|f| matches!(f.kind, Kind::Vector(_)))
+    };
+    let first = rest.windows(2).position(is_protocol);
+    first.filter(|first| *first > 0).unwrap_or(rest.len())
+}
+
+/// Checks that methods in the definition of a type follow protocols, each of them once.
+fn check_implementations(
+    keyword: &str,
+    name: &str,
+    forms: &[Form],
+) -> std::result::Result<(), Diagnostic> {
+    if let Some(first) = forms.first().filter(|first| first.list().is_some()) {
+        let message = "expected a protocol before its methods";
+        return Err(Diagnostic::at(first.span, message, "this is a list")
+            .note(format!("such as `({keyword} {name} [...] Show (show [self] ...))`")));
+    }
+    let mut seen: Vec<(&Symbol, Span)> = Vec::new();
+    for form in forms {
+        let Some(protocol) = form.symbol() else { continue };
+        if let Some((_, first)) = seen.iter().find(|(other, _)| *other == protocol) {
+            let message = format!("`{name}` implements `{protocol}` twice");
+            return Err(Diagnostic::at(form.span, message, "").label(*first, "first here"));
+        }
+        seen.push((protocol, form.span));
+    }
+    Ok(())
+}
+
+/// Splits what a type implements in its own definition into a protocol and its methods.
+pub(crate) fn implementations(form: &Form) -> impl Iterator<Item = &[Form]> {
+    let is_type = matches!(head(form), Some("defrecord" | "defvariant"));
+    let mut rest = form.list().filter(|_| is_type).and_then(|items| items.get(2..)).unwrap_or(&[]);
+    if rest.len() > 1 && matches!(rest[0].kind, Kind::String(_)) {
+        rest = &rest[1..];
+    }
+    let mut rest = &rest[implementations_start(head(form).unwrap_or(""), rest)..];
+    std::iter::from_fn(move || {
+        let is_next = |form: &Form| form.symbol().is_some();
+        let methods = rest.get(1..)?.iter().position(is_next);
+        let (first, others) = rest.split_at(methods.map_or(rest.len(), |count| count + 1));
+        rest = others;
+        Some(first)
+    })
+}
+
+/// The `extend` forms that the definition of a type stands for. Any mistake in the type itself
+/// is reported when that is defined.
+pub(super) fn extensions(form: &Form) -> Vec<Form> {
+    if implementations(form).next().is_none() {
+        return Vec::new();
+    }
+    let Ok(DefSyntax { name, params, .. }) = def_syntax(form) else { return Vec::new() };
+    let extension = |parts: &[Form]| {
+        let protocol = &parts[0];
+        // What is wrong with the type is wrong with the protocol here.
+        let symbol = |name: &str| Form::new(Kind::Symbol(Symbol::plain(name)), protocol.span);
+        let ty = match params.is_empty() {
+            true => symbol(name),
+            false => {
+                let params = params.iter().map(|(param, _)| symbol(param));
+                Form::new(
+                    Kind::List([symbol(name)].into_iter().chain(params).collect()),
+                    protocol.span,
+                )
+            }
+        };
+        let mut items = vec![symbol("extend"), protocol.clone(), ty];
+        items.extend_from_slice(&parts[1..]);
+        let end = parts.last().map_or(protocol.span.end, |last| last.span.end);
+        Form::new(Kind::List(items), Span { end, ..protocol.span })
+    };
+    implementations(form).map(extension).collect()
+}
+
 /// Checks a form that names a new definition.
 pub(crate) fn def_name(form: &Form) -> std::result::Result<&str, Diagnostic> {
     let Some(name) = form.name() else {
@@ -269,21 +353,31 @@ pub(super) fn def_syntax(form: &Form) -> std::result::Result<DefSyntax<'_>, Diag
     }
     let export = export_mark(name_form)?;
     let ty = annotation_form(name_form)?;
+    let (parts, implementations) = match is_type {
+        true => rest.split_at(implementations_start(keyword, rest)),
+        false => (rest, &[][..]),
+    };
+    let parts = match implementations {
+        // Fields again, which is wrong too.
+        [Form { kind: Kind::Vector(_), .. }, ..] => rest,
+        _ => parts,
+    };
+    check_implementations(keyword, name, implementations)?;
     let content = if keyword == "defrecord" {
-        let [Form { kind: Kind::Vector(fields), .. }] = rest else {
+        let [Form { kind: Kind::Vector(fields), .. }] = parts else {
             let message = format!("`{name}` needs one vector of fields");
             let example = "such as `[^string name ^s64 cents]`";
             return Err(Diagnostic::at(form.span, message, example));
         };
         Content::Type(TypeSyntax::Record(fields))
     } else if keyword == "defvariant" {
-        for case in rest {
+        for case in parts {
             check_case(case)?;
         }
-        if rest.is_empty() {
+        if parts.is_empty() {
             return Err(Diagnostic::at(form.span, format!("`{name}` has no cases"), ""));
         }
-        Content::Type(TypeSyntax::Variant(rest))
+        Content::Type(TypeSyntax::Variant(parts))
     } else if keyword == "defprotocol" {
         check_methods(name_form, rest)?;
         Content::Protocol(rest)

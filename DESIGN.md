@@ -265,6 +265,27 @@ specialized for each concrete layout it is used with.
   (show [self] (str (:name self) " x" (show (:quantity self)))))
 ```
 
+As in Clojure, the definition of a type can hold implementations, after its fields or cases:
+
+```clojure
+(defrecord Square [^f64 side]
+  Area
+  (area [self] (* (:side self) (:side self)))
+  Show
+  (show [self] (str "a square of " (:side self))))
+```
+
+- This is short for the type and an `extend` for each protocol, with the same rules. A record
+  with type variables implements a protocol for all of their types.
+- Fields aren't in scope by name in the methods, as they are in Clojure. `self` is an ordinary
+  parameter, so where a value comes from is always written.
+- `defvariant` has the same, since nothing is different there. A name after the cases is only a
+  protocol if a method follows. So `(defvariant Color (red) green)` still says that a case needs
+  parentheses.
+- If a type is defined again in a session, it loses the implementations that the new definition
+  leaves out. So the session does what the source says. One that `extend` added or replaced isn't
+  a part of the definition, and stays.
+
 An implementation must live with its protocol or its type, so there is at most one
 per pair. A protocol method that may suspend must say so in its declaration, with `(~> r)`.
 

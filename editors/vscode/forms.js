@@ -134,7 +134,7 @@ function indentation(text, line) {
   if (!head) return inside;
   const outer = last.pop();
   const isMethod =
-    outer && outer.open >= 0 && /^\((?:extend|defprotocol)(?![^\s()])/.test(text.slice(outer.open, outer.open + 14));
+    outer && outer.open >= 0 && /^\((?:extend|def(?:protocol|record|variant))(?![^\s()])/.test(text.slice(outer.open, outer.open + 14));
   if (BODIES.has(head[0]) || isMethod) return inside + 1;
   const rest = /^[ \t,]*/.exec(text.slice(form.open + 1 + head[0].length))[0].length;
   const first = form.open + 1 + head[0].length + rest;
