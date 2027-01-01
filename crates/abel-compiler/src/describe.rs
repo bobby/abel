@@ -114,8 +114,10 @@ impl State {
         // The constructor of a record.
         if let Some(record) = name.strip_prefix("->").filter(|name| !name.is_empty()) {
             let record = Symbol { namespace: symbol.namespace.clone(), name: record.into() };
-            let found = self.describe(namespace, &record)?;
-            return (found.kind == "type").then_some(Description { kind: "constructor", ..found });
+            // `->>` is no constructor.
+            if let Some(found) = self.describe(namespace, &record).filter(|it| it.kind == "type") {
+                return Some(Description { kind: "constructor", ..found });
+            }
         }
         if symbol.namespace.is_some() {
             return None;

@@ -22,7 +22,8 @@ many will use it, because that makes it better even if few do:
 - Everything that daily work needs is one command, `abel`: the session, tests, a formatter, a linter
   and a language server. None of them needs to be installed or configured by itself.
 - Editors get their help through the Language Server Protocol, so none is left out.
-- Messages say what to write instead. The guide assumes no knowledge of types or of Clojure.
+- Messages say what to write instead. Each public name of `clojure.core` is either in Abel or has
+  such a message, which a test checks (`crates/abel-compiler/src/clojure.txt`). The guide assumes no knowledge of types or of Clojure.
 
 ### Goals
 
@@ -499,7 +500,7 @@ functions that may suspend, and may suspend themselves then.
 
 Where Clojure's functions depend on `nil` or on changing types, Abel's differ:
 
-- `first`, `last`, `find-first` and `index-of` return an `Option`. `any?` is Clojure's
+- `first`, `second`, `last`, `max-key`, `find-first` and `index-of` return an `Option`. `any?` is Clojure's
   `some`, whose name constructs an `Option` here. There is no `rest`, because it would copy.
 - `keep` takes a function that returns an `Option`. So do all steps of `some->`.
 - `update` gives its function an `Option`; `update-or` has a default instead.

@@ -7,6 +7,7 @@
 //! that `abel-session` implements.
 
 mod calls;
+mod clojure;
 mod compiler;
 mod derive;
 mod describe;

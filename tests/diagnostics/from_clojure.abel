@@ -1,0 +1,21 @@
+(ns from-clojure)
+
+(require '[abel.time :as time])
+
+(defn- private-one [a] a)
+
+(defmulti area :shape)
+
+(defn risky [a]
+  (try
+    (+ a 1)
+    (catch Exception e (println e))))
+
+(defn names [xs]
+  (tuple (nil? xs) (partial + 1) (apply + xs) (when-some [x xs] x)))
+
+(defn java [s] (.toUpperCase s))
+
+(defn misspelled [xs] (reduec + 0 xs))
+
+(defn far-from-anything [xs] (qux xs))

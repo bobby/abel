@@ -1,0 +1,195 @@
+; What to write instead of the names of `clojure.core` that Abel doesn't have.
+;
+; Each line has names, a colon and the advice. `!` is in front of the names of macros and special
+; forms, whose arguments mean nothing without them. A test checks that no name is left out.
+
+; Errors
+! try catch finally throw: functions that can fail return a `Result`; `?` passes failures on, and `match` handles them
+ex-info ex-data ex-message ex-cause Throwable->map StackTraceElement->vec *e: failures are values of any type, such as a record, in a `Result`
+
+; Definitions
+! defn-: write `(defn ^:private name [...] ...)`
+! defmulti defmethod: write a protocol with `defprotocol` and `extend`, or a `defvariant` with `match`
+methods get-method remove-method remove-all-methods prefer-method prefers: protocols have one implementation for each type
+! deftype deftype*: write `defrecord`
+! defstruct: write `defrecord`
+struct struct-map create-struct accessor: write `defrecord`, and `(->Name ...)` to make one
+! definterface gen-interface gen-class: write `defprotocol`, or an interface in WIT
+! extend-type extend-protocol: write `(extend Protocol Type (method [self] ...))` for each type
+! reify reify* proxy: define a record that implements the protocol
+proxy-super proxy-call-with-super proxy-mappings proxy-name get-proxy-class construct-proxy init-proxy update-proxy: define a record that implements a protocol
+extenders extends? satisfies? find-protocol-impl find-protocol-method -cache-protocol-fn -reset-methods method-sig: the compiler checks which types implement a protocol
+! defonce: write `def`; its value is kept when a file is loaded again and it hasn't changed
+! definline: write `defn`; small functions are copied to where they are called
+! declare: definitions can be in any order
+! letfn letfn*: write `let` with a `fn` for each
+! import: use `(:require ["package:name/interface" :as name])` in `ns` for an interface in WIT
+! fn*: write `fn`
+! let*: write `let`
+! loop*: write `loop`
+! case*: write `case`
+! set! var: definitions don't change; use an `atom`, or `binding` for one that is marked with `^:dynamic`
+alter-var-root with-redefs-fn: use an `atom`, or `with-redefs` in tests
+var-get var-set var? bound? thread-bound? find-var bound-fn* push-thread-bindings pop-thread-bindings get-thread-bindings with-bindings*: definitions aren't values; `binding` changes one that is marked with `^:dynamic`
+! bound-fn with-bindings with-local-vars: tasks that are started with `spawn` have the bindings of the code around them
+
+; Namespaces
+! require use refer in-ns refer-clojure requiring-resolve: write `(ns my.app (:require [abel.time :as time]))` at the start of a file
+ns-aliases ns-imports ns-interns ns-map ns-name ns-publics ns-refers ns-resolve ns-unalias ns-unmap all-ns create-ns find-ns remove-ns the-ns alias resolve intern loaded-libs namespace-munge munge special-symbol? *ns* with-loading-context: namespaces are known to the compiler, and not to a program that runs
+
+; Code as data
+eval load load-file load-string load-reader compile read read+string: a program can't compile code; macros make code before it runs
+macroexpand macroexpand-1: nothing shows what a macro makes yet
+gensym: write `name#` in a syntax quote
+symbol: in a macro, write `(abel.syntax/symbol (none) name)`
+! memfn . .. new: there are no objects of Java; other components are used through WIT
+bean class class? instance? cast bases supers Inst inst? inst-ms inst-ms* uri? add-classpath enumeration-seq iterator-seq resultset-seq to-array to-array-2d PrintWriter-on *use-context-classloader* *warn-on-reflection* primitives-classnames: there are no objects of Java; other components are used through WIT
+! amap areduce: write `map` or `reduce`
+type: `(type form)` shows a type, but only at the prompt
+meta with-meta vary-meta alter-meta! reset-meta!: values have no metadata
+tagged-literal tagged-literal? reader-conditional reader-conditional? default-data-readers *data-readers* *default-data-reader-fn* *reader-resolver* *read-eval* *suppress-read*: the reader can't be extended
+
+; Nothing
+nil?: nothing is `nil`; what can be missing is an `Option`: use `(= x (none))`, `match` or `if-let`
+! if-some: write `if-let`
+! when-some when-first: write `when-let`
+fnil: write `(or-else x default)`
+boolean true? false?: conditions are `true` or `false`, so a `bool` can be used as it is
+
+; Functions
+partial: write `#(f a %)`
+apply: functions have a fixed number of arguments; use `reduce`, as in `(reduce + 0 items)`
+juxt: write `(fn [x] (tuple (f x) (g x)))`
+every-pred some-fn: write `#(and (f %) (g %))`, or with `or`
+memoize: keep the results in an `atom` with a map
+trampoline: write `loop` and `recur`
+ifn? fn?: types are known before a program runs, so there is nothing to ask
+
+; Types of values
+boolean? bytes? char? decimal? double? float? ident? indexed? int? integer? keyword? list? map? map-entry? number? qualified-ident? qualified-keyword? qualified-symbol? ratio? rational? record? seq? seqable? sequential? set? simple-ident? simple-keyword? simple-symbol? string? symbol? uuid? vector? associative? coll? counted? reversible? sorted? chunked-seq? delay? future? volatile? realized?: types are known before a program runs, so there is nothing to ask; use a `defvariant` for a value of several kinds
+
+; Numbers
++' -' *' inc' dec': `s64` doesn't grow; `+`, `-` and `*` stop the program if a result is too large
+bigdec bigint biginteger numerator denominator rationalize *math-context*: there are no big integers, decimals or ratios
+! with-precision: there are no decimals
+byte unchecked-byte: write `(s8 n)` or `(u8 n)`; `(wrapping-u8 n)` keeps the low bits
+short unchecked-short: write `(s16 n)`; `(wrapping-s16 n)` keeps the low bits
+int unchecked-int: write `(s32 n)`; `(wrapping-s32 n)` keeps the low bits
+long num unchecked-long: write `(s64 n)`; `(wrapping-s64 n)` keeps the low bits
+float unchecked-float: write `(f32 n)`
+double unchecked-double: write `(f64 n)`
+unchecked-char: write `(char n)`
+unchecked-add unchecked-add-int unchecked-inc unchecked-inc-int: write `wrapping-add`
+unchecked-subtract unchecked-subtract-int unchecked-dec unchecked-dec-int unchecked-negate unchecked-negate-int: write `wrapping-sub`
+unchecked-multiply unchecked-multiply-int: write `wrapping-mul`
+unchecked-divide-int: write `quot`
+unchecked-remainder-int: write `rem`
+*unchecked-math*: write `wrapping-add` and the like where numbers may overflow
+pos-int? neg-int? nat-int?: write `pos?`, `neg?` or `(>= n 0)`
+NaN?: write `(not= x x)`
+infinite?: write `(= (abs x) ##Inf)`
+unsigned-bit-shift-right: convert to an unsigned type such as `u64`, and write `bit-shift-right`
+bit-and-not: write `(bit-and a (bit-not b))`
+bit-clear: write `(bit-and n (bit-not (bit-shift-left 1 i)))`
+bit-flip: write `(bit-xor n (bit-shift-left 1 i))`
+bit-set: write `(bit-or n (bit-shift-left 1 i))`
+bit-test: write `(not= 0 (bit-and n (bit-shift-left 1 i)))`
+parse-long parse-double parse-boolean: write `(read-string text)`, which returns a `Result` with the type that is expected
+parse-uuid random-uuid: there is no type for UUIDs
+rand rand-int rand-nth shuffle: require `abel.random`
+random-sample: require `abel.random`, and filter with `random/rand`
+
+; Collections
+list list*: write a vector, as in `[1 2 3]`
+vector vector-of ->VecNode ->VecSeq EMPTY-NODE: write `[1 2 3]`
+hash-map array-map: write `{"a" 1}`
+hash-set: write `#{1 2}`
+cons: write `(into [x] items)`, or `conj` to add to the end
+seq: collections are never `nil`; use `(not (empty? items))` to ask, and the collection itself otherwise
+sequence eduction ->Eduction: write `(into [] xform items)`
+next nnext nthnext nfirst: write `rest` or `drop`; neither is ever `nil`
+nthrest: write `drop`
+fnext: write `second`
+ffirst: use `first` twice, with `if-let` or `match`
+mapv: write `map`, which returns a vector
+filterv: write `filter`, which returns a vector
+partitionv: write `partition`, which returns vectors
+partitionv-all: write `partition-all`, which returns vectors
+splitv-at: write `split-at`, which returns vectors
+subvec: write `(slice items start end)`
+rseq: write `reverse`
+peek: write `last`
+replace: write `map` with `(or-else (get replacements x) x)`; `abel.string` has `replace` for text
+take-nth: write `map-indexed`, or a `loop` with `nth`
+replicate: write `repeat`
+flatten: items have one type, so a collection isn't nested by surprise; `(mapcat identity items)` removes one level
+get-in: use `get` for each step, with `if-let`; for records, `(:b (:a x))`
+assoc-in update-in: change each level: `(assoc x :a (assoc (:a x) :b 1))`
+find: write `get`
+key: write `(match entry (tuple key _) key)`, or take it apart in `let`
+val: write `(match entry (tuple _ value) value)`, or take it apart in `let`
+reduce-kv: write `(reduce (fn [all (tuple key value)] ...) start items)`
+not-empty: write `(if (empty? items) ...)`
+distinct?: write `(= (count (into #{} items)) (count items))`
+bounded-count: write `count`
+sorted-map sorted-map-by sorted-set sorted-set-by subseq rsubseq: maps and sets have no order; use `(sort (keys m))`
+comparator: `sort-with` takes a function such as `<`
+iterate cycle: nothing is lazy; write a `loop`, or `repeatedly` with a number
+iteration: nothing is lazy; write a `loop`
+! lazy-seq lazy-cat: nothing is lazy; write a `loop`, or a stream for what comes over time
+doall dorun: nothing is lazy, so this isn't needed
+tree-seq xml-seq file-seq line-seq: write a function that calls itself, or a `loop`
+destructure seq-to-map-for-destructuring: `let` and parameters take tuples and records apart
+seque chunk chunk-append chunk-buffer chunk-cons chunk-first chunk-next chunk-rest ->ArrayChunk: nothing is lazy
+dedupe cat halt-when completing ensure-reduced unreduced reduced?: a transducer like this can be written with `continue` and `reduced`
+transient persistent! assoc! dissoc! disj! pop!: a collection that nothing else uses is changed in place already; `buffer` makes one that can be changed
+object-array make-array boolean-array byte-array char-array double-array float-array int-array long-array short-array: write `(array 1 2 3)`, or a `buffer` to change it
+booleans doubles floats ints longs shorts: an `(Array a)` needs no conversion
+aset-boolean aset-byte aset-char aset-double aset-float aset-int aset-long aset-short: write `aset` with a `buffer`
+hash-combine hash-ordered-coll hash-unordered-coll mix-collection-hash: write `hash`, which works for all of a value
+identical?: write `=`; values have no identity
+make-hierarchy derive underive isa? parents ancestors descendants: types have no hierarchy; write a `defvariant` or a protocol
+
+; Keywords and text
+find-keyword: write `keyword`
+namespace: write `(str k)`; keywords keep the whole text
+format printf: write `(str a " " b)`
+! with-out-str with-in-str: write a function that returns the text
+print-str println-str: write `str`
+prn-str: write `pr-str`
+pr: write `(print (pr-str x))`
+newline: write `(println "")`
+print-method print-dup print-ctor print-simple *print-dup* *print-length* *print-level* *print-meta* *print-namespace-maps* *print-readably* *verbose-defrecords*: all values are printed in the same way
+*out* *err* *in* *flush-on-newline*: use `println`, `eprintln` and `read-line`
+char-escape-string char-name-string: write `(pr-str c)`
+re-find re-groups re-matcher re-matches re-pattern re-seq: there are no regular expressions; `abel.string` has `split`, `replace`, `index-of` and others
+slurp spit: require `abel.fs`
+
+; State and tasks
+! delay: write `deflazy` for a definition
+force: a definition made with `deflazy` is computed when it is first used
+! future: write `spawn`, and `join` for the result
+future-call: write `(spawn (f))`
+future-cancel: write `cancel`
+future-done? future-cancelled?: write `join`, which waits for the task
+! pvalues: write `par`
+pcalls: write `par` or `pmap`
+agent send send-off send-via await1 await-for agent-error agent-errors clear-agent-errors error-handler error-mode set-error-handler! set-error-mode! restart-agent release-pending-sends set-agent-send-executor! set-agent-send-off-executor! shutdown-agents *agent*: write a task with `spawn` that reads from a `stream`, or use an `atom`
+ref ref-set alter commute ensure ref-history-count ref-max-history ref-min-history: write an `atom`
+! dosync sync io!: write one `atom` with all that changes together
+! locking: one task runs at a time; `atomic` checks that nothing waits in between
+monitor-enter monitor-exit: one task runs at a time; `atomic` checks that nothing waits in between
+volatile! vreset!: write an `atom` and `reset!`
+! vswap!: write `swap!`
+swap-vals! reset-vals!: read the `atom` first; no other task runs in between
+add-watch remove-watch set-validator! get-validator: nothing is called when an `atom` changes
+add-tap remove-tap tap>: write `eprintln`
+stream-into! stream-reduce! stream-seq! stream-transduce!: read a stream in a `loop` with `read!`
+! with-open: resources are closed after their last use; `defer` does anything else
+! time: require `abel.time`, and write `(time/since start)` with `(time/mark)`
+test: `abel.test` has `deftest` and `is`
+
+; The prompt and the program
+*1 *2 *3: only the prompt has `*1`, its last value
+*command-line-args*: a function marked with `^:main` is given them
+*clojure-version* clojure-version *assert* *allow-unresolved-vars* *compile-files* *compile-path* *compiler-options* *file* *fn-loader* *repl* *source-path*: a program can't ask for this

@@ -602,7 +602,7 @@ fn the_last_value_has_a_name() {
         s.check_memory().unwrap_or_else(|e| panic!("{text}: {e}"));
         result
     };
-    assert!(typed(s, "*1").starts_with("error: unknown name `*1`"));
+    assert!(typed(s, "*1").starts_with("error: Abel has no `*1`"));
     assert_eq!(typed(s, "[(u8 1) 2]"), "[1 2] : (Vec u8)");
     assert_eq!(typed(s, "(conj *1 3)"), "[1 2 3] : (Vec u8)");
     // Definitions and errors don't change it.

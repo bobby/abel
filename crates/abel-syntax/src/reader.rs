@@ -277,10 +277,7 @@ impl<'a> Reader<'a> {
                 }
             },
             '#' if self.peek() == Some('(') => return self.short_function(start),
-            '#' => {
-                self.token();
-                return self.error(start, "unsupported `#` syntax", "");
-            }
+            '#' => return self.unsupported(start),
             _ => {
                 self.token();
                 let text = &self.text[start..self.at];
@@ -299,6 +296,25 @@ impl<'a> Reader<'a> {
             }
         };
         Ok(Form::new(kind, self.span(start)))
+    }
+
+    /// Says what to write instead of what Clojure reads after `#`.
+    fn unsupported<T>(&mut self, start: usize) -> Result<T> {
+        let note = match self.peek() {
+            Some('"') => {
+                self.bump();
+                self.string(start + 1)?;
+                "there are no regular expressions; `abel.string` has `split`, `replace` and others"
+            }
+            Some('\'') => "definitions aren't values, so there is no `#'`: write the name itself",
+            Some('?') => "there are no reader conditionals: a program runs only as WebAssembly",
+            Some(':') => "write the whole name of each key",
+            _ => "",
+        };
+        self.token();
+        let diagnostic = Diagnostic::at(self.span(start), "unsupported `#` syntax", "");
+        let diagnostic = if note.is_empty() { diagnostic } else { diagnostic.note(note) };
+        Err(ReadError { diagnostic, incomplete: false })
     }
 
     /// Reads `#(f % %2)` as `(fn [%1 %2] (f %1 %2))`.

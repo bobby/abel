@@ -1,0 +1,64 @@
+error: Abel has no `require`
+ --> from_clojure.abel:3:2
+3 | (require '[abel.time :as time])
+  |  ^^^^^^^
+  = write `(ns my.app (:require [abel.time :as time]))` at the start of a file
+
+error: Abel has no `defn-`
+ --> from_clojure.abel:5:2
+5 | (defn- private-one [a] a)
+  |  ^^^^^
+  = write `(defn ^:private name [...] ...)`
+
+error: Abel has no `defmulti`
+ --> from_clojure.abel:7:2
+7 | (defmulti area :shape)
+  |  ^^^^^^^^
+  = write a protocol with `defprotocol` and `extend`, or a `defvariant` with `match`
+
+error: Abel has no `try`
+  --> from_clojure.abel:10:4
+10 |   (try
+   |    ^^^
+   = functions that can fail return a `Result`; `?` passes failures on, and `match` handles them
+
+error: Abel has no `nil?`
+  --> from_clojure.abel:15:11
+15 |   (tuple (nil? xs) (partial + 1) (apply + xs) (when-some [x xs] x)))
+   |           ^^^^
+   = nothing is `nil`; what can be missing is an `Option`: use `(= x (none))`, `match` or `if-let`
+
+error: Abel has no `partial`
+  --> from_clojure.abel:15:21
+15 |   (tuple (nil? xs) (partial + 1) (apply + xs) (when-some [x xs] x)))
+   |                     ^^^^^^^
+   = write `#(f a %)`
+
+error: Abel has no `apply`
+  --> from_clojure.abel:15:35
+15 |   (tuple (nil? xs) (partial + 1) (apply + xs) (when-some [x xs] x)))
+   |                                   ^^^^^
+   = functions have a fixed number of arguments; use `reduce`, as in `(reduce + 0 items)`
+
+error: Abel has no `when-some`
+  --> from_clojure.abel:15:48
+15 |   (tuple (nil? xs) (partial + 1) (apply + xs) (when-some [x xs] x)))
+   |                                                ^^^^^^^^^
+   = write `when-let`
+
+error: Abel has no `.toUpperCase`
+  --> from_clojure.abel:17:17
+17 | (defn java [s] (.toUpperCase s))
+   |                 ^^^^^^^^^^^^
+   = there are no objects of Java; other components are used through WIT
+
+error: unknown name `reduec`
+  --> from_clojure.abel:19:24
+19 | (defn misspelled [xs] (reduec + 0 xs))
+   |                        ^^^^^^
+   = did you mean `reduce`?
+
+error: unknown name `qux`
+  --> from_clojure.abel:21:31
+21 | (defn far-from-anything [xs] (qux xs))
+   |                               ^^^

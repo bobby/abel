@@ -810,6 +810,11 @@
   (let [size (count items)]
     (if (= size 0) (none) (some (nth items (- size 1))))))
 
+(defn second
+  "The second item, or `none`."
+  [items]
+  (first (drop 1 items)))
+
 (defn every?
   "Whether `pred` is true for all items. Stops at the first for which it is false."
   [pred items]
@@ -819,6 +824,49 @@
   "Whether `pred` is true for an item. Stops at the first."
   [pred items]
   (reduce-while (fn [_ item] (if (pred item) (reduced true) (continue false))) false items))
+
+(defn not-every?
+  "Whether `pred` is false for an item. Stops at the first."
+  [pred items]
+  (not (every? pred items)))
+
+(defn not-any?
+  "Whether `pred` is false for all items. Stops at the first for which it is true."
+  [pred items]
+  (not (any? pred items)))
+
+(defn max-key
+  "The item for which `f` returns the most, or `none` if there are no items. Of several, the
+  last."
+  [f items]
+  (match (reduce (fn [best item]
+                   (let [key (f item)]
+                     (match best
+                       (some (tuple most _)) (if (< key most) best (some (tuple key item)))
+                       (none) (some (tuple key item)))))
+                 (none)
+                 items)
+    (some (tuple _ item)) (some item)
+    (none) (none)))
+
+(defn min-key
+  "The item for which `f` returns the least, or `none` if there are no items. Of several, the
+  last."
+  [f items]
+  (match (reduce (fn [best item]
+                   (let [key (f item)]
+                     (match best
+                       (some (tuple least _)) (if (> key least) best (some (tuple key item)))
+                       (none) (some (tuple key item)))))
+                 (none)
+                 items)
+    (some (tuple _ item)) (some item)
+    (none) (none)))
+
+(defn run!
+  "Calls `f` with each item, for its effects."
+  [f items]
+  (reduce (fn [_ item] (f item) unit) unit items))
 
 (defn find-first
   "The first item for which `pred` is true, or `none`."
@@ -886,6 +934,86 @@
               (vec-conj (vec-conj all separator) item)))
           (vec-of (array))
           items))
+
+(defn rest
+  "A vector of the items after the first. It is empty if there are none."
+  [items]
+  (drop 1 items))
+
+(defn butlast
+  "A vector of the items before the last. It is empty if there are none."
+  [items]
+  (drop-last 1 items))
+
+(defn take-last
+  "A vector of the last `n` items, or of all if there are fewer."
+  [^s64 n items]
+  (let [items (vec items)
+        size (vec-count items)]
+    (vec-slice items (max 0 (- size (max n 0))) size)))
+
+(defn drop-last
+  "A vector of the items before the last `n`."
+  [^s64 n items]
+  (let [items (vec items)]
+    (vec-slice items 0 (max 0 (- (vec-count items) (max n 0))))))
+
+(defn split-at
+  "The first `n` items and the others, as a tuple of vectors."
+  [^s64 n items]
+  (let [items (vec items)
+        size (vec-count items)
+        at (min size (max n 0))]
+    (tuple (vec-slice items 0 at) (vec-slice items at size))))
+
+(defn split-with
+  "The items before the first for which `pred` is false, and the others, as a tuple of vectors."
+  [pred items]
+  (let [items (vec items)]
+    (split-at (vec-count (take-while pred items)) items)))
+
+(defn interleave
+  "A vector of the first items of two collections, then the second ones, and so on until one
+  ends."
+  [a b]
+  (reduce (fn [all pair] (match pair (tuple a b) (vec-conj (vec-conj all a) b)))
+          (vec-of (array))
+          (map (fn [a b] (tuple a b)) a b)))
+
+(defn keep-indexed
+  "Like `keep`, but calls `f` with the position of each item, too."
+  [f items]
+  (keep identity (map-indexed f items)))
+
+(defn reductions
+  "A vector of `start` and of each result that `reduce` has on the way."
+  [f start items]
+  (match (reduce (fn [state item]
+                   (match state
+                     (tuple all last)
+                       (let [next (f last item)] (tuple (vec-conj all next) next))))
+                 (tuple (vec-conj (vec-of (array)) start) start)
+                 items)
+    (tuple all _) all))
+
+(defn partition
+  "A vector of vectors of `n` items in a row. What is left at the end isn't in it."
+  [^s64 n items]
+  (filter (fn [part] (= (vec-count part) n)) (partition-all n items)))
+
+(defn partition-by
+  "A vector of vectors of items in a row for which `f` returns the same."
+  [f items]
+  (match (reduce (fn [state item]
+                   (let [key (f item)]
+                     (match state
+                       (tuple all part last)
+                         (if (or (= last (none)) (= last (some key)))
+                           (tuple all (vec-conj part item) (some key))
+                           (tuple (vec-conj all part) (vec-conj (vec-of (array)) item) (some key))))))
+                 (tuple (vec-of (array)) (vec-of (array)) (none))
+                 items)
+    (tuple all part _) (if (= (vec-count part) 0) all (vec-conj all part))))
 
 (defn partition-all
   "A vector of vectors of `n` items in a row. The last has what is left."

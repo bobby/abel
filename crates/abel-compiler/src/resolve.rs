@@ -1208,7 +1208,10 @@ impl<'a> Resolver<'a> {
                 self.report(diagnostic)
             }
             Err(diagnostic) => {
-                self.args(args);
+                // What is in `(try ...)` would only give errors that don't matter.
+                if !self.advice(head).is_some_and(|advice| advice.is_form) {
+                    self.args(args);
+                }
                 self.report(diagnostic)
             }
         }

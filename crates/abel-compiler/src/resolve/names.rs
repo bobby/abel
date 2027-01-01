@@ -1,6 +1,7 @@
 //! What names refer to, and what to say if that is nothing.
 
 use super::*;
+use crate::clojure::{Advice, advice};
 
 pub(super) enum Found {
     Local(LocalId),
@@ -148,10 +149,21 @@ impl<'a> Resolver<'a> {
             diagnostic = diagnostic
                 .note("`par` evaluates its values at the same time, so they can't use each other")
                 .note("use `let` for what one needs from another");
+        } else if let Some(advice) = self.advice(form) {
+            return Err(advice.diagnostic(name, form.span));
         } else if let Some(similar) = self.similar(symbol.namespace.as_deref(), name) {
             diagnostic = diagnostic.note(format!("did you mean `{similar}`?"));
         }
         Err(diagnostic)
+    }
+
+    /// What to say about a name that Clojure has.
+    pub(super) fn advice(&self, form: &Form) -> Option<Advice> {
+        let symbol = form.symbol()?;
+        let is_clojure = symbol.namespace.as_deref().is_none_or(|n| n == "clojure.core");
+        // In a syntax quote, the name got the namespace of the macro.
+        let is_own = symbol.namespace.as_deref() == Some(self.ns);
+        advice(&symbol.name).filter(|_| is_clojure || is_own)
     }
 
     /// The closest known name, if one is close.
@@ -162,7 +174,13 @@ impl<'a> Resolver<'a> {
             names.extend(SPECIAL.iter().map(|n| n.to_string()));
             names.extend(crate::op::BUILTINS.iter().map(|(n, _)| n.to_string()));
         }
-        let limit = name.chars().count().div_ceil(3).min(name.chars().count() - 1);
+        // A short name is close to many others, which mislead.
+        let limit = match name.chars().count() {
+            0..3 => 0,
+            3..6 => 1,
+            6..9 => 2,
+            _ => 3,
+        };
         names.into_iter().map(|n| (distance(name, &n), n)).filter(|(d, _)| *d <= limit).min().map(
             |(_, n)| match namespace {
                 Some(alias) => format!("{alias}/{n}"),
