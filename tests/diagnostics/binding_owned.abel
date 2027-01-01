@@ -1,0 +1,5 @@
+(ns binding-owned)
+
+(defrecord ^:owned Token [^s64 id])
+(def ^:dynamic *token* (->Token 1))
+(def ^:dynamic *tokens* (some (->Token 1)))

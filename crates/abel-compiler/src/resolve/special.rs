@@ -409,6 +409,9 @@ impl<'a> Resolver<'a> {
         if let Builtin::WithRedefs = builtin {
             return self.with_redefs(form, args);
         }
+        if let Builtin::Binding = builtin {
+            return self.binding(form, args);
+        }
         if let Builtin::Spawn = builtin {
             // Here `?` ends only the task.
             let params = Form::new(Kind::Vector(Vec::new()), form.span);
@@ -418,7 +421,7 @@ impl<'a> Resolver<'a> {
             return self.library_call(form.span, "spawn*", vec![body]).kind;
         }
         if let Builtin::WithScope = builtin {
-            return self.call_with_body(form, "with-scope*", args);
+            return self.call_with_body(form, "with-scope*", Vec::new(), args);
         }
         if let Builtin::Par = builtin {
             return self.par(form, args, target);
@@ -521,6 +524,7 @@ impl<'a> Resolver<'a> {
                 | Builtin::Assert
                 | Builtin::Dyn
                 | Builtin::WithRedefs
+                | Builtin::Binding
                 | Builtin::Atomic
                 | Builtin::Spawn
                 | Builtin::WithScope
@@ -981,6 +985,71 @@ impl<'a> Resolver<'a> {
             false => call,
         };
         ExprKind::Let(bindings, Box::new(last))
+    }
+
+    /// Resolves `(binding [name value ...] body...)`. All values are evaluated before any is
+    /// bound. The body is a function of its own, so nothing can leave it without putting back
+    /// what was bound before.
+    fn binding(&mut self, form: &Form, args: &[Form]) -> ExprKind {
+        let Some((pairs, body)) = self.pairs(form, args, "binding") else {
+            return ExprKind::Error;
+        };
+        let (mut bindings, mut bound) = (Vec::new(), Vec::new());
+        for (name, value) in pairs {
+            let Some(id) = self.dynamic_def(name) else { continue };
+            self.deps.insert(id);
+            let inner = self.expr(value, None);
+            let inner = self.new_expr(value.span, ExprKind::Bound(id, Box::new(inner)));
+            let local = self.new_local("", value.span, None);
+            bindings.push((local, inner));
+            bound.push((id, local, value.span));
+        }
+        let mut all = self.library_call(form.span, "bound-here", Vec::new());
+        for (id, local, span) in bound {
+            let key = ExprKind::Op(Op::BoundKey(id), "binding".into(), span, Vec::new());
+            let key = self.new_expr(span, key);
+            let value = self.new_expr(span, ExprKind::Local(local));
+            all = self.library_call(span, "bind", vec![all, key, value]);
+        }
+        let all = self.library_call(form.span, "bound-all", vec![all]);
+        let call = self.call_with_body(form, "binding*", vec![all], body);
+        ExprKind::Let(bindings, Box::new(self.new_expr(form.span, call)))
+    }
+
+    /// The definition that `binding` names, if it can be bound.
+    fn dynamic_def(&mut self, name: &Form) -> Option<DefId> {
+        let what = match name.symbol().is_some().then(|| self.lookup(name)) {
+            Some(Err(diagnostic)) => {
+                self.diagnostics.push(diagnostic);
+                return None;
+            }
+            Some(Ok(Found::Def(id))) if self.state.def(id).is_dynamic => return Some(id),
+            Some(Ok(Found::Def(id))) => Some(id),
+            _ => None,
+        };
+        let def = what.map(|id| self.state.def(id));
+        let message = match def {
+            Some(_) => format!("`{name}` isn't dynamic, so `binding` can't change it"),
+            None => "`binding` needs the names of dynamic definitions".to_owned(),
+        };
+        let mut diagnostic = Diagnostic::at(name.span, message, "");
+        match def {
+            Some(_) if self.state.import(what.unwrap()).is_some() => {
+                diagnostic = diagnostic.note("`with-redefs` can replace an import");
+            }
+            Some(def) if def.class == Class::Value && !def.is_lazy() => {
+                let add = format!("add `^:dynamic` here: `(def ^:dynamic {} ...)`", def.name);
+                diagnostic = diagnostic.label(def.span, add);
+            }
+            Some(def) if def.class == Class::Function => {
+                let define = format!("`(def ^:dynamic {} (fn [...] ...))`", def.name);
+                diagnostic = diagnostic.note(format!("a dynamic function is defined as {define}"));
+            }
+            Some(_) => diagnostic = diagnostic.note("only what `def` defines can be dynamic"),
+            None => diagnostic = diagnostic.note("use `let` to name a value"),
+        }
+        self.diagnostics.push(diagnostic);
+        None
     }
 
     pub(super) fn fold(

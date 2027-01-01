@@ -591,6 +591,7 @@ impl<'a> Emitter<'a> {
         self.uses_memory = true;
         let name = match name {
             "alloc" if self.keeps_tags() => "tagged_alloc",
+            "fiber_stop" if self.lowering.binds(None) => "fiber_stop_bound",
             _ => name,
         };
         self.function(Key::Runtime(Runtime::named(name)))
@@ -1272,7 +1273,8 @@ impl<'a> Emitter<'a> {
         let is_task = function.name().starts_with("fiber");
         let checked = is_task && self.options.checked;
         let tagged = self.keeps_tags() && function.name() != "tagged_alloc";
-        source.copy(&mut Copy { emitter: self, checked, tagged }, |i| {
+        let binds = self.lowering.binds(None) && function.name() != "fiber_stop_bound";
+        source.copy(&mut Copy { emitter: self, checked, tagged, binds }, |i| {
             uses_table |= matches!(i, I::CallIndirect { .. });
             body.push(i);
         });
@@ -1336,7 +1338,7 @@ impl<'a> Emitter<'a> {
             ExprKind::Op(op, args) => {
                 let on_data = args.first().is_none_or(|a| !matches!(a.ty, Type::Prim(_)));
                 let on_unit = args.first().is_some_and(|a| a.ty == Type::UNIT);
-                if on_data || on_unit || matches!(op, Op::Hash | Op::SameKey | Op::Standard(_)) {
+                if on_data || on_unit || op.takes_any_type() {
                     self.data_op(body, *op, args, expr);
                 } else {
                     self.scalar_op(body, *op, args, expr);
@@ -1533,6 +1535,8 @@ struct Copy<'e, 'a> {
     checked: bool,
     /// Whether to call versions that keep the tags of what they allocate.
     tagged: bool,
+    /// Whether to call versions for programs that use `binding`.
+    binds: bool,
 }
 
 impl runtime::Link for Copy<'_, '_> {
@@ -1540,6 +1544,7 @@ impl runtime::Link for Copy<'_, '_> {
         let function = match function.name() {
             "free" if self.checked => Runtime::named("checked_free"),
             "alloc" if self.tagged => Runtime::named("tagged_alloc"),
+            "fiber_stop" if self.binds => Runtime::named("fiber_stop_bound"),
             _ => function,
         };
         self.emitter.function(Key::Runtime(function))

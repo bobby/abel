@@ -1,0 +1,361 @@
+(ns shop.json
+  "JSON as values. `to-json` and `write` turn a value into text. `read` makes a `Json` of a text,
+  and decoders such as `as-string` and `(as-vec as-int)` make other values of that. `defjson`
+  defines a record with both."
+  (:require [abel.string :as string]
+            [abel.syntax :as syntax]))
+
+(defvariant Json
+  "Any JSON value. A number without a fraction or exponent is an `int`, if it is small enough. An
+  object keeps the order of its fields."
+  (null)
+  (bool [^bool value])
+  (int [^s64 value])
+  (number [^f64 value])
+  (text [^string value])
+  (items [^(Vec Json) all])
+  (object [^(Vec (Tuple string Json)) fields]))
+
+(defrecord Problem
+  "Why something isn't the JSON that was expected, and where: `price.cents`, or `byte 12`."
+  [^string place ^string message])
+
+;;; Writing
+
+(defprotocol ToJson
+  "What can be written as JSON."
+  (to-json ^Json [value] "The JSON for a value."))
+
+(extend ToJson Json (to-json [value] value))
+(extend ToJson bool (to-json [value] (bool value)))
+(extend ToJson s64 (to-json [value] (int value)))
+(extend ToJson f64 (to-json [value] (number value)))
+(extend ToJson string (to-json [value] (text value)))
+(extend ToJson (Vec a) (to-json [value] (items (map to-json value))))
+(extend ToJson (Option a)
+  (to-json [value] (match value (some value) (to-json value) (none) (null))))
+
+(defn ^:private pairs ^(Result (Array Syntax) MacroError) [^(Array Syntax) rest]
+  (loop [i 0 found (array)]
+    (cond (= i (count rest)) (ok found)
+          (= (+ i 1) (count rest)) (err (syntax/error (nth rest i) "this field has no value"))
+          :else (recur (+ i 2)
+                       (conj found `(tuple ~(nth rest i) (to-json ~(nth rest (+ i 1)))))))))
+
+(defmacro fields
+  "An object with these names and values: `(fields \"name\" name \"cents\" 450)`."
+  [& rest]
+  (ok `(object [~@(? (pairs rest))])))
+
+(defn ^:private write-hex ^(Array u8) [^(Array u8) out ^u8 byte]
+  (let [digit (fn [^u8 n] (+ n (if (< n 10) 48 87)))]
+    (conj (conj (concat out (bytes "\\u00")) (digit (quot byte 16)))
+                (digit (rem byte 16)))))
+
+(defn ^:private write-text ^(Array u8) [^(Array u8) out ^string value]
+  (conj
+    (reduce (fn [^(Array u8) out ^u8 byte]
+              (cond (= byte (u8 \")) (concat out (bytes "\\\""))
+                    (= byte (u8 \\)) (concat out (bytes "\\\\"))
+                    (= byte 10) (concat out (bytes "\\n"))
+                    (< byte 32) (write-hex out byte)
+                    :else (conj out byte)))
+            (conj out (u8 \"))
+            (bytes value))
+    (u8 \")))
+
+(defn ^:private write-to ^(Array u8) [^(Array u8) out ^Json value]
+  (match value
+    (null) (concat out (bytes "null"))
+    (bool value) (concat out (bytes (if value "true" "false")))
+    (int value) (concat out (bytes (str value)))
+    ;; JSON has no infinity, and nothing for what isn't a number.
+    (number value) (concat out (bytes (if (= (- value value) 0.0) (str value) "null")))
+    (text value) (write-text out value)
+    (items all)
+      (conj
+        (loop [out (conj out (u8 \[)) i 0]
+          (if (= i (count all))
+            out
+            (recur (write-to (if (= i 0) out (conj out (u8 \,))) (nth all i)) (+ i 1))))
+        (u8 \]))
+    (object all)
+      (conj
+        (loop [out (conj out (u8 \{)) i 0]
+          (if (= i (count all))
+            out
+            (match (nth all i)
+              (tuple name value)
+                (let [out (if (= i 0) out (conj out (u8 \,)))
+                      out (conj (write-text out name) (u8 \:))]
+                  (recur (write-to out value) (+ i 1))))))
+        (u8 \}))))
+
+(defn write "A value as JSON text, without white space." ^string [value]
+  (or-else (bytes->string (write-to (array) (to-json value))) ""))
+
+;;; Reading
+
+(defrecord ^:private Input
+  "Text that is being read, and the position of the next byte."
+  [^(Array u8) all ^(Atom s64) at])
+
+(def ^:private ^s64 deepest 100)
+
+(defn ^:private peek "The next byte, or 0 at the end." ^u8 [^Input in]
+  (let [at @(:at in)]
+    (if (< at (count (:all in))) (nth (:all in) at) 0)))
+
+(defn ^:private skip ^unit [^Input in ^s64 count]
+  (swap! (:at in) + count)
+  unit)
+
+(defn ^:private wrong ^(Result a Problem) [^Input in ^string message]
+  (err (->Problem (str "byte " @(:at in)) message)))
+
+(defn ^:private skip-space ^unit [^Input in]
+  (let [byte (peek in)]
+    (when (or (= byte 32) (= byte 10) (= byte 13) (= byte 9))
+      (skip in 1)
+      (recur in))))
+
+(defn ^:private next-is "Whether a byte comes next, which is skipped then."
+  ^bool [^Input in ^char c]
+  (skip-space in)
+  (let [found (= (peek in) (u8 c))]
+    (when found (skip in 1))
+    found))
+
+(defn ^:private read-word ^(Result Json Problem) [^Input in ^string word ^Json value]
+  (let [at @(:at in)
+        end (min (+ at (byte-count word)) (count (:all in)))]
+    (if (= (slice (:all in) at end) (bytes word))
+      (do (skip in (byte-count word)) (ok value))
+      (wrong in "this isn't JSON"))))
+
+(defn ^:private digit? ^bool [^u8 byte] (and (>= byte 48) (<= byte 57)))
+
+(defn ^:private skip-digits "Returns how many there were." ^s64 [^Input in]
+  (loop [count 0]
+    (if (digit? (peek in)) (do (skip in 1) (recur (+ count 1))) count)))
+
+(defn ^:private read-number ^(Result Json Problem) [^Input in]
+  (let [start @(:at in)
+        _ (when (= (peek in) (u8 \-)) (skip in 1))
+        zero (= (peek in) 48)
+        whole (skip-digits in)
+        point (= (peek in) (u8 \.))
+        part (if point (do (skip in 1) (skip-digits in)) 1)
+        power (or (= (peek in) (u8 \e)) (= (peek in) (u8 \E)))
+        digits (if power
+                 (do (skip in 1)
+                     (when (or (= (peek in) (u8 \+)) (= (peek in) (u8 \-))) (skip in 1))
+                     (skip-digits in))
+                 1)
+        source (or-else (bytes->string (slice (:all in) start @(:at in))) "")
+        ^(Result s64 ReadError) small (if (or point power) (err (->ReadError "" 0 0))
+                                                         (read-string source))]
+    (if (or (= whole 0) (and zero (> whole 1)) (= part 0) (= digits 0))
+      (wrong in "this isn't a number")
+      (match small
+        (ok value) (ok (int value))
+        (err _) (let [^(Result f64 ReadError) large (read-string source)]
+                  (match large
+                    (ok value) (ok (number value))
+                    (err _) (wrong in "this number is too large")))))))
+
+(defn ^:private read-hex "Four hexadecimal digits." ^(Result u32 Problem) [^Input in]
+  (loop [left 4 ^u32 value 0]
+    (let [byte (peek in)
+          small (if (and (>= byte 65) (<= byte 70)) (+ byte 32) byte)]
+      (cond (= left 0) (ok value)
+            (digit? byte) (do (skip in 1) (recur (- left 1) (+ (* value 16) (- (u32 byte) 48))))
+            (and (>= small 97) (<= small 102))
+              (do (skip in 1) (recur (- left 1) (+ (* value 16) (- (u32 small) 87))))
+            :else (wrong in "`\\u` needs four hexadecimal digits")))))
+
+(defn ^:private read-code "The character after `\\u`, which can take two of them."
+  ^(Result string Problem) [^Input in]
+  (let [first (? (read-hex in))]
+    (cond (or (< first 0xd800) (> first 0xdfff)) (ok (str (char first)))
+          (and (< first 0xdc00) (= (peek in) (u8 \\)))
+            (do (skip in 1)
+                (if (= (peek in) (u8 \u))
+                  (do (skip in 1)
+                      (let [second (? (read-hex in))]
+                        (if (and (>= second 0xdc00) (<= second 0xdfff))
+                          (ok (str (char (+ 0x10000 (* (- first 0xd800) 1024) (- second 0xdc00)))))
+                          (wrong in "this isn't a character"))))
+                  (wrong in "this isn't a character")))
+          :else (wrong in "this isn't a character"))))
+
+(defn ^:private read-escape ^(Result string Problem) [^Input in]
+  (let [byte (peek in)]
+    (skip in 1)
+    (match (char byte)
+      \" (ok "\"") \\ (ok "\\") \/ (ok "/")
+      \n (ok "\n") \t (ok "\t") \r (ok "\r")
+      \b (ok (str (char 8))) \f (ok (str (char 12)))
+      \u (read-code in)
+      _ (wrong in "there is no such escape"))))
+
+(defn ^:private read-text "The rest of a string, after its first quote."
+  ^(Result string Problem) [^Input in]
+  (loop [^(Array u8) out (array)]
+    (let [byte (peek in)]
+      (cond (= byte (u8 \"))
+              (do (skip in 1)
+                  (match (bytes->string out)
+                    (some text) (ok text)
+                    (none) (wrong in "this isn't UTF-8")))
+            (= byte (u8 \\))
+              (do (skip in 1) (recur (concat out (bytes (? (read-escape in))))))
+            (< byte 32) (wrong in "this string has no end")
+            :else (do (skip in 1) (recur (conj out byte)))))))
+
+(defn ^:private read-items ^(Result Json Problem) [^Input in ^s64 depth]
+  (if (next-is in \])
+    (ok (items []))
+    (loop [all []]
+      (let [all (conj all (? (read-value in depth)))]
+        (cond (next-is in \,) (recur all)
+              (next-is in \]) (ok (items all))
+              :else (wrong in "expected `,` or `]`"))))))
+
+(defn ^:private read-fields ^(Result Json Problem) [^Input in ^s64 depth]
+  (if (next-is in \})
+    (ok (object []))
+    (loop [all []]
+      (if-not (next-is in \")
+        (wrong in "expected the name of a field")
+        (let [name (? (read-text in))]
+          (if-not (next-is in \:)
+            (wrong in "expected `:`")
+            (let [all (conj all (tuple name (? (read-value in depth))))]
+              (cond (next-is in \,) (recur all)
+                    (next-is in \}) (ok (object all))
+                    :else (wrong in "expected `,` or `}`")))))))))
+
+(defn ^:private read-value ^(Result Json Problem) [^Input in ^s64 depth]
+  (skip-space in)
+  (if (> depth deepest)
+    (wrong in "this is nested too deeply")
+    (match (char (peek in))
+      \{ (do (skip in 1) (read-fields in (+ depth 1)))
+      \[ (do (skip in 1) (read-items in (+ depth 1)))
+      \" (do (skip in 1) (ok (text (? (read-text in)))))
+      \t (read-word in "true" (bool true))
+      \f (read-word in "false" (bool false))
+      \n (read-word in "null" (null))
+      _ (read-number in))))
+
+(defn read "The value that a JSON text has." ^(Result Json Problem) [^string source]
+  (let [in (->Input (bytes source) (atom 0))
+        value (? (read-value in 0))]
+    (skip-space in)
+    (if (= @(:at in) (count (:all in)))
+      (ok value)
+      (wrong in "there is more after the value"))))
+
+;;; Decoding
+
+(defn ^:private expected ^(Result a Problem) [^string what]
+  (err (->Problem "" (str "expected " what))))
+
+(defn ^:private inside "Adds to the place of a problem where the value is."
+  ^(Result a Problem) [^string place ^(Result a Problem) result]
+  (match result
+    (ok value) (ok value)
+    (err problem)
+      (err (assoc problem :place
+             (cond (= (:place problem) "") place
+                   (string/starts-with? (:place problem) "[") (str place (:place problem))
+                   :else (str place "." (:place problem)))))))
+
+(defn as-string ^(Result string Problem) [^Json json]
+  (match json (text value) (ok value) _ (expected "a string")))
+
+(defn as-int ^(Result s64 Problem) [^Json json]
+  (match json (int value) (ok value) _ (expected "a whole number")))
+
+(defn as-number ^(Result f64 Problem) [^Json json]
+  (match json
+    (int value) (ok (f64 value))
+    (number value) (ok value)
+    _ (expected "a number")))
+
+(defn as-bool ^(Result bool Problem) [^Json json]
+  (match json (bool value) (ok value) _ (expected "`true` or `false`")))
+
+(defn as-vec "A decoder for an array, from one for its items."
+  [^(Fn [Json] (Result a Problem)) decode]
+  (fn [^Json json]
+    (match json
+      (items all)
+        (loop [i 0 found []]
+          (if (= i (count all))
+            (ok found)
+            (recur (+ i 1) (conj found (? (inside (str "[" i "]") (decode (nth all i))))))))
+      _ (expected "an array"))))
+
+(defn as-option "A decoder that returns `none` for `null`, or for a field that isn't there."
+  [^(Fn [Json] (Result a Problem)) decode]
+  (fn [^Json json]
+    (match json
+      (null) (ok (none))
+      _ (ok (some (? (decode json)))))))
+
+(defn field "Decodes a field of an object."
+  [^Json json ^string name ^(Fn [Json] (Result a Problem)) decode]
+  (match json
+    (object fields)
+      (let [found (find-first (fn [field] (match field (tuple key _) (= key name)))
+                              fields)]
+        (inside name (decode (match found (some (tuple _ value)) value (none) (null)))))
+    _ (expected "an object")))
+
+;;; Records
+
+(defn ^:private decoder-of
+  "The decoder for a type: `string` has `as-string`, `(Vec s64)` has `(as-vec as-int)`, and a
+  record `Price` has `Price-from-json`, which `defjson` makes."
+  ^(Result Syntax MacroError) [^Syntax type]
+  (match (:kind type)
+    (syntax/symbol (none) "string") (ok `as-string)
+    (syntax/symbol (none) "s64") (ok `as-int)
+    (syntax/symbol (none) "f64") (ok `as-number)
+    (syntax/symbol (none) "bool") (ok `as-bool)
+    (syntax/symbol space name)
+      (ok (syntax/make (syntax/symbol space (str name "-from-json"))))
+    (syntax/list parts)
+      (match (:kind (nth parts 0))
+        (syntax/symbol _ "Vec") (ok `(as-vec ~(? (decoder-of (nth parts 1)))))
+        (syntax/symbol _ "Option") (ok `(as-option ~(? (decoder-of (nth parts 1)))))
+        _ (err (syntax/error type "there is no decoder for this type")))
+    _ (err (syntax/error type "there is no decoder for this type"))))
+
+(defmacro defjson
+  "Defines a record that `to-json` can write, and the decoder `Name-from-json` for it."
+  [name fields]
+  (let [value `value#
+        json `json#
+        all (or-else (syntax/items fields) (array))]
+    (loop [i 0 ^(Array Syntax) written (array) ^(Array Syntax) read (array)]
+      (if (= i (count all))
+        (ok `(do (defrecord ~name ~fields)
+                 (extend ToJson ~name (to-json [~value] (fields ~@written)))
+                 (defn ~(? (decoder-of name)) ^(Result ~name Problem) [^Json ~json]
+                   (ok (~(constructor name) ~@read)))))
+        (let [field (nth all i)
+              type (? (ok-or (get (:meta field) 0) (syntax/error field "this field needs a type")))
+              key (match (:kind field) (syntax/symbol _ key) key _ "")
+              text (syntax/make (syntax/string key))
+              getter (syntax/make (syntax/keyword (none) key))]
+          (recur (+ i 1)
+                 (conj written text `(~getter ~value))
+                 (conj read `(? (field ~json ~text ~(? (decoder-of type)))))))))))
+
+(defn ^:private constructor ^Syntax [^Syntax name]
+  (match (:kind name)
+    (syntax/symbol space name) (syntax/make (syntax/symbol space (str "->" name)))
+    _ name))

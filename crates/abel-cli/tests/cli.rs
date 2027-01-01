@@ -199,6 +199,25 @@ fn tasks_wait_between_forms() {
     assert_eq!(shown, "; in user\n; t : (Task s64)\n2\n3\nunit\nlast\n");
 }
 
+/// A task that waits keeps what is bound in it, unless the definition gets another type.
+#[test]
+fn bindings_outlive_a_definition() {
+    let text = "(ns user (:require [abel.time :as time]))
+(def ^:dynamic *limit* 16)
+(defn limit [] (str *limit*))
+(defn later [] (binding [*limit* 5] (spawn (do (time/sleep (time/ms 30)) (limit)))))
+(def kept (later))
+(def ^:dynamic *limit* 20)
+(str (join kept) \" \" (limit))
+(def old (later))
+(def ^:dynamic *limit* [\"none\"])
+(str (join old) \" \" (limit))
+";
+    let output = stdout(Project::empty().abel_with(&["repl"], text));
+    assert!(output.contains("\"5 20\""), "{output}");
+    assert!(output.contains("\"[\\\"none\\\"] [\\\"none\\\"]\""), "{output}");
+}
+
 /// A form that fails takes nothing from the tasks that it started, although it was the first to
 /// print.
 #[test]
@@ -232,6 +251,20 @@ fn the_example_passes_its_tests() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/math");
     let mut command = Command::new(env!("CARGO_BIN_EXE_abel"));
     let text = stdout(command.arg("test").current_dir(&root).output().unwrap());
+    assert!(text.ends_with(" passed, 0 failed\n"), "{text}");
+}
+
+#[test]
+fn the_service_works() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/shop");
+    let run = |args: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_abel"));
+        stdout(command.args(args).current_dir(&root).output().unwrap())
+    };
+    let tea = r#"{"name":"tea","price":{"cents":450,"currency":"EUR"},"tags":[]}"#;
+    let answer = run(&["run", "--", "post", "/items", tea]);
+    assert!(answer.starts_with("201\n{\"id\":1,"), "{answer}");
+    let text = run(&["test"]);
     assert!(text.ends_with(" passed, 0 failed\n"), "{text}");
 }
 

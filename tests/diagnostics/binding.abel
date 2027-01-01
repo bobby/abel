@@ -1,0 +1,18 @@
+(ns binding-mistakes)
+
+(def limit 16)
+(def ^:dynamic *limit* 16)
+(deflazy later 5)
+(defn twice [x] (* 2 x))
+(defrecord ^:owned Token [^s64 id])
+
+(defn not-dynamic [] (binding [limit 4] limit))
+(defn local [x] (binding [x 4] x))
+(defn function [] (binding [twice (fn [x] x)] (twice 1)))
+(defn lazy [] (binding [later 4] later))
+(defn unknown [] (binding [*other* 4] 1))
+(defn literal [] (binding [5 4] 1))
+(defn no-vector [] (binding *limit* 1))
+(defn no-value [] (binding [*limit*] 1))
+(defn wrong-type [] (binding [*limit* "4"] *limit*))
+(defn waits ^s64 [] (binding [*limit* 4] (join (spawn *limit*))))

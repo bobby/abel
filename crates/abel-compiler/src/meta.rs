@@ -15,6 +15,7 @@ const MARKS: &[&str] = &[
     EXPORT,
     "borrow",
     "cyclic",
+    "dynamic",
     "http-handler",
     "main",
     "owned",

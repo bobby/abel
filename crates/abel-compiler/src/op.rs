@@ -198,6 +198,20 @@ pub enum Op {
     /// Changes what is called instead of an import, given the value that holds it, and
     /// returns what was before.
     Replace(DefId),
+    /// Where the current task keeps what `binding` has bound. This and the next ones are for
+    /// `library/task.abel`.
+    BoundPlace,
+    /// What is there, if anything is bound.
+    Bound,
+    /// Puts something else there, and returns what was before.
+    BoundSwap,
+    /// The function with another result, which is only called once it has the right one again.
+    BoundHide,
+    BoundShow,
+    /// The number of a definition that `binding` binds. It depends on the definition's type.
+    BoundKey(DefId),
+    /// Whether the program can bind a definition, or any if there is none. `lower` decides it.
+    Binds(Option<DefId>),
 }
 
 /// Why the library can't go on.
@@ -213,6 +227,8 @@ pub enum Unable {
     Busy,
     /// A promise that is gone without its value.
     Undelivered,
+    /// A limit of `pmap` that allows no call.
+    Limit,
     /// A resource that others use as well was given to another component.
     Given,
     /// Something that needs a task to go on after the function is done.
@@ -329,6 +345,8 @@ pub enum Builtin {
     Dyn,
     /// Replaces imports while its body is evaluated.
     WithRedefs,
+    /// Gives dynamic definitions other values while its body is evaluated.
+    Binding,
     /// Checks that its body can't suspend.
     Atomic,
     /// Starts a task.
@@ -451,6 +469,7 @@ pub const BUILTINS: &[(&str, Builtin)] = {
         ("assert", Assert),
         ("dyn", Dyn),
         ("with-redefs", WithRedefs),
+        ("binding", Binding),
         ("atomic", Atomic),
         ("spawn", Spawn),
         ("with-scope", WithScope),
@@ -490,6 +509,7 @@ const INTERNAL: &[(&str, Builtin)] = &[
     ("fail-needs-itself", Builtin::Exact(Op::Fail(Unable::NeedsItself), 0)),
     ("fail-busy", Builtin::Exact(Op::Fail(Unable::Busy), 0)),
     ("fail-undelivered", Builtin::Exact(Op::Fail(Unable::Undelivered), 0)),
+    ("fail-limit", Builtin::Exact(Op::Fail(Unable::Limit), 0)),
     ("fail-no-task", Builtin::Exact(Op::Fail(Unable::NoTask), 0)),
     ("on-drop", Builtin::Exact(Op::OnDrop, 1)),
     ("array-fits", Builtin::Exact(Op::ArrayFits, 2)),
@@ -530,6 +550,12 @@ const INTERNAL: &[(&str, Builtin)] = &[
     ("scope-open", Builtin::Exact(Op::ScopeOpen, 0)),
     ("scope-close", Builtin::Exact(Op::ScopeClose, 1)),
     ("finally", Builtin::Exact(Op::Finally, 2)),
+    ("bound-place", Builtin::Exact(Op::BoundPlace, 0)),
+    ("bound", Builtin::Exact(Op::Bound, 1)),
+    ("bound-swap", Builtin::Exact(Op::BoundSwap, 2)),
+    ("bound-hide", Builtin::Exact(Op::BoundHide, 1)),
+    ("bound-show", Builtin::Exact(Op::BoundShow, 1)),
+    ("binds?", Builtin::Exact(Op::Binds(None), 0)),
 ];
 
 pub(crate) fn internal(name: &str) -> Option<Builtin> {
@@ -554,6 +580,7 @@ impl Builtin {
             | Builtin::Assert
             | Builtin::Dyn
             | Builtin::WithRedefs
+            | Builtin::Binding
             | Builtin::Atomic
             | Builtin::Spawn
             | Builtin::WithScope
@@ -630,6 +657,11 @@ impl Op {
                     | Op::ChannelGiven
             )
             || self.is_channel()
+    }
+
+    /// Whether it isn't an operation on scalars although its first operand can be one.
+    pub fn takes_any_type(self) -> bool {
+        matches!(self, Op::Hash | Op::SameKey | Op::Standard(_) | Op::Bound | Op::BoundSwap)
     }
 
     /// Whether it is an operation on a component's streams or futures.
@@ -743,6 +775,13 @@ impl Op {
             Op::AtomCompare => (&[ATOM, Any, Any], Prim(crate::types::Prim::Bool)),
             Op::Assert => (&[Prim(crate::types::Prim::Bool)], UNIT),
             Op::Fail(_) => (&[], Any),
+            Op::BoundPlace => (&[], TASK),
+            Op::Bound => (&[TASK], Option(&ATOM)),
+            Op::BoundSwap => (&[TASK, Option(&ATOM)], Option(&ATOM)),
+            Op::BoundHide => (&[Thunk(&Any, Some(false))], Thunk(&UNIT, Some(false))),
+            Op::BoundShow => (&[Thunk(&UNIT, Some(false))], Thunk(&Any, Some(false))),
+            Op::BoundKey(_) => (&[], Prim(crate::types::Prim::U64)),
+            Op::Binds(_) => (&[], BOOL),
             Op::OnDrop => (&[Thunk(&UNIT, Some(false))], Thunk(&UNIT, Some(false))),
             Op::ArrayFits => (&[ARRAY, INDEX], INDEX),
             Op::ArrayRoom | Op::ArrayFilled | Op::ChannelTaken => (&[ARRAY, INDEX], ARRAY),

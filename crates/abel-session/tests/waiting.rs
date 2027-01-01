@@ -352,6 +352,75 @@ fn async_imports_can_be_replaced() {
     }
 }
 
+const DYNAMIC: &str = "
+(def ^:dynamic *name* \"nobody\")
+(def ^:dynamic *names* [(str \"a\" 1)])
+(defn seen [] (str *name* (count *names*)))
+(defn ask [k] (let [before (seen)] (str before (source/fetch k) (seen))))
+(defn log-to [log] (defer (swap! log str (seen)) unit) (source/fetch \"d\"))";
+
+/// Whatever ends the wait, each task keeps what is bound for it, and the next form sees the
+/// definitions again.
+#[test]
+fn bindings_last_while_their_body_waits() {
+    let mut test = Test::with_app(DYNAMIC);
+    for (text, expected, calls) in [
+        ("(str (binding [*name* (str \"b\" 1)] (ask \"x\")) (ask \"y\"))",
+         "b11Xb11nobody1Ynobody1", 2),
+        ("(binding [*names* [(source/fetch \"n\") \"m\"]]
+            (str (ask \"x\") (binding [*name* (source/fetch \"i\")] (ask \"y\")) (ask \"z\")))",
+         "nobody2Xnobody2I2YI2nobody2Znobody2", 5),
+        // Tasks that overlap, whose calls aren't counted, and one that outlives the binding that it was started in.
+        ("(with-scope
+            (let [early (binding [*name* (str \"e\" 1)] (spawn (ask \"e\")))]
+              (par [a (binding [*name* (str \"a\" 1)] (ask \"a\"))
+                    b (binding [*names* []] (ask \"b\"))
+                    c (ask \"c\")]
+                (str a b c (join early) (seen)))))",
+         "a11Aa11nobody0Bnobody0nobody1Cnobody1e11Ee11nobody1", 0),
+        ("(binding [*name* (str \"o\" 1)]
+            (select [a (binding [*names* []] (ask \"a\"))] a [_ (source/fetch (source/fetch \"b\"))] \"b\"))",
+         "o10Ao10", 0),
+        ("(let [log (atom \"\")
+                t (spawn (binding [*name* (str \"t\" 1)] (log-to log)))]
+            (cancel t)
+            (str @log (seen)))",
+         "t11nobody1", 1),
+    ] {
+        // Those that overlap are stopped at some point between the calls.
+        for call in 1..=4 {
+            test.shared.interrupted.store(call, SeqCst);
+            test.calls();
+            let _ = test.eval(text);
+        }
+        test.shared.interrupted.store(0, SeqCst);
+        let (result, found) = match calls {
+            0 => (test.eval(text), 0),
+            _ => test.explore(text),
+        };
+        assert_eq!(result.unwrap(), format!("{expected:?} : string"), "{text}");
+        assert_eq!(found, calls, "{text}");
+        assert_eq!(test.eval("(seen)").unwrap(), "\"nobody1\" : string");
+        test.calls();
+    }
+    for text in [
+        "(binding [*name* (str \"t\" 1)] (nth *names* 7))",
+        "(binding [*name* (str \"t\" 1)] (source/fetch \"a\") (nth *names* 7))",
+        "(binding [*name* (str \"t\" 1)] (source/fetch \"bad\"))",
+        "(binding [*name* (str \"t\" 1)] (join (spawn (do (source/fetch \"a\") (nth *names* 7)))))",
+        "(binding [*name* (str \"t\" 1) *names* [(nth *names* 7)]] (seen))",
+    ] {
+        assert!(test.eval(text).is_err(), "{text}");
+        assert_eq!(test.eval("(ask \"a\")").unwrap(), "\"nobody1Anobody1\" : string", "{text}");
+    }
+    // What a form does at its end sees what was bound.
+    test.eval("(def log (atom \"\"))").unwrap();
+    test.eval("(defn fails [] (defer (swap! log str (seen)) unit) (source/fetch \"bad\"))")
+        .unwrap();
+    assert!(test.eval("(binding [*name* (str \"f\" 1)] (fails))").is_err());
+    assert_eq!(test.eval("@log").unwrap(), "\"f11\" : string");
+}
+
 /// It means the same in a component.
 #[test]
 fn async_imports_can_be_replaced_in_a_component() {
@@ -801,6 +870,76 @@ fn a_trap_ends_all_at_once() {
         }
         assert_eq!(test.calls(), 3);
     }
+}
+
+/// Others start as soon as one has ended, and none does after an interrupt or a failure.
+#[test]
+fn only_some_calls_of_pmap_go_on_at_once() {
+    let (mut test, gate) = with_gates();
+    let test = &mut test;
+    let run = |test: &mut Test, text: &str| eval_with_tasks(test, text);
+    run(test, "(def running (atom 0))").unwrap();
+    run(test, "(def most (atom 0))").unwrap();
+    run(
+        test,
+        "(defn ask [k]
+           (swap! running inc)
+           (swap! most max @running)
+           (let [answer (source/fetch k)] (swap! running dec) answer))",
+    )
+    .unwrap();
+    for limit in [1, 2, 4, 5, 9] {
+        let bind = |body: &str| format!("(binding [*pmap-limit* {limit}] {body})");
+        for interrupted in 0..=5 {
+            test.calls();
+            run(test, "(do (reset! running 0) (reset! most 0))").unwrap();
+            test.shared.interrupted.store(interrupted, SeqCst);
+            let all = "(reduce str (pmap ask [\"a\" \"b\" \"c\" \"d\" \"e\"]))";
+            match run(test, &bind(all)) {
+                Ok(result) => {
+                    assert_eq!((result, test.calls()), ("\"ABCDE\" : string".to_owned(), 5));
+                    let most = format!("{} : s64", limit.min(5));
+                    assert_eq!(run(test, "@most").unwrap(), most);
+                }
+                Err(error) => {
+                    assert!(interrupted > 0 && error == "error: interrupted\n", "{error}");
+                    // One can end, and another begin, before the interrupt is noticed.
+                    assert!(test.calls() <= interrupted + limit, "{limit} {interrupted}");
+                }
+            }
+            test.shared.interrupted.store(0, SeqCst);
+            // A call that was started as the interrupt came ends when others go on.
+            run(test, "(source/fetch \"k\")").unwrap();
+            assert_eq!(test.shared.active.load(SeqCst), 0);
+        }
+        test.calls();
+        let all =
+            "(pmap ask [\"bad\" \"b\" \"c\" \"d\" \"e\" \"f\" \"g\" \"h\" \"i\" \"j\" \"k\"])";
+        assert!(run(test, &bind(all)).is_err());
+        assert!(!test.session.has_tasks());
+        // While the first one waits, others can end.
+        assert!(test.calls() < 11);
+        failures(test);
+    }
+
+    run(test, "(def begun (atom 0))").unwrap();
+    run(test, "(defn waits [k] (swap! begun inc) (jobs/quick k))").unwrap();
+    run(
+        test,
+        "(def t (spawn (binding [*pmap-limit* 2]
+           (pmap waits [\"a\" \"b\" \"c\" \"d\" \"e\"]))))",
+    )
+    .unwrap();
+    for begun in [2, 3, 4, 5, 5] {
+        // What can go on does so meanwhile.
+        for _ in 0..5 {
+            run(test, "(source/fetch \"k\")").unwrap();
+        }
+        assert_eq!(run(test, "@begun").unwrap(), format!("{begun} : s64"));
+        gate.add_permits(1);
+    }
+    let all = "[\"A\" \"B\" \"C\" \"D\" \"E\"] : (Vec string)";
+    assert_eq!(run(test, "(join t)").unwrap(), all);
 }
 
 /// A replacement lasts as long as the task that made it, whatever happens to others.

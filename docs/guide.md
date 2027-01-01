@@ -496,6 +496,23 @@ user=> (match (upgrade link) (some town) @town (none) "gone")
 "Oslo"
 ```
 
+Some values are the same for most of a program and need to differ for a part of it, such as how much
+to fetch at a time. `^:dynamic` marks a definition that `binding` can change for everything that is
+called in its body:
+
+```clojure repl
+user=> (def ^:dynamic *currency* "EUR")
+; *currency* : string
+user=> (defn price [n] (str n " " *currency*))
+; price : (Fn [a] string)
+user=> (binding [*currency* "NOK"] (price 5))
+"5 NOK"
+user=> (price 5)
+"5 EUR"
+```
+
+Tasks that are started in the body see the new value too, and all others keep their own.
+
 ## Waiting
 
 Functions that wait look like all others. There is nothing like `await` to write, and nothing to
@@ -517,6 +534,14 @@ them are done. `pmap` does the same for a collection:
 user=> (par [a (brew "tea") b (brew "milk")] (str a " and " b))
 "hot tea and hot milk"
 user=> (pmap brew ["tea" "milk" "cocoa"])
+["hot tea" "hot milk" "hot cocoa"]
+```
+
+`pmap` makes at most 16 calls at once. The next one starts as soon as one ends, so a call must not
+wait for that of a later item. If a server allows fewer, or you want more, change `*pmap-limit*`:
+
+```clojure repl
+user=> (binding [*pmap-limit* 2] (pmap brew ["tea" "milk" "cocoa"]))
 ["hot tea" "hot milk" "hot cocoa"]
 ```
 
@@ -826,8 +851,8 @@ ok     shop.core-test/prices
 
 ## Differences from Clojure
 
-Most of what you know works: the syntax, `let`, `loop`, destructuring apart from what is said below,
-`->`, `for`, transducers, atoms, macros, and the names in the core library. This is what doesn't.
+Most of what you know works: the syntax, `let`, `loop`, `->`, `for`, transducers, atoms, macros, and
+the names in the core library. This is what doesn't.
 
 **Types are checked before anything runs.** You can use most code from a tutorial without writing a
 type, but a vector can't hold a number and a string. Use a record for things that belong together, a
@@ -857,6 +882,14 @@ error: expected `bool`, found `(Option number)`
   |     ^^^^^^^^^^^^^^^^^^^^^ this is `(Option number)`
   |      --- `get` returns an `Option`
   = Abel has no truthiness: compare the value explicitly
+```
+
+**`let` and parameters take only names.** There is no destructuring there. Patterns in `match` and
+`if-let` take apart tuples, records and variants:
+
+```clojure repl
+user=> (match (tuple 1 "one") (tuple n text) (str text n))
+"one1"
 ```
 
 **There are no exceptions.** Functions that can fail return a `Result`, and `?` passes failures on.
@@ -897,6 +930,9 @@ user=> (into [] (comp (map inc) (filter even?) (take 2)) (range 1000000))
 the like are as in Clojure, but one that Abel doesn't know is an error. A function's result type goes before its parameters.
 
 **A function has one parameter vector.** There are no functions with several arities.
+
+**`binding` needs no conveyance.** It works as in Clojure, and every task starts with what is bound
+where it is started. There is no `set!`, so put an atom in the definition if it must change.
 
 **There are no threads, refs, agents or `core.async`.** Atoms never retry, since only one task runs at
 a time. `spawn`, `par` and `select` take the place of `future`, `pmap` and `alt!`, and a function that
@@ -945,5 +981,6 @@ unit
 - `abel --help` lists all commands, and `abel run --help` what each can do.
 - The [README](../README.md) shows more of the libraries, one short example each.
 - [examples/math](../examples/math) is a project that implements a WIT world.
+- [examples/shop](../examples/shop) is an HTTP service with JSON, routes, middleware and tests.
 - [DESIGN.md](../DESIGN.md) explains why things are as they are, in detail.
 - [editors.md](editors.md) is about Emacs, VS Code and others.

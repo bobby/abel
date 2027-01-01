@@ -1,0 +1,5 @@
+(ns binding-definitions)
+
+(defn ^:dynamic *greet* [x] x)
+(deflazy ^:dynamic *later* 5)
+(defrecord ^:dynamic Thing [^s64 id])

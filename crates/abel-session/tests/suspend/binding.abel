@@ -1,0 +1,58 @@
+; What `binding` binds, in tasks that wait and are cancelled in any order. What a task does at
+; its end notes what it sees, which must be what was bound there.
+(ns suspend (:require ["demo:wait/source" :as source] ["demo:wait/log" :as log]))
+
+(def ^:dynamic *name* "nobody")
+(def ^:dynamic *names* [(str "a" 1)])
+
+(defn seen [] (str *name* (count *names*)))
+
+; What it returns, and what it notes, depends only on what is bound.
+(defn ask [expected]
+  (defer (log/note (if (= (seen) expected) "right" (str "wrong " (seen) expected))))
+  (let [before (seen)
+        answer (source/fetch "k")]
+    (str before answer (seen) ",")))
+
+(defn around []
+  (defer (log/note (if (= (seen) "nobody1") "right" (str "wrong " (seen)))))
+  (str (binding [*name* (str "b" 1)]
+         (str (ask "b11") (binding [*names* [(source/fetch "x") "y"]] (ask "b12")) (ask "b11")))
+       (ask "nobody1")))
+
+(defn together []
+  (binding [*name* (str "t" 1)]
+    (par [a (binding [*names* []] (ask "t10"))
+          b (ask "t11")
+          c (binding [*name* (str "c" 1)] (join (spawn (ask "c11"))))]
+      (str a b c (seen)))))
+
+(defn stops []
+  (with-scope
+    (let [t (binding [*name* (str "s" 1)]
+              (spawn (binding [*names* []] (ask "s10"))))]
+      (binding [*name* (source/fetch "u")]
+        (let [n (seen)]
+          (cancel t)
+          (str n (seen)))))))
+
+(defn chooses []
+  (binding [*names* ["1" "2"]]
+    (select [a (binding [*name* (str "l" 1)] (ask "l12"))] (str "one " (seen))
+            [b (ask "nobody2")] (str "one " (seen)))))
+
+; At most two calls go on at once.
+(defn limited []
+  (let [begun (atom 0)
+        ended (atom 0)
+        call (fn [n]
+               (swap! begun inc)
+               (log/note (if (<= @begun (+ @ended 2)) "right" "too many"))
+               (let [answer (source/fetch (str "p" n))]
+                 (swap! ended inc)
+                 (str answer *name*)))]
+    (str (binding [*pmap-limit* 2 *name* "-"] (pmap call (range 0 5))))))
+
+(defn ^:export run [n]
+  (let [result (match n 0 (around) 1 (together) 2 (stops) 3 (chooses) _ (limited))]
+    (if (= (seen) "nobody1") result "wrong at the end")))

@@ -14,6 +14,16 @@ Its sibling, [Suss](../suss), brings Clojure's semantics to WasmGC. Abel borrows
 Clojure's surface and its approach to state, but not its dynamic typing, and it
 does not promise Clojure compatibility.
 
+### Who it is for
+
+Anyone who writes components and likes a Lisp, whether or not they know Clojure. It is built as if
+many will use it, because that makes it better even if few do:
+
+- Everything that daily work needs is one command, `abel`: the session, tests, a formatter, a linter
+  and a language server. None of them needs to be installed or configured by itself.
+- Editors get their help through the Language Server Protocol, so none is left out.
+- Messages say what to write instead. The guide assumes no knowledge of types or of Clojure.
+
 ### Goals
 
 - Components that contain only the code they use.
@@ -586,6 +596,43 @@ compiler can see that, and a trap otherwise.
 A `def` entered at the REPL prompt has no such limits, so `(def user (fetch-user 1))`
 works there. In a file, the rule applies even when the REPL loads it.
 
+`binding` gives a definition that is marked as `^:dynamic` another value while its body is
+evaluated, as in Clojure:
+
+```clojure
+(def ^:dynamic *page-size* 50)
+
+(defn list-orders [] (fetch-page "orders" *page-size*))
+
+(binding [*page-size* 10] (list-orders))
+```
+
+- **Only a `def` can be dynamic**, and `binding` of anything else is an error that says so. A
+  reader sees from the definition that the value can differ, and all others cost nothing. The
+  asterisks are a convention, as in Clojure, and nothing checks them.
+- **The new value has the definition's type**, and is converted like an argument of that type.
+  All values are evaluated before any is bound, as in Clojure.
+- **A binding belongs to the task.** A task that starts has what is bound at that moment, and no
+  task sees what another one binds, also while the body waits. What was bound before comes back
+  when the body ends, when `?` leaves it, and when the task is cancelled. `defer` in the body sees
+  what the body does.
+- **A function value sees what is bound where it is called**, not where it was made. To keep a
+  value, name it with `let` first. Clojure differs only for lazy sequences, which Abel hasn't.
+- **The initializer of `deflazy` sees no bindings.** Its value is the same for all, so it can't
+  depend on who needs it first. Neither does a call of an export see what its caller has bound.
+- **A value with one owner can't be dynamic**, because all tasks that start in the body have it
+  too. Put it in a `Shared`.
+- `^:dynamic` keeps `(def *handler* (fn ...))` a value, so its type can have no variables.
+- After a trap in a session, the next form sees the definitions again. But what `defer` does at the
+  end of the form that failed can still see a binding of a function that can't suspend, because
+  such a function keeps no record of what it must do.
+
+What is bound is a list, and each task has a reference to its own in its block. Reading a
+dynamic definition looks for its number there. That takes about 400 instructions if something is
+bound, so a loop should read it once, before it begins. A component in which nothing binds a
+definition has neither the lists nor the search: reading it is then the same as for others. In a
+session, a definition that gets another type forgets what waiting tasks have bound.
+
 ### 3.8 Macros
 
 A macro is an Abel function from syntax to `(Result Syntax MacroError)`. Syntax
@@ -925,7 +972,7 @@ known type, so there any word that is a block's address counts as a reference.
   no more than at its busiest moment, except for gaps between blocks that are still in use.
 - An array or string that grows in place gets room for half as much again.
 - The allocator is written in WAT, and the compiler copies only the functions a module needs,
-  about 1 KB. Its state is in the first 1168 bytes of memory, which lets every module of a
+  about 1 KB. Its state is in the first 1176 bytes of memory, which lets every module of a
   session use its own copy. `runtime/layout.rs` says where everything is in the blocks that the
   runtime shares with the compiler and the session. The WAT uses the same constants by name.
 
@@ -1006,8 +1053,15 @@ Calls run in order unless the program asks otherwise.
   They can't use each other's names. All of them start. If `?` fails in one, the enclosing function returns
   that failure and the others are cancelled. If several have failed by then, the first in
   the source counts.
-- **`(pmap f coll)`** does this for a collection and keeps its order. All calls run at the
-  same time, without a limit.
+- **`(pmap f coll)`** does this for a collection and keeps its order. At most `*pmap-limit*`
+  calls go on at once, and the next one starts as soon as one ends. That is 16 unless `binding`
+  changes it (section 3.7), and less than 1 is a trap. 16 is a guess: more than one, and few
+  enough for most servers and for the files that a process may open. The number of processors
+  doesn't matter, because the calls mostly wait.
+  - The limit is for each `pmap`. If the calls use `pmap` too, both limits multiply.
+  - A call that waits for that of a later item can wait forever, because the later one may not
+    have started. Without a limit, it couldn't.
+  - For no limit, bind the number of items.
 
 `par` ends the scope of its tasks before the body begins, so the body is like that of `let`:
 what it starts belongs to the scope around it, and `recur` works there.
@@ -1019,7 +1073,7 @@ is still writing the body.
 
 Cancellation arrives only at suspension points. The task's live values are dropped,
 which releases memory and handles; pending reads, writes and calls are cancelled
-first. `with-redefs` puts back what it replaced.
+first. `with-redefs` and `binding` put back what was there before.
 
 `(defer cleanup...)` runs code of the program's own when the function or task that it is in
 ends: after its result is known, when `?` returns early, or when the task is cancelled. It is
@@ -1160,6 +1214,8 @@ its blocks:
 - A fiber belongs to a scope, which lists its fibers. The outermost scope is part of a *root*,
   of which there is one for each call of an async export, and one for a session. A root has one
   waitable set for all its fibers, made when one first waits, and a queue of those that can go on.
+- A fiber also refers to what `binding` has bound in it. The code of a new one begins by taking
+  over what is bound where it is started. Both only happen in a program that uses `binding`.
 - A table says which fiber waits for the call with a given handle. Handles are small numbers.
 - What must happen even if a task is cancelled, such as closing a scope, is a *guard*: a frame
   with a function to call at the end. The library is written with one internal function for
@@ -1494,7 +1550,8 @@ It follows Ring. A handler is a function from a request to a response, both of t
 
 - `^:http-handler` exports the function as `wasi:http/handler`, which `wasmtime serve` and
   other hosts call. It can also mark a `def` whose value is a function, such as the result of
-  middleware. A handler can also return a `Result` whose error is WASI's `error-code`.
+  middleware, unless that function uses an import: values in files are computed before imports can
+  be called. A handler can also return a `Result` whose error is WASI's `error-code`.
 - Requests and responses are ordinary values, so a handler can be called at the REPL and in
   tests: `(app (http/->request :get "/users?id=1"))`. `->request` takes a URL or only a path,
   and is also how requests for the client are built.
@@ -1979,5 +2036,15 @@ checks need no import and work in any code.
 - Cleanup that waits, such as flushing a stream when a task is cancelled, and cleanup that
   belongs to a value and runs when that is dropped.
 - Named scopes, for starting a task in an outer scope.
-- A limit for `pmap`.
-- Anonymous records, for data that doesn't deserve a named type. Reconsider after M3.
+- Packages that are downloaded. `:deps` has directories only.
+
+These were considered and rejected, after the service in `examples/shop` was written without them:
+
+- **Anonymous records.** Only two of its records had a name just because they needed one, at a line
+  or two each. Exact structural types or row polymorphism would reach into inference, printing,
+  memory layout and WIT for that.
+- **Functions with several arities in programs.** Nothing there needed one. It isn't clear what such
+  a name means as a function value. The library has some, which the compiler resolves.
+- **Choosing an implementation by the type that is expected**, as in Rust's `Default` or Haskell's
+  `Read`. A macro that sees the types of a record's fields derives a decoder, as `defjson` does.
+  What remains is that the decoder must be named.

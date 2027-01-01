@@ -1,0 +1,13 @@
+error: a `Token` can't be a dynamic definition
+ --> binding_owned.abel:4:16
+4 | (def ^:dynamic *token* (->Token 1))
+  |                ^^^^^^^
+  = it has one owner, but what `binding` binds can have several
+  = use a `(Shared Token)` instead
+
+error: a `(Option Token)` can't be a dynamic definition
+ --> binding_owned.abel:5:16
+5 | (def ^:dynamic *tokens* (some (->Token 1)))
+  |                ^^^^^^^^
+  = it has one owner, but what `binding` binds can have several
+  = use a `(Shared (Option Token))` instead

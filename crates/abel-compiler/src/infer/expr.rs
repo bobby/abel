@@ -376,6 +376,13 @@ impl<'a> Engine<'a> {
                 self.declared(value, ty, state.value_type(*held));
                 ty
             }
+            ExprKind::Bound(id, value) => {
+                let (state, def) = (self.state, self.state.def(*id));
+                let ty = state.value_type(*id);
+                let to = self.fixed(ty, def.span, format!("`{}` is `{ty}`", def.name));
+                self.declared(value, to, ty);
+                to
+            }
             ExprKind::Steady(inner, head, why) => {
                 let outer = self.steady.replace((*head, *why));
                 let ty = self.expr(inner);

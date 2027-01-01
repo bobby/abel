@@ -9,7 +9,7 @@ const CLOSING = { "(": ")", "[": "]", "{": "}" };
 // Forms whose contents are indented by two, however many are on the first line. The Emacs mode
 // has the same rules.
 const BODIES = new Set(
-  "as-> assert case comment cond cond-> cond->> condp def deflazy defer defmacro defn defprotocol defrecord deftest defvariant do doseq dotimes doto extend fn for if if-let if-not let loop match ns par select spawn testing when when-let when-not while with-redefs with-scope finally".split(" "),
+  "as-> assert binding case comment cond cond-> cond->> condp def deflazy defer defmacro defn defprotocol defrecord deftest defvariant do doseq dotimes doto extend fn for if if-let if-not let loop match ns par select spawn testing when when-let when-not while with-redefs with-scope finally".split(" "),
 );
 
 /**

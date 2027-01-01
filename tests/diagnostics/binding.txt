@@ -1,0 +1,61 @@
+error: `limit` isn't dynamic, so `binding` can't change it
+ --> binding.abel:9:32
+3 | (def limit 16)
+  |      ----- add `^:dynamic` here: `(def ^:dynamic limit ...)`
+  ...
+9 | (defn not-dynamic [] (binding [limit 4] limit))
+  |                                ^^^^^
+
+error: `binding` needs the names of dynamic definitions
+  --> binding.abel:10:27
+10 | (defn local [x] (binding [x 4] x))
+   |                           ^
+   = use `let` to name a value
+
+error: `twice` isn't dynamic, so `binding` can't change it
+  --> binding.abel:11:29
+11 | (defn function [] (binding [twice (fn [x] x)] (twice 1)))
+   |                             ^^^^^
+   = a dynamic function is defined as `(def ^:dynamic twice (fn [...] ...))`
+
+error: `later` isn't dynamic, so `binding` can't change it
+  --> binding.abel:12:25
+12 | (defn lazy [] (binding [later 4] later))
+   |                         ^^^^^
+   = only what `def` defines can be dynamic
+
+error: unknown name `*other*`
+  --> binding.abel:13:28
+13 | (defn unknown [] (binding [*other* 4] 1))
+   |                            ^^^^^^^
+
+error: `binding` needs the names of dynamic definitions
+  --> binding.abel:14:28
+14 | (defn literal [] (binding [5 4] 1))
+   |                            ^
+   = use `let` to name a value
+
+error: `binding` needs a vector of bindings
+  --> binding.abel:15:20
+15 | (defn no-vector [] (binding *limit* 1))
+   |                    ^^^^^^^^^^^^^^^^^^^
+
+error: this binding has no value
+  --> binding.abel:16:29
+16 | (defn no-value [] (binding [*limit*] 1))
+   |                             ^^^^^^^
+
+error: expected `s64`, found `string`
+  --> binding.abel:17:39
+ 4 | (def ^:dynamic *limit* 16)
+   |                ------- `*limit*` is `s64`
+   ...
+17 | (defn wrong-type [] (binding [*limit* "4"] *limit*))
+   |                                       ^^^ this is `string`
+
+error: `waits` can't suspend, but it calls `binding`, which may
+  --> binding.abel:18:21
+18 | (defn waits ^s64 [] (binding [*limit* 4] (join (spawn *limit*))))
+   |              --- declared `s64` here, without `~>`
+   |                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `binding` may suspend
+   = write the result as `^(~> s64)` if it may suspend

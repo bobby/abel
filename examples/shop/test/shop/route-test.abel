@@ -1,0 +1,33 @@
+(ns shop.route-test
+  (:require [abel.test :refer [deftest is testing]]
+            [abel.http :as http]
+            [shop.route :as route :refer [route]]))
+
+(defn ^:private find-in ^(route/Match string) [^Keyword method ^string url]
+  (route/find-route [(route :get "/items" "list")
+                     (route :post "/items" "add")
+                     (route :get "/items/:id" "show")
+                     (route :get "/:a/x/:b" "two")]
+                    (http/->request method url)))
+
+(deftest routes
+  (is (= (route/found "list" {}) (find-in :get "/items?tag=hot")))
+  (is (= (route/found "add" {}) (find-in :post "/items")))
+  (is (= (route/found "show" {"id" "a b/c"}) (find-in :get "/items/a%20b%2Fc")))
+  (is (= (route/found "two" {"a" "1" "b" "2"}) (find-in :get "/1/x/2")))
+  (is (= (route/no-method [:get :post]) (find-in :delete "/items")))
+  (is (= (route/no-path) (find-in :get "/items/1/2")))
+  (is (= (route/no-path) (find-in :get "/"))))
+
+(deftest addresses
+  (is (= "æ+" (route/decode "%C3%a6+")))
+  (testing "what isn't valid stays"
+    (is (= "%" (route/decode "%")))
+    (is (= "%4" (route/decode "%4")))
+    (is (= "%zz%" (route/decode "%zz%")))
+    (is (= "%ff" (route/decode "%ff")))))
+
+(deftest parameters
+  (is (= {"a" "1" "b" "x y&" "c" ""}
+         (route/query-params (http/->request :get "/?a=0&a=1&&b=x+y%26&c"))))
+  (is (= {} (route/query-params (http/->request :get "/")))))

@@ -1,0 +1,87 @@
+(ns shop.core-test
+  (:require [abel.test :refer [deftest is testing]]
+            [abel.http :as http]
+            [abel.time :as time]
+            [shop.core :as shop]))
+
+(def ^:private tea
+  (str "{\"name\":\"tea\",\"price\":{\"cents\":450,\"currency\":\"EUR\"},"
+       "\"tags\":[\"hot\"],\"note\":null}"))
+
+(def ^:private milk
+  (str "{\"name\":\"milk\",\"price\":{\"cents\":120,\"currency\":\"EUR\"},"
+       "\"tags\":[],\"note\":\"cold\"}"))
+
+(defn ^:private ask "The status and the body of an answer."
+  ^(~> (Tuple u16 string)) [^Keyword method ^string url ^string content]
+  (let [response (shop/app (http/body (http/->request method url) content))]
+    (tuple (:status response)
+           (match (http/body-string response) (ok text) text (err _) "broke off"))))
+
+(defn ^:private fill ^(~> unit) []
+  (shop/clear)
+  (ask :post "/items" tea)
+  (ask :post "/items" milk)
+  unit)
+
+(deftest items
+  (shop/clear)
+  (is (= (tuple 200 "[]") (ask :get "/items" "")))
+  (is (= (tuple 201 (str "{\"id\":1,\"item\":" tea "}")) (ask :post "/items" tea)))
+  (is (= (tuple 201 (str "{\"id\":2,\"item\":" milk "}")) (ask :post "/items" milk)))
+  (is (= (tuple 200 (str "[{\"id\":1,\"item\":" tea "},{\"id\":2,\"item\":" milk "}]"))
+         (ask :get "/items" "")))
+  (is (= (tuple 200 (str "[{\"id\":1,\"item\":" tea "}]")) (ask :get "/items?tag=hot" "")))
+  (is (= (tuple 200 (str "{\"id\":1,\"item\":" milk "}")) (ask :put "/items/1" milk)))
+  (is (= (tuple 200 (str "{\"id\":1,\"item\":" milk "}")) (ask :get "/items/1" "")))
+  (is (= (tuple 204 "") (ask :delete "/items/1" "")))
+  (is (= (tuple 404 "{\"error\":\"there is no item 1\"}") (ask :get "/items/1" "")))
+  (testing "numbers aren't used again"
+    (ask :delete "/items/2" "")
+    (is (= (tuple 201 (str "{\"id\":3,\"item\":" tea "}")) (ask :post "/items" tea)))))
+
+(deftest headers
+  (shop/clear)
+  (let [response (shop/app (http/body (http/->request :post "/items") tea))]
+    (is (= (some "/items/1") (http/get-header response "location")))
+    (is (= (some "application/json") (http/get-header response "content-type")))))
+
+(deftest mistakes-of-clients
+  (fill)
+  (is (= (tuple 400 "{\"error\":\"byte 0: this isn't JSON\"}") (ask :post "/items" "tea")))
+  (is (= (tuple 400 "{\"error\":\"price: expected an object\"}")
+         (ask :post "/items" "{\"name\":\"tea\"}")))
+  (is (= (tuple 400 "{\"error\":\"tags[1]: expected a string\"}")
+         (ask :put "/items/1"
+              "{\"name\":\"\",\"price\":{\"cents\":1,\"currency\":\"\"},\"tags\":[\"a\",2]}")))
+  (is (= (tuple 404 "{\"error\":\"`tea` is not the number of an item\"}")
+         (ask :get "/items/tea" "")))
+  (is (= (tuple 404 "{\"error\":\"there is nothing at /tea\"}") (ask :get "/tea" "")))
+  (is (= (tuple 405 "{\"error\":\"this can't be done here\"}") (ask :patch "/items" ""))))
+
+(deftest lines
+  (fill)
+  (is (= (tuple 200 (str "{\"id\":1,\"item\":" tea "}\n{\"id\":2,\"item\":" milk "}\n"))
+         (ask :get "/export" "")))
+  (testing "a client that leaves early"
+    (match (shop/app (http/->request :get "/export")) _ unit)
+    (is (= 200 (:status (shop/app (http/->request :get "/export")))))))
+
+(defn ^:private rates "Stands in for the other service." ^(~> http/Response) [^http/Request request]
+  (match (:uri request)
+    "/EUR/NOK" (http/response "{\"rate\": 11.5}")
+    "/EUR/XXX" (http/response "no rate")
+    "/EUR/SEK" (do (time/sleep (time/minutes 1)) (http/response "late"))
+    _ (http/not-found "")))
+
+(deftest other-currencies
+  (fill)
+  (binding [shop/*send* (some (fn [request] (ok (rates request))))]
+    (is (= (tuple 200 "{\"cents\":5175,\"currency\":\"NOK\"}") (ask :get "/items/1/price/NOK" "")))
+    (is (= (tuple 502 "{\"error\":\"the rates are not available\"}")
+           (ask :get "/items/1/price/XXX" "")))
+    (is (= (tuple 502 "{\"error\":\"the rates are not available\"}")
+           (ask :get "/items/1/price/USD" "")))
+    (is (= (tuple 504 "{\"error\":\"the rates took too long\"}")
+           (ask :get "/items/1/price/SEK" "")))
+    (is (= (tuple 404 "{\"error\":\"there is no item 7\"}") (ask :get "/items/7/price/NOK" "")))))

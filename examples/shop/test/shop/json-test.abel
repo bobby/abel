@@ -1,0 +1,72 @@
+(ns shop.json-test
+  (:require [abel.test :refer [deftest is testing]]
+            [shop.json :as json]))
+
+(defn ^:private again "Reads a text and writes what it found."
+  ^(Result string json/Problem) [^string text]
+  (ok (json/write (? (json/read text)))))
+
+(deftest texts-that-stay-the-same
+  (doseq [text ["null" "true" "false" "0" "-12" "1.5" "9223372036854775807" "\"\"" "\"tea\""
+                "[]" "{}" "[1,[2,[]],{\"a\":null}]" "{\"b\":1,\"a\":{\"c\":[true]}}"
+                "\"a\\\"b\\\\c\\nd\"" "\"æ – 🍵\""]]
+    (is (= (ok text) (again text)))))
+
+(deftest other-ways-to-write-the-same
+  (is (= (ok "{\"a\":[1,2]}") (again " {\n\t\"a\" : [ 1 , 2 ]\r\n} ")))
+  (is (= (ok "\"/ A é 🍵 \\u0001\\u001f\"")
+         (again "\"\\/ \\u0041 \\u00E9 \\uD83C\\udf75 \\u0001\\u001f\"")))
+  (testing "numbers"
+    (is (= (ok (json/number 100000.0)) (json/read "1e5")))
+    (is (= (ok (json/number -0.0015)) (json/read "-1.5E-3")))
+    (is (= (ok (json/number 9223372036854775808.0)) (json/read "9223372036854775808")))))
+
+(deftest what-is-not-json
+  (doseq [text ["" " " "nul" "nulL" "True" "01" "-" "1." ".5" "1e" "1e+" "+1" "0x10" "NaN" "'a'"
+                "\"a" "\"a\nb\"" "\"\\x\"" "\"\\u12g4\"" "\"\\ud800\"" "\"\\ud800\\u0041\""
+                "\"\\udc00\"" "[1" "[1,]" "[,1]" "[1 2]" "{" "{a:1}" "{\"a\"}" "{\"a\":}"
+                "{\"a\":1,}" "1 2" "[]]"]]
+    (is (err? (json/read text))))
+  (is (= (err (json/->Problem "byte 5" "expected `,` or `]`")) (json/read "[1, 2")))
+  (testing "too deep"
+    (is (ok? (json/read (str (apply-times "[" 100) (apply-times "]" 100)))))
+    (is (err? (json/read (apply-times "[" 100000))))))
+
+(defn ^:private apply-times ^string [^string text ^s64 count]
+  (loop [all "" left count] (if (= left 0) all (recur (str all text) (- left 1)))))
+
+(deftest numbers-that-json-has-not
+  (is (= "[null,null]" (json/write [(/ 1.0 0.0) (/ 0.0 0.0)]))))
+
+(deftest values
+  (is (= "{\"name\":\"tea\",\"tags\":[\"hot\"],\"note\":null}"
+         (json/write (json/fields "name" "tea" "tags" ["hot"]
+                                  "note" (if false (some "x") (none)))))))
+
+(defn ^:private decode
+  ^(Result a json/Problem) [^string text ^(Fn [json/Json] (Result a json/Problem)) decoder]
+  (decoder (? (json/read text))))
+
+(deftest decoding
+  (let [text "{\"a\":{\"b\":[1,2,\"x\"]},\"c\":null}"
+        in (fn [^string name] (fn [json] (json/field json name (json/as-option json/as-int))))]
+    (is (= (err (json/->Problem "a.b[2]" "expected a whole number"))
+           (decode text (fn [json]
+                          (json/field json "a"
+                            (fn [a] (json/field a "b" (json/as-vec json/as-int))))))))
+    (is (= (ok (none)) (decode text (in "c"))))
+    (is (= (ok (none)) (decode text (in "d"))))
+    (is (= (err (json/->Problem "d" "expected a string"))
+           (decode text (fn [json] (json/field json "d" json/as-string)))))))
+
+(json/defjson Size [^f64 width ^bool exact])
+
+(json/defjson Box [^string name ^(Vec Size) sizes ^(Option Size) lid])
+
+(deftest records
+  (let [text "{\"name\":\"a\",\"sizes\":[{\"width\":1.5,\"exact\":true}],\"lid\":null}"
+        box (->Box "a" [(->Size 1.5 true)] (none))]
+    (is (= text (json/write box)))
+    (is (= (ok box) (decode text Box-from-json)))
+    (is (= (err (json/->Problem "sizes[0].width" "expected a number"))
+           (decode "{\"name\":\"a\",\"sizes\":[{}]}" Box-from-json)))))

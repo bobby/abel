@@ -146,3 +146,22 @@
     (if (< i 2000)
       (let [^Shape s (->Square i)] (recur (inc i) (+ total (* (width s) (height s)))))
       total)))
+
+; What nothing binds costs what any other definition does.
+(def ^:dynamic *unbound* 3)
+(def ^:dynamic *first* 1)
+(def ^:dynamic *rate* 3)
+
+(defn ^:export bound-never []
+  (loop [i 0 total 0] (if (< i 10000) (recur (inc i) (+ total *unbound*)) total)))
+
+(defn add-rates [] (loop [i 0 total 0] (if (< i 10000) (recur (inc i) (+ total *rate*)) total)))
+
+(defn ^:export bound-elsewhere [] (add-rates))
+(defn ^:export bound-read [] (binding [*rate* 4] (add-rates)))
+; The last of two
+(defn ^:export bound-second [] (binding [*first* 2 *rate* 4] (add-rates)))
+
+(defn ^:export bound-often []
+  (loop [i 0 total 0]
+    (if (< i 2000) (recur (inc i) (+ total (binding [*rate* i] *rate*))) total)))

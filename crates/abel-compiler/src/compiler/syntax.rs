@@ -141,6 +141,11 @@ pub(super) fn test_mark(form: &Form) -> Option<Span> {
     crate::meta::find_mark(form.list()?.get(1)?, "test")
 }
 
+/// The mark of a definition that `binding` can give another value.
+pub(super) fn dynamic_mark(form: &Form) -> Option<Span> {
+    crate::meta::find_mark(form.list()?.get(1)?, "dynamic")
+}
+
 /// A mark that exports a definition through one of Abel's libraries.
 pub(super) struct Entry {
     pub(super) mark: &'static str,
@@ -352,6 +357,15 @@ pub(super) fn def_syntax(form: &Form) -> std::result::Result<DefSyntax<'_>, Diag
         rest = &rest[1..];
     }
     let export = export_mark(name_form)?;
+    if let Some(mark) = dynamic_mark(form)
+        && keyword != "def"
+    {
+        let diagnostic = Diagnostic::at(mark, "only `def` can make a dynamic definition", "");
+        return Err(match keyword {
+            "defn" => diagnostic.note(format!("write `(def ^:dynamic {name} (fn [...] ...))`")),
+            _ => diagnostic,
+        });
+    }
     let ty = annotation_form(name_form)?;
     let (parts, implementations) = match is_type {
         true => rest.split_at(implementations_start(keyword, rest)),
@@ -386,7 +400,8 @@ pub(super) fn def_syntax(form: &Form) -> std::result::Result<DefSyntax<'_>, Diag
     } else {
         match rest {
             [init] if keyword == "deflazy" => Content::Lazy(ty, init),
-            [init] if head(init) == Some("fn") => {
+            // As a function it would have no value that something else can take the place of.
+            [init] if head(init) == Some("fn") && dynamic_mark(form).is_none() => {
                 let mut rest = &init.list().unwrap()[1..];
                 // `(fn name [..] ..)` may call itself by either name.
                 if rest.first().and_then(Form::name) == Some(name) {

@@ -48,3 +48,13 @@
 ;=> [2 3] : (Vec s64)
 (count (pmap (fn [x] (* x x)) (range 1000)))
 ;=> 1000 : s64
+
+; How many go on at once. Tests in Rust count them.
+(tuple (binding [*pmap-limit* 1] (pmap inc [1 2 3])) (binding [*pmap-limit* 2] (pmap inc [1 2 3])))
+;=> (tuple [2 3 4] [2 3 4]) : (Tuple (Vec s64) (Vec s64))
+*pmap-limit*
+;=> 16 : s64
+(binding [*pmap-limit* 0] (pmap inc [1 2 3]))
+;=> trap: `*pmap-limit*` must be at least 1
+(binding [*pmap-limit* -1] (pmap inc [1]))
+;=> trap: `*pmap-limit*` must be at least 1

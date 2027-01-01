@@ -785,6 +785,8 @@ impl Session {
         }
         self.set_word(state::FIBER, 0);
         self.set_word(state::ROOT, 0);
+        self.set_word(state::BOUND, 0);
+        self.set_word(state::STOPPED, 0);
         self.set_word(state::RECOVERIES, self.word(state::RECOVERIES).wrapping_add(1));
         if self.fibers().iter().any(|fiber| fiber.leaf == 0) {
             // Their code needs valid memory.
@@ -1260,6 +1262,8 @@ impl Session {
             }
         };
         let value = value.expect("only the session cancels calls");
+        // An interrupt that came with it must not stop this. It is noticed after it.
+        self.store.set_epoch_deadline(1);
         let [event, code] = write_result(self.store.as_context_mut(), call, value)?;
         let deliver = self.store.data().support.unwrap().deliver;
         self.step(deliver, &[event, call as i32, code]).map(Some)

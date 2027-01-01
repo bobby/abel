@@ -1,0 +1,7 @@
+(ns shop.item
+  "What the shop sells."
+  (:require [shop.json :as json]))
+
+(json/defjson Price [^s64 cents ^string currency])
+
+(json/defjson Item [^string name ^Price price ^(Vec string) tags ^(Option string) note])
