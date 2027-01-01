@@ -447,7 +447,7 @@ session. See [docs/editors.md](docs/editors.md).
 ## How Abel was made
 
 Bobby Calderwood decides what Abel is and what comes next. Most of its code, tests and documentation
-were written by Claude, an AI model, at his direction, starting in December 2026. Commits that Claude
+were written by Claude, an AI model, under that direction, starting in December 2026. Commits that Claude
 worked on name it as a co-author, and the issues record what was decided and why.
 
 ## Development
