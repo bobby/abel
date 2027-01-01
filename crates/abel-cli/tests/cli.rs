@@ -254,6 +254,20 @@ fn the_example_passes_its_tests() {
     assert!(text.ends_with(" passed, 0 failed\n"), "{text}");
 }
 
+#[test]
+fn the_service_works() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/shop");
+    let run = |args: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_abel"));
+        stdout(command.args(args).current_dir(&root).output().unwrap())
+    };
+    let tea = r#"{"name":"tea","price":{"cents":450,"currency":"EUR"},"tags":[]}"#;
+    let answer = run(&["run", "--", "post", "/items", tea]);
+    assert!(answer.starts_with("201\n{\"id\":1,"), "{answer}");
+    let text = run(&["test"]);
+    assert!(text.ends_with(" passed, 0 failed\n"), "{text}");
+}
+
 const SHOP_WIT: &str = "package demo:shop;
 interface clock { now: func() -> u64; later: async func() -> u64; }
 world shop { import clock; export age: func(born: u64) -> u64; }";

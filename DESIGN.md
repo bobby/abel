@@ -1540,7 +1540,8 @@ It follows Ring. A handler is a function from a request to a response, both of t
 
 - `^:http-handler` exports the function as `wasi:http/handler`, which `wasmtime serve` and
   other hosts call. It can also mark a `def` whose value is a function, such as the result of
-  middleware. A handler can also return a `Result` whose error is WASI's `error-code`.
+  middleware, unless that function uses an import: values in files are computed before imports can
+  be called. A handler can also return a `Result` whose error is WASI's `error-code`.
 - Requests and responses are ordinary values, so a handler can be called at the REPL and in
   tests: `(app (http/->request :get "/users?id=1"))`. `->request` takes a URL or only a path,
   and is also how requests for the client are built.

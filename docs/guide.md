@@ -851,8 +851,8 @@ ok     shop.core-test/prices
 
 ## Differences from Clojure
 
-Most of what you know works: the syntax, `let`, `loop`, destructuring apart from what is said below,
-`->`, `for`, transducers, atoms, macros, and the names in the core library. This is what doesn't.
+Most of what you know works: the syntax, `let`, `loop`, `->`, `for`, transducers, atoms, macros, and
+the names in the core library. This is what doesn't.
 
 **Types are checked before anything runs.** You can use most code from a tutorial without writing a
 type, but a vector can't hold a number and a string. Use a record for things that belong together, a
@@ -882,6 +882,14 @@ error: expected `bool`, found `(Option number)`
   |     ^^^^^^^^^^^^^^^^^^^^^ this is `(Option number)`
   |      --- `get` returns an `Option`
   = Abel has no truthiness: compare the value explicitly
+```
+
+**`let` and parameters take only names.** There is no destructuring there. Patterns in `match` and
+`if-let` take apart tuples, records and variants:
+
+```clojure repl
+user=> (match (tuple 1 "one") (tuple n text) (str text n))
+"one1"
 ```
 
 **There are no exceptions.** Functions that can fail return a `Result`, and `?` passes failures on.
@@ -973,5 +981,6 @@ unit
 - `abel --help` lists all commands, and `abel run --help` what each can do.
 - The [README](../README.md) shows more of the libraries, one short example each.
 - [examples/math](../examples/math) is a project that implements a WIT world.
+- [examples/shop](../examples/shop) is an HTTP service with JSON, routes, middleware and tests.
 - [DESIGN.md](../DESIGN.md) explains why things are as they are, in detail.
 - [editors.md](editors.md) is about Emacs, VS Code and others.

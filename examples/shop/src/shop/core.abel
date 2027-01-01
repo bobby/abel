@@ -1,0 +1,187 @@
+(ns shop.core
+  "A shop as an HTTP service with JSON."
+  (:require [abel.cli :as cli]
+            [abel.http :as http]
+            [abel.time :as time]
+            [shop.item :as item]
+            [shop.json :as json]
+            [shop.route :as route :refer [route]]
+            ["wasi:http/types@0.3.0" :as wasi]))
+
+;;; Failures
+
+(defrecord Failure
+  "Why a request can't be answered as the client wished."
+  [^u16 status ^string message])
+
+(defn ^:private invalid ^Failure [^json/Problem problem]
+  (->Failure 400 (if (= (:place problem) "")
+                   (:message problem)
+                   (str (:place problem) ": " (:message problem)))))
+
+(defn ^:private answer "A response with a value as JSON." ^http/Response [^u16 status value]
+  (-> (http/response (json/write value))
+      (http/status status)
+      (http/content-type "application/json")))
+
+;;; State
+
+;; An item, and the number that it has in the shop.
+(json/defjson Entry [^s64 id ^item/Item item])
+
+(defrecord Stock [^s64 last-id ^(Map s64 item/Item) items])
+
+(def stock (atom (->Stock 0 {})))
+
+(defn clear "Removes everything from the shop." ^unit []
+  (reset! stock (->Stock 0 {}))
+  unit)
+
+(defn ^:private entries "All items, ordered by number." ^(Vec Entry) []
+  (->> (:items @stock)
+       (map (fn [pair] (match pair (tuple id item) (->Entry id item))))
+       (sort-by (fn [^Entry entry] (:id entry)))))
+
+;;; Handlers
+
+(defrecord Call
+  "A request with the parameters of its path."
+  [^http/Request request ^(Map string string) params])
+
+(defn ^:private find-entry ^(Result Entry Failure) [^Call call]
+  (let [text (get (:params call) "id" "")
+        ^(Result s64 ReadError) id (read-string text)
+        id (? id (fn [_] (->Failure 404 (str "`" text "` is not the number of an item"))))]
+    (match (get (:items @stock) id)
+      (some item) (ok (->Entry id item))
+      (none) (err (->Failure 404 (str "there is no item " id))))))
+
+(defn ^:private read-item ^(~> (Result item/Item Failure)) [^Call call]
+  (let [text (? (http/body-string (:request call))
+                (fn [_] (->Failure 400 "the request broke off")))]
+    (ok (? (item/Item-from-json (? (json/read text) invalid)) invalid))))
+
+(defn ^:private list-items ^(Result http/Response Failure) [^Call call]
+  (let [tag (get (route/query-params (:request call)) "tag")]
+    (ok (answer 200
+          (match tag
+            (some tag) (filter (fn [^Entry entry] (any? (fn [t] (= t tag)) (:tags (:item entry))))
+                               (entries))
+            (none) (entries))))))
+
+(defn ^:private add-item ^(~> (Result http/Response Failure)) [^Call call]
+  (let [item (? (read-item call))
+        now (swap! stock (fn [stock]
+                           (let [id (+ (:last-id stock) 1)]
+                             (->Stock id (assoc (:items stock) id item)))))
+        id (:last-id now)]
+    (ok (http/header (answer 201 (->Entry id item)) "location" (str "/items/" id)))))
+
+(defn ^:private show-item ^(Result http/Response Failure) [^Call call]
+  (ok (answer 200 (? (find-entry call)))))
+
+(defn ^:private change-item ^(~> (Result http/Response Failure)) [^Call call]
+  (let [item (? (read-item call))
+        entry (? (find-entry call))]
+    (swap! stock (fn [^Stock stock]
+                   (assoc stock :items (assoc (:items stock) (:id entry) item))))
+    (ok (answer 200 (assoc entry :item item)))))
+
+(defn ^:private remove-item ^(Result http/Response Failure) [^Call call]
+  (let [entry (? (find-entry call))]
+    (swap! stock (fn [^Stock stock] (assoc stock :items (dissoc (:items stock) (:id entry)))))
+    (ok (http/status (http/response unit) 204))))
+
+(def ^:dynamic ^(Option (Fn [http/Request] (~> (Result http/Response wasi/error-code)))) *send*
+  "What sends requests in place of `http/request`. Tests bind it."
+  (none))
+
+(defn ^:private ask-rate
+  "Asks another service for the rate between two currencies. It answers `{\"rate\": 11.7}`."
+  ^(~> (Result http/Response wasi/error-code)) [^string from ^string to]
+  (let [server (or-else (cli/env "RATES") "http://localhost:8081")
+        request (http/->request :get (str server "/" from "/" to))]
+    (match *send*
+      (some send) (send request)
+      (none) (http/request request))))
+
+(defn ^:private unavailable "What any problem with the rates is to a client." ^Failure [_]
+  (->Failure 502 "the rates are not available"))
+
+(defn ^:private price-in "The price of an item in another currency."
+  ^(~> (Result http/Response Failure)) [^Call call]
+  (let [entry (? (find-entry call))
+        price (:price (:item entry))
+        to (? (ok-or (get (:params call) "currency") (->Failure 400 "which currency?")))
+        response (select
+                   [response (ask-rate (:currency price) to)] (? response unavailable)
+                   [_ (time/sleep (time/seconds 2))]
+                     (? (err (->Failure 504 "the rates took too long"))))
+        _ (? (if (= (:status response) 200) (ok unit) (err (unavailable unit))))
+        text (? (http/body-string response) unavailable)
+        rate (? (json/field (? (json/read text) unavailable) "rate" json/as-number) unavailable)
+        cents (s64 (floor (+ (* (f64 (:cents price)) rate) 0.5)))]
+    (ok (answer 200 (item/->Price cents to)))))
+
+(defn ^:private write-lines ^(~> unit) [^(Writer u8) writer ^(Vec Entry) entries]
+  (loop [i 0]
+    (when (and (< i (count entries))
+               (write! writer (bytes (str (json/write (nth entries i)) "\n"))))
+      (recur (+ i 1))))
+  (close! writer))
+
+(defn ^:private export "All items as a stream, with one in each line."
+  ^(~> (Result http/Response Failure)) [^Call call]
+  (match (stream)
+    (tuple writer reader)
+      (do (spawn (write-lines writer (entries)))
+          (ok (http/content-type (http/response reader) "application/x-ndjson")))))
+
+(defn ^:private routes []
+  [(route :get "/items" list-items)
+   (route :post "/items" add-item)
+   (route :get "/items/:id" show-item)
+   (route :put "/items/:id" change-item)
+   (route :delete "/items/:id" remove-item)
+   (route :get "/items/:id/price/:currency" price-in)
+   (route :get "/export" export)])
+
+(defn ^:private dispatch ^(~> (Result http/Response Failure)) [^http/Request request]
+  (match (route/find-route (routes) request)
+    (route/found handler params) (handler (->Call request params))
+    (route/no-path) (err (->Failure 404 (str "there is nothing at " (:uri request))))
+    (route/no-method _) (err (->Failure 405 "this can't be done here"))))
+
+;;; Middleware
+
+(defn wrap-failures "Turns a `Failure` into a response." [handler]
+  (fn [^http/Request request]
+    (match (handler request)
+      (ok response) response
+      (err ^Failure failure)
+        (answer (:status failure) (json/fields "error" (:message failure))))))
+
+(defn wrap-log "Writes a line about each request to standard error." [handler]
+  (fn [^http/Request request]
+    (let [start (time/mark)
+          ^http/Response response (handler request)
+          ms (quot (:nanoseconds (time/since start)) 1000000)]
+      (eprintln (name (:request-method request)) (:uri request) (:status response) (str ms " ms"))
+      response)))
+
+(defn ^:http-handler app [^http/Request request]
+  ((-> dispatch wrap-failures wrap-log) request))
+
+;;; Without a server
+
+(defn ^:main start
+  "Answers one request: `abel run -- get /items`, or `post /items '{…}'`."
+  [^(Array string) args]
+  (if (< (count args) 2)
+    (err "usage: METHOD PATH [BODY]")
+    (let [request (http/->request (keyword (nth args 0)) (nth args 1))
+          request (http/body request (or-else (get args 2) ""))
+          response (app request)]
+      (println (:status response))
+      (println (? (http/body-string response) pr-str))
+      (ok unit))))

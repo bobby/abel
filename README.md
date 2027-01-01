@@ -232,6 +232,7 @@ arguments. They run while a program is compiled, without access to anything outs
 A file can use the macros of the namespaces that it requires. In the REPL, a macro works
 in the next form.
 
+[examples/shop](examples/shop) is an HTTP service with JSON, routes and tests, and
 [examples/math](examples/math) is a project that implements a WIT world. In its
 directory, the same commands work without a file name. A project can also use other
 components: `(:require ["demo:shop/stock" :as stock])` imports a WIT interface, and
