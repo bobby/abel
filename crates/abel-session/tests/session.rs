@@ -407,7 +407,7 @@ fn what_the_prompt_shows_can_be_read() {
     for (code, end) in [
         ("(range 200)", " 99 #<100 more>]"),
         ("(into #{} (range 200))", " #<100 more>}"),
-        ("(into {} (map (fn [n] (tuple n n)) (range 200)))", ", #<100 more>}"),
+        ("(into {} (map (fn [n] (tuple n n)) (range 200)))", " #<100 more>}"),
         ("inc", "#<function>"),
         ("(atom inc)", "(atom #<function>)"),
     ] {

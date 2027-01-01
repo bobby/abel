@@ -517,6 +517,8 @@ A trap in the library is reported at the call that led to it.
 
 - `(pr-str x)` writes any value as source, as the REPL prints it. The REPL leaves out parts
   of large values, and adds a namespace to a constructor where its own needs that.
+- No printed value has commas between its parts: `{:a 1 :b 2}`, and not `{:a 1, :b 2}` as in Clojure.
+  The reader takes them as whitespace, so they would say nothing.
 - `(str x ...)` joins the texts of any values. Strings and characters stand for themselves,
   as in Clojure, and everything else is written as by `pr-str`.
 - `(read-string text)` makes a value of a text. What it makes depends on the type that is

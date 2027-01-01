@@ -252,7 +252,7 @@ user=> drinks
 user=> (def prices {"tea" 450 "milk" 120})
 ; prices : (Map string s64)
 user=> (assoc prices "water" 0)
-{"water" 0, "tea" 450, "milk" 120}
+{"water" 0 "tea" 450 "milk" 120}
 user=> (contains? #{1 2 3} 2)
 true
 ```

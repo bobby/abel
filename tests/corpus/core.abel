@@ -90,15 +90,15 @@
 
 ; Maps.
 [(update {:a 1} :a (fn [x] (inc (or-else x 0)))) (update {} :a (fn [x] (inc (or-else x 0)))) (update-or {:a 1} :b 5 inc)]
-;=> [{:a 2} {:a 1} {:b 6, :a 1}] : (Vec (Map Keyword s64))
+;=> [{:a 2} {:a 1} {:b 6 :a 1}] : (Vec (Map Keyword s64))
 (update-or ["a" "b"] 1 "" (fn [x] (str x "!")))
 ;=> ["a" "b!"] : (Vec string)
 [(merge {1 "a"} {2 "b" 1 "c"}) (merge {1 "a"} {1 "b"} {1 "c"}) (merge-with (fn [a b] (str a b)) {1 "a"} {1 "b" 2 "c"})]
-;=> [{1 "c", 2 "b"} {1 "c"} {1 "ab", 2 "c"}] : (Vec (Map s64 string))
+;=> [{1 "c" 2 "b"} {1 "c"} {1 "ab" 2 "c"}] : (Vec (Map s64 string))
 [(select-keys {1 2 3 4} [1 5]) (update-vals {1 2} inc) (update-keys {1 2} inc) (zipmap [1 2] [3 4]) (dissoc {1 1 2 2 3 3} 1 3)]
-;=> [{1 2} {1 3} {2 2} {1 3, 2 4} {2 2}] : (Vec (Map s64 s64))
+;=> [{1 2} {1 3} {2 2} {1 3 2 4} {2 2}] : (Vec (Map s64 s64))
 (tuple (group-by even? [1 2 3]) (frequencies ["a" "b" "a"]))
-;=> (tuple {true [2], false [1 3]} {"b" 1, "a" 2}) : (Tuple (Map bool (Vec s64)) (Map string s64))
+;=> (tuple {true [2] false [1 3]} {"b" 1 "a" 2}) : (Tuple (Map bool (Vec s64)) (Map string s64))
 (merge {1 2} [1])
 ;=> error: expected `(Map number number)`, found `(Vec number)`
 

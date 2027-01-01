@@ -63,7 +63,7 @@ fn requests_and_responses_are_values() {
                          (http/add-header \"set-cookie\" \"b\") (http/content-type \"x/y\"))]
                [(str (http/headers-of r)) (str (http/body-of r)) (str (http/get-header r \"SET-cookie\"))
                 (str (http/get-header r \"none\"))])",
-            "[\"{\\\"set-cookie\\\" [\\\"a\\\" \\\"b\\\"], \\\"content-type\\\" [\\\"x/y\\\"]}\" \
+            "[\"{\\\"set-cookie\\\" [\\\"a\\\" \\\"b\\\"] \\\"content-type\\\" [\\\"x/y\\\"]}\" \
              \"(bytes-body (array 1))\" \"(some \\\"a\\\")\" \"(none)\"] : (Vec string)",
         ),
         (

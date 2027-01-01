@@ -1,7 +1,7 @@
 ; Maps, sets and keywords.
 
 {:a 1 :b 2}
-;=> {:b 2, :a 1} : (Map Keyword s64)
+;=> {:b 2 :a 1} : (Map Keyword s64)
 (let [^(Map string u8) none {}] none)
 ;=> {} : (Map string u8)
 #{"a"}
@@ -14,9 +14,9 @@
 (array (= :a :a) (= :a :b) (= :a :x/a))
 ;=> (array true false false) : (Array bool)
 {:a 1 :b 2.5}
-;=> {:b 2.5, :a 1.0} : (Map Keyword f64)
+;=> {:b 2.5 :a 1.0} : (Map Keyword f64)
 {1 [1] 2 []}
-;=> {1 [1], 2 []} : (Map s64 (Vec s64))
+;=> {1 [1] 2 []} : (Map s64 (Vec s64))
 {:name "tea" :cents 450}
 ;=> error: expected `string`, found a number
 {:a 1 "b" 2}
@@ -41,14 +41,14 @@
 
 ; Updates leave the old value as it was.
 (let [a {:x 1} b (assoc a :y 2 :x 3) c (dissoc b :x) d (dissoc c :z)] [a b c d (empty a)])
-;=> [{:x 1} {:x 3, :y 2} {:y 2} {:y 2} {}] : (Vec (Map Keyword s64))
+;=> [{:x 1} {:x 3 :y 2} {:y 2} {:y 2} {}] : (Vec (Map Keyword s64))
 (let [a {"x" ["a"]}] [(assoc a "x" ["b"]) (conj a (tuple "x" [])) a])
 ;=> [{"x" ["b"]} {"x" []} {"x" ["a"]}] : (Vec (Map string (Vec string)))
 (let [a #{"x"}] [(conj a "x") (disj a "x") (disj a "y") a])
 ;=> [#{"x"} #{} #{"x"} #{"x"}] : (Vec (Set string))
 (defn mark [m] (assoc m :seen (inc (count m))))
 (mark {:a 0})
-;=> {:a 0, :seen 2} : (Map Keyword s64)
+;=> {:a 0 :seen 2} : (Map Keyword s64)
 (array (count (keys {"a" 1 "b" 2})) (nth (vals {"a" 7}) 0))
 ;=> (array 2 7) : (Array s64)
 (tuple (set [1 1 1]) (vec #{5}) (into-array {"a" 1}) (count (set "a")))
@@ -89,7 +89,7 @@
 ;=> (array true false true) : (Array bool)
 (defn add-all [to items] (loop [to to i 0] (if (= i (count items)) to (recur (conj to (nth items i)) (inc i)))))
 (tuple (add-all [] [3 4]) (add-all #{3} (array 3 4)) (add-all {1 "a"} [(tuple 2 "b")]))
-;=> (tuple [3 4] #{4 3} {1 "a", 2 "b"}) : (Tuple (Vec s64) (Set s64) (Map s64 string))
+;=> (tuple [3 4] #{4 3} {1 "a" 2 "b"}) : (Tuple (Vec s64) (Set s64) (Map s64 string))
 (defn numbers [^s64 n] (loop [i 0 m {}] (if (= i n) m (recur (inc i) (assoc m i (* i i))))))
 (let [m (numbers 5000)] (array (count m) (get m 4999 0) (get m 5000 -1) (count (keys m)) (count (dissoc m 7))))
 ;=> (array 5000 24990001 -1 5000 4999) : (Array s64)

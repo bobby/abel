@@ -131,7 +131,7 @@ The core library has the functions and macros that Clojure programmers expect:
 ```clojure
 (->> (range 10) (filter odd?) (map (fn [x] (* x x))) (reduce +))     ;=> 165
 (for [x [1 2 3] :when (odd? x)] (tuple x (* x x)))                   ;=> [(tuple 1 1) (tuple 3 9)]
-(frequencies ["a" "b" "a"])                                          ;=> {"a" 2, "b" 1}
+(frequencies ["a" "b" "a"])                                          ;=> {"a" 2 "b" 1}
 (into [] (comp (map inc) (filter even?) (take 2)) (range 1000000))   ;=> [2 4]
 ```
 
