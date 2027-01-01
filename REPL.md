@@ -1,0 +1,659 @@
+# REPL design: sessions as event logs
+
+Status: proposal, 2027-01-01. Nothing here is built. Once it is accepted, the decisions move to
+section 8 of [DESIGN.md](DESIGN.md), which describes what exists.
+
+## 1. Summary
+
+A session becomes a **log of events**. Each form that is evaluated is compiled to a **patch**, which
+the log records with what came of it. Everything else follows from the log:
+
+```
+ terminal   editors   MCP   nREPL          frontends: text and protocols, no Abel semantics
+     └─────────┴───┬───┴──────┘
+                   ▼ requests            ▲ events, from any position
+             ┌───────────┐
+             │  engine   │──── appends ───▶  log
+             └─────┬─────┘                    │
+         ┌─────────┴────────┐                 ├──▶ live session   what runs now
+         ▼                  ▼                 ├──▶ shadow         the component it would build
+     compiler ── patch ─▶ runtime             ├──▶ transcript, history
+                            │                 └──▶ images, forks, undo
+                            ▼
+                   adapters ─▶ components, WASI
+```
+
+There are five parts, each useful without the later ones:
+
+1. **The patch** is all that the compiler gives to a running session. They no longer share `State`.
+2. **The engine** has the only read-evaluate loop. Frontends send requests and receive events.
+3. **The log** makes history, forks and undo possible.
+4. **The shadow** is the component that the session would build, kept current in the background.
+5. **Adapters** let Wasmtime apply the canonical ABI, in place of most of the bridge.
+
+## 2. Goals
+
+- A new frontend, such as MCP or nREPL, needs no change in the compiler, the runtime or the engine.
+- A client that loses its connection can go on where it was.
+- The prompt can say that code works in the session but doesn't build, soon after it is typed.
+- A session can be forked, and a form can be undone with what it did to memory.
+- There is less code that imitates Wasmtime, and what is left knows less about values.
+- A small form stays as fast as it is now: 0.5 ms for `(+ 1 2)`, and 15 ms to the prompt.
+
+### Non-goals
+
+- **Self-hosting.** It stays a non-goal. The compiler and the runtime are written in Rust.
+- **Undoing effects.** A file that was written stays written.
+- **Merging forks.** One of them can become the session. Their values are never combined.
+- **Patching programs in production.** Patches would allow it, but who may do that, and what happens
+  to open requests, needs a design of its own.
+- **A session on several threads.** It still does one thing at a time.
+
+## 3. What is there now
+
+| Concern | Where | Problem |
+|---|---|---|
+| Reading and evaluating forms | `evaluate` in `abel-cli/src/repl.rs`, `eval` in `listen.rs` | Two loops. A third protocol would bring a third |
+| Compiling | `Compiler::eval`, which returns a `Unit` | A `Unit` refers to definitions in `State`, so it means nothing without that |
+| Emitting | `Session::execute` calls `emit::session` | The runtime drives a part of the compiler |
+| Values, leaks, traps | `value.rs`, `heap.rs`, `trap.rs` | They read layouts, names and spans from `State` |
+| Undoing a form that failed | `Session::run` with `Compiler::save` and `restore` | Compiles the old functions again |
+| Calling imports | `bridge.rs`, `caller.rs`, `calls.rs`, `flow.rs` | A second implementation of the canonical ABI |
+
+These properties must stay:
+
+- One memory and one table for a session. Nothing is evaluated again, so effects happen once.
+- Two Wasmtime stores, so that a trap at the prompt doesn't end the components.
+- Redefinition through table slots whose signature never changes.
+- A form that fails leaves definitions as they were and memory without leaks.
+- Tasks go on while the prompt waits.
+
+## 4. The patch
+
+A patch is **data**: it can be stored, sent and compared. It has everything that a runtime needs to
+apply one change, given the patches before it.
+
+```rust
+pub struct Patch {
+    /// The patch before this one. Applying it to any other state is an error.
+    pub base: Revision,
+    pub revision: Revision,
+    /// The module to add, if any code is new.
+    pub wasm: Option<Arc<[u8]>>,
+    /// Modules compiled with the library that it uses for the first time.
+    pub library: BTreeSet<u32>,
+    /// How large the table must be, and which slots the module fills.
+    pub table: TableChange,
+    /// New globals with their types, and those whose old values must be dropped.
+    pub globals: GlobalChange,
+    /// What the module imports, with the type of each function and where streams come from.
+    pub imports: Vec<ImportNeed>,
+    /// What to run: nothing, initializers in order, or an expression.
+    pub run: Run,
+    /// What the runtime must know about types that it hasn't seen.
+    pub layouts: Vec<LayoutInfo>,
+    /// For traps and repairs: sites, tags, holders and restores, as `emit::Output` has now.
+    pub debug: Debug,
+    /// What changed, for people: what is defined, what broke and why, warnings.
+    pub report: Report,
+}
+```
+
+### 4.1 Who needs what
+
+| Used now | By | Afterwards |
+|---|---|---|
+| Flat forms, layouts, which types are counted | Globals, `heap.rs`, reading values | `layouts` |
+| Resources, links of lists, the type of bindings | `heap.rs` | Properties in `layouts` |
+| Replacements of imports | Repairs after a trap | Marked in `globals` |
+| Names of fields and cases, aliases of the namespace | Printing | Not in the runtime: see below |
+| Spans, names of functions, whether a file is the library's | `trap.rs` | The runtime reports a site. The engine explains it |
+| Tests, the HTTP handler | `test.rs`, `serve.rs` | Questions to the compiler, asked by the engine |
+
+**Reading and printing are separated.** How a constructor is written depends on the aliases of the
+current namespace, which is none of the runtime's business. The runtime reads a value into a neutral
+tree of type numbers, case numbers and scalars, with today's limit on its size. The engine writes that
+as text with the compiler's names. An editor or an agent can later get the tree instead of text.
+
+### 4.2 Commit and abort
+
+The compiler is ahead of the runtime while a patch is applied, so they must agree at the end:
+
+1. `compiler.prepare(change)` gives a pending change with its patch. Any error ends it here, and
+   nothing has changed.
+2. `runtime.apply(&patch)` adds the module and runs it.
+3. If that works, `pending.commit()`. If not, `pending.abort(kept)`.
+
+Only one change can be pending. Two details of today's behavior must survive:
+
+- **Old functions come back without compiling.** Before the runtime fills slots, it keeps the
+  references that are in them, and puts them back if the form fails. That replaces the `Unit` that
+  `restore` makes.
+- **The library's values stay,** even if the form that used them first failed, because tasks can use
+  them. `kept` tells the compiler which.
+
+Slots and globals of a failed patch aren't used again. That wastes a few words and means that a
+number always stands for the same thing in a log.
+
+### 4.3 Emission
+
+Emission moves from `Session::execute` into `prepare`, so the table's next free slot is the compiler's
+to know. `abel-compiler` still doesn't depend on Wasmtime, and reaches macros through its trait.
+The `session` checks in the emitter (issue `b045bf9`) can be gathered before or after this. The
+steps that `load` and `eval_expanded` share (issue `11e63d9`) both end in a patch.
+
+`Session` stays as a facade of a compiler and a runtime, for `abel test` and for programs that use
+the crate.
+
+## 5. The engine
+
+The engine owns the compiler, the runtime and the log, on one thread. It takes one request at a time,
+and lets tasks go on between them, as `Events::next` does now.
+
+### 5.1 Requests
+
+| Request | Does |
+|---|---|
+| `eval` | Evaluates the forms of a text until one fails |
+| `load` | Loads a file, also again |
+| `type`, `describe`, `complete`, `source`, `memory` | Questions. They change nothing and aren't in the log |
+| `interrupt` | Stops an evaluation of the same client. It doesn't wait for its turn |
+| `cancel` | Cancels tasks |
+| `fork`, `switch`, `undo` | See section 7 |
+| `build` | What the shadow says now, or a component |
+
+A request has the client, an id that the client chose, and optionally a namespace and a place in a
+file. It can also have an `expected` revision. If the session is at another one, the request is
+refused. So an agent can't change code that somebody else changed since it looked.
+
+Commands such as `:repl/help` belong to the terminal, which turns those that aren't only about the
+terminal into requests.
+
+### 5.2 Clients
+
+A client has a namespace and a queue of events. `*1` stays one value for the session.
+
+- All clients can see all events, and a frontend chooses what to show. Output of an evaluation has the
+  id of its request, and that of a task has none.
+- `subscribe(after)` gives the events after a position, first old ones and then new ones. A client that
+  reconnects passes the last position that it saw.
+- A queue has a limit. A client that is too slow is disconnected, and can come back with its position.
+  It never holds up the session.
+
+### 5.3 Frontends
+
+A frontend translates. It never reads a form, prints a value or touches `State`.
+
+| Frontend | Transport | State |
+|---|---|---|
+| Terminal | rustyline, in this process | Moves to the engine first |
+| Editors | JSON lines over TCP, protocol 1 of `docs/editors.md` | Moves with it, without a change that clients can see |
+| MCP | stdio; HTTP perhaps later | The first new one |
+| nREPL | bencode over a socket | Possible. Not planned until somebody needs it |
+| `--serve` | HTTP | Not a frontend: requests are work for the session's tasks. It stays as it is |
+
+**MCP.** `abel mcp` starts a session for the project, or uses a running one through `.abel-repl`.
+Its tools are `eval`, `load`, `type`, `describe`, `complete`, `build`, `fork`, `switch` and `undo`.
+Results have a limit on their size and say when something is left out. An agent can fork, try
+something, and switch or throw it away. If it uses a person's session, it works in a fork unless it is
+told otherwise.
+
+**nREPL.** DESIGN.md rejected it as *the* protocol, and the reasons hold: its clients evaluate
+Clojure to find out more, and it has no place for types or errors with several places. As one adapter
+of several it costs the others nothing. `clone`, `close`, `describe`, `eval`, `load-file`,
+`interrupt`, `completions` and `lookup` map to requests. `clone` makes another client of the same
+session, not a fork, because that is what its clients expect. Middleware isn't supported.
+
+### 5.4 Access
+
+Whoever can evaluate code has the rights of the session. So for every frontend:
+
+- It listens on this computer only, unless an address is given.
+- A connection over TCP needs the token. nREPL has no place for one, so it would use a Unix socket
+  that only the user can open, and TCP only with a flag that says what that means.
+- HTTP checks `Origin` and needs the token, because web pages can reach local ports.
+- `--http`, `--net` and the directories are granted to the session, when it starts. No client can
+  widen them.
+
+## 6. The log
+
+### 6.1 Events
+
+Requests are what somebody wants. Events are what happened. Only events are in the log.
+
+| Event | Has |
+|---|---|
+| `started` | Versions of Abel and Wasmtime, project, grants, hash of the configuration |
+| `submitted` | Client, request, namespace, place, text of the form |
+| `rejected` | Diagnostics. Nothing changed |
+| `prepared` | The patch, by its hash |
+| `evaluated` | The value as text, its type, or what was defined; what broke |
+| `failed` | The trap, or that it was interrupted. Definitions are as before |
+| `wrote` | Text for `out` or `err`, and for which request |
+| `task-failed`, `tasks-cancelled` | The diagnostic |
+| `components-restarted` | Why. Calls and streams are gone |
+| `imaged` | An image, by its hash |
+| `forked`, `switched` | From which position, and to which branch |
+| `built` | What the shadow found, for which revision |
+
+Each has a position, a time and a branch. `submitted` is written before anything is compiled, and
+`prepared` before anything runs. If the process dies in between, the log shows a form whose end isn't
+known. **It is never evaluated again by itself,** because it may have had effects.
+
+`load` is one change, as now, with the hash of each file that it read. The log keeps those texts,
+since the files will be different later.
+
+### 6.2 Where it is
+
+In memory by default, with a limit: old output is dropped first, then patches that are older than the
+oldest image. `abel repl --log` also writes it to `.abel/sessions/<id>/`:
+
+- `log.jsonl`, one event per line, only ever appended to
+- `blobs/<hash>` for patches, texts and images
+
+The source text is the truth, and patches are a cache: they are only used by the same version of Abel
+and are otherwise made again. That works because compiling the same text twice gives the same bytes.
+
+A log has what was typed and printed, and an image has all of memory, which can include passwords and
+customers' data. So writing is off unless it is asked for, only the user can read the files, and
+`.abel/` belongs in `.gitignore`. There is no promise that secrets are found and removed.
+
+### 6.3 Projections
+
+| Projection | Made from | Can be rebuilt |
+|---|---|---|
+| Compiler state | Texts of changes that were committed | Yes |
+| Live session | Patches, and values in memory | Only from an image, or by replaying with a journal |
+| Shadow | Compiler state | Yes |
+| Transcript, history of a name, what broke when | Events | Yes |
+
+The second line is the honest limit. Patches say which code there is, not what an atom holds after an
+HTTP request. Sections 7 and 9 are about that.
+
+## 7. Images, forks and undo
+
+### 7.1 Images
+
+An image is enough to make a runtime that goes on from a position:
+
+- the memory, up to the end of what was handed out
+- all globals of the session
+- the **private globals of each module**. String literals keep their addresses there. They aren't
+  exported now, and an image that lacked them would leak or share wrongly, so session modules must
+  export them
+- which module filled each slot of the table last
+- the current namespace, `*1` and the compiler's revision
+
+Restoring makes a new store, instantiates the modules of the log in order without running their
+initializers, and then writes memory and globals. `init` is an export of a session's module and not
+its start function, so instantiating has no effects on values. Modules are compiled once and shared
+between forks.
+
+**Streams, resources and calls can't be in an image.** Their other ends are in components. A restored
+session sees them as lost, exactly as after a trap in a component today: waiting tasks end, and using
+a stream or a resource is an error that says why. An image says how many were open, so that the user
+can be told before a fork.
+
+### 7.2 When images are made
+
+Before each form while memory is small, and otherwise every so many forms or seconds. The first limit
+to try is 4 MB, which should take less than a millisecond to copy. Measurements decide. None is made
+while code runs.
+
+### 7.3 Forks
+
+A fork is a branch of the log with a runtime of its own, and starts from the image nearest to where it
+was asked for. It has its own tasks and components, with the same grants. Forks live in one process
+and take turns, so a fork that runs forever must be interrupted like any other form.
+
+`switch` makes a branch the one that new requests use. The others stay until they are closed.
+
+### 7.4 Undo
+
+`:repl/undo` goes back to before the last form: definitions, atoms and everything else in memory. It
+is a fork from the image before that form and a switch to it, so the undone branch is still there and
+undo can itself be undone. It says what it can't take back:
+
+```
+Undone: (reset! orders []). Files, requests and output stay as they are.
+2 tasks and 1 stream that were open are lost.
+```
+
+If there is no image from just before the form, it says so and offers the nearest. It never evaluates
+forms again to get closer.
+
+## 8. The shadow component
+
+After each change that is committed, a worker builds what `abel build` would make of the definitions
+that the session has now. If there are newer changes, it skips to the last one.
+
+It reports only what is new:
+
+```
+user=> (def started (time/now))
+; started : Instant
+note: this works here, but not in a file: the value of `started` can't use an import
+```
+
+| Finding | Meaning |
+|---|---|
+| `fails` | It doesn't build, with diagnostics. Broken functions that an export uses are one cause |
+| `size` | It builds, with its size and the change. Shown by `:repl/build`, or if the change is large |
+| `drift` | Definitions in the session that no file has, or that differ from the files |
+
+- It is a **second state that is managed independently**. It can't slow the prompt or break the
+  session, and it has no values: a component starts with fresh atoms.
+- A session outside of a project has no exports. Then the shadow only checks what definitions could be
+  built, and is silent about the missing world.
+- It works on a copy of `State`, which is cheap because its parts are shared. `Packages::build` takes a
+  `Compiler` now and must take a `State`. If that can't go to another thread, the worker has its own
+  compiler and follows the log.
+- **A copy isn't enough by itself.** The rules for files, such as the one above and the order of values,
+  are checked by `load` and not when a component is built. The shadow must apply them to what was
+  defined at the prompt, so they have to become a check of their own. Issue `11e63d9` touches the same
+  code.
+- It is on at a terminal, and off for `abel test` and when input isn't a terminal.
+
+`:repl/compare form` evaluates an expression both ways: in a fresh fork of definitions without the
+session's values, and in a component built with it as an export. It shows both results if they
+differ. It is explicit, because it can have effects twice. It shares its way of calling a component
+with `abel test --component` (issue `fb2c642`).
+
+## 9. Journal and replay
+
+To rebuild values without an image, or to reproduce a bug elsewhere, a session can also record what
+came from outside. `--log=effects` adds:
+
+- the result of each call of an import, including reads of streams, input, clocks and random values
+- the order in which results were given to the session's code
+
+**Replay** runs the same patches with a host that answers from the journal and touches nothing.
+Session code runs on one thread, so with the same answers in the same order it does the same. Exceptions:
+
+- **Interrupts** come between any two instructions. An image is made after each, and replay goes on
+  from it.
+- **Bits of NaN** can differ between processors. Replay on another computer compares text, and the
+  configuration can make them canonical if this turns out to matter.
+- **If replay asks for a call that the journal doesn't have next,** it stops and shows both. It never
+  falls back to the real one.
+
+This comes last. Streams make it the largest part for the least certain use, and nothing else needs it.
+
+## 10. Adapters
+
+### 10.1 The idea, and what is wrong with its first form
+
+The bridge reads each argument from session memory into a `Val`, and Wasmtime then writes it into the
+memory of a component. The first idea was a generated component whose memory has everything at the
+same addresses as the session's, so that Wasmtime could lift it from there.
+
+That doesn't work as such:
+
+- The host can **read** a component's memory, but not write to it. Wasmtime gives out no `Memory` for a
+  component: `debug_memory` needs `guest_debug`, which slows all code. But `WasmList<u8>` borrows from
+  the memory that a list is in, and an adapter can return a list that covers all of its memory. Bytes
+  get in only as arguments.
+- Results can't be put at addresses that the session's allocator chose. Wasmtime calls `realloc` in a
+  state in which it may not call imports, so it can't ask the session.
+- One physical memory behind both is possible with a custom `MemoryCreator`, but that is unsafe, and
+  two allocators would share it.
+
+But the same addresses aren't needed. Pointers can be **moved** while bytes are copied.
+
+### 10.2 One copy that moves pointers
+
+The host gets a single operation that knows layouts but not values: copy a value from one memory to
+another, and correct the pointers in it. An adapter's functions all have the same type:
+
+```wit
+interface adapter {
+  /// Where something in `bytes` must be changed once its address is known.
+  record passed {
+    /// The core values of the arguments, as the session's code passed them.
+    flat: list<u64>,
+    /// All blocks that they refer to, one after another.
+    bytes: list<u8>,
+    /// Places in `flat` and in `bytes` with an offset into `bytes`.
+    flat-pointers: list<u32>,
+    pointers: list<u32>,
+  }
+  call: async func(ticket: u32, function: u32, args: passed) -> result<u32>;
+  /// All of the adapter's memory, which the host reads without copying it.
+  memory: func() -> list<u8>;
+  /// Gives up a result.
+  done: func(at: u32);
+}
+```
+
+1. The host walks the arguments in session memory, and copies their blocks into `bytes`.
+2. The adapter adds the address at which `bytes` arrived to each pointer, and calls the real import.
+   **Wasmtime lifts and lowers**, and checks strings, characters and cases as it does for any component.
+3. The result is in the adapter's memory. The host walks it there, through the list that `memory`
+   returned, with the same operation in the other direction. It allocates each block in the session with
+   its tag, and gives up the original.
+
+A test with Wasmtime 52.0.1 showed that such a list stays a view: it sees later writes, also after
+memory has grown, but keeps its old length, so the host asks for it again then. Results are therefore
+copied once. The documentation doesn't promise this, so a test must watch it when the version changes.
+
+What this changes:
+
+- `Val` is gone from calls. With one type for all adapters, the host can use typed functions.
+- The bridge keeps layouts and one walk. It loses the conversion of every kind of value in each
+  direction. `structure`, which compares types, stays.
+- The adapter is `caller.rs` with a different entrance. Its cancellation and `stop` stay.
+- A chunk of a stream is a copy of the same kind, so bytes no longer become one `Val` each.
+
+**This may not save many lines.** The gain that is certain is that less code can disagree with
+Wasmtime. Whether it is also faster and shorter is what the prototype must show.
+
+### 10.3 Resources and streams
+
+A handle means nothing in another component, so its number can't be copied. Handles go beside the
+bytes, in a list for each type with the places where they belong, and the adapter writes its own
+numbers there. For results, the host finds the numbers during its walk and asks the adapter to hand
+those handles over. What a call borrows is dropped by the adapter before it returns, as now.
+
+### 10.4 Generations
+
+A session's memory outlives its components. When an import is added that the running components don't
+have, they are joined again and restarted, which ends open calls and streams. That is so today. It
+becomes an event, `components-restarted`, and the frontend says what was lost.
+
+This is also the answer to making **a new component for each form**. Components share no memory, so each
+would need a copy of all values, and atoms and closures would stop being the same. Forms stay core
+modules in one memory. The component that grows with each form is the shadow.
+
+### 10.5 The prototype decides
+
+`prototypes/adapter` passes strings, nested lists, variants and results through sync and async calls.
+It goes on only if all of these hold:
+
+- Random values come back the same as through a built component.
+- A call with small arguments takes at most as long as now.
+- Bytes in streams are at least three times as fast as the 30 MB/s of M4.11.
+- Two async calls at a time, one of them cancelled, leak nothing in any memory.
+- The host can read the adapter's memory while other calls are open. So far that is tested only for
+  calls that aren't async.
+- What replaces `bridge.rs` and the changed part of `caller.rs` isn't longer than what it replaces.
+
+If not, the bridge stays, and the findings go into DESIGN.md 8.3. Nothing else here depends on it.
+
+## 11. Interfaces
+
+Inside `abel`, these are Rust types and traits. The WIT below says the same, for two reasons: it keeps
+the boundary made of data, and a frontend could become a component, perhaps written in Abel. It is
+published only for the engine, and only once something outside uses it. The runtime can't be a
+component, because a component can't instantiate modules.
+
+```wit
+package abel:repl@0.1.0;
+
+interface types {
+  type revision = u64;
+  type position = u64;
+  type branch = u32;
+
+  record place { file: string, line: u32, column: u32 }
+  enum severity { error, warning, note }
+  record diagnostic {
+    severity: severity,
+    message: string,
+    places: list<tuple<place, string>>,
+    notes: list<string>,
+    rendered: string,
+  }
+}
+
+interface compiler {
+  use types.{revision, place, diagnostic};
+
+  variant change {
+    form(string),
+    load(tuple<string, string>),
+    require(string),
+  }
+  record request { namespace: string, at: option<place>, change: change }
+  /// `details` has the other parts of section 4 in an encoding with a version.
+  record patch {
+    base: revision,
+    revision: revision,
+    wasm: option<list<u8>>,
+    details: list<u8>,
+  }
+
+  resource pending {
+    patch: func() -> patch;
+    commit: static func(this: pending);
+    /// `kept` are values of the library that stay.
+    abort: static func(this: pending, kept: list<u32>);
+  }
+  prepare: func(request: request) -> result<pending, list<diagnostic>>;
+}
+
+interface engine {
+  use types.{revision, position, branch, place, diagnostic};
+
+  enum output { out, err }
+  record evaluation {
+    text: string,
+    namespace: option<string>,
+    at: option<place>,
+    expected: option<revision>,
+  }
+  record definition { name: string, shown-type: string }
+  variant outcome {
+    value(tuple<string, string>),
+    defined(definition),
+    namespace(string),
+  }
+  variant event {
+    submitted(string),
+    rejected(list<diagnostic>),
+    evaluated(outcome),
+    broken(tuple<string, list<diagnostic>>),
+    failed(diagnostic),
+    wrote(tuple<output, string>),
+    task-failed(diagnostic),
+    components-restarted(string),
+    built(result<u64, list<diagnostic>>),
+    switched(branch),
+  }
+  record entry {
+    position: position,
+    branch: branch,
+    /// The client and its id for the request, unless no request caused this.
+    cause: option<tuple<u32, string>>,
+    event: event,
+  }
+  variant refusal { stale(revision), unknown-namespace(string), closed, other(string) }
+
+  resource client {
+    constructor(name: string);
+    subscribe: func(after: option<position>) -> stream<entry>;
+    /// Returns once all forms are done. What they did is in the events.
+    eval: async func(id: string, what: evaluation) -> result<revision, refusal>;
+    load: async func(id: string, file: string, text: string) -> result<revision, refusal>;
+    interrupt: func(id: string);
+    fork: async func(at: option<position>) -> result<branch, refusal>;
+    switch: async func(to: branch) -> result<revision, refusal>;
+    undo: async func() -> result<revision, refusal>;
+  }
+}
+```
+
+### Crates
+
+| Crate | Change |
+|---|---|
+| `abel-compiler` | `Patch`, `prepare`, and emission for sessions. Still no Wasmtime |
+| `abel-session` | The runtime, images and adapters. `Session` as a facade |
+| `abel-repl` (new) | The engine, the log, the shadow |
+| `abel-cli` | Frontends, and starting them |
+
+## 12. Steps
+
+Each can be merged by itself and leaves `abel repl` working.
+
+| | Step | Done when |
+|---|---|---|
+| R0 | Prototypes: adapters (10.5), and an image that is restored in a new store | The findings are written down, with a decision for each |
+| R1 | The patch, with commit and abort | The runtime doesn't name `State` or `Compiler`. All tests pass, and the times of 10.2 in DESIGN.md hold |
+| R2 | The engine. Terminal and editors use it | There is one evaluation loop. The tests of protocol 1 pass unchanged |
+| R3 | The log, subscriptions, `--log` | A client that reconnects misses nothing. A process that is killed leaves a log that can be read |
+| R4 | The shadow, `:repl/build` | The time to evaluate a form is the same with and without it |
+| R5 | Images, forks, undo | The corpus gives the same results if each session is restored from an image after every form |
+| R6 | MCP | An agent can evaluate, fork and undo, and the engine didn't change for it |
+| R7 | Adapters, if R0 says so | `bridge.rs` no longer converts values. The corpus and random types pass |
+| R8 | Journal and replay | A session with HTTP and timers replays offline with the same log |
+
+R4, R5 and R6 need R3 and not each other. Forking in R6 needs R5, and can come later. R7 only needs R0.
+nREPL isn't a step: once R2 and R6 are done, it is an adapter that anybody can write.
+
+## 13. Tests
+
+- **Patches:** write each to bytes and read it again before it is applied, in all session tests.
+- **Abort:** make each form of the corpus fail after its last effect on memory, then check that
+  definitions, slots and memory are as before.
+- **Images:** the leak check passes after each restore, and random programs go on the same in a fork
+  and in the original.
+- **Order:** two clients with random requests, interrupts and disconnections. Each sees the events in
+  the order of the log, once.
+- **Shadow:** it agrees with `abel build` on the same definitions, byte for byte.
+- **Both ways:** the corpus still runs in a session and as a component. That stays the main defense,
+  with the bridge or with adapters.
+
+## 14. Risks
+
+| Risk | Response |
+|---|---|
+| A patch must carry so much about types that it is slow or large | Send only what is new. Measure in R1, before anything depends on it |
+| Images miss state that a module hides | A list of all mutable globals of a module, checked when it is emitted |
+| Restoring gets slow with thousands of patches | Leave out modules whose functions nothing can reach. First measure whether it matters |
+| The shadow's notes distract | Each is shown once, and `:repl/shadow off` exists |
+| Logs leak secrets | Off by default, private files, and a warning when writing starts |
+| Forks surprise people who expect effects to be undone | Say what stayed, each time |
+| The engine becomes a framework | It gets what the terminal, editors and MCP need, and nothing for clients that don't exist |
+
+## 15. Alternatives
+
+- **A component for each form.** Rejected for live sessions: see 10.4.
+- **A component for each namespace.** Calls between namespaces would copy values, and generic functions
+  and atoms couldn't cross.
+- **An interpreter in a component,** which would call imports without a bridge. It would be a third way
+  to run Abel, next to sessions and builds, that must agree with the other two.
+- **Evaluating all forms again** to restore a session. Effects would happen twice.
+- **nREPL or MCP as the engine's own protocol.** Neither can express types, several places or
+  positions in a log. Both can be made from something that does.
+- **The compiler as a component now.** It would be possible, since it doesn't need Wasmtime, but nobody
+  has another compiler to put in its place.
+
+## 16. Questions to decide
+
+1. Should images be made before each form by default, or only with `:repl/undo on`? Proposed: by
+   default, below the limit on memory.
+2. Should the shadow be on at the prompt from the start? Proposed: yes, for errors only.
+3. Should an agent that joins a person's session work in a fork unless told otherwise? Proposed: yes.
+   Until R5 it gets a session of its own.
+4. Is `*1` one value for the session or one for each client? Proposed: one, as now.
+5. Is a log on disk worth its risk for privacy before replay exists? Proposed: yes, with `--log`.
