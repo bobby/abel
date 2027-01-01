@@ -444,6 +444,12 @@ completes, renames, formats and fixes. There is support for Emacs, VS Code and Z
 tree-sitter grammar for others. With `abel repl --listen`, Emacs and VS Code also evaluate code in a running
 session. See [docs/editors.md](docs/editors.md).
 
+## How Abel was made
+
+Bobby Calderwood decides what Abel is and what comes next. Most of its code, tests and documentation
+were written by Claude, an AI model, at his direction, starting in December 2026. Commits that Claude
+worked on name it as a co-author, and the issues record what was decided and why.
+
 ## Development
 
 Abel needs Rust 1.99 or later. The tests also build a Rust component. Run every check
