@@ -185,11 +185,13 @@ impl Compiler {
                     "`ns` must be the first form in a file",
                     "",
                 )),
-                _ => diagnostics.push(Diagnostic::at(
-                    form.span,
-                    "a file can only contain definitions",
-                    "this would be evaluated and discarded",
-                )),
+                _ => diagnostics.push(crate::clojure::top_level(form).unwrap_or_else(|| {
+                    Diagnostic::at(
+                        form.span,
+                        "a file can only contain definitions",
+                        "this would be evaluated and discarded",
+                    )
+                })),
             }
         }
         // Check the other definitions too, but don't report uses of a name whose
@@ -321,7 +323,7 @@ impl Compiler {
                     specs
                 }
                 _ => {
-                    diagnostics.push(Diagnostic::at(clause.span, "expected `(:require ...)`", ""));
+                    diagnostics.push(crate::clojure::clause(clause));
                     continue;
                 }
             };

@@ -1,0 +1,83 @@
+; Patterns where a name is bound.
+
+(defrecord Point [^s64 x ^s64 y])
+(defrecord Line [^Point from ^Point to ^string label])
+(defvariant Box (box [^s64 inside ^string label]))
+
+(let [(tuple a b) (tuple 1 "one")] (str a b))
+;=> "1one" : string
+(let [{:x x :y y} (->Point 3 4)] (* x y))
+;=> 12 : s64
+(let [{:y y} (->Point 3 4)] y)
+;=> 4 : s64
+(let [(box n _) (box 5 "b")] n)
+;=> 5 : s64
+
+; Nested, with names before and after.
+(let [n 10
+      {:from {:x x} :to {:x z} :label label} (->Line (->Point 1 2) (->Point n 4) "ab")
+      width (- z x)
+      (tuple _ (tuple c d)) (tuple 0 (tuple width label))]
+  (str n " " c d))
+;=> "10 9ab" : string
+
+; A name can be used again.
+(let [(tuple a b) (tuple 1 2) (tuple b a) (tuple a b)] (tuple a b))
+;=> (tuple 2 1) : (Tuple s64 s64)
+(let [^(Tuple u8 f32) (tuple a b) (tuple 1 2)] (tuple a b))
+;=> (tuple 1 2.0) : (Tuple u8 f32)
+
+; Parameters.
+(defn total [(tuple name cents) ^s64 count] (str name (* cents count)))
+(total (tuple "tea" 450) 2)
+;=> "tea900" : string
+(defn length ^s64 [{:from {:x a} :to {:x b}}] (- b a))
+;=> error: can't infer which record this is
+(defn length ^s64 [^Line {:from {:x a} :to {:x b}}] (- b a))
+(length (->Line (->Point 1 0) (->Point 8 0) ""))
+;=> 7 : s64
+(map (fn [(tuple k v)] (str k v)) {"a" 1})
+;=> ["a1"] : (Vec string)
+(let [swap (fn [(tuple a b)] (tuple b a))] (swap (tuple 1 "x")))
+;=> (tuple "x" 1) : (Tuple string s64)
+(reduce (fn [(tuple low high) ^s64 n] (tuple (min low n) (max high n))) (tuple 100 0) [5 9 2])
+;=> (tuple 2 9) : (Tuple s64 s64)
+
+; `recur` gives the whole again.
+(loop [(tuple a b) (tuple 0 1) n 10] (if (= n 0) a (recur (tuple b (+ a b)) (dec n))))
+;=> 55 : s64
+(loop [(tuple a b) (tuple 3 4) c (* a b) a 1] (if (> c 50) (tuple a b c) (recur (tuple b a) (+ c b) (inc a))))
+;=> (tuple 10 9 52) : (Tuple s64 s64 s64)
+(defn fib [(tuple ^s64 a ^s64 b) ^s64 n] (if (= n 0) a (recur (tuple b (+ a b)) (dec n))))
+(fib (tuple 0 1) 20)
+;=> 6765 : s64
+
+; `for` and `doseq`.
+(for [(tuple name cents) {"tea" 450} {:x x} [(->Point 1 2) (->Point 3 4)]] (str name cents x))
+;=> ["tea4501" "tea4503"] : (Vec string)
+(for [n [1 2] :let [(tuple a b) (tuple n (* n n))] :when (> b 1)] (+ a b))
+;=> [6] : (Vec s64)
+(let [sum (atom 0)] (doseq [(tuple a b) [(tuple 1 2) (tuple 3 4)]] (swap! sum + (* a b))) @sum)
+;=> 14 : s64
+
+; Values with one owner.
+(let [(tuple writer reader) (stream)]
+  (spawn (do (write! writer (array 1 2)) (close! writer)))
+  (match (read! reader) (some items) (reduce + 0 items) (none) 0))
+;=> 3 : s64
+
+; What may not match, or can't be taken apart.
+(let [(some x) (some 1)] x)
+;=> error: this pattern doesn't match `(none)`
+(defn f [(tuple 1 b)] b)
+;=> error: this pattern doesn't match `(tuple _ _)`
+(let [[a b] [1 2]] a)
+;=> error: a vector can't be taken apart, because its length isn't known
+(fn [(tuple a a)] a)
+;=> error: this pattern binds `a` twice
+(fn [a (tuple b a)] a)
+;=> error: duplicate parameter `a`
+(let [{:keys [x y]} (->Point 1 2)] x)
+;=> error: `:keys` isn't supported
+(let [{a :x} (->Point 1 2)] a)
+;=> error: expected the name of a field, such as `:name`

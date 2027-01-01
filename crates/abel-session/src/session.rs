@@ -6,6 +6,7 @@ use crate::heap::{self, Heap};
 use crate::host::{Host, ImportFailed, Running};
 use crate::macros::MacroHost;
 use crate::prelude;
+use crate::serve::Exchanges;
 use crate::standard::{self, Input, Stopped, Streams};
 use crate::trap::explain;
 use crate::value::{Value, bits};
@@ -140,6 +141,8 @@ pub struct Session {
     done: Vec<DefId>,
     /// Why `?` ended a part of the form that runs.
     stopped: Option<Diagnostic>,
+    /// The function that answers HTTP requests.
+    pub(crate) served: Option<String>,
 }
 
 /// What a form waits for can't come.
@@ -603,6 +606,7 @@ impl Session {
             is_starting: false,
             done: Vec::new(),
             stopped: None,
+            served: None,
         })
     }
 
@@ -624,6 +628,10 @@ impl Session {
             self.clean_up();
         }
         &mut self.store.data_mut().host
+    }
+
+    pub(crate) fn exchanges(&self) -> &Exchanges {
+        &self.store.data().host.exchanges
     }
 
     /// What the components may use, and what they were denied. This doesn't stop them.
@@ -903,7 +911,7 @@ impl Session {
 
     /// Whether a task that no form waited for has failed since the last time.
     pub fn has_task_failures(&self) -> bool {
-        !self.failures.is_empty()
+        !self.failures.is_empty() || self.has_handler_failures()
     }
 
     /// The traps in tasks that no form waited for, since the last time.
@@ -914,6 +922,7 @@ impl Session {
     /// Cancels all tasks, except for those that send what a component still relies on.
     pub fn cancel_tasks(&mut self) {
         self.listen();
+        self.exchanges().stop_asking(None);
         if self.has_tasks() {
             let deliver = self.store.data().support.unwrap().deliver;
             // What goes wrong is remembered.
@@ -948,7 +957,7 @@ impl Session {
     }
 
     fn run_until(&mut self, is_enough: &AtomicBool, until_failure: bool) {
-        while self.failures.is_empty() || !until_failure {
+        while !self.has_task_failures() || !until_failure {
             self.listen();
             let Some(root) = self.root().filter(|_| !is_enough.load(Ordering::SeqCst)) else {
                 return;

@@ -10,7 +10,7 @@ components. It uses bare WebAssembly with linear memory: no WasmGC and no large
 runtime. It can import and export any WIT world, and it has a REPL that starts
 quickly.
 
-Its sibling, [Suss](../suss), brings Clojure's semantics to WasmGC. Abel borrows
+Its sibling, [Suss](https://github.com/bobby/suss), brings Clojure's semantics to WasmGC. Abel borrows
 Clojure's surface and its approach to state, but not its dynamic typing, and it
 does not promise Clojure compatibility.
 
@@ -22,7 +22,8 @@ many will use it, because that makes it better even if few do:
 - Everything that daily work needs is one command, `abel`: the session, tests, a formatter, a linter
   and a language server. None of them needs to be installed or configured by itself.
 - Editors get their help through the Language Server Protocol, so none is left out.
-- Messages say what to write instead. The guide assumes no knowledge of types or of Clojure.
+- Messages say what to write instead. Each public name of `clojure.core` is either in Abel or has
+  such a message, which a test checks (`crates/abel-compiler/src/clojure.txt`). The guide assumes no knowledge of types or of Clojure.
 
 ### Goals
 
@@ -64,6 +65,10 @@ many will use it, because that makes it better even if few do:
 The reader accepts Clojure's familiar forms: lists, `[]`, `{}`, `#{}`, keywords,
 strings, characters, comments, `#_`, and quote and syntax quote. Source files use
 the `.abel` extension.
+
+`#(f % %2)` is read as `(fn [%1 %2] (f %1 %2))`. In a syntax quote, these parameters get names of
+their own, so that a macro can be used in another `#(...)`. As in Clojure, one can't be written in
+another. `%&` is an error, because functions have a fixed number of parameters.
 
 ```clojure
 (ns shop.pricing)
@@ -160,6 +165,18 @@ anything, or `_`. A missing case is an error with an example of what isn't cover
 so is a pattern that can never match. Constructors and built-in operations can be
 passed as functions.
 
+The same patterns take values apart in `let`, `loop`, `for`, `doseq` and the parameters of functions:
+
+```clojure
+(let [(tuple writer reader) (stream)] ...)
+(defn length [^Line {:from {:x a} :to {:x b}}] (- b a))
+(for [(tuple name cents) prices] ...)
+```
+
+- One that doesn't always match is an error there, since nothing could follow.
+- Clojure's `[a b]` was rejected. It suggests a vector, whose length the compiler can't check.
+- `recur` gives the whole value again, so that it has as many arguments as there are patterns.
+
 #### Numbers
 
 The numbers are WIT's ten types, with WIT's sizes and nothing added at run time: a `u8`
@@ -250,7 +267,8 @@ function:
     (parse-config text)))
 ```
 
-Error types must match. `(? expr f)` applies `f` to the error first. `if-let` and
+Error types must match. `(? expr f)` applies `f` to the error first. `(or-else expr default)` works for both types. The compiler
+makes a `match` of it, since no type of a function says "an `Option` or a `Result`". `if-let` and
 `when-let` match `some`, and accept a pattern for what is inside. `when` and `when-let`
 return nothing.
 
@@ -483,7 +501,7 @@ functions that may suspend, and may suspend themselves then.
 
 Where Clojure's functions depend on `nil` or on changing types, Abel's differ:
 
-- `first`, `last`, `find-first` and `index-of` return an `Option`. `any?` is Clojure's
+- `first`, `second`, `last`, `max-key`, `find-first` and `index-of` return an `Option`. `any?` is Clojure's
   `some`, whose name constructs an `Option` here. There is no `rest`, because it would copy.
 - `keep` takes a function that returns an `Option`. So do all steps of `some->`.
 - `update` gives its function an `Option`; `update-or` has a default instead.
@@ -505,6 +523,9 @@ A trap in the library is reported at the call that led to it.
   expected, as in `(let [^(Result (Vec u8) ReadError) v (read-string text)] ...)`. It only
   makes data and calls nothing. A mistake in the text is a `ReadError`, with a message and
   the characters to blame.
+
+`parse-long` and `parse-double` are for numbers that people write. They return an `Option`, take no
+space and no other notation, and need a fraction of the code.
 
 Text has no types: a `(Vec u8)` is written `[1]`. That is no loss to `read-string`, which
 knows the type. At the REPL, `*1` is the last value with its exact type.
@@ -1121,11 +1142,9 @@ Reads and writes move `Array` chunks, suspend for backpressure, and report the e
 the stream as `none`.
 
 ```clojure
-(match (stream)
-  (tuple writer reader)
-    (do
-      (spawn (write! writer (array 1 2)) (close! writer))
-      (read! reader)))                     ; (some (array 1 2)), and later (none)
+(let [(tuple writer reader) (stream)]
+  (spawn (write! writer (array 1 2)) (close! writer))
+  (read! reader))                          ; (some (array 1 2)), and later (none)
 ```
 
 | Form | Does |
@@ -1590,10 +1609,28 @@ It follows Ring. A handler is a function from a request to a response, both of t
   time. A timeout is a `select` with a `sleep`.
 - `abel run`, `abel repl` and `abel test` refuse outgoing requests without `--http`: those fail
   with `HTTP-request-denied`.
-- Trailers are only in WASI's own interface. Parameters in queries and forms, cookies and
-  serving files are left to other libraries.
+- `query-params` reads what follows the `?`, where the last one of a name counts. `url-encode` and
+  `url-decode` are for parts of an address.
+- Trailers are only in WASI's own interface. Forms, cookies and serving files are left to other
+  libraries.
 
 Interceptors, as in Pedestal, and routing can be libraries on either level.
+
+#### JSON: `abel.json`
+
+`read` makes a `Json` of a text, and `write` a text of anything that implements `ToJson`.
+
+- A decoder is a function from `Json` to a `Result`. `as-vec`, `as-option` and `as-map` make one of
+  another. A `Problem` has the place of what is wrong, such as `items[2].price`.
+- `(defjson Item [^string name])` defines a record with both directions. The decoder has a name,
+  `Item-from-json`, and isn't chosen by the type that is expected: a method of a protocol is found by
+  its arguments, and here only the result tells.
+- For a record that exists already, such as one from WIT, `defjson` makes two functions. Its fields
+  must be written again, since a macro only sees code. The compiler checks them. `write` doesn't know
+  such a record, because a protocol can only be implemented where it or the type is defined.
+- Whole numbers that fit are an `s64`, and all others an `f64`. There is no conversion for `u64`, which
+  other parsers of JSON would round. The names in a map are sorted, so that equal maps give equal text.
+- It passes all cases of JSONTestSuite that are decided, and refuses more than 100 levels.
 
 ## 7. Compiler
 
@@ -1831,7 +1868,23 @@ can disagree with the real one, so every test runs through both (section 11).
   files, the error itself does. An environment variable that isn't granted is one that isn't
   set, which nobody is told.
 
-### 8.5 Editors
+### 8.5 Serving from a session
+
+`abel repl --serve` answers HTTP requests with the session's handler: the last function that was
+defined with `^:http-handler`. People who know Clojure develop services in this way.
+
+- The host gives requests to the session through an interface of Abel's own, `abel:serve`. What answers
+  them is a task like any other (`library/serve.abel`), so tasks and the prompt get along as usual.
+  While a form is evaluated, requests go on only when it waits.
+- Each request has a task of its own. If one traps, only that ends, its client gets 500, and the prompt
+  shows why. So a session is better at this than a component, where a trap ends everything.
+- A function that is defined again counts from the next request on, since functions are called by name.
+  If another function becomes the handler, the task that asks for requests is started again, because
+  code that runs keeps what it was compiled for.
+- `:repl/cancel` ends all tasks, and then the server starts again.
+- Without a handler, requests wait until there is one.
+
+### 8.6 Editors
 
 `abel lsp` is a language server. `docs/editors.md` says what it does and how editors start it.
 
@@ -1877,8 +1930,9 @@ editing handles, and only the highlighting would gain.
 
 | Command | Purpose |
 |---|---|
-| `abel repl` | Start a session, loading the project if there is one |
+| `abel repl` | Start a session, loading the project if there is one. `--listen` lets editors use it, and `--serve` answers HTTP requests with its current handler |
 | `abel run <file or component>` | Build if needed, then run the function marked `^:main`, with the arguments after `--`. `--invoke 'add(1, 2)'` calls another function |
+| `abel serve` | Answer HTTP requests with the function marked `^:http-handler`, or with any component that exports `wasi:http/handler`. `--addr` says where, and is `127.0.0.1:8080` otherwise |
 | `abel build` | Produce a component. `--sizes` shows which namespaces and definitions its code comes from |
 | `abel check` | Type-check only |
 | `abel test` | Run the tests of a project or file in a session. `--filter` chooses them by name |
@@ -1886,7 +1940,7 @@ editing handles, and only the highlighting would gain.
 | `abel lint` | Find likely mistakes and needless code. `--fix` changes what it can |
 | `abel fmt` | Format a project, or the files and directories that are named. `--check` only says what would change, and `-` formats standard input |
 
-`repl`, `run` and `test` have the same flags for what programs can use:
+`repl`, `run`, `serve` and `test` have the same flags for what programs can use:
 
 | Flag | Allows |
 |---|---|
@@ -1897,6 +1951,17 @@ editing handles, and only the highlighting would gain.
 | `--net` | Connections to other computers, name lookup, and listening |
 
 Without them, a program has its arguments, the standard streams, clocks and random values.
+
+`abel serve` is for trying a service, and not for running one that others depend on:
+
+- It is a command of its own, though a component says what it exports. `run` does something until it is
+  done, and `serve` answers until it is stopped.
+- All requests have one instance, so that they share the values of atoms, as they do at the prompt.
+  Those that wait go on at the same time. Wasmtime's own server can start several instances, and each
+  has atoms of its own.
+- A trap ends the instance, with all requests that are open in it: the component model has no smaller
+  unit. It is explained, those requests get 500, and the next one starts a new instance.
+- After Ctrl-C, open requests have two seconds.
 
 The author decides where lines end, and `abel fmt` decides the rest: indentation, the space between
 forms, and that no more than one line in a row is empty. It has no options, so that all Abel looks

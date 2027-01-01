@@ -1,12 +1,39 @@
 # Abel
 
-A small, statically typed Lisp that compiles to WebAssembly components. So far it has
-records, variants, strings, vectors, maps, sets, arrays, atoms, generic functions and
-types, protocols, macros, a core library, and calls to other components through WIT.
-[docs/guide.md](docs/guide.md) teaches it from the start, and [DESIGN.md](DESIGN.md) describes where
-it is going.
+A small, statically typed Lisp that compiles to WebAssembly components.
+
+> **This is an alpha.** The language, the library and the commands still change, and programs will
+> break. Nobody should depend on it yet. [What doesn't work](#known-limitations) is listed below.
+
+## Why Abel?
+
+- **It feels like Clojure.** Immutable data, functions over it, macros, and a prompt where you try
+  things while your program runs.
+- **Mistakes show before anything runs.** Types are checked, and nearly all are inferred. There is no
+  `nil`. Messages say what to write instead.
+- **Components are small and start at once.** There is no virtual machine and no garbage collector in
+  them: one with a few functions on numbers has under 200 bytes of code, and an HTTP service that
+  says "hello" has 50 KB.
+- **It works with other languages.** An interface in WIT is a namespace, and its records and variants are
+  Abel's. What you build can be used from any language that has components.
+- **Waiting needs no `async`.** The compiler finds out which functions wait.
+- **One command has it all:** the prompt, tests, a formatter, a linter and a language server.
+
+If you want Clojure itself on WebAssembly, with its dynamic types, look at
+[Suss](https://github.com/bobby/suss).
+
+[docs/guide.md](docs/guide.md) teaches Abel from the start, and [DESIGN.md](DESIGN.md) says why it is
+as it is.
 
 ## Use
+
+There are no releases yet. You need Rust 1.99 or later, and the first build takes a while:
+
+```sh
+git clone https://github.com/bobby/abel
+cd abel
+cargo install --path crates/abel-cli
+```
 
 ```clojure
 ; fact.abel
@@ -15,16 +42,17 @@ it is going.
 ```
 
 ```sh
-cargo install --path crates/abel-cli
 abel run fact.abel --invoke 'fact(20)'   # 2432902008176640000
 abel build fact.abel                     # writes the component fact.wasm
 abel build fact.abel --sizes             # also shows what makes it large
 abel check fact.abel                     # only reports errors
 abel test fact.abel                      # runs the tests in it
+abel serve app.abel                      # answers HTTP requests
 abel fmt fact.abel                       # formats it
 abel lint fact.abel                      # finds likely mistakes
 abel lsp                                 # helps your editor with all of that
 abel repl                                # evaluates forms as you type them
+abel repl --serve                        # and answers HTTP requests with what you define
 ```
 
 A program starts with the function that is marked `^:main`. It works wherever WASI 0.3 does:
@@ -32,7 +60,7 @@ A program starts with the function that is marked `^:main`. It works wherever WA
 ```clojure
 ; greet.abel
 (defn ^:main greet [args]
-  (println "Hello" (nth args 0) "- what do you want?")
+  (println "Hello" (get args 0 "stranger") "- what do you want?")
   (match (read-line)
     (some line) (do (println "Here you are:" line) (ok unit))
     (none) (err "nothing at all?")))        ; goes to standard error, with exit status 1
@@ -163,13 +191,11 @@ A stream has an end that is written to and one that is read from, which another 
 have. `select` goes on with the first of several operations and cancels the others:
 
 ```clojure
-(match (stream)
-  (tuple writer reader)
-    (do
-      (spawn (write! writer (array 1 2 3)))
-      (select
-        [items (read! reader)] (str items)       ; (some (array 1 2 3))
-        [_ (pause 1000)] "nothing came")))
+(let [(tuple writer reader) (stream)]
+  (spawn (write! writer (array 1 2 3)))
+  (select
+    [items (read! reader)] (str items)       ; (some (array 1 2 3))
+    [_ (pause 1000)] "nothing came"))
 ```
 
 A buffer is a mutable array with one owner. `freeze` turns it into an immutable one without
@@ -262,6 +288,15 @@ Functions for text have the names of `clojure.string`:
 (string/split-once "name=tea" "=")                 ;=> (some (tuple "name" "tea"))
 ```
 
+`abel.json` reads and writes JSON, and `defjson` makes both directions for a record:
+
+```clojure
+(ns user (:require [abel.json :as json]))
+(json/defjson Item [^string name ^s64 cents ^(Option string) note])
+(json/write (->Item "tea" 450 (none)))    ;=> "{\"name\":\"tea\",\"cents\":450,\"note\":null}"
+(Item-from-json (? (json/read text)))     ; an `Item`, or what is wrong and where, as in `tags[2]`
+```
+
 ## An HTTP service
 
 A program can't use anything else unless you allow it. `run`, `repl` and `test` have the same
@@ -321,8 +356,9 @@ of clients at the same time:
 ```
 
 ```sh
-abel build app.abel
-wasmtime serve app.wasm
+abel serve app.abel          # answers on http://localhost:8080
+abel build app.abel          # and any server for WASI 0.3 can run the result
+wasmtime serve -S p3=y -W component-model-async=y app.wasm
 ```
 
 At the REPL, `(app (http/->request :get "/"))` calls it. The same namespace makes requests,
@@ -384,12 +420,35 @@ leaves behind. `with-redefs` replaces what is imported from other components:
 
 `(assert condition "why")` stops a program that has gone wrong.
 
+## Known limitations
+
+- **Windows is untested.** Abel is developed on macOS and tested on Linux.
+- **Components need WASI 0.3**, which few runtimes have so far. Wasmtime does, with the flags that are
+  shown above.
+- **The library is small.** It has no regular expressions and no dates with time zones.
+- **`abel serve` is for trying things.** Use a server that is made for it, such as Wasmtime, for anything
+  that others depend on.
+- **WIT's `map` type isn't supported**, and a few combinations of resources, streams and lists
+  aren't either. [DESIGN.md](DESIGN.md#61-type-mapping) lists them.
+- **Functions have a fixed number of arguments.** There are no `& rest` parameters and no `apply`.
+- **Circles of atoms are never freed.** The compiler warns of types that allow them.
+- **There is no package registry.** A project can use another one that is next to it.
+
+Somebody who comes from Clojure finds all that differs in
+[the guide](docs/guide.md#differences-from-clojure).
+
 ## Editors
 
 `abel lsp` is a language server: it shows problems while you type, types, definitions and uses, and
 completes, renames, formats and fixes. There is support for Emacs, VS Code and Zed, and a
 tree-sitter grammar for others. With `abel repl --listen`, Emacs and VS Code also evaluate code in a running
 session. See [docs/editors.md](docs/editors.md).
+
+## How Abel was made
+
+Bobby Calderwood decides what Abel is and what comes next. Most of its code, tests and documentation
+were written by Claude, an AI model, under that direction, starting in December 2026. Commits that Claude
+worked on name it as a co-author, and the issues record what was decided and why.
 
 ## Development
 
@@ -415,7 +474,16 @@ writes what they print into it.
 
 GitHub runs `check.sh` for each pull request and whenever `main` changes.
 
-Work is tracked as git issues. List them with `git issue ls`.
+If something is wrong or missing, please [open an issue on GitHub](https://github.com/bobby/abel/issues).
+
+The work itself is tracked in the repository, with
+[git-native-issue](https://github.com/remenoscodes/git-native-issue). A clone doesn't have these issues
+until you fetch them:
+
+```sh
+git fetch origin 'refs/issues/*:refs/issues/*'
+git issue ls
+```
 
 ## License
 

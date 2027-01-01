@@ -131,7 +131,7 @@ impl<'a> Resolver<'a> {
                 let arms = (arms.chunks(2))
                     .map(|arm| self.arm(&arm[0], &arm[1..], arm[1].span, target))
                     .collect();
-                ExprKind::Match(Box::new(value), arms)
+                ExprKind::Match(Box::new(value), arms, false)
             }
             "if-let" | "when-let" => {
                 let Some((pairs, body)) = self.pairs(form, args, name) else {
@@ -162,7 +162,7 @@ impl<'a> Resolver<'a> {
                 let some = PatternKind::Case("some".into(), head, Some(Maker::Some), vec![inner]);
                 let some = Pattern { id: self.exprs - 1, span: pattern.span, kind: some };
                 let any = Pattern { id: self.exprs - 2, span: form.span, kind: PatternKind::Any };
-                ExprKind::Match(Box::new(value), vec![(some, then), (any, other)])
+                ExprKind::Match(Box::new(value), vec![(some, then), (any, other)], false)
             }
             "?" => {
                 let (value, convert) = match args {
@@ -263,40 +263,17 @@ impl<'a> Resolver<'a> {
                     return ExprKind::Error;
                 };
                 let scope = self.scope.len();
-                let mut bindings = Vec::new();
-                for (binding, value) in pairs {
-                    let is_fn =
-                        value.list().and_then(|l| l.first()).and_then(Form::name) == Some("fn");
-                    let Some(local_name) = self.binding_name(binding) else {
-                        self.expr(value, None);
-                        continue;
-                    };
-                    if is_fn && name == "let" {
-                        if let Err(diagnostic) = no_mark(binding) {
-                            self.diagnostics.push(diagnostic);
-                        }
-                        if let Some(index) = self.fn_form(value, local_name) {
-                            self.name_function(index, local_name, binding.span);
-                            self.scope.push((local_name.to_owned(), Binding::Lambda(index)));
-                        }
-                        continue;
-                    }
-                    let annotation = self.annotation(binding);
-                    let value = self.expr(value, None);
-                    let local = self.new_local(local_name, binding.span, annotation);
-                    self.scope.push((local_name.to_owned(), Binding::Local(local)));
-                    bindings.push((local, value));
-                }
                 let kind = if name == "let" {
-                    let body = self.body(body, form.span, target);
-                    ExprKind::Let(bindings, Box::new(body))
+                    self.let_form(&pairs, |this| this.body(body, form.span, target))
                 } else {
+                    let (bindings, wholes) = self.loop_bindings(&pairs);
                     self.loops += 1;
                     let id = self.loops - 1;
                     let params: Vec<_> = bindings.iter().map(|(local, _)| *local).collect();
                     let ends = target.is_some_and(|target| target.ends);
                     let target = Target { id, params: params.clone(), ends, is_deferred: false };
                     let body = self.body(body, form.span, Some(&target));
+                    let body = self.take_apart(wholes, body);
                     ExprKind::Loop(id, params, bindings, Box::new(body))
                 };
                 self.scope.truncate(scope);
@@ -493,7 +470,8 @@ impl<'a> Resolver<'a> {
                     (pattern(self.exprs - 2, some), present),
                     (pattern(self.exprs - 3, PatternKind::Any), absent_value),
                 ];
-                let choice = self.new_expr(form.span, ExprKind::Match(Box::new(found), arms));
+                let choice =
+                    self.new_expr(form.span, ExprKind::Match(Box::new(found), arms, false));
                 ExprKind::Let(bindings, Box::new(choice))
             }
             (Builtin::Get, _) => self.report(wrong("2 or 3 arguments")),
@@ -694,7 +672,7 @@ impl<'a> Resolver<'a> {
         self.scope.truncate(scope);
         self.exprs += 1;
         let pattern = Pattern { id: self.exprs - 1, span, kind };
-        ExprKind::Match(Box::new(results), vec![(pattern, body)])
+        ExprKind::Match(Box::new(results), vec![(pattern, body)], false)
     }
 
     /// Evaluates the values of the clauses at the same time until one is done, and then what

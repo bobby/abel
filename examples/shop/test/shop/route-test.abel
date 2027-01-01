@@ -1,5 +1,5 @@
 (ns shop.route-test
-  (:require [abel.test :refer [deftest is testing]]
+  (:require [abel.test :refer [deftest is]]
             [abel.http :as http]
             [shop.route :as route :refer [route]]))
 
@@ -18,16 +18,3 @@
   (is (= (route/no-method [:get :post]) (find-in :delete "/items")))
   (is (= (route/no-path) (find-in :get "/items/1/2")))
   (is (= (route/no-path) (find-in :get "/"))))
-
-(deftest addresses
-  (is (= "æ+" (route/decode "%C3%a6+")))
-  (testing "what isn't valid stays"
-    (is (= "%" (route/decode "%")))
-    (is (= "%4" (route/decode "%4")))
-    (is (= "%zz%" (route/decode "%zz%")))
-    (is (= "%ff" (route/decode "%ff")))))
-
-(deftest parameters
-  (is (= {"a" "1" "b" "x y&" "c" ""}
-         (route/query-params (http/->request :get "/?a=0&a=1&&b=x+y%26&c"))))
-  (is (= {} (route/query-params (http/->request :get "/")))))

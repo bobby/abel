@@ -5,22 +5,6 @@ the code that was needed. The worst come first. What has been fixed since is at 
 
 ## The language
 
-### Nothing can be taken apart in `let` or a parameter (`32c73ea`)
-
-```clojure
-;; wanted
-(let [(tuple writer reader) (stream)] …)
-(map (fn [(tuple id item)] (->Entry id item)) items)
-
-;; needed
-(match (stream) (tuple writer reader) …)
-(map (fn [pair] (match pair (tuple id item) (->Entry id item))) items)
-```
-
-Each `match` is one more level. A reader that returns a value and the rest of its input would need
-one at each step, so the JSON reader has its position in an atom. The guide said that destructuring
-worked. That is corrected.
-
 ### A type that has to be written inside functions that return functions
 
 ```clojure
@@ -111,10 +95,6 @@ project of the same person can use `json.abel` with `:deps`. Somebody else would
 
 ## The library (`3b65adc`)
 
-- JSON, percent-decoding, and the parameters of a query: 359 and 84 lines here.
-- `parse-long`. `read-string` takes ` 5 ` and `0x10` for an `s64`, and costs 16 KB.
-- `or-else` is only for an `Option`, and a `Result` needs a `match`.
-- `abel run` can't serve. `^:main` in `core.abel` answers one request instead.
 - Tests can't answer a request to another server by redefining the import: `with-redefs` of
   `client/send` with `http/serve` fails with "cannot read from and write to intra-component
   future/stream with non-numeric payload". `*send*` exists for that.
@@ -139,7 +119,6 @@ measured on a version that was 2 KB larger.
 
 **Proposed budget:** 175 KB of code for this service, and 40 KB for each further kind of thing with
 its five routes. "Hello" keeps its 50 KB. The second number matters more, because services grow by it.
-A strict `parse-long` is the first thing to try: it would save up to a tenth here.
 
 ## Fixed since
 
@@ -152,3 +131,20 @@ A strict `parse-long` is the first thing to try: it would save up to a tenth her
   (def ^:http-handler app (-> dispatch wrap-failures wrap-log))
   (def ^:dynamic *send* http/request)
   ```
+- **Nothing could be taken apart in `let` or a parameter** (`32c73ea`), so each tuple needed a `match`
+  and another level. Now this works:
+
+  ```clojure
+  (let [(tuple writer reader) (stream)] …)
+  (map (fn [(tuple id item)] (->Entry id item)) items)
+  ```
+
+  The JSON reader still has its position in an atom.
+- **Only `read-string` made a number of a text** (`bb8754e`). It took ` 5 ` and `0x10` for an `s64`. Now
+  `parse-long` and `parse-double` do that, and a `Result` works with `or-else`. The service has 153,969
+  bytes of code without `read-string`, 9% less.
+- **JSON, percent-decoding and the parameters of a query** were 359 and 50 lines here. Now they are
+  `abel.json` and a part of `abel.http` (`93fe966`). The service has 148,749 bytes of code. `defjson`
+  also makes the conversions for a record from WIT, but its fields must be written again, because a
+  macro doesn't see them.
+- **Only Wasmtime could serve** (`a7b31bf`), with two flags that nobody can guess. Now `abel serve` does.

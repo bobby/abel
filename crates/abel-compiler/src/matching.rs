@@ -13,6 +13,7 @@ pub fn check(
     layouts: Layouts,
     ty: &Type,
     patterns: &[(Pattern, Span)],
+    is_let: bool,
     span: Span,
 ) -> Vec<Diagnostic> {
     let check = Check { layouts };
@@ -28,7 +29,12 @@ pub fn check(
         }
         rows.push(row);
     }
-    if let Some(missing) = check.missing(&rows, &types) {
+    let missing = check.missing(&rows, &types);
+    if let Some(missing) = missing.as_ref().filter(|_| is_let) {
+        let message = format!("this pattern doesn't match `{}`", missing[0]);
+        let note = "use `match` or `if-let`, which can say what happens then";
+        diagnostics.push(Diagnostic::at(patterns[0].1, message, "").note(note));
+    } else if let Some(missing) = missing {
         let message = format!("this `match` doesn't cover `{}`", missing[0]);
         let note = "add a case for it, or `_` for everything else";
         diagnostics.push(Diagnostic::at(span, message, "").note(note));

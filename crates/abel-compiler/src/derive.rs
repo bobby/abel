@@ -239,7 +239,7 @@ impl Builder<'_> {
             branches.push((self.case(&name, &fields), out));
         }
         let value = self.get(value);
-        self.expr(ExprKind::Match(Box::new(value), branches))
+        self.expr(ExprKind::Match(Box::new(value), branches, false))
     }
 
     fn case(&mut self, name: &str, fields: &[LocalId]) -> Pattern {
@@ -356,8 +356,8 @@ impl Builder<'_> {
         let error = self.expr(ExprKind::Make(Maker::Err, "err".into(), vec![wrong]));
         branches.push((self.pattern(PatternKind::Any), error));
         let head_value = self.get(head);
-        let chosen = self.expr(ExprKind::Match(Box::new(head_value), branches));
+        let chosen = self.expr(ExprKind::Match(Box::new(head_value), branches, false));
         let pattern = self.case("tuple", &[head, args]);
-        self.expr(ExprKind::Match(Box::new(parts), vec![(pattern, chosen)]))
+        self.expr(ExprKind::Match(Box::new(parts), vec![(pattern, chosen)], false))
     }
 }

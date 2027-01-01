@@ -5,6 +5,7 @@ mod fmt;
 mod lint;
 mod listen;
 mod repl;
+mod serve;
 mod sizes;
 mod test;
 
@@ -37,6 +38,14 @@ enum Command {
             default_missing_value = "127.0.0.1:0"
         )]
         listen: Option<String>,
+        /// Answer HTTP requests with the current function that is marked `^:http-handler`
+        #[arg(
+            long,
+            value_name = "ADDRESS",
+            num_args = 0..=1,
+            default_missing_value = serve::ADDRESS
+        )]
+        serve: Option<String>,
         #[command(flatten)]
         access: Access,
     },
@@ -53,6 +62,16 @@ enum Command {
         /// The program's own arguments, after `--`
         #[arg(last = true)]
         args: Vec<String>,
+    },
+    /// Answer HTTP requests with a source file, a component, or the current project
+    Serve {
+        /// An `.abel` file or a component, with a function that is marked `^:http-handler`
+        file: Option<PathBuf>,
+        /// Where to listen: an address with a port, or only a port
+        #[arg(long, value_name = "ADDRESS", default_value = serve::ADDRESS)]
+        addr: String,
+        #[command(flatten)]
+        access: Access,
     },
     /// Compile a source file or the current project to a component
     Build {
@@ -177,30 +196,24 @@ fn main() -> ExitCode {
 
 fn run(command: Command) -> Result<ExitCode> {
     match command {
-        Command::Repl { listen, access } => return repl::run(&access, listen.as_deref()),
+        Command::Repl { listen, serve, access } => {
+            return repl::run(&access, listen.as_deref(), serve.as_deref());
+        }
         Command::Test { file, filter, access } => {
             return test::run(file.as_deref(), &filter, &access);
         }
-        Command::Run { file: Some(file), invoke, access, args } if !is_source(&file) => {
-            let bytes = read(&file)?;
-            let mut program =
-                Program::new(&bytes).map_err(|e| plain(format!("{}: {e:#}", file.display())))?;
-            access.grant(&mut program.host)?;
-            program.host.grants.args = arguments(Some(&file), args);
-            return start(&program, invoke.as_deref(), None, &Sources::default());
-        }
         Command::Run { file, invoke, access, args } => {
-            let built = Built::new(file.as_deref())?;
-            let mut program =
-                Program::new(&built.component.bytes).map_err(|e| plain(format!("{e:#}")))?;
-            if let Some(project) = &built.project {
-                project.provide(&mut program.host).map_err(|e| plain(format!("{e:#}")))?;
-            }
-            let source =
-                Some((built.compiler.state(), &built.compiler.sources, &built.component.sites[..]));
-            access.grant(&mut program.host)?;
-            program.host.grants.args = arguments(file.as_deref(), args);
-            return start(&program, invoke.as_deref(), source, &built.compiler.sources);
+            return with_program(file.as_deref(), &access, args, |program, source, sources| {
+                start(program, invoke.as_deref(), source, sources)
+            });
+        }
+        Command::Serve { file, addr, access } => {
+            return with_program(
+                file.as_deref(),
+                &access,
+                Vec::new(),
+                |program, source, sources| serve::run(program, &addr, source, sources),
+            );
         }
         Command::Build { file, output, sizes, no_components } => {
             let built = Built::new(file.as_deref())?;
@@ -304,6 +317,33 @@ fn hints(grants: &wasi::Grants) -> Vec<String> {
     grants.denied.take().into_iter().map(|access| hint(access).to_owned()).collect()
 }
 
+/// Uses a component, or what a source file or the current project is compiled to.
+fn with_program(
+    file: Option<&Path>,
+    access: &Access,
+    args: Vec<String>,
+    run: impl FnOnce(&Program, Option<Source>, &Sources) -> Result<ExitCode>,
+) -> Result<ExitCode> {
+    if let Some(file) = file.filter(|file| !is_source(file)) {
+        let bytes = read(file)?;
+        let mut program =
+            Program::new(&bytes).map_err(|e| plain(format!("{}: {e:#}", file.display())))?;
+        access.grant(&mut program.host)?;
+        program.host.grants.args = arguments(Some(file), args);
+        return run(&program, None, &Sources::default());
+    }
+    let built = Built::new(file)?;
+    let mut program = Program::new(&built.component.bytes).map_err(|e| plain(format!("{e:#}")))?;
+    if let Some(project) = &built.project {
+        project.provide(&mut program.host).map_err(|e| plain(format!("{e:#}")))?;
+    }
+    let source =
+        Some((built.compiler.state(), &built.compiler.sources, &built.component.sites[..]));
+    access.grant(&mut program.host)?;
+    program.host.grants.args = arguments(file, args);
+    run(&program, source, &built.compiler.sources)
+}
+
 /// Runs a program and prints what a function returns.
 fn start(
     program: &Program,
@@ -311,6 +351,9 @@ fn start(
     source: Option<Source>,
     sources: &Sources,
 ) -> Result<ExitCode> {
+    if invoke.is_none() && !program.has_main() && program.has_handler() {
+        return Err(plain("this answers HTTP requests: use `abel serve`"));
+    }
     let result = match invoke {
         None if program.has_main() => program.main(source),
         _ => program.call(invoke.unwrap_or("main()"), source).map(|value| {

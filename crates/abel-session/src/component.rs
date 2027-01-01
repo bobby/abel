@@ -16,6 +16,21 @@ pub type Source<'a> = (&'a State, &'a Sources, &'a [Site]);
 
 /// The interface that WASI starts programs with.
 const RUN: &str = "wasi:cli/run@0.3.0";
+/// The interface that answers HTTP requests.
+const HANDLER: &str = "wasi:http/handler@0.3.0";
+
+/// Explains why a component stopped.
+pub fn stopped(e: &wasmtime::Error, source: Option<Source>) -> Error {
+    let fail = |message: String| Error::Trap(Diagnostic::new(message));
+    match source {
+        _ if let Some(I32Exit(status)) = e.downcast_ref() => Error::Exit(*status),
+        Some((state, sources, sites)) => Error::Trap(explain(e, state, sources, |_| Some(sites))),
+        None => match e.root_cause().downcast_ref::<wasmtime::Trap>() {
+            Some(trap) => fail(trap.to_string()),
+            None => fail(format!("{e:#}")),
+        },
+    }
+}
 
 /// A component that can be called from the command line and from tests.
 pub struct Program {
@@ -89,6 +104,11 @@ impl Program {
         self.component.get_export(None, RUN).is_some()
     }
 
+    /// Whether it answers HTTP requests.
+    pub fn has_handler(&self) -> bool {
+        self.component.get_export(None, HANDLER).is_some()
+    }
+
     /// Starts the program with the arguments in `host.grants`. Returns its exit status.
     pub fn main(&self, source: Option<Source>) -> Result<i32, Error> {
         match self.run(&format!("{RUN}#run"), source, |_, _| Ok(Vec::new())) {
@@ -106,16 +126,7 @@ impl Program {
         args: impl FnOnce(&str, &ComponentFunc) -> Result<Vec<Val>, Error>,
     ) -> Result<Option<Val>, Error> {
         let fail = |message: String| Error::Trap(Diagnostic::new(message));
-        let explained = |e: wasmtime::Error| match source {
-            _ if let Some(I32Exit(status)) = e.downcast_ref() => Error::Exit(*status),
-            Some((state, sources, sites)) => {
-                Error::Trap(explain(&e, state, sources, |_| Some(sites)))
-            }
-            None => match e.root_cause().downcast_ref::<wasmtime::Trap>() {
-                Some(trap) => fail(trap.to_string()),
-                None => fail(format!("{e:#}")),
-            },
-        };
+        let explained = |e: wasmtime::Error| stopped(&e, source);
         let joined = self.joined().map_err(|e| fail(format!("{e:#}")))?;
         let store = &mut self.host.store();
         let instance = self.host.instantiate(store, &joined).map_err(explained)?;
@@ -127,7 +138,7 @@ impl Program {
         Ok(results.pop())
     }
 
-    fn joined(&self) -> wasmtime::Result<Component> {
+    pub(crate) fn joined(&self) -> wasmtime::Result<Component> {
         let count = self.host.count();
         if count == 0 {
             return Ok(self.component.clone());

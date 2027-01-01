@@ -156,7 +156,7 @@ It is a list with how many are complete, without those after `#_', and the secon
           (push 'form needs)
           (forward-char (if (looking-at "~@") 2 1)))
          (t
-          (when (looking-at "#{") (forward-char))
+          (when (looking-at "#[{(]") (forward-char))
           (goto-char (or (ignore-errors (scan-sexps (point) 1)) end))
           ;; This can complete what is in front of it.
           (let ((done nil))

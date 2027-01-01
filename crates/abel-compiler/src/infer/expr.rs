@@ -284,7 +284,7 @@ impl<'a> Engine<'a> {
                 }
                 ty
             }
-            ExprKind::Match(value, arms) => {
+            ExprKind::Match(value, arms, _) => {
                 let ty = self.expr(value);
                 let result = self.any();
                 for (i, (pattern, body)) in arms.iter().enumerate() {

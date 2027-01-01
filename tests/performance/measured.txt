@@ -1,5 +1,7 @@
 size scalars 145
-size http 49871
+size http 49846
+size text 1116
+size parse 1485
 size programs 43093
 size programs naive 57324
 calls instructions 481589

@@ -1,0 +1,19 @@
+/// How a session gets the requests of `abel repl --serve`. Only the host of sessions has this.
+package abel:serve@0.1.0;
+
+interface exchanges {
+  use wasi:http/types@0.3.0.{request, response};
+
+  /// A request that waits for its response. If this is dropped before, something went wrong.
+  resource exchange {
+    /// The request, which can be taken once. That waits, so that what follows doesn't run as a part of
+    /// the task that asks for the next one: a trap would end both.
+    request: async func() -> request;
+    respond: func(response: response);
+    /// Says why there is no response.
+    fail: func(reason: string);
+  }
+
+  /// Waits for the next request.
+  next: async func() -> exchange;
+}

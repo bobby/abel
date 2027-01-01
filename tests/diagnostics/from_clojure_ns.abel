@@ -1,0 +1,1 @@
+(ns from-clojure-ns (:use abel.time) (:import java.util.Date))

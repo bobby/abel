@@ -1,0 +1,320 @@
+# The cases of https://github.com/nst/JSONTestSuite (test_parsing), by Nicolas Seriot, under the
+# MIT license that is in json-suite-license.txt. Each line has whether a parser must accept it (y),
+# reject it (n) or may do either (i), its name, and its bytes, where \xx is a byte in hexadecimal.
+# Two cases of more than 100 KB are in the test itself.
+i number_double_huge_neg_exp [123.456e-789]
+i number_huge_exp [0.4e00669999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999969999999006]
+i number_neg_int_huge_exp [-1e+9999]
+i number_pos_double_huge_exp [1.5e+9999]
+i number_real_neg_overflow [-123123e100000]
+i number_real_pos_overflow [123123e100000]
+i number_real_underflow [123e-10000000]
+i number_too_big_neg_int [-123123123123123123123123123123]
+i number_too_big_pos_int [100000000000000000000]
+i number_very_big_negative_int [-237462374673276894279832749832423479823246327846]
+i object_key_lone_2nd_surrogate {"\5cuDFAA":0}
+i string_1st_surrogate_but_2nd_missing ["\5cuDADA"]
+i string_1st_valid_surrogate_2nd_invalid ["\5cuD888\5cu1234"]
+i string_UTF-16LE_with_BOM \ff\fe[\00"\00\e9\00"\00]\00
+i string_UTF-8_invalid_sequence ["\e6\97\a5\d1\88\fa"]
+i string_UTF8_surrogate_U+D800 ["\ed\a0\80"]
+i string_incomplete_surrogate_and_escape_valid ["\5cuD800\5cn"]
+i string_incomplete_surrogate_pair ["\5cuDd1ea"]
+i string_incomplete_surrogates_escape_valid ["\5cuD800\5cuD800\5cn"]
+i string_invalid_lonely_surrogate ["\5cud800"]
+i string_invalid_surrogate ["\5cud800abc"]
+i string_invalid_utf-8 ["\ff"]
+i string_inverted_surrogates_U+1D11E ["\5cuDd1e\5cuD834"]
+i string_iso_latin_1 ["\e9"]
+i string_lone_second_surrogate ["\5cuDFAA"]
+i string_lone_utf8_continuation_byte ["\81"]
+i string_not_in_unicode_range ["\f4\bf\bf\bf"]
+i string_overlong_sequence_2_bytes ["\c0\af"]
+i string_overlong_sequence_6_bytes ["\fc\83\bf\bf\bf\bf"]
+i string_overlong_sequence_6_bytes_null ["\fc\80\80\80\80\80"]
+i string_truncated-utf-8 ["\e0\ff"]
+i string_utf16BE_no_BOM \00[\00"\00\e9\00"\00]
+i string_utf16LE_no_BOM [\00"\00\e9\00"\00]\00
+i structure_500_nested_arrays [[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]
+i structure_UTF-8_BOM_empty_object \ef\bb\bf{}
+n array_1_true_without_comma [1 true]
+n array_a_invalid_utf8 [a\e5]
+n array_colon_instead_of_comma ["": 1]
+n array_comma_after_close [""],
+n array_comma_and_number [,1]
+n array_double_comma [1,,2]
+n array_double_extra_comma ["x",,]
+n array_extra_close ["x"]]
+n array_extra_comma ["",]
+n array_incomplete ["x"
+n array_incomplete_invalid_value [x
+n array_inner_array_no_comma [3[4]]
+n array_invalid_utf8 [\ff]
+n array_items_separated_by_semicolon [1:2]
+n array_just_comma [,]
+n array_just_minus [-]
+n array_missing_value [   , ""]
+n array_newlines_unclosed ["a",\0a4\0a,1,
+n array_number_and_comma [1,]
+n array_number_and_several_commas [1,,]
+n array_spaces_vertical_tab_formfeed ["\0ba"\5cf]
+n array_star_inside [*]
+n array_unclosed [""
+n array_unclosed_trailing_comma [1,
+n array_unclosed_with_new_lines [1,\0a1\0a,1
+n array_unclosed_with_object_inside [{}
+n incomplete_false [fals]
+n incomplete_null [nul]
+n incomplete_true [tru]
+n multidigit_number_then_00 123\00
+n number_++ [++1234]
+n number_+1 [+1]
+n number_+Inf [+Inf]
+n number_-01 [-01]
+n number_-1.0. [-1.0.]
+n number_-2. [-2.]
+n number_-NaN [-NaN]
+n number_.-1 [.-1]
+n number_.2e-3 [.2e-3]
+n number_0.1.2 [0.1.2]
+n number_0.3e+ [0.3e+]
+n number_0.3e [0.3e]
+n number_0.e1 [0.e1]
+n number_0_capital_E+ [0E+]
+n number_0_capital_E [0E]
+n number_0e+ [0e+]
+n number_0e [0e]
+n number_1.0e+ [1.0e+]
+n number_1.0e- [1.0e-]
+n number_1.0e [1.0e]
+n number_1_000 [1 000.0]
+n number_1eE2 [1eE2]
+n number_2.e+3 [2.e+3]
+n number_2.e-3 [2.e-3]
+n number_2.e3 [2.e3]
+n number_9.e+ [9.e+]
+n number_Inf [Inf]
+n number_NaN [NaN]
+n number_U+FF11_fullwidth_digit_one [\ef\bc\91]
+n number_expression [1+2]
+n number_hex_1_digit [0x1]
+n number_hex_2_digits [0x42]
+n number_infinity [Infinity]
+n number_invalid+- [0e+-1]
+n number_invalid-negative-real [-123.123foo]
+n number_invalid-utf-8-in-bigger-int [123\e5]
+n number_invalid-utf-8-in-exponent [1e1\e5]
+n number_invalid-utf-8-in-int [0\e5]\0a
+n number_minus_infinity [-Infinity]
+n number_minus_sign_with_trailing_garbage [-foo]
+n number_minus_space_1 [- 1]
+n number_neg_int_starting_with_zero [-012]
+n number_neg_real_without_int_part [-.123]
+n number_neg_with_garbage_at_end [-1x]
+n number_real_garbage_after_e [1ea]
+n number_real_with_invalid_utf8_after_e [1e\e5]
+n number_real_without_fractional_part [1.]
+n number_starting_with_dot [.123]
+n number_with_alpha [1.2a-3]
+n number_with_alpha_char [1.8011670033376514H-308]
+n number_with_leading_zero [012]
+n object_bad_value ["x", truth]
+n object_bracket_key {[: "x"}\0a
+n object_comma_instead_of_colon {"x", null}
+n object_double_colon {"x"::"b"}
+n object_emoji {\f0\9f\87\a8\f0\9f\87\ad}
+n object_garbage_at_end {"a":"a" 123}
+n object_key_with_single_quotes {key: 'value'}
+n object_lone_continuation_byte_in_key_and_trailing_comma {"\b9":"0",}
+n object_missing_colon {"a" b}
+n object_missing_key {:"b"}
+n object_missing_semicolon {"a" "b"}
+n object_missing_value {"a":
+n object_no-colon {"a"
+n object_non_string_key {1:1}
+n object_non_string_key_but_huge_number_instead {9999E9999:1}
+n object_repeated_null_null {null:null,null:null}
+n object_several_trailing_commas {"id":0,,,,,}
+n object_single_quote {'a':0}
+n object_trailing_comma {"id":0,}
+n object_trailing_comment {"a":"b"}/**/
+n object_trailing_comment_open {"a":"b"}/**//
+n object_trailing_comment_slash_open {"a":"b"}//
+n object_trailing_comment_slash_open_incomplete {"a":"b"}/
+n object_two_commas_in_a_row {"a":"b",,"c":"d"}
+n object_unquoted_key {a: "b"}
+n object_unterminated-value {"a":"a
+n object_with_single_string { "foo" : "bar", "a" }
+n object_with_trailing_garbage {"a":"b"}#
+n single_space \20
+n string_1_surrogate_then_escape ["\5cuD800\5c"]
+n string_1_surrogate_then_escape_u ["\5cuD800\5cu"]
+n string_1_surrogate_then_escape_u1 ["\5cuD800\5cu1"]
+n string_1_surrogate_then_escape_u1x ["\5cuD800\5cu1x"]
+n string_accentuated_char_no_quotes [\c3\a9]
+n string_backslash_00 ["\5c\00"]
+n string_escape_x ["\5cx00"]
+n string_escaped_backslash_bad ["\5c\5c\5c"]
+n string_escaped_ctrl_char_tab ["\5c\09"]
+n string_escaped_emoji ["\5c\f0\9f\8c\80"]
+n string_incomplete_escape ["\5c"]
+n string_incomplete_escaped_character ["\5cu00A"]
+n string_incomplete_surrogate ["\5cuD834\5cuDd"]
+n string_incomplete_surrogate_escape_invalid ["\5cuD800\5cuD800\5cx"]
+n string_invalid-utf-8-in-escape ["\5cu\e5"]
+n string_invalid_backslash_esc ["\5ca"]
+n string_invalid_unicode_escape ["\5cuqqqq"]
+n string_invalid_utf8_after_escape ["\5c\e5"]
+n string_leading_uescaped_thinspace [\5cu0020"asd"]
+n string_no_quotes_with_bad_escape [\5cn]
+n string_single_doublequote "
+n string_single_quote ['single quote']
+n string_single_string_no_double_quotes abc
+n string_start_escape_unclosed ["\5c
+n string_unescaped_ctrl_char ["a\00a"]
+n string_unescaped_newline ["new\0aline"]
+n string_unescaped_tab ["\09"]
+n string_unicode_CapitalU "\5cUA66D"
+n string_with_trailing_garbage ""x
+n structure_U+2060_word_joined [\e2\81\a0]
+n structure_UTF8_BOM_no_data \ef\bb\bf
+n structure_angle_bracket_. <.>
+n structure_angle_bracket_null [<null>]
+n structure_array_trailing_garbage [1]x
+n structure_array_with_extra_array_close [1]]
+n structure_array_with_unclosed_string ["asd]
+n structure_ascii-unicode-identifier a\c3\a5
+n structure_capitalized_True [True]
+n structure_close_unopened_array 1]
+n structure_comma_instead_of_closing_brace {"x": true,
+n structure_double_array [][]
+n structure_end_array ]
+n structure_incomplete_UTF8_BOM \ef\bb{}
+n structure_lone-invalid-utf-8 \e5
+n structure_lone-open-bracket [
+n structure_no_data
+n structure_null-byte-outside-string [\00]
+n structure_number_with_trailing_garbage 2@
+n structure_object_followed_by_closing_object {}}
+n structure_object_unclosed_no_value {"":
+n structure_object_with_comment {"a":/*comment*/"b"}
+n structure_object_with_trailing_garbage {"a": true} "x"
+n structure_open_array_apostrophe ['
+n structure_open_array_comma [,
+n structure_open_array_open_object [{
+n structure_open_array_open_string ["a
+n structure_open_array_string ["a"
+n structure_open_object {
+n structure_open_object_close_array {]
+n structure_open_object_comma {,
+n structure_open_object_open_array {[
+n structure_open_object_open_string {"a
+n structure_open_object_string_with_apostrophes {'a'
+n structure_open_open ["\5c{["\5c{["\5c{["\5c{
+n structure_single_eacute \e9
+n structure_single_star *
+n structure_trailing_# {"a":"b"}#{}
+n structure_uescaped_LF_before_string [\5cu000A""]
+n structure_unclosed_array [1
+n structure_unclosed_array_partial_null [ false, nul
+n structure_unclosed_array_unfinished_false [ true, fals
+n structure_unclosed_array_unfinished_true [ false, tru
+n structure_unclosed_object {"asd":"asd"
+n structure_unicode-identifier \c3\a5
+n structure_whitespace_U+2060_word_joiner [\e2\81\a0]
+n structure_whitespace_formfeed [\0c]
+y array_arraysWithSpaces [[]   ]
+y array_empty-string [""]
+y array_empty []
+y array_ending_with_newline ["a"]
+y array_false [false]
+y array_heterogeneous [null, 1, "1", {}]
+y array_null [null]
+y array_with_1_and_newline [1\0a]
+y array_with_leading_space  [1]
+y array_with_several_null [1,null,null,null,2]
+y array_with_trailing_space [2]\20
+y number [123e65]
+y number_0e+1 [0e+1]
+y number_0e1 [0e1]
+y number_after_space [ 4]
+y number_double_close_to_zero [-0.000000000000000000000000000000000000000000000000000000000000000000000000000001]\0a
+y number_int_with_exp [20e1]
+y number_minus_zero [-0]
+y number_negative_int [-123]
+y number_negative_one [-1]
+y number_negative_zero [-0]
+y number_real_capital_e [1E22]
+y number_real_capital_e_neg_exp [1E-2]
+y number_real_capital_e_pos_exp [1E+2]
+y number_real_exponent [123e45]
+y number_real_fraction_exponent [123.456e78]
+y number_real_neg_exp [1e-2]
+y number_real_pos_exponent [1e+2]
+y number_simple_int [123]
+y number_simple_real [123.456789]
+y object {"asd":"sdf", "dfg":"fgh"}
+y object_basic {"asd":"sdf"}
+y object_duplicated_key {"a":"b","a":"c"}
+y object_duplicated_key_and_value {"a":"b","a":"b"}
+y object_empty {}
+y object_empty_key {"":0}
+y object_escaped_null_in_key {"foo\5cu0000bar": 42}
+y object_extreme_numbers { "min": -1.0e+28, "max": 1.0e+28 }
+y object_long_strings {"x":[{"id": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}], "id": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}
+y object_simple {"a":[]}
+y object_string_unicode {"title":"\5cu041f\5cu043e\5cu043b\5cu0442\5cu043e\5cu0440\5cu0430 \5cu0417\5cu0435\5cu043c\5cu043b\5cu0435\5cu043a\5cu043e\5cu043f\5cu0430" }
+y object_with_newlines {\0a"a": "b"\0a}
+y string_1_2_3_bytes_UTF-8_sequences ["\5cu0060\5cu012a\5cu12AB"]
+y string_accepted_surrogate_pair ["\5cuD801\5cudc37"]
+y string_accepted_surrogate_pairs ["\5cud83d\5cude39\5cud83d\5cudc8d"]
+y string_allowed_escapes ["\5c"\5c\5c\5c/\5cb\5cf\5cn\5cr\5ct"]
+y string_backslash_and_u_escaped_zero ["\5c\5cu0000"]
+y string_backslash_doublequotes ["\5c""]
+y string_comments ["a/*b*/c/*d//e"]
+y string_double_escape_a ["\5c\5ca"]
+y string_double_escape_n ["\5c\5cn"]
+y string_escaped_control_character ["\5cu0012"]
+y string_escaped_noncharacter ["\5cuFFFF"]
+y string_in_array ["asd"]
+y string_in_array_with_leading_space [ "asd"]
+y string_last_surrogates_1_and_2 ["\5cuDBFF\5cuDFFF"]
+y string_nbsp_uescaped ["new\5cu00A0line"]
+y string_nonCharacterInUTF-8_U+10FFFF ["\f4\8f\bf\bf"]
+y string_nonCharacterInUTF-8_U+FFFF ["\ef\bf\bf"]
+y string_null_escape ["\5cu0000"]
+y string_one-byte-utf-8 ["\5cu002c"]
+y string_pi ["\cf\80"]
+y string_reservedCharacterInUTF-8_U+1BFFF ["\f0\9b\bf\bf"]
+y string_simple_ascii ["asd "]
+y string_space " "
+y string_surrogates_U+1D11E_MUSICAL_SYMBOL_G_CLEF ["\5cuD834\5cuDd1e"]
+y string_three-byte-utf-8 ["\5cu0821"]
+y string_two-byte-utf-8 ["\5cu0123"]
+y string_u+2028_line_sep ["\e2\80\a8"]
+y string_u+2029_par_sep ["\e2\80\a9"]
+y string_uEscape ["\5cu0061\5cu30af\5cu30EA\5cu30b9"]
+y string_uescaped_newline ["new\5cu000Aline"]
+y string_unescaped_char_delete ["\7f"]
+y string_unicode ["\5cuA66D"]
+y string_unicodeEscapedBackslash ["\5cu005C"]
+y string_unicode_2 ["\e2\8d\82\e3\88\b4\e2\8d\82"]
+y string_unicode_U+10FFFE_nonchar ["\5cuDBFF\5cuDFFE"]
+y string_unicode_U+1FFFE_nonchar ["\5cuD83F\5cuDFFE"]
+y string_unicode_U+200B_ZERO_WIDTH_SPACE ["\5cu200B"]
+y string_unicode_U+2064_invisible_plus ["\5cu2064"]
+y string_unicode_U+FDD0_nonchar ["\5cuFDD0"]
+y string_unicode_U+FFFE_nonchar ["\5cuFFFE"]
+y string_unicode_escaped_double_quote ["\5cu0022"]
+y string_utf8 ["\e2\82\ac\f0\9d\84\9e"]
+y string_with_del_character ["a\7fa"]
+y structure_lonely_false false
+y structure_lonely_int 42
+y structure_lonely_negative_real -0.1
+y structure_lonely_null null
+y structure_lonely_string "asd"
+y structure_lonely_true true
+y structure_string_empty ""
+y structure_trailing_newline ["a"]\0a
+y structure_true_in_array [true]
+y structure_whitespace_array  []\20

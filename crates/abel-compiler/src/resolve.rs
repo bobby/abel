@@ -18,7 +18,7 @@ use crate::library::{CORE, is_bundled};
 use crate::modes::{Declared, Mark, Modes, mark, no_mark};
 use crate::op::{Builtin, Maker, Op, Printed, builtin, internal};
 use crate::quote::core_name;
-use crate::state::{Class, DefKind, Dynamic, Field, Scope, State, TypeKind};
+use crate::state::{Class, DefKind, Dynamic, Field, INSIDE, Scope, State, TypeKind};
 use crate::types::{Con, Prim, Type};
 use crate::{DefId, LocalId};
 use abel_syntax::{Diagnostic, Form, Kind, Span, Symbol};
@@ -188,7 +188,9 @@ pub enum ExprKind {
     Field(Box<Expr>, String, Span),
     /// A record with some fields replaced.
     Update(Box<Expr>, Vec<(String, Span, Expr)>),
-    Match(Box<Expr>, Vec<(Pattern, Expr)>),
+    /// The last part says whether it only takes a value apart, as in `let`, where nothing else can
+    /// follow if the pattern doesn't match.
+    Match(Box<Expr>, Vec<(Pattern, Expr)>, bool),
     /// Unwraps a success or returns the failure, converting an error with an expression
     /// over the local if there is one. The span is where it was written. At the prompt, the last
     /// expression ends the evaluation instead of returning, and its local is the failure.
@@ -247,6 +249,9 @@ enum Binding {
     /// A local function, by index.
     Lambda(usize),
 }
+
+/// Locals that are taken apart, with the patterns for that.
+type Wholes = Vec<(LocalId, Pattern)>;
 
 /// Where `recur` can go from a tail position.
 #[derive(Clone)]
@@ -521,9 +526,7 @@ impl<'a> Resolver<'a> {
             Some("&") => Diagnostic::at(form.span, "variable argument lists aren't supported", ""),
             Some(name) if SPECIAL.contains(&name) => reserved(name, form.span),
             Some(name) => return Some(name),
-            None if matches!(form.kind, Kind::Vector(_) | Kind::Map(_)) => {
-                Diagnostic::at(form.span, "destructuring isn't supported yet", "expected a name")
-            }
+            None if matches!(form.kind, Kind::Vector(_)) => no_vector(form.span),
             None => {
                 let label = format!("this is {}", form.describe());
                 qualified_name(form, Diagnostic::at(form.span, "expected a name", label))
@@ -531,6 +534,124 @@ impl<'a> Resolver<'a> {
         };
         self.diagnostics.push(diagnostic);
         None
+    }
+
+    /// The local for a value that a pattern takes apart, if that is there instead of a name.
+    fn whole(&mut self, form: &Form, annotation: Option<Annotation>) -> Option<LocalId> {
+        let is_pattern = match &form.kind {
+            Kind::List(items) => !items.is_empty(),
+            Kind::Map(_) => true,
+            _ => false,
+        };
+        // Messages call it what is written there.
+        let name = is_pattern.then(|| Form::new(form.kind.clone(), form.span).to_string())?;
+        Some(self.new_local(&name, form.span, annotation))
+    }
+
+    /// Resolves a pattern and brings its names into scope.
+    fn parts(&mut self, form: &Form) -> Pattern {
+        let scope = self.scope.len();
+        let pattern = self.pattern(form);
+        let names: Vec<_> = self.scope[scope..].iter().map(|(name, _)| name.clone()).collect();
+        if let Some(twice) = (1..names.len()).find(|i| names[..*i].contains(&names[*i])) {
+            let message = format!("this pattern binds `{}` twice", names[twice]);
+            self.diagnostics.push(Diagnostic::at(pattern.span, message, ""));
+        }
+        pattern
+    }
+
+    /// Takes values apart before something that uses the parts.
+    fn take_apart(&mut self, wholes: Wholes, body: Expr) -> Expr {
+        wholes.into_iter().rev().fold(body, |body, (local, pattern)| {
+            let (span, value) = (body.span, self.new_expr(pattern.span, ExprKind::Local(local)));
+            self.new_expr(span, ExprKind::Match(Box::new(value), vec![(pattern, body)], true))
+        })
+    }
+
+    /// Resolves the bindings of a `let`, and then its body.
+    fn let_form(
+        &mut self,
+        pairs: &[(&Form, &Form)],
+        body: impl FnOnce(&mut Self) -> Expr,
+    ) -> ExprKind {
+        // Values up to the next one that is taken apart, with the pattern for that.
+        let mut steps = Vec::new();
+        let mut bindings = Vec::new();
+        for (binding, value) in pairs {
+            let is_fn = value.list().and_then(|l| l.first()).and_then(Form::name) == Some("fn");
+            if let Some(name) = binding.name().filter(|_| is_fn) {
+                if self.binding_name(binding).is_none() {
+                    continue;
+                }
+                if let Err(diagnostic) = no_mark(binding) {
+                    self.diagnostics.push(diagnostic);
+                }
+                if let Some(index) = self.fn_form(value, name) {
+                    self.name_function(index, name, binding.span);
+                    self.scope.push((name.to_owned(), Binding::Lambda(index)));
+                }
+                continue;
+            }
+            let annotation = self.annotation(binding);
+            let value = self.expr(value, None);
+            if let Some(local) = self.whole(binding, annotation.clone()) {
+                bindings.push((local, value));
+                steps.push((std::mem::take(&mut bindings), (local, self.parts(binding))));
+            } else if let Some(name) = self.binding_name(binding) {
+                let local = self.new_local(name, binding.span, annotation);
+                self.scope.push((name.to_owned(), Binding::Local(local)));
+                bindings.push((local, value));
+            }
+        }
+        let body = body(self);
+        let span = body.span;
+        let last = ExprKind::Let(bindings, Box::new(body));
+        steps.into_iter().rev().fold(last, |rest, (bindings, whole)| {
+            let rest = self.new_expr(span, rest);
+            ExprKind::Let(bindings, Box::new(self.take_apart(vec![whole], rest)))
+        })
+    }
+
+    /// Resolves the initial values of a `loop`. Returns its locals with those, and the patterns that
+    /// take them apart in each round.
+    fn loop_bindings(&mut self, pairs: &[(&Form, &Form)]) -> (Vec<(LocalId, Expr)>, Wholes) {
+        let scope = self.scope.len();
+        let mut bindings = Vec::new();
+        // Each name or pattern, with its local.
+        let mut known: Vec<(&Form, LocalId)> = Vec::new();
+        for (binding, value) in pairs {
+            // The patterns belong to the rounds, so a value that needs parts of one before it takes
+            // that apart itself.
+            let mut wholes = Vec::new();
+            for (form, local) in &known {
+                match form.name() {
+                    Some(name) => self.scope.push((name.to_owned(), Binding::Local(*local))),
+                    None if shares_name(form, value) => wholes.push((*local, self.parts(form))),
+                    None => {}
+                }
+            }
+            let value = self.expr(value, None);
+            let value = self.take_apart(wholes, value);
+            self.scope.truncate(scope);
+            let annotation = self.annotation(binding);
+            let local = match self.whole(binding, annotation.clone()) {
+                Some(local) => local,
+                None => {
+                    let Some(name) = self.binding_name(binding) else { continue };
+                    self.new_local(name, binding.span, annotation)
+                }
+            };
+            known.push((binding, local));
+            bindings.push((local, value));
+        }
+        let mut wholes = Vec::new();
+        for (form, local) in known {
+            match form.name() {
+                Some(name) => self.scope.push((name.to_owned(), Binding::Local(local))),
+                None => wholes.push((local, self.parts(form))),
+            }
+        }
+        (bindings, wholes)
     }
 
     /// Reads the annotation of something that isn't a parameter.
@@ -595,7 +716,8 @@ impl<'a> Resolver<'a> {
             self.scope.push((own.to_owned(), Binding::Lambda(index)));
         }
         let Kind::Vector(names) = &syntax.params.kind else { unreachable!() };
-        let mut params = Vec::new();
+        let (mut params, mut wholes) = (Vec::new(), Vec::new());
+        let first = self.scope.len();
         for form in names {
             let annotation = self.type_of(form);
             let mark = mark(form).unwrap_or_else(|diagnostic| {
@@ -604,25 +726,29 @@ impl<'a> Resolver<'a> {
             });
             let in_library = self.state.is_library_file(form.span);
             let mark = mark.filter(|(mark, _)| in_library || *mark != Mark::TakeOwned);
-            let Some(name) = self.binding_name(form) else { continue };
-            if let Some(first) =
-                params.iter().map(|p: &LocalId| &self.locals[p.0 as usize]).find(|l| l.name == name)
-            {
-                let diagnostic =
-                    Diagnostic::at(form.span, format!("duplicate parameter `{name}`"), "")
-                        .label(first.span, "first used here");
-                self.diagnostics.push(diagnostic);
-            }
-            let local = self.new_local(name, form.span, annotation);
+            let before = self.scope.len();
+            let local = match self.whole(form, annotation.clone()) {
+                Some(local) => {
+                    wholes.push((local, self.parts(form)));
+                    local
+                }
+                None => {
+                    let Some(name) = self.binding_name(form) else { continue };
+                    let local = self.new_local(name, form.span, annotation);
+                    self.scope.push((name.to_owned(), Binding::Local(local)));
+                    local
+                }
+            };
             self.locals[local.0 as usize].mark = mark;
-            self.scope.push((name.to_owned(), Binding::Local(local)));
+            self.check_params(first, before);
             params.push(local);
         }
         let ret = self.result_annotation(syntax.params);
         self.loops += 1;
         let (id, is_deferred) = (self.loops - 1, false);
         let target = Target { id, params: params.clone(), ends: true, is_deferred };
-        let mut body = self.body(syntax.body, syntax.params.span, Some(&target));
+        let body = self.body(syntax.body, syntax.params.span, Some(&target));
+        let mut body = self.take_apart(wholes, body);
         if self.used_loops.contains(&id) {
             body = self.new_expr(
                 body.span,
@@ -642,6 +768,42 @@ impl<'a> Resolver<'a> {
             calls: BTreeSet::new(),
         });
         index
+    }
+
+    /// Reports names that a function's parameters have from `new` on if others before have them.
+    fn check_params(&mut self, first: usize, new: usize) {
+        let span = |binding: &Binding| match binding {
+            Binding::Local(local) => self.locals[local.0 as usize].span,
+            Binding::Lambda(_) => unreachable!("parameters are locals"),
+        };
+        let (before, added) = self.scope[first..].split_at(new - first);
+        let twice = added.iter().filter_map(|(name, binding)| {
+            let (_, other) = before.iter().find(|(other, _)| other == name)?;
+            let diagnostic =
+                Diagnostic::at(span(binding), format!("duplicate parameter `{name}`"), "");
+            Some(diagnostic.label(span(other), "first used here"))
+        });
+        self.diagnostics.extend(twice);
+    }
+
+    /// Resolves `(or-else value default)` as a `match`, since the value can be an `Option` or a
+    /// `Result`, which no type of a function says.
+    fn or_else(&mut self, form: &Form, value: &Form, default: &Form) -> ExprKind {
+        let value_span = value.span;
+        let (value, default_value) = (self.expr(value, None), self.expr(default, None));
+        let other = self.new_local("", default.span, None);
+        let inside = self.new_local("", value_span, None);
+        self.exprs += 3;
+        let pattern = |id, span, kind| Pattern { id, span, kind };
+        let bind = pattern(self.exprs - 1, value_span, PatternKind::Bind(inside));
+        let case = PatternKind::Case(INSIDE.into(), value_span, None, vec![bind]);
+        let case = pattern(self.exprs - 2, value_span, case);
+        let any = pattern(self.exprs - 3, form.span, PatternKind::Any);
+        let inside = self.new_expr(value_span, ExprKind::Local(inside));
+        let default = self.new_expr(default.span, ExprKind::Local(other));
+        let arms = vec![(case, inside), (any, default)];
+        let choice = self.new_expr(form.span, ExprKind::Match(Box::new(value), arms, false));
+        ExprKind::Let(vec![(other, default_value)], Box::new(choice))
     }
 
     /// Resolves the body of a form as a function without parameters, returning its index and
@@ -1026,6 +1188,10 @@ impl<'a> Resolver<'a> {
             }
             Ok(Found::Builtin(builtin)) => self.builtin(form, head, builtin, args, target),
             Ok(Found::Lambda(index)) => self.call_local(form, index, args),
+            Ok(Found::Def(id)) if args.len() == 2 && self.state.core_def("or-else") == Some(id) => {
+                self.deps.insert(id);
+                self.or_else(form, &args[0], &args[1])
+            }
             Ok(Found::Def(id)) if self.state.is_function(id) => {
                 let id = self.state.overload(id, args.len()).unwrap_or(id);
                 self.deps.insert(id);
@@ -1066,7 +1232,10 @@ impl<'a> Resolver<'a> {
                 self.report(diagnostic)
             }
             Err(diagnostic) => {
-                self.args(args);
+                // What is in `(try ...)` would only give errors that don't matter.
+                if !self.advice(head).is_some_and(|advice| advice.is_form) {
+                    self.args(args);
+                }
                 self.report(diagnostic)
             }
         }
@@ -1186,8 +1355,23 @@ impl<'a> Resolver<'a> {
                 for entry in entries.chunks(2) {
                     let Some(name) = field_name(&entry[0]) else {
                         let message = "expected the name of a field, such as `:name`";
-                        return Err(Diagnostic::at(entry[0].span, message, ""));
+                        let diagnostic = Diagnostic::at(entry[0].span, message, "");
+                        return Err(match field_name(&entry[1]) {
+                            Some(name) => {
+                                diagnostic.note(format!("write `{{:{name} {}}}`", entry[0]))
+                            }
+                            None => diagnostic,
+                        });
                     };
+                    if name == "keys"
+                        && let Kind::Vector(names) = &entry[1].kind
+                    {
+                        let fields: Vec<_> =
+                            names.iter().map(|name| format!(":{name} {name}")).collect();
+                        let message = "`:keys` isn't supported";
+                        return Err(Diagnostic::at(entry[0].span, message, "")
+                            .note(format!("write `{{{}}}`", fields.join(" "))));
+                    }
                     fields.push((name, entry[0].span, self.pattern(&entry[1])));
                 }
                 PatternKind::Fields(fields)
@@ -1196,6 +1380,7 @@ impl<'a> Resolver<'a> {
                 return Err(Diagnostic::at(form.span, "`()` can't be a pattern", "")
                     .note("write `unit` for the value of `unit`"));
             }
+            Kind::Vector(_) => return Err(no_vector(form.span)),
             _ => {
                 let message = format!("{} can't be a pattern", form.describe());
                 return Err(Diagnostic::at(form.span, message, ""));
@@ -1212,12 +1397,7 @@ impl<'a> Resolver<'a> {
         target: Option<&Target>,
     ) -> (Pattern, Expr) {
         let scope = self.scope.len();
-        let pattern = self.pattern(pattern);
-        let names: Vec<_> = self.scope[scope..].iter().map(|(name, _)| name.clone()).collect();
-        if let Some(twice) = (1..names.len()).find(|i| names[..*i].contains(&names[*i])) {
-            let message = format!("this pattern binds `{}` twice", names[twice]);
-            self.diagnostics.push(Diagnostic::at(pattern.span, message, ""));
-        }
+        let pattern = self.parts(pattern);
         let body = self.body(body, span, target);
         self.scope.truncate(scope);
         (pattern, body)
@@ -1268,13 +1448,39 @@ fn has_no_value(form: &Form) -> bool {
     }
 }
 
-/// The field that a keyword names.
+/// Says that a vector can't be taken apart.
+fn no_vector(span: Span) -> Diagnostic {
+    Diagnostic::at(span, "a vector can't be taken apart, because its length isn't known", "")
+        .note("write `(tuple a b)` for a tuple, or `{:name a}` for a record")
+}
+
+/// Whether a symbol in a pattern is also in another form.
+fn shares_name(pattern: &Form, form: &Form) -> bool {
+    fn visit(form: &Form, found: &mut dyn FnMut(&str)) {
+        match &form.kind {
+            Kind::Symbol(_) => form.name().into_iter().for_each(found),
+            Kind::List(items) | Kind::Vector(items) | Kind::Map(items) | Kind::Set(items) => {
+                items.iter().for_each(|item| visit(item, found));
+            }
+            _ => {}
+        }
+    }
+    let mut names = BTreeSet::new();
+    visit(pattern, &mut |name| {
+        names.insert(name.to_owned());
+    });
+    let mut is_shared = false;
+    visit(form, &mut |name| is_shared |= names.contains(name));
+    is_shared
+}
+
 /// Says that flags have no parts that a pattern could name.
 pub(crate) fn flags_pattern(span: Span) -> Diagnostic {
     Diagnostic::at(span, "flags can't be matched", "")
         .note("`(:name flags)` tells whether a flag is there, and `=` compares all of them")
 }
 
+/// The field that a keyword names.
 fn field_name(form: &Form) -> Option<String> {
     match &form.kind {
         Kind::Keyword(name) => Some(name.to_string()),

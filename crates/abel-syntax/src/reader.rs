@@ -4,6 +4,9 @@ use crate::{Diagnostic, FileId, Form, Kind, Span, Symbol};
 /// Deeper nesting is rejected, so that later stages can recurse safely.
 const MAX_DEPTH: usize = 200;
 
+/// The most parameters that a function written with `#(...)` can have, as in Clojure.
+const MAX_SHORT: usize = 20;
+
 #[derive(Clone, Debug)]
 pub struct ReadError {
     pub diagnostic: Diagnostic,
@@ -15,7 +18,7 @@ type Result<T> = std::result::Result<T, ReadError>;
 
 /// Reads every form in `text`.
 pub fn read_all(file: FileId, text: &str) -> Result<Vec<Form>> {
-    let mut reader = Reader { file, text, at: 0, depth: 0 };
+    let mut reader = Reader { file, text, at: 0, depth: 0, short: None };
     let mut forms = Vec::new();
     while let Some(form) = reader.next()? {
         forms.push(form);
@@ -25,7 +28,7 @@ pub fn read_all(file: FileId, text: &str) -> Result<Vec<Form>> {
 
 /// Reads the first form at or after `offset`, returning it with the offset after it.
 pub fn read_one(file: FileId, text: &str, offset: usize) -> Result<Option<(Form, usize)>> {
-    let mut reader = Reader { file, text, at: offset, depth: 0 };
+    let mut reader = Reader { file, text, at: offset, depth: 0, short: None };
     Ok(reader.next()?.map(|form| (form, reader.at)))
 }
 
@@ -36,7 +39,7 @@ pub enum Token<'a> {
     Space(&'a str),
     /// From the semicolon to the end of the line.
     Comment(&'a str),
-    /// What is in front of a form: `'`, `` ` ``, `~`, `~@`, `@`, `^` or `#_`.
+    /// What is in front of a form: `'`, `` ` ``, `~`, `~@`, `@`, `^`, `#_`, or the `#` of `#(...)`.
     Prefix(&'a str),
     /// A bracket, or `#{`.
     Open(&'a str),
@@ -75,6 +78,7 @@ pub fn tokens<'a>(text: &'a str) -> impl Iterator<Item = Token<'a>> {
             '#' if rest.starts_with("#{") => (Token::Open, 2),
             ')' | ']' | '}' => (Token::Close, 1),
             '#' if rest.starts_with("#_") => (Token::Prefix, 2),
+            '#' if rest.starts_with("#(") => (Token::Prefix, 1),
             '~' if rest.starts_with("~@") => (Token::Prefix, 2),
             '~' if rest.starts_with("~>") => (Token::Atom, 1 + length(&rest[1..], &part)),
             '\'' | '`' | '~' | '@' | '^' => (Token::Prefix, 1),
@@ -107,6 +111,8 @@ struct Reader<'a> {
     text: &'a str,
     at: usize,
     depth: usize,
+    /// In `#(...)`, where each parameter is used first.
+    short: Option<Vec<Option<Span>>>,
 }
 
 fn is_space(c: char) -> bool {
@@ -186,7 +192,10 @@ impl<'a> Reader<'a> {
                     self.at += rest.find('\n').unwrap_or(rest.len());
                 }
                 Some('#') if self.eat("#_") => {
+                    // What isn't read uses no parameters.
+                    let short = self.short.clone();
                     self.required(start, "`#_`")?;
+                    self.short = short;
                 }
                 _ => return Ok(()),
             }
@@ -267,10 +276,8 @@ impl<'a> Reader<'a> {
                     );
                 }
             },
-            '#' => {
-                self.token();
-                return self.error(start, "unsupported `#` syntax", "");
-            }
+            '#' if self.peek() == Some('(') => return self.short_function(start),
+            '#' => return self.unsupported(start),
             _ => {
                 self.token();
                 let text = &self.text[start..self.at];
@@ -281,11 +288,79 @@ impl<'a> Reader<'a> {
                     }
                     "true" => Kind::Bool(true),
                     "false" => Kind::Bool(false),
+                    _ if self.short.is_some() && text.starts_with('%') => {
+                        Kind::Symbol(self.short_parameter(start, text)?)
+                    }
                     _ => Kind::Symbol(self.symbol(start, text)?),
                 }
             }
         };
         Ok(Form::new(kind, self.span(start)))
+    }
+
+    /// Says what to write instead of what Clojure reads after `#`.
+    fn unsupported<T>(&mut self, start: usize) -> Result<T> {
+        let note = match self.peek() {
+            Some('"') => {
+                self.bump();
+                self.string(start + 1)?;
+                "there are no regular expressions; `abel.string` has `split`, `replace` and others"
+            }
+            Some('\'') => "definitions aren't values, so there is no `#'`: write the name itself",
+            Some('?') => "there are no reader conditionals: a program runs only as WebAssembly",
+            Some(':') => "write the whole name of each key",
+            _ => "",
+        };
+        self.token();
+        let diagnostic = Diagnostic::at(self.span(start), "unsupported `#` syntax", "");
+        let diagnostic = if note.is_empty() { diagnostic } else { diagnostic.note(note) };
+        Err(ReadError { diagnostic, incomplete: false })
+    }
+
+    /// Reads `#(f % %2)` as `(fn [%1 %2] (f %1 %2))`.
+    fn short_function(&mut self, start: usize) -> Result<Form> {
+        if self.short.is_some() {
+            return self.error(
+                start,
+                "`#(...)` can't be in another one",
+                "write one of them with `fn`",
+            );
+        }
+        self.short = Some(Vec::new());
+        let body = self.form();
+        let params = self.short.take().unwrap();
+        let body = body?;
+        if body.list().is_some_and(<[Form]>::is_empty) {
+            return self.error(start, "`#()` has nothing to call", "");
+        }
+        let sign = Span { end: start as u32 + 1, ..self.span(start) };
+        let symbol = |name: &str, span| Form::new(Kind::Symbol(Symbol::plain(name)), span);
+        let params = params.iter().enumerate();
+        // One that isn't used has no place of its own.
+        let params = params.map(|(i, used)| symbol(&format!("%{}", i + 1), used.unwrap_or(sign)));
+        let params = Form::new(Kind::Vector(params.collect()), sign);
+        Ok(Form::new(Kind::List(vec![symbol("fn", sign), params, body]), self.span(start)))
+    }
+
+    /// A name such as `%2` in `#(...)`. `%` is `%1`.
+    fn short_parameter(&mut self, start: usize, text: &str) -> Result<Symbol> {
+        let number = match &text[1..] {
+            "" => Some(1),
+            "&" => {
+                let message = "`%&` isn't supported";
+                return self.error(start, message, "functions have a fixed number of parameters");
+            }
+            digits => digits.parse().ok().filter(|n| (1..=MAX_SHORT).contains(n)),
+        };
+        let Some(number) = number else {
+            let message = format!("`{text}` isn't a parameter");
+            return self.error(start, message, "expected `%`, or `%1` to `%20`");
+        };
+        let span = self.span(start);
+        let short = self.short.as_mut().unwrap();
+        short.resize(short.len().max(number), None);
+        short[number - 1].get_or_insert(span);
+        Ok(Symbol::plain(&format!("%{number}")))
     }
 
     /// The rest of a symbol, number or name.
@@ -514,6 +589,10 @@ mod tests {
             "(quote a) (syntax-quote (b (unquote c) (unquote-splicing d))) (deref e)"
         );
         assert_eq!(printed("a ; comment\n #_(ignored #_twice) b #_ c"), "a b");
+        assert_eq!(
+            printed("#(f % %3 #_%4 [%1 \"%\"]) % #(g)"),
+            "(fn [%1 %2 %3] (f %1 %3 [%1 \"%\"])) % (fn [] (g))"
+        );
     }
 
     #[test]
@@ -536,9 +615,10 @@ mod tests {
 
     #[test]
     fn incomplete_is_not_invalid() {
-        for text in
-            ["(a", "[1 (2)", "{:a", "#{", "\"abc", "\"a\\", "'", "^s64", "^", "#_", "(a ; b)", "\\"]
-        {
+        for text in [
+            "(a", "[1 (2)", "{:a", "#{", "#(a", "\"abc", "\"a\\", "'", "^s64", "^", "#_",
+            "(a ; b)", "\\",
+        ] {
             assert!(read(text).unwrap_err().incomplete, "{text}");
         }
         for text in [
@@ -547,6 +627,12 @@ mod tests {
             "{:a}",
             "{:a 1 :a 2}",
             "#{1 1}",
+            "#(a #(b))",
+            "#(a %&)",
+            "#(a %0)",
+            "#(a %21)",
+            "#(a %x)",
+            "#()",
             "1x",
             "1.",
             "1/2",

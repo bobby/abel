@@ -47,7 +47,9 @@ pub(crate) const BUNDLED: &[(&str, &str, &str)] = &[
     (CLI, "abel/cli.abel", include_str!("library/cli.abel")),
     (HTTP, "abel/http.abel", include_str!("library/http.abel")),
     ("abel.fs", "abel/fs.abel", include_str!("library/fs.abel")),
+    ("abel.json", "abel/json.abel", include_str!("library/json.abel")),
     ("abel.net", "abel/net.abel", include_str!("library/net.abel")),
+    (SERVE, "abel/serve.abel", include_str!("library/serve.abel")),
     ("abel.time", "abel/time.abel", include_str!("library/time.abel")),
     ("abel.random", "abel/random.abel", include_str!("library/random.abel")),
     (
@@ -68,7 +70,7 @@ pub fn is_library_file(name: &str) -> bool {
 
 /// Abel's namespaces that programs can require.
 pub fn bundled_namespaces() -> impl Iterator<Item = &'static str> {
-    BUNDLED.iter().map(|(name, ..)| *name)
+    BUNDLED.iter().map(|(name, ..)| *name).filter(|name| *name != SERVE)
 }
 
 /// Whether a namespace is one of those.
@@ -98,6 +100,9 @@ pub(crate) const HTTP: &str = "abel.http";
 
 /// The namespace for writing tests.
 pub const TEST: &str = "abel.test";
+
+/// What a session answers requests with.
+const SERVE: &str = "abel.serve";
 
 /// The name of the last value at a prompt.
 pub(crate) const LAST: &str = "*1";

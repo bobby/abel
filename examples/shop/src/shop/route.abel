@@ -1,6 +1,6 @@
 (ns shop.route
   "Finds the handler for a request in a list of routes, such as
-  `(route :get \"/items/:id\" show)`, and reads what is in the address."
+  `(route :get \"/items/:id\" show)`."
   (:require [abel.http :as http]
             [abel.string :as string]))
 
@@ -17,43 +17,6 @@
   (no-path)
   (no-method [^(Vec Keyword) allowed]))
 
-(defn ^:private hex "The value of a hexadecimal digit." ^(Option u8) [^u8 byte]
-  (cond (and (>= byte 48) (<= byte 57)) (some (- byte 48))
-        (and (>= byte 65) (<= byte 70)) (some (- byte 55))
-        (and (>= byte 97) (<= byte 102)) (some (- byte 87))
-        :else (none)))
-
-(defn decode
-  "Text from an address, where `%20` is a space. What isn't valid stays as it is."
-  ^string [^string text]
-  (let [all (bytes text)
-        out (loop [i 0 ^(Array u8) out (array)]
-              (if (= i (count all))
-                out
-                (let [byte (nth all i)
-                      high (if (and (= byte (u8 \%)) (< (+ i 2) (count all)))
-                             (hex (nth all (+ i 1)))
-                             (none))
-                      low (if (some? high) (hex (nth all (+ i 2))) (none))]
-                  (match (tuple high low)
-                    (tuple (some high) (some low)) (recur (+ i 3) (conj out (+ (* high 16) low)))
-                    _ (recur (+ i 1) (conj out byte))))))]
-    (or-else (bytes->string out) text)))
-
-(defn query-params
-  "The parameters after the `?` of an address. The last one counts if several have one name."
-  ^(Map string string) [^http/Request request]
-  (match (:query-string request)
-    (none) {}
-    (some query)
-      (reduce (fn [^(Map string string) all ^string part]
-                (let [plain (fn [^string text] (decode (string/replace text "+" " ")))]
-                  (match (string/split-once part "=")
-                    (some (tuple name value)) (assoc all (plain name) (plain value))
-                    (none) (if (= part "") all (assoc all (plain part) "")))))
-              {}
-              (string/split query "&"))))
-
 (defn ^:private path-params
   "The parts that have names in a route, if a path matches it."
   ^(Option (Map string string)) [^(Vec string) pattern ^(Vec string) path]
@@ -63,7 +26,7 @@
       (if (= i (count pattern))
         (some found)
         (let [name (nth pattern i)
-              part (decode (nth path i))]
+              part (http/url-decode (nth path i))]
           (cond (string/starts-with? name ":")
                   (recur (+ i 1) (assoc found (subs name 1 (byte-count name)) part))
                 (= name part) (recur (+ i 1) found)

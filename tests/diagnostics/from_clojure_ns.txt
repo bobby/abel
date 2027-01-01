@@ -1,0 +1,11 @@
+error: expected `(:require ...)`
+ --> from_clojure_ns.abel:1:21
+1 | (ns from-clojure-ns (:use abel.time) (:import java.util.Date))
+  |                     ^^^^^^^^^^^^^^^^
+  = write `(:require [name :refer [a b]])`, with each name that is used
+
+error: expected `(:require ...)`
+ --> from_clojure_ns.abel:1:38
+1 | (ns from-clojure-ns (:use abel.time) (:import java.util.Date))
+  |                                      ^^^^^^^^^^^^^^^^^^^^^^^^
+  = write `(:require ["package:name/interface" :as name])` for an interface in WIT

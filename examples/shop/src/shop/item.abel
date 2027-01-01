@@ -1,6 +1,6 @@
 (ns shop.item
   "What the shop sells."
-  (:require [shop.json :as json]))
+  (:require [abel.json :as json]))
 
 (json/defjson Price [^s64 cents ^string currency])
 

@@ -126,10 +126,14 @@ fn costs_stay_as_they_were() {
     let mut measured = vec![
         ("size scalars".to_owned(), core_size("scalars.abel")),
         ("size http".to_owned(), core_size("http.abel")),
+        // Something else that takes a text, and the same with `parse-long`.
+        ("size text".to_owned(), core_size("text.abel")),
+        ("size parse".to_owned(), core_size("parse.abel")),
         // With names. Copies of functions for others add to it.
         ("size programs".to_owned(), size as u64),
         ("size programs naive".to_owned(), naive_size as u64),
     ];
+    assert!(measured[3].1 - measured[2].1 < 1024, "{measured:?}");
     let results: Vec<_> = optimized
         .into_iter()
         .zip(naive)

@@ -31,6 +31,7 @@ module.exports = grammar({
     _plain: ($) =>
       choice(
         $.list,
+        $.short_function,
         $.vector,
         $.map,
         $.set,
@@ -67,6 +68,8 @@ module.exports = grammar({
     annotated_type: ($) => seq(repeat1($.property), $._plain_type),
 
     list: ($) => seq("(", repeat($._form), ")"),
+    // `#(f % 1)`, in which `%` and `%2` are parameters.
+    short_function: ($) => seq("#", $.list),
     vector: ($) => seq("[", repeat($._form), "]"),
     map: ($) => seq("{", repeat($._form), "}"),
     set: ($) => seq("#{", repeat($._form), "}"),

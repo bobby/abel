@@ -31,6 +31,8 @@ Type an expression or a definition to evaluate it.
   :repl/memory                                list what is in memory, and changes since then
   :repl/quit                                  leave, as Ctrl-D does
 
+With `abel repl --serve`, requests are answered by the last function with `^:http-handler`.
+
 Ctrl-C clears the line, or stops a running evaluation. Tasks go on while you type, and
 are cancelled when you leave.";
 
@@ -69,8 +71,9 @@ fn open_session(color: bool) -> Result<Session> {
     Ok(session)
 }
 
-/// Starts a session. With `listen`, editors can connect to that address.
-pub fn run(access: &Access, listen: Option<&str>) -> Result<ExitCode> {
+/// Starts a session. With `listen`, editors can connect to that address, and with `web`, the
+/// session's handler answers HTTP requests there.
+pub fn run(access: &Access, listen: Option<&str>, web: Option<&str>) -> Result<ExitCode> {
     let interactive = std::io::stdin().is_terminal();
     let color = use_color(std::io::stdout());
     let mut session = open_session(color)?;
@@ -99,7 +102,11 @@ pub fn run(access: &Access, listen: Option<&str>) -> Result<ExitCode> {
         }
     })
     .map_err(plain)?;
-    if !interactive && server.is_none() {
+    if let Some(address) = web {
+        let listener = crate::serve::listen(address)?;
+        session.serve(listener).map_err(plain)?;
+    }
+    if !interactive && server.is_none() && web.is_none() {
         let mut text = String::new();
         std::io::stdin().read_to_string(&mut text).map_err(plain)?;
         let mut ok = evaluate(&mut session, "stdin", &text, color, &mut None) != Some(false);
@@ -124,11 +131,12 @@ pub fn run(access: &Access, listen: Option<&str>) -> Result<ExitCode> {
             let (ask, prompts) = channel();
             let bell = events.bell();
             let lines = scope.spawn(move || read_lines(&prompts, &bell));
-            let result = serve(&mut session, &events, server.as_mut(), Some(ask), color);
+            let server = server.as_mut();
+            let result = serve(&mut session, &events, server, Some(ask), web.is_some(), color);
             lines.join().unwrap();
             result
         }),
-        false => serve(&mut session, &events, server.as_mut(), None, color),
+        false => serve(&mut session, &events, server.as_mut(), None, web.is_some(), color),
     };
     leave();
     result.map(|()| ExitCode::SUCCESS)
@@ -141,12 +149,35 @@ fn serve(
     events: &Events,
     mut server: Option<&mut Server>,
     ask: Option<Sender<String>>,
+    answers_requests: bool,
     color: bool,
 ) -> Result<()> {
     let (mut mark, mut is_reading) = (None, false);
+    // Why requests can't be answered, and whether the user knows that there is no handler.
+    let (mut broken, mut is_told) = (String::new(), false);
     // Failures that the user hasn't seen, because that would disturb what they type.
     let mut unseen = Vec::new();
     loop {
+        if answers_requests {
+            let problem = match session.keep_serving() {
+                Ok(true) => String::new(),
+                Ok(false) if is_told => String::new(),
+                Ok(false) => {
+                    is_told = true;
+                    "note: requests wait until there is a function with `^:http-handler`".into()
+                }
+                Err(error) => error.render(&session.compiler.sources, color),
+            };
+            // The same problem is there after each form.
+            if problem != broken && !problem.is_empty() {
+                unseen.push(problem.clone());
+            }
+            broken = problem;
+            for failure in session.take_handler_failures() {
+                let message = format!("the handler returned the error `{failure}`");
+                unseen.push(plain(message));
+            }
+        }
         for failure in failures(session) {
             unseen.push(failure.render(&session.compiler.sources, color));
             if let Some(server) = &server {

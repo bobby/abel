@@ -1,0 +1,19 @@
+(ns abel.serve
+  "What `abel repl --serve` evaluates to answer requests. Programs have no use for it."
+  (:require [abel.http :as http]
+            ["abel:serve/exchanges@0.1.0" :as exchanges]))
+
+(defn ^:private answer-one
+  "Answers a request. If this stops before that, the host finds out."
+  ^(~> unit) [^(Fn [http/Request] (~> a)) handler ^exchanges/exchange exchange]
+  (match (http/serve handler (exchanges/exchange.request exchange))
+    (ok response) (exchanges/exchange.respond exchange response)
+    (err error) (exchanges/exchange.fail exchange (str error))))
+
+(defn answer-all
+  "Answers requests with a handler, each in a task of its own, for as long as the session has
+  tasks."
+  ^(~> unit) [^(Fn [http/Request] (~> a)) handler]
+  (let [exchange (exchanges/next)]
+    (spawn (answer-one handler exchange))
+    (recur handler)))

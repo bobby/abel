@@ -21,7 +21,9 @@ fn names(packages: &Packages) -> Vec<String> {
     names
 }
 
-const ALL: [&str; 6] = [
+/// Those of WASI, and the one with which sessions get HTTP requests.
+const ALL: [&str; 7] = [
+    "abel:serve@0.1.0",
     "wasi:cli@0.3.0",
     "wasi:clocks@0.3.0",
     "wasi:filesystem@0.3.0",

@@ -278,13 +278,14 @@ error: expected a number, found `(Option s64)`
   |       --- `get` returns an `Option`
 ```
 
-Functions for collections take functions. `fn` makes one without a name, and `->>` passes a
-value through several calls, each time as the last argument:
+Functions for collections take functions. `fn` makes one without a name. `#(...)` is shorter: `%` is
+its argument, and with several they are `%1`, `%2` and so on. `->>` passes a value through several
+calls, each time as the last argument:
 
 ```clojure repl
 user=> (map (fn [n] (* n n)) [1 2 3])
 [1 4 9]
-user=> (->> (range 10) (filter odd?) (map (fn [n] (* n n))) (reduce +))
+user=> (->> (range 10) (filter odd?) (map #(* % %)) (reduce +))
 165
 user=> (for [x [1 2] y ["a" "b"]] (tuple x y))
 [(tuple 1 "a") (tuple 1 "b") (tuple 2 "a") (tuple 2 "b")]
@@ -344,6 +345,22 @@ error: this `match` doesn't cover `(full-price)`
   = add a case for it, or `_` for everything else
 ```
 
+A pattern that always matches can also take a value apart where you give it a name: in `let`,
+`loop`, parameters, `for` and `doseq`. A record's fields are named, and a tuple's are in order:
+
+```clojure repl
+user=> (let [{:name name :cents cents} tea] (str name " costs " cents))
+"tea costs 450"
+user=> (for [(tuple name cents) {"tea" 450 "milk" 120} :when (> cents 200)] name)
+["tea"]
+user=> (let [(some price) (get {"tea" 450} "milk")] price)
+error: this pattern doesn't match `(none)`
+ --> repl:1:7
+1 | (let [(some price) (get {"tea" 450} "milk")] price)
+  |       ^^^^^^^^^^^^
+  = use `match` or `if-let`, which can say what happens then
+```
+
 You rarely have to write types, since they follow from what the code does. They do help readers, and
 make the messages about mistakes better. `^Item item` is the type of a parameter, and what a
 function returns goes before the parameters: `(defn price ^s64 [^Item item discount] ...)`. A type
@@ -397,6 +414,18 @@ user=> (quarter 12)
 (ok 3)
 user=> (quarter 6)
 (err "3 is odd")
+```
+
+`or-else` has a value for when there is none, both for a `Result` and an `Option`. `parse-long` and
+`parse-double` make numbers of texts that people write:
+
+```clojure repl
+user=> (or-else (half 3) 0)
+0
+user=> (parse-long "42")
+(some 42)
+user=> (or-else (parse-long "a lot") 1)
+1
 ```
 
 At the prompt you can use `?` without a function. A failure then ends the form:
@@ -593,8 +622,9 @@ user=> (defn add-all [reader]
              (some items) (recur (reduce + sum items))
              (none) sum)))
 ; add-all : (Fn [^:borrow (Reader s64)] (~> s64))
-user=> (match (stream)
-         (tuple writer reader) (do (spawn (write-numbers writer 4)) (add-all reader)))
+user=> (let [(tuple writer reader) (stream)]
+         (spawn (write-numbers writer 4))
+         (add-all reader))
 10
 ```
 
@@ -642,8 +672,35 @@ a [project](#projects-and-tests), so that the prompt finds it:
     _ (http/not-found "No such page")))
 ```
 
-`abel build` makes a component that any server for WASI can run, such as
-`wasmtime serve app.wasm`. To try it, you need no server:
+`abel serve` answers requests on `http://localhost:8080` until you press Ctrl-C. `--addr` chooses
+another address:
+
+```text
+$ abel serve
+Listening on http://localhost:8080
+```
+
+All requests have the same instance of your program, so `visits` goes on counting. If the program
+stops because of a mistake, the requests that were open then fail too. You see where the mistake is,
+and the next request starts the program again.
+
+While you write a service, `abel repl --serve` is more useful. It answers requests from the prompt's
+session. Define a function again, and the next request uses it, while `visits` keeps its value. Look
+at `@app/visits`, or change it. A mistake ends only its own request, and is shown at the prompt:
+
+```text
+$ abel repl --serve
+Listening on http://localhost:8080
+user=> @app/visits
+3
+user=> (reset! app/visits 0)
+0
+```
+
+Requests wait while the session evaluates something that doesn't wait itself.
+
+`abel build` makes a component that any server for WASI 0.3 can run. At the prompt and in tests, you
+need no server, because a handler is only a function:
 
 ```clojure repl
 user=> (ns user (:require [app :as app] [abel.http :as http]))
@@ -653,6 +710,27 @@ user=> (:status (app/app (http/->request :get "/nowhere")))
 user=> (http/body-string (app/app (http/->request :get "/")))
 (ok "Visit 1")
 ```
+
+`abel.json` reads and writes JSON. `defjson` defines a record that it can write, and a function that
+makes one of what was read. That says where something is wrong:
+
+```clojure repl
+user=> (ns user (:require [abel.json :as json]))
+; in user
+user=> (json/defjson Price [^s64 cents ^string currency])
+; Price-from-json : (Fn [Json] (Result Price Problem))
+user=> (json/defjson Offer [^string name ^Price price ^(Vec string) tags])
+; Offer-from-json : (Fn [Json] (Result Offer Problem))
+user=> (json/write (->Offer "tea" (->Price 450 "EUR") ["hot"]))
+"{\"name\":\"tea\",\"price\":{\"cents\":450,\"currency\":\"EUR\"},\"tags\":[\"hot\"]}"
+user=> (? (json/read "{\"a\": [1, null]}"))
+(json/object [(tuple "a" (json/items [(json/int 1) (json/null)]))])
+user=> (Offer-from-json (? (json/read "{\"name\": \"tea\", \"price\": {\"cents\": \"450\"}}")))
+(err (json/->Problem "price.cents" "expected a whole number"))
+```
+
+A field that can be missing is an `Option`. In `abel.http`, `query-params` has what follows the `?`
+of an address, and `url-encode` makes a text fit into one.
 
 The flags for requests to others and for other connections are `--http` and `--net`. They and `--dir`
 work with `abel repl` and `abel test` as well.
@@ -856,8 +934,10 @@ ok     shop.core-test/prices
 
 ## Differences from Clojure
 
-Most of what you know works: the syntax, `let`, `loop`, `->`, `for`, transducers, atoms, macros, and
-the names in the core library. This is what doesn't.
+The syntax is the same, and so are `let`, `loop`, `->`, `for`, `#(...)`, transducers, atoms and macros.
+Many functions have the names that you know. But types change how programs are written, and some of
+what is common in Clojure isn't there at all. This is what differs. If you write a name that only
+Clojure has, the message says what to use instead.
 
 **Types are checked before anything runs.** You can use most code from a tutorial without writing a
 type, but a vector can't hold a number and a string. Use a record for things that belong together, a
@@ -889,15 +969,17 @@ error: expected `bool`, found `(Option number)`
   = Abel has no truthiness: compare the value explicitly
 ```
 
-**`let` and parameters take only names.** There is no destructuring there. Patterns in `match` and
-`if-let` take apart tuples, records and variants:
+**Destructuring is for tuples and records.** It uses the patterns of `match`. `[a b]` isn't one,
+because nobody knows how long a vector is before the program runs. There is no `:keys` or `:as`:
 
 ```clojure repl
-user=> (match (tuple 1 "one") (tuple n text) (str text n))
+user=> (let [(tuple n text) (tuple 1 "one")] (str text n))
 "one1"
 ```
 
-**There are no exceptions.** Functions that can fail return a `Result`, and `?` passes failures on.
+**There are no exceptions.** There is no `try`, `throw` or `ex-info`. Functions that can fail return a
+`Result`, and `?` passes failures on. A mistake in the program, such as an index that is too large,
+stops it, and nothing can catch that.
 
 **Numbers don't grow.** `s64` is what Clojure's `long` is, and there are no ratios or big integers.
 `/` always gives a decimal number. An `s64` must be converted for that, because a large one would be
@@ -934,7 +1016,20 @@ user=> (into [] (comp (map inc) (filter even?) (take 2)) (range 1000000))
 **`^` always gives a type or a property.** `^string name` is checked, and isn't a hint. `^:private` and
 the like are as in Clojure, but one that Abel doesn't know is an error. A function's result type goes before its parameters.
 
-**A function has one parameter vector.** There are no functions with several arities.
+**A function has one parameter vector, and its length is fixed.** There are no functions with several
+arities, no `& rest` and no `apply`. Only macros take any number of forms. Give a function a vector
+instead.
+
+**`require` is only for `ns`.** What a file needs is at its start:
+`(ns my.app (:require [abel.time :as time]))`. There is no `(require ...)`, `:use` or `:import`.
+
+**There are no multimethods.** A `defvariant` with `match` takes their place if all cases are known, and
+a protocol if others can add some.
+
+**There are no regular expressions.** `abel.string` can split, search and replace plain text.
+
+**Keywords are mostly for fields and keys.** `(:name item)` works, but a keyword isn't a function that
+can be passed on: write `(map #(:name %) items)`.
 
 **`binding` needs no conveyance.** It works as in Clojure, and every task starts with what is bound
 where it is started. There is no `set!`, so put an atom in the definition if it must change.

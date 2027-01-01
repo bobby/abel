@@ -1,0 +1,28 @@
+; Numbers in text, and defaults for what fails.
+
+(map parse-long ["0" "42" "-42" "+7" "007" "9223372036854775807" "-9223372036854775808"])
+;=> [(some 0) (some 42) (some -42) (some 7) (some 7) (some 9223372036854775807) (some -9223372036854775808)] : (Vec (Option s64))
+(distinct (map parse-long ["" "-" "+" " 5" "5 " "0x10" "1.0" "1e3" "5_" "--5" "9223372036854775808" "-9223372036854775809" "99999999999999999999" "٣"]))
+;=> [(none)] : (Vec (Option s64))
+(map parse-double ["0" "1.5" "-2e3" "+0.25" "1E-2" "9007199254740993"])
+;=> [(some 0.0) (some 1.5) (some -2000.0) (some 0.25) (some 0.01) (some 9007199254740992.0)] : (Vec (Option f64))
+(distinct (map parse-double ["" "-" "." "5." ".5" " 1" "1 " "1e" "1e999" "NaN" "0x1" "1.5f" "1,5" "+-1"]))
+;=> [(none)] : (Vec (Option f64))
+
+(or-else (parse-long "5") 0)
+;=> 5 : s64
+(or-else (parse-long "x") 0)
+;=> 0 : s64
+(let [^(Result s64 string) a (ok 1) ^(Result s64 string) b (err "no")] (tuple (or-else a 0) (or-else b 0)))
+;=> (tuple 1 0) : (Tuple s64 s64)
+(defn default-of [x] (or-else x "default"))
+(default-of (none))
+;=> "default" : string
+(map (fn [x] (or-else x 0)) [(some 1) (none)])
+;=> [1 0] : (Vec s64)
+(let [f or-else] (f (some 1) 2))
+;=> 1 : s64
+(let [^(Option u8) x (none)] (or-else x 3))
+;=> 3 : u8
+(or-else 5 0)
+;=> error: expected an `Option` or `Result`, found a number

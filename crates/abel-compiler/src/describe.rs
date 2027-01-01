@@ -114,8 +114,10 @@ impl State {
         // The constructor of a record.
         if let Some(record) = name.strip_prefix("->").filter(|name| !name.is_empty()) {
             let record = Symbol { namespace: symbol.namespace.clone(), name: record.into() };
-            let found = self.describe(namespace, &record)?;
-            return (found.kind == "type").then_some(Description { kind: "constructor", ..found });
+            // `->>` is no constructor.
+            if let Some(found) = self.describe(namespace, &record).filter(|it| it.kind == "type") {
+                return Some(Description { kind: "constructor", ..found });
+            }
         }
         if symbol.namespace.is_some() {
             return None;
@@ -206,6 +208,19 @@ impl State {
         };
         let records = home.defs.iter().filter(move |(_, id)| is_record(id));
         records.map(|(name, _)| format!("->{name}")).filter(move |name| name.starts_with(prefix))
+    }
+}
+
+impl State {
+    /// The namespace and name of the function that answers HTTP requests. Of several, the last one
+    /// that was defined.
+    pub fn http_handler(&self) -> Option<(&str, &str)> {
+        let marked = self.defs().filter(|(id, def)| {
+            let namespace = self.namespaces.get(&def.namespace);
+            namespace.is_some_and(|namespace| namespace.defs.get(&def.name) == Some(id))
+                && crate::owned::has_mark(&def.form, "http-handler")
+        });
+        marked.last().map(|(_, def)| (&*def.namespace, &*def.name))
     }
 }
 

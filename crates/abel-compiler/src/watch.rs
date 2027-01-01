@@ -107,7 +107,7 @@ impl Watch {
 
     /// Notes where a local name is bound. Those that the compiler makes up can't be written.
     pub fn binding(&self, span: Span, name: &str) {
-        if !name.is_empty() && !name.starts_with('(') {
+        if !name.is_empty() && !name.starts_with(['(', '{']) {
             self.with(|log| {
                 let binding = Binding { name: name.to_owned(), ty: None };
                 log.locals.entry(span).or_insert(binding);

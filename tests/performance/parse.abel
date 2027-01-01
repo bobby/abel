@@ -1,0 +1,3 @@
+(ns parse)
+
+(defn ^:export number ^s64 [^string text] (or-else (parse-long text) 0))

@@ -74,6 +74,9 @@ function read(text) {
     } else if (c === "'" || c === "`" || c === "@" || (c === "~" && text[at + 1] !== ">")) {
       prefixes.push({ start: at, needs: 1 });
       at += text.startsWith("~@", at) ? 2 : 1;
+    } else if (text.startsWith("#(", at)) {
+      prefixes.push({ start: at, needs: 1 });
+      at += 1;
     } else if (c in CLOSING || text.startsWith("#{", at)) {
       const open = c === "#" ? at + 1 : at;
       stack.push({ start: at, end: text.length, open, items: [], closed: false, prefixes });

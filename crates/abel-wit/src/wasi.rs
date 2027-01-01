@@ -6,13 +6,15 @@ use wit_component::DecodedWasm;
 use wit_parser::{PackageName, Resolve, UnresolvedPackageGroup};
 
 /// Each after those that it needs.
-const PACKAGES: [(&str, &str); 6] = [
+const PACKAGES: [(&str, &str); 7] = [
     ("clocks", include_str!("../wit/clocks.wit")),
     ("random", include_str!("../wit/random.wit")),
     ("filesystem", include_str!("../wit/filesystem.wit")),
     ("sockets", include_str!("../wit/sockets.wit")),
     ("cli", include_str!("../wit/cli.wit")),
     ("http", include_str!("../wit/http.wit")),
+    // This one isn't WASI's: sessions get HTTP requests with it.
+    ("serve", include_str!("../wit/serve.wit")),
 ];
 
 /// Adds the packages of WASI, except those that are there already in some version, and those
@@ -48,7 +50,8 @@ pub fn after(resolve: &mut Resolve) {
 }
 
 fn has(all: &HashSet<PackageName>, name: &str) -> bool {
-    all.iter().any(|known| known.namespace == "wasi" && known.name == name)
+    let namespace = if name == "serve" { "abel" } else { "wasi" };
+    all.iter().any(|known| known.namespace == namespace && known.name == name)
 }
 
 /// The names of the packages in a file, or in a directory and those that it needs. What can't

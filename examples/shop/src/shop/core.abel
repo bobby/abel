@@ -2,9 +2,9 @@
   "A shop as an HTTP service with JSON."
   (:require [abel.cli :as cli]
             [abel.http :as http]
+            [abel.json :as json]
             [abel.time :as time]
             [shop.item :as item]
-            [shop.json :as json]
             [shop.route :as route :refer [route]]
             ["wasi:http/types@0.3.0" :as wasi]))
 
@@ -39,7 +39,7 @@
 
 (defn ^:private entries "All items, ordered by number." ^(Vec Entry) []
   (->> (:items @stock)
-       (map (fn [pair] (match pair (tuple id item) (->Entry id item))))
+       (map (fn [(tuple id item)] (->Entry id item)))
        (sort-by (fn [^Entry entry] (:id entry)))))
 
 ;;; Handlers
@@ -50,8 +50,8 @@
 
 (defn ^:private find-entry ^(Result Entry Failure) [^Call call]
   (let [text (get (:params call) "id" "")
-        ^(Result s64 ReadError) id (read-string text)
-        id (? id (fn [_] (->Failure 404 (str "`" text "` is not the number of an item"))))]
+        problem (->Failure 404 (str "`" text "` is not the number of an item"))
+        id (? (ok-or (parse-long text) problem))]
     (match (get (:items @stock) id)
       (some item) (ok (->Entry id item))
       (none) (err (->Failure 404 (str "there is no item " id))))))
@@ -62,7 +62,7 @@
     (ok (? (item/Item-from-json (? (json/read text) invalid)) invalid))))
 
 (defn ^:private list-items ^(Result http/Response Failure) [^Call call]
-  (let [tag (get (route/query-params (:request call)) "tag")]
+  (let [tag (get (http/query-params (:request call)) "tag")]
     (ok (answer 200
           (match tag
             (some tag) (filter (fn [^Entry entry] (any? (fn [t] (= t tag)) (:tags (:item entry))))
@@ -128,10 +128,9 @@
 
 (defn ^:private export "All items as a stream, with one in each line."
   ^(~> (Result http/Response Failure)) [^Call _call]
-  (match (stream)
-    (tuple writer reader)
-      (do (spawn (write-lines writer (entries)))
-          (ok (http/content-type (http/response reader) "application/x-ndjson")))))
+  (let [(tuple writer reader) (stream)]
+    (spawn (write-lines writer (entries)))
+    (ok (http/content-type (http/response reader) "application/x-ndjson"))))
 
 (def ^:private routes
   [(route :get "/items" list-items)

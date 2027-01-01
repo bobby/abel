@@ -17,6 +17,7 @@ dependencies = [
  "rustyline",
  "serde_json",
  "tempfile",
+ "tokio",
 ]
 
 [[package]]
@@ -42,6 +43,7 @@ dependencies = [
  "futures",
  "http",
  "http-body-util",
+ "hyper",
  "postcard",
  "rustix",
  "serde",

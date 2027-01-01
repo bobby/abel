@@ -6,13 +6,14 @@ use crate::calls::{self, Call, Stops};
 use crate::flow::{self, End, Flow, Lost, Source};
 use crate::join::join;
 use crate::prelude;
+use crate::serve::{self, Exchanges};
 use crate::wasi::{self, Grants, Wasi};
 use abel_compiler::wit::Import;
 use abel_wit::Packages;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use tokio::runtime::{Builder, Runtime};
-use wasmtime::component::{Component, Func, Instance, Linker, ResourceAny, Val};
+use wasmtime::component::{Component, Func, Instance, InstancePre, Linker, ResourceAny, Val};
 use wasmtime::{Engine, Result, Store, format_err};
 use wit_component::DecodedWasm;
 use wit_parser::Resolve;
@@ -24,6 +25,8 @@ pub struct Host {
     pub linker: Linker<Wasi>,
     /// What components get when they are started.
     pub grants: Grants,
+    /// The HTTP requests for a session.
+    pub(crate) exchanges: Arc<Exchanges>,
     /// Runs what the host provides while components wait for it.
     pub runtime: Runtime,
     components: Vec<(String, Vec<u8>)>,
@@ -111,6 +114,8 @@ const ROOT: &str = "$root";
 impl Host {
     pub fn new(engine: &Engine) -> Self {
         let mut linker = wasi::linker(engine).expect("the names of its functions differ");
+        let exchanges = Arc::<Exchanges>::default();
+        serve::add_exchanges(&mut linker, &exchanges).expect("nothing else has this name");
         let stops = Stops::default();
         let known = stops.clone();
         linker
@@ -125,6 +130,7 @@ impl Host {
             engine: engine.clone(),
             linker,
             grants: Grants::default(),
+            exchanges,
             runtime: Builder::new_current_thread().enable_all().build().expect("time is available"),
             components: Vec::new(),
             contents: Vec::new(),
@@ -158,6 +164,16 @@ impl Host {
         let callers = self.forwarders.values().chain(self.callers.values());
         let callers = callers.map(|(_, caller)| &caller.bytes[..]);
         callers.chain(self.flows.values().map(|(_, bytes)| &bytes[..]))
+    }
+
+    /// A component that is ready to be started many times.
+    pub(crate) fn prepare(&self, component: &Component) -> Result<InstancePre<Wasi>> {
+        self.linker.instantiate_pre(component)
+    }
+
+    /// Runs something that waits.
+    pub(crate) fn block_on<T>(&self, future: impl Future<Output = T>) -> T {
+        self.runtime.block_on(future)
     }
 
     /// How many components were added. None is ever removed.
