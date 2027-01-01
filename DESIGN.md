@@ -14,6 +14,16 @@ Its sibling, [Suss](../suss), brings Clojure's semantics to WasmGC. Abel borrows
 Clojure's surface and its approach to state, but not its dynamic typing, and it
 does not promise Clojure compatibility.
 
+### Who it is for
+
+Anyone who writes components and likes a Lisp, whether or not they know Clojure. It is built as if
+many will use it, because that makes it better even if few do:
+
+- Everything that daily work needs is one command, `abel`: the session, tests, a formatter, a linter
+  and a language server. None of them needs to be installed or configured by itself.
+- Editors get their help through the Language Server Protocol, so none is left out.
+- Messages say what to write instead. The guide assumes no knowledge of types or of Clojure.
+
 ### Goals
 
 - Components that contain only the code they use.
@@ -2026,4 +2036,15 @@ checks need no import and work in any code.
 - Cleanup that waits, such as flushing a stream when a task is cancelled, and cleanup that
   belongs to a value and runs when that is dropped.
 - Named scopes, for starting a task in an outer scope.
-- Anonymous records, for data that doesn't deserve a named type. Reconsider after M3.
+- Packages that are downloaded. `:deps` has directories only.
+
+These were considered and rejected, after the service in `examples/shop` was written without them:
+
+- **Anonymous records.** Only two of its records had a name just because they needed one, at a line
+  or two each. Exact structural types or row polymorphism would reach into inference, printing,
+  memory layout and WIT for that.
+- **Functions with several arities in programs.** Nothing there needed one. It isn't clear what such
+  a name means as a function value. The library has some, which the compiler resolves.
+- **Choosing an implementation by the type that is expected**, as in Rust's `Default` or Haskell's
+  `Read`. A macro that sees the types of a record's fields derives a decoder, as `defjson` does.
+  What remains is that the decoder must be named.
