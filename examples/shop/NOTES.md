@@ -95,7 +95,6 @@ project of the same person can use `json.abel` with `:deps`. Somebody else would
 
 ## The library (`3b65adc`)
 
-- JSON, percent-decoding, and the parameters of a query: 359 and 84 lines here.
 - `abel run` can't serve. `^:main` in `core.abel` answers one request instead.
 - Tests can't answer a request to another server by redefining the import: `with-redefs` of
   `client/send` with `http/serve` fails with "cannot read from and write to intra-component
@@ -141,7 +140,11 @@ its five routes. "Hello" keeps its 50 KB. The second number matters more, becaus
   (map (fn [(tuple id item)] (->Entry id item)) items)
   ```
 
-  The JSON reader still has its position in an atom. It is to become part of the library (`93fe966`).
+  The JSON reader still has its position in an atom.
 - **Only `read-string` made a number of a text** (`bb8754e`). It took ` 5 ` and `0x10` for an `s64`. Now
   `parse-long` and `parse-double` do that, and a `Result` works with `or-else`. The service has 153,969
   bytes of code without `read-string`, 9% less.
+- **JSON, percent-decoding and the parameters of a query** were 359 and 50 lines here. Now they are
+  `abel.json` and a part of `abel.http` (`93fe966`). The service has 148,749 bytes of code. `defjson`
+  also makes the conversions for a record from WIT, but its fields must be written again, because a
+  macro doesn't see them.

@@ -175,6 +175,58 @@
           (tuple uri query)
             (->Request method scheme name (or-else port (u16 usual)) uri query headers body)))))
 
+(defn ^:private hex "The value of a hexadecimal digit." ^(Option u8) [^u8 byte]
+  (cond (and (>= byte 48) (<= byte 57)) (some (- byte 48))
+        (and (>= byte 65) (<= byte 70)) (some (- byte 55))
+        (and (>= byte 97) (<= byte 102)) (some (- byte 87))
+        :else (none)))
+
+(defn url-decode
+  "Text from an address, where `%20` is a space. What isn't valid stays as it is."
+  ^string [^string text]
+  (let [all (bytes text)
+        size (count all)
+        out (loop [i 0 ^(Array u8) out (array)]
+              (if (= i size)
+                out
+                (let [byte (nth all i)
+                      is-escape (and (= byte (u8 \%)) (< (+ i 2) size))]
+                  (match (if is-escape
+                           (tuple (hex (nth all (+ i 1))) (hex (nth all (+ i 2))))
+                           (tuple (none) (none)))
+                    (tuple (some high) (some low)) (recur (+ i 3) (conj out (+ (* high 16) low)))
+                    _ (recur (+ i 1) (conj out byte))))))]
+    (or-else (bytes->string out) text)))
+
+(defn url-encode
+  "Text that can be a part of an address, where a space is `%20`. Letters, digits and `-._~` stay
+  as they are."
+  ^string [^string text]
+  (let [digit (fn [^u8 n] (+ n (if (< n 10) 48 55)))
+        is-plain (fn [^u8 byte]
+                   (or (and (>= byte 97) (<= byte 122)) (and (>= byte 65) (<= byte 90))
+                       (and (>= byte 48) (<= byte 57))
+                       (= byte 45) (= byte 46) (= byte 95) (= byte 126)))
+        out (reduce (fn [^(Array u8) out ^u8 byte]
+                      (if (is-plain byte)
+                        (conj out byte)
+                        (conj (conj (conj out (u8 \%)) (digit (quot byte 16))) (digit (rem byte 16)))))
+                    (array)
+                    (bytes text))]
+    (or-else (bytes->string out) "")))
+
+(defn query-params
+  "The parameters after the `?` of a request's address. The last one counts if several have one
+  name."
+  ^(Map string string) [^Request request]
+  (let [plain (fn [^string text] (url-decode (text/replace text "+" " ")))]
+    (reduce (fn [^(Map string string) all ^string part]
+              (match (text/split-once part "=")
+                (some (tuple name value)) (assoc all (plain name) (plain value))
+                (none) (if (= part "") all (assoc all (plain part) ""))))
+            {}
+            (text/split (or-else (:query-string request) "") "&"))))
+
 (defn ->request
   "A request without headers and body, which `header` and `body` add. It can be sent with
   `request`, or given to a handler. For that, the URL can be only a path."

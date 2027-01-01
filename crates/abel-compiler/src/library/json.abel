@@ -1,7 +1,8 @@
-(ns shop.json
-  "JSON as values. `to-json` and `write` turn a value into text. `read` makes a `Json` of a text,
-  and decoders such as `as-string` and `(as-vec as-int)` make other values of that. `defjson`
-  defines a record with both."
+(ns abel.json
+  "JSON as values. `write` turns a value into text. `read` makes a `Json` of a text, and decoders
+  such as `as-string` and `(as-vec as-int)` make other values of that. `defjson` writes both
+  directions for a record: `(defjson Item [^string name ^s64 cents])` defines the record, what
+  `write` needs, and the decoder `Item-from-json`."
   (:require [abel.string :as string]
             [abel.syntax :as syntax]))
 
@@ -26,12 +27,34 @@
   "What can be written as JSON."
   (to-json ^Json [value] "The JSON for a value."))
 
+(defprotocol FieldName
+  "What can be a key of a map that is written as JSON."
+  (field-name ^string [key] "The name that a key has there."))
+
+(extend FieldName string (field-name [key] key))
+(extend FieldName Keyword (field-name [key] (name key)))
+(extend FieldName s64 (field-name [key] (str key)))
+
 (extend ToJson Json (to-json [value] value))
 (extend ToJson bool (to-json [value] (bool value)))
 (extend ToJson s64 (to-json [value] (int value)))
+(extend ToJson s32 (to-json [value] (int (s64 value))))
+(extend ToJson s16 (to-json [value] (int (s64 value))))
+(extend ToJson s8 (to-json [value] (int (s64 value))))
+(extend ToJson u32 (to-json [value] (int (s64 value))))
+(extend ToJson u16 (to-json [value] (int (s64 value))))
+(extend ToJson u8 (to-json [value] (int (s64 value))))
 (extend ToJson f64 (to-json [value] (number value)))
+(extend ToJson f32 (to-json [value] (number (f64 value))))
 (extend ToJson string (to-json [value] (text value)))
+(extend ToJson Keyword (to-json [value] (text (name value))))
 (extend ToJson (Vec a) (to-json [value] (items (map to-json value))))
+(extend ToJson (Array a) (to-json [value] (items (map to-json value))))
+;; A map has no order, so the names are sorted. Then equal maps give equal text.
+(extend ToJson (Map k a)
+  (to-json [value]
+    (object (map (fn [(tuple key value)] (tuple (field-name key) (to-json value)))
+                 (sort-by (fn [(tuple key _)] (field-name key)) value)))))
 (extend ToJson (Option a)
   (to-json [value] (match value (some value) (to-json value) (none) (null))))
 
@@ -247,7 +270,9 @@
       \n (read-word in "null" (null))
       _ (read-number in))))
 
-(defn read "The value that a JSON text has." ^(Result Json Problem) [^string source]
+(defn read
+  "The value that a JSON text has. Of several fields with one name, all are kept."
+  ^(Result Json Problem) [^string source]
   (let [in (->Input (bytes source) (atom 0))
         value (? (read-value in 0))]
     (skip-space in)
@@ -270,19 +295,44 @@
                    (string/starts-with? (:place problem) "[") (str place (:place problem))
                    :else (str place "." (:place problem)))))))
 
-(defn as-string ^(Result string Problem) [^Json json]
+(defn as-is "Any JSON." ^(Result Json Problem) [^Json json] (ok json))
+
+(defn as-string "A text." ^(Result string Problem) [^Json json]
   (match json (text value) (ok value) _ (expected "a string")))
 
-(defn as-int ^(Result s64 Problem) [^Json json]
+(defn as-int "A whole number that fits in an `s64`." ^(Result s64 Problem) [^Json json]
   (match json (int value) (ok value) _ (expected "a whole number")))
 
-(defn as-number ^(Result f64 Problem) [^Json json]
+(defn ^:private as-within
+  "A whole number from `low` to `high`."
+  ^(Result s64 Problem) [^Json json ^s64 low ^s64 high]
+  (let [n (? (as-int json))]
+    (if (and (>= n low) (<= n high))
+      (ok n)
+      (expected (str "a whole number from " low " to " high)))))
+
+(defn as-s32 "A whole number that fits in an `s32`." ^(Result s32 Problem) [^Json json]
+  (ok (s32 (? (as-within json -2147483648 2147483647)))))
+
+(defn as-s16 "A whole number that fits in an `s16`." ^(Result s16 Problem) [^Json json] (ok (s16 (? (as-within json -32768 32767)))))
+
+(defn as-s8 "A whole number that fits in an `s8`." ^(Result s8 Problem) [^Json json] (ok (s8 (? (as-within json -128 127)))))
+
+(defn as-u32 "A whole number that fits in a `u32`." ^(Result u32 Problem) [^Json json] (ok (u32 (? (as-within json 0 4294967295)))))
+
+(defn as-u16 "A whole number that fits in a `u16`." ^(Result u16 Problem) [^Json json] (ok (u16 (? (as-within json 0 65535)))))
+
+(defn as-u8 "A whole number that fits in a `u8`." ^(Result u8 Problem) [^Json json] (ok (u8 (? (as-within json 0 255)))))
+
+(defn as-number "Any number. A large whole number is rounded." ^(Result f64 Problem) [^Json json]
   (match json
     (int value) (ok (f64 value))
     (number value) (ok value)
     _ (expected "a number")))
 
-(defn as-bool ^(Result bool Problem) [^Json json]
+(defn as-f32 "Any number, rounded to an `f32`." ^(Result f32 Problem) [^Json json] (ok (f32 (? (as-number json)))))
+
+(defn as-bool "`true` or `false`." ^(Result bool Problem) [^Json json]
   (match json (bool value) (ok value) _ (expected "`true` or `false`")))
 
 (defn as-vec "A decoder for an array, from one for its items."
@@ -296,6 +346,23 @@
             (recur (+ i 1) (conj found (? (inside (str "[" i "]") (decode (nth all i))))))))
       _ (expected "an array"))))
 
+(defn as-array "Like `as-vec`, for an `Array`."
+  [^(Fn [Json] (Result a Problem)) decode]
+  (fn [^Json json] (ok (into-array (? ((as-vec decode) json))))))
+
+(defn as-map "A decoder for an object whose names aren't known, from one for its values. Of
+  several fields with one name, the last counts."
+  [^(Fn [Json] (Result a Problem)) decode]
+  (fn [^Json json]
+    (match json
+      (object all)
+        (loop [i 0 ^(Map string a) found {}]
+          (if (= i (count all))
+            (ok found)
+            (let [(tuple name value) (nth all i)]
+              (recur (+ i 1) (assoc found name (? (inside name (decode value))))))))
+      _ (expected "an object"))))
+
 (defn as-option "A decoder that returns `none` for `null`, or for a field that isn't there."
   [^(Fn [Json] (Result a Problem)) decode]
   (fn [^Json json]
@@ -303,13 +370,16 @@
       (null) (ok (none))
       _ (ok (some (? (decode json)))))))
 
-(defn field "Decodes a field of an object."
+(defn field
+  "Decodes a field of an object. One that isn't there is like `null`. Of several with one name,
+  the last counts."
   [^Json json ^string name ^(Fn [Json] (Result a Problem)) decode]
   (match json
     (object fields)
-      (let [found (find-first (fn [field] (match field (tuple key _) (= key name)))
-                              fields)]
-        (inside name (decode (match found (some (tuple _ value)) value (none) (null)))))
+      (let [value (reduce (fn [found (tuple key value)] (if (= key name) value found))
+                          (null)
+                          fields)]
+        (inside name (decode value)))
     _ (expected "an object")))
 
 ;;; Records
@@ -318,32 +388,57 @@
   "The decoder for a type: `string` has `as-string`, `(Vec s64)` has `(as-vec as-int)`, and a
   record `Price` has `Price-from-json`, which `defjson` makes."
   ^(Result Syntax MacroError) [^Syntax type]
-  (match (:kind type)
-    (syntax/symbol (none) "string") (ok `as-string)
-    (syntax/symbol (none) "s64") (ok `as-int)
-    (syntax/symbol (none) "f64") (ok `as-number)
-    (syntax/symbol (none) "bool") (ok `as-bool)
-    (syntax/symbol space name)
-      (ok (syntax/make (syntax/symbol space (str name "-from-json"))))
-    (syntax/list parts)
-      (match (:kind (nth parts 0))
-        (syntax/symbol _ "Vec") (ok `(as-vec ~(? (decoder-of (nth parts 1)))))
-        (syntax/symbol _ "Option") (ok `(as-option ~(? (decoder-of (nth parts 1)))))
-        _ (err (syntax/error type "there is no decoder for this type")))
-    _ (err (syntax/error type "there is no decoder for this type"))))
+  (let [unknown (err (syntax/error type "there is no decoder for this type"))]
+    (match (:kind type)
+      (syntax/symbol (none) name)
+        (match name
+          "string" (ok `as-string) "bool" (ok `as-bool)
+          "s64" (ok `as-int) "s32" (ok `as-s32) "s16" (ok `as-s16) "s8" (ok `as-s8)
+          "u32" (ok `as-u32) "u16" (ok `as-u16) "u8" (ok `as-u8)
+          "f64" (ok `as-number) "f32" (ok `as-f32)
+          "u64" (err (syntax/error type "a `u64` can be too large for JSON; use `s64` or `string`"))
+          _ (ok (decoder-name (none) name)))
+      (syntax/symbol _ "Json") (ok `as-is)
+      (syntax/symbol space name) (ok (decoder-name space name))
+      (syntax/list parts)
+        (match (tuple (:kind (nth parts 0)) (count parts))
+          (tuple (syntax/symbol _ "Vec") 2) (ok `(as-vec ~(? (decoder-of (nth parts 1)))))
+          (tuple (syntax/symbol _ "Array") 2) (ok `(as-array ~(? (decoder-of (nth parts 1)))))
+          (tuple (syntax/symbol _ "Option") 2) (ok `(as-option ~(? (decoder-of (nth parts 1)))))
+          (tuple (syntax/symbol _ "Map") 3) (ok `(as-map ~(? (decoder-of (nth parts 2)))))
+          _ unknown)
+      _ unknown)))
+
+(defn ^:private decoder-name ^Syntax [^(Option string) space ^string name]
+  (syntax/make (syntax/symbol space (str name "-from-json"))))
 
 (defmacro defjson
-  "Defines a record that `to-json` can write, and the decoder `Name-from-json` for it."
+  "Defines a record that `write` can write, and the decoder `Name-from-json` for it:
+  `(defjson Item [^string name ^s64 cents])`. If the name has a prefix, as in
+  `(defjson stock/item [^string name ^u32 cents])`, the record is one that is there already, such
+  as one from WIT. Then it makes the functions `item-to-json` and `item-from-json`, because a
+  protocol can only be implemented where it or the type is defined."
   [name fields]
   (let [value `value#
         json `json#
-        all (or-else (syntax/items fields) (array))]
+        (tuple space own)
+          (match (:kind name)
+            (syntax/symbol space own) (tuple space own)
+            _ (? (err (syntax/error name "expected the name of a record"))))
+        constructor (syntax/make (syntax/symbol space (str "->" own)))
+        all (? (ok-or (syntax/items fields) (syntax/error fields "expected fields, as in `[^string name]`")))]
     (loop [i 0 ^(Array Syntax) written (array) ^(Array Syntax) read (array)]
       (if (= i (count all))
-        (ok `(do (defrecord ~name ~fields)
-                 (extend ToJson ~name (to-json [~value] (fields ~@written)))
-                 (defn ~(? (decoder-of name)) ^(Result ~name Problem) [^Json ~json]
-                   (ok (~(constructor name) ~@read)))))
+        (let [read `(defn ~(decoder-name (none) own) ^(Result ~name Problem) [^Json ~json]
+                      (ok (~constructor ~@read)))
+              object `(fields ~@written)
+              writer (syntax/make (syntax/symbol (none) (str own "-to-json")))]
+          (ok (if (none? space)
+                `(do (defrecord ~name ~fields)
+                     (extend ToJson ~name (to-json [~value] ~object))
+                     ~read)
+                `(do (defn ~writer ^Json [^~name ~value] ~object)
+                     ~read))))
         (let [field (nth all i)
               type (? (ok-or (get (:meta field) 0) (syntax/error field "this field needs a type")))
               key (match (:kind field) (syntax/symbol _ key) key _ "")
@@ -352,8 +447,3 @@
           (recur (+ i 1)
                  (conj written text `(~getter ~value))
                  (conj read `(? (field ~json ~text ~(? (decoder-of type)))))))))))
-
-(defn ^:private constructor ^Syntax [^Syntax name]
-  (match (:kind name)
-    (syntax/symbol space name) (syntax/make (syntax/symbol space (str "->" name)))
-    _ name))

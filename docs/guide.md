@@ -684,6 +684,27 @@ user=> (http/body-string (app/app (http/->request :get "/")))
 (ok "Visit 1")
 ```
 
+`abel.json` reads and writes JSON. `defjson` defines a record that it can write, and a function that
+makes one of what was read. That says where something is wrong:
+
+```clojure repl
+user=> (ns user (:require [abel.json :as json]))
+; in user
+user=> (json/defjson Price [^s64 cents ^string currency])
+; Price-from-json : (Fn [Json] (Result Price Problem))
+user=> (json/defjson Offer [^string name ^Price price ^(Vec string) tags])
+; Offer-from-json : (Fn [Json] (Result Offer Problem))
+user=> (json/write (->Offer "tea" (->Price 450 "EUR") ["hot"]))
+"{\"name\":\"tea\",\"price\":{\"cents\":450,\"currency\":\"EUR\"},\"tags\":[\"hot\"]}"
+user=> (? (json/read "{\"a\": [1, null]}"))
+(json/object [(tuple "a" (json/items [(json/int 1) (json/null)]))])
+user=> (Offer-from-json (? (json/read "{\"name\": \"tea\", \"price\": {\"cents\": \"450\"}}")))
+(err (json/->Problem "price.cents" "expected a whole number"))
+```
+
+A field that can be missing is an `Option`. In `abel.http`, `query-params` has what follows the `?`
+of an address, and `url-encode` makes a text fit into one.
+
 The flags for requests to others and for other connections are `--http` and `--net`. They and `--dir`
 work with `abel repl` and `abel test` as well.
 

@@ -268,6 +268,20 @@ fn the_service_works() {
     assert!(text.ends_with(" passed, 0 failed\n"), "{text}");
 }
 
+/// Tests of the library that are written in Abel.
+#[test]
+fn the_library_has_tests() {
+    let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/library");
+    let mut count = 0;
+    for entry in directory.read_dir().unwrap() {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_abel"));
+        let text = stdout(command.arg("test").arg(entry.unwrap().path()).output().unwrap());
+        assert!(text.ends_with(" passed, 0 failed\n"), "{text}");
+        count += 1;
+    }
+    assert!(count >= 2);
+}
+
 const SHOP_WIT: &str = "package demo:shop;
 interface clock { now: func() -> u64; later: async func() -> u64; }
 world shop { import clock; export age: func(born: u64) -> u64; }";

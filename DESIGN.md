@@ -1609,10 +1609,28 @@ It follows Ring. A handler is a function from a request to a response, both of t
   time. A timeout is a `select` with a `sleep`.
 - `abel run`, `abel repl` and `abel test` refuse outgoing requests without `--http`: those fail
   with `HTTP-request-denied`.
-- Trailers are only in WASI's own interface. Parameters in queries and forms, cookies and
-  serving files are left to other libraries.
+- `query-params` reads what follows the `?`, where the last one of a name counts. `url-encode` and
+  `url-decode` are for parts of an address.
+- Trailers are only in WASI's own interface. Forms, cookies and serving files are left to other
+  libraries.
 
 Interceptors, as in Pedestal, and routing can be libraries on either level.
+
+#### JSON: `abel.json`
+
+`read` makes a `Json` of a text, and `write` a text of anything that implements `ToJson`.
+
+- A decoder is a function from `Json` to a `Result`. `as-vec`, `as-option` and `as-map` make one of
+  another. A `Problem` has the place of what is wrong, such as `items[2].price`.
+- `(defjson Item [^string name])` defines a record with both directions. The decoder has a name,
+  `Item-from-json`, and isn't chosen by the type that is expected: a method of a protocol is found by
+  its arguments, and here only the result tells.
+- For a record that exists already, such as one from WIT, `defjson` makes two functions. Its fields
+  must be written again, since a macro only sees code. The compiler checks them. `write` doesn't know
+  such a record, because a protocol can only be implemented where it or the type is defined.
+- Whole numbers that fit are an `s64`, and all others an `f64`. There is no conversion for `u64`, which
+  other parsers of JSON would round. The names in a map are sorted, so that equal maps give equal text.
+- It passes all cases of JSONTestSuite that are decided, and refuses more than 100 levels.
 
 ## 7. Compiler
 

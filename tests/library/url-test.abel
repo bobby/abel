@@ -1,0 +1,22 @@
+(ns url-test
+  (:require [abel.test :refer [deftest is testing]]
+            [abel.http :as http]))
+
+(deftest addresses
+  (is (= "æ+" (http/url-decode "%C3%a6+")))
+  (testing "what isn't valid stays"
+    (is (= "%" (http/url-decode "%")))
+    (is (= "%4" (http/url-decode "%4")))
+    (is (= "%zz%" (http/url-decode "%zz%")))
+    (is (= "%ff" (http/url-decode "%ff")))))
+
+(deftest parameters
+  (is (= {"a" "1" "b" "x y&" "c" ""}
+         (http/query-params (http/->request :get "/?a=0&a=1&&b=x+y%26&c"))))
+  (is (= {} (http/query-params (http/->request :get "/")))))
+
+(deftest parts-of-addresses
+  (is (= "" (http/url-encode "")))
+  (is (= "a%20b%2Fc%3F%26%25%2B-._~%C3%A6" (http/url-encode "a b/c?&%+-._~æ")))
+  (doseq [text ["tea & milk" "100%" "%20" "🍵"]]
+    (is (= text (http/url-decode (http/url-encode text))))))

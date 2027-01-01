@@ -8,8 +8,7 @@
 | `GET /items/:id/price/:currency` | its price, with a rate from another service |
 | `GET /export` | all items as a stream, one in each line |
 
-`src/shop/json.abel` and `src/shop/route.abel` are libraries for JSON and routes, without help from
-the compiler. `src/shop/item.abel` says what an item is, and `src/shop/core.abel` is the service.
+`src/shop/route.abel` is a library for routes, without help from the compiler. `src/shop/item.abel` says what an item is, and `src/shop/core.abel` is the service.
 [NOTES.md](NOTES.md) lists where the language and the library got in the way, and the service's size.
 
 ```console

@@ -2,9 +2,9 @@
   "A shop as an HTTP service with JSON."
   (:require [abel.cli :as cli]
             [abel.http :as http]
+            [abel.json :as json]
             [abel.time :as time]
             [shop.item :as item]
-            [shop.json :as json]
             [shop.route :as route :refer [route]]
             ["wasi:http/types@0.3.0" :as wasi]))
 
@@ -62,7 +62,7 @@
     (ok (? (item/Item-from-json (? (json/read text) invalid)) invalid))))
 
 (defn ^:private list-items ^(Result http/Response Failure) [^Call call]
-  (let [tag (get (route/query-params (:request call)) "tag")]
+  (let [tag (get (http/query-params (:request call)) "tag")]
     (ok (answer 200
           (match tag
             (some tag) (filter (fn [^Entry entry] (any? (fn [t] (= t tag)) (:tags (:item entry))))

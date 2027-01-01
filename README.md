@@ -286,6 +286,15 @@ Functions for text have the names of `clojure.string`:
 (string/split-once "name=tea" "=")                 ;=> (some (tuple "name" "tea"))
 ```
 
+`abel.json` reads and writes JSON, and `defjson` makes both directions for a record:
+
+```clojure
+(ns user (:require [abel.json :as json]))
+(json/defjson Item [^string name ^s64 cents ^(Option string) note])
+(json/write (->Item "tea" 450 (none)))    ;=> "{\"name\":\"tea\",\"cents\":450,\"note\":null}"
+(Item-from-json (? (json/read text)))     ; an `Item`, or what is wrong and where, as in `tags[2]`
+```
+
 ## An HTTP service
 
 A program can't use anything else unless you allow it. `run`, `repl` and `test` have the same
@@ -413,8 +422,7 @@ leaves behind. `with-redefs` replaces what is imported from other components:
 - **Windows is untested.** Abel is developed on macOS and tested on Linux.
 - **Components need WASI 0.3**, which few runtimes have so far. Wasmtime does, with the flags that are
   shown above.
-- **The library is small.** It has no JSON, no regular expressions and no dates with time
-  zones. [examples/shop](examples/shop) has JSON that you can copy.
+- **The library is small.** It has no regular expressions and no dates with time zones.
 - **`abel` can't serve HTTP itself.** `wasmtime serve` runs what it builds.
 - **WIT's `map` type isn't supported**, and a few combinations of resources, streams and lists
   aren't either. [DESIGN.md](DESIGN.md#61-type-mapping) lists them.
