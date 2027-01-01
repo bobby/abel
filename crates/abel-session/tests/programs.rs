@@ -379,6 +379,57 @@ fn main_functions() {
     );
 }
 
+/// What is computed before imports can be called can hold functions that call them.
+#[test]
+fn values_with_functions_that_print() {
+    let before = "(ns user (:require [abel.time :as time]))
+(defn show ^s64 [^s64 n] (println n) n)
+(defn late ^(~> s64) [^s64 n] (time/sleep (time/ms 1)) (show n))
+(defprotocol Shape (area ^s64 [self]) (draw ^s64 [self]))
+(defrecord Square [^s64 side] Shape (area [self] (* (:side self) (:side self))) (draw [self] (show (:side self))))
+(defn wrap [f] (fn [^s64 n] (+ 1 (f n))))
+(defn run ^s64 [^(Fn [s64] s64) f] (f 7))
+(def ^(Atom (Fn [] s64)) hook (atom (fn [] 1)))
+";
+    let fine = [
+        ("(def x [show inc])", "((nth x 0) 3)", "3\n"),
+        ("(def x {\"a\" late})", "((or-else (get x \"a\") late) 4)", "4\n"),
+        ("(def x (-> late wrap wrap))", "(println (x 1))", "1\n3\n"),
+        ("(def x (comp show inc))", "(x 1)", "2\n"),
+        ("(def x (map (fn [^s64 n] (fn [] (show n))) [1 2]))", "((nth x 1))", "2\n"),
+        (
+            "(def ^Shape x (->Square 5))\n(def size (area x))",
+            "(do (draw x) (println size))",
+            "5\n25\n",
+        ),
+        ("(def ^:dynamic x show)", "(binding [x inc] (println (x 1)))", "2\n"),
+        ("(def x time/mark)", "(let [_ (x)] (println \"now\"))", "now\n"),
+        ("(def x (let [f (fn [] (show 1))] (reset! hook f) 2))", "(println x (@hook))", "1\n2 1\n"),
+    ];
+    for (definition, body, expected) in fine {
+        let text = format!("{before}{definition}\n(defn ^:main start [] {body} unit)");
+        let app = App::new(&text, Pace::Quick, NONE);
+        assert_eq!(app.program.main(None).unwrap(), 0, "{definition}");
+        assert_eq!(app.output.text(), expected, "{definition}");
+    }
+    let wrong = [
+        "(def x (run show))",
+        "(def x (run (wrap show)))",
+        "(def x (into [] (map show [1 2])))",
+        "(def x (let [f (fn [] (show 1))] (f)))",
+        "(def ^Shape s (->Square 5))\n(def x (draw s))",
+        "(def handlers [show])\n(def x ((nth handlers 0) 1))",
+        "(def x (let [a (atom show)] (@a 1)))",
+        "(defn g [] (defer (show 1)) 2)\n(def x (g))",
+        "(def ^:dynamic d show)\n(def x (binding [d (wrap show)] (d 1)))",
+        "(def x (reduce (fn [^s64 a ^s64 b] (+ a (show b))) 0 [1 2]))",
+    ];
+    for definition in wrong {
+        let error = compile(&format!("{before}{definition}")).err().unwrap_or_default();
+        assert!(error.contains("the value of `x` can't print"), "{definition}: {error}");
+    }
+}
+
 #[test]
 fn mistakes() {
     let errors = [

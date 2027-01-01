@@ -92,18 +92,14 @@
     (swap! stock (fn [^Stock stock] (assoc stock :items (dissoc (:items stock) (:id entry)))))
     (ok (http/status (http/response unit) 204))))
 
-(def ^:dynamic ^(Option (Fn [http/Request] (~> (Result http/Response wasi/error-code)))) *send*
-  "What sends requests in place of `http/request`. Tests bind it."
-  (none))
+(def ^:dynamic *send* "What sends requests to other services. Tests bind it." http/request)
 
 (defn ^:private ask-rate
   "Asks another service for the rate between two currencies. It answers `{\"rate\": 11.7}`."
   ^(~> (Result http/Response wasi/error-code)) [^string from ^string to]
   (let [server (or-else (cli/env "RATES") "http://localhost:8081")
         request (http/->request :get (str server "/" from "/" to))]
-    (match *send*
-      (some send) (send request)
-      (none) (http/request request))))
+    (*send* request)))
 
 (defn ^:private unavailable "What any problem with the rates is to a client." ^Failure [_]
   (->Failure 502 "the rates are not available"))
@@ -137,7 +133,7 @@
       (do (spawn (write-lines writer (entries)))
           (ok (http/content-type (http/response reader) "application/x-ndjson")))))
 
-(defn ^:private routes []
+(def ^:private routes
   [(route :get "/items" list-items)
    (route :post "/items" add-item)
    (route :get "/items/:id" show-item)
@@ -147,7 +143,7 @@
    (route :get "/export" export)])
 
 (defn ^:private dispatch ^(~> (Result http/Response Failure)) [^http/Request request]
-  (match (route/find-route (routes) request)
+  (match (route/find-route routes request)
     (route/found handler params) (handler (->Call request params))
     (route/no-path) (err (->Failure 404 (str "there is nothing at " (:uri request))))
     (route/no-method _) (err (->Failure 405 "this can't be done here"))))
@@ -169,8 +165,7 @@
       (eprintln (name (:request-method request)) (:uri request) (:status response) (str ms " ms"))
       response)))
 
-(defn ^:http-handler app [^http/Request request]
-  ((-> dispatch wrap-failures wrap-log) request))
+(def ^:http-handler app (-> dispatch wrap-failures wrap-log))
 
 ;;; Without a server
 

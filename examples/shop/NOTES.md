@@ -1,29 +1,9 @@
 # What got in the way
 
 Written while building this service, in December 2026. Each part has the code that was wanted and
-the code that was needed. The worst come first.
+the code that was needed. The worst come first. What has been fixed since is at the end.
 
 ## The language
-
-### A `def` can't refer to a function that uses an import (`4f85a06`)
-
-```clojure
-;; wanted
-(def routes [(route :get "/items" list-items) …])
-(def ^:http-handler app (-> dispatch wrap-failures wrap-log))
-(def ^:dynamic *send* http/request)
-
-;; needed
-(defn routes [] [(route :get "/items" list-items) …])
-(defn ^:http-handler app [^http/Request request]
-  ((-> dispatch wrap-failures wrap-log) request))
-(def ^:dynamic ^(Option (Fn [http/Request] (~> (Result http/Response wasi/error-code)))) *send*
-  (none))
-(match *send* (some send) (send request) (none) (http/request request))
-```
-
-"values in files are initialized before imports can be called", although none of these calls one.
-Routes and middleware are now made again for each request. At the REPL, all three work.
 
 ### Nothing can be taken apart in `let` or a parameter (`32c73ea`)
 
@@ -137,8 +117,7 @@ project of the same person can use `json.abel` with `:deps`. Somebody else would
 - `abel run` can't serve. `^:main` in `core.abel` answers one request instead.
 - Tests can't answer a request to another server by redefining the import: `with-redefs` of
   `client/send` with `http/serve` fails with "cannot read from and write to intra-component
-  future/stream with non-numeric payload". `*send*` exists for that. In the finished program nobody
-  binds it, and it costs 250 bytes.
+  future/stream with non-numeric payload". `*send*` exists for that.
 
 What needed nothing: `select` for the timeout, `spawn` for the stream, atoms, middleware
 as functions, and calling the handler in tests.
@@ -161,3 +140,15 @@ measured on a version that was 2 KB larger.
 **Proposed budget:** 175 KB of code for this service, and 40 KB for each further kind of thing with
 its five routes. "Hello" keeps its 50 KB. The second number matters more, because services grow by it.
 A strict `parse-long` is the first thing to try: it would save up to a tenth here.
+
+## Fixed since
+
+- **A `def` couldn't refer to a function that uses an import** (`4f85a06`), so the routes and the
+  middleware were made again for each request, and `*send*` was an `Option`. Now they are what was
+  wanted:
+
+  ```clojure
+  (def routes [(route :get "/items" list-items) …])
+  (def ^:http-handler app (-> dispatch wrap-failures wrap-log))
+  (def ^:dynamic *send* http/request)
+  ```

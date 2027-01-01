@@ -4,6 +4,7 @@
 //! each one that is used becomes a namespace with its types and functions. An imported
 //! function is a function whose code is only the call of the import.
 
+use crate::calls::Calls;
 use crate::compiler::{Compiler, one};
 use crate::infer::Request;
 use crate::ir::{Code, Expr, ExprKind, Function};
@@ -558,14 +559,15 @@ impl Compiler {
         }
     }
 
-    /// A value in a file is initialized before the program can call other components.
+    /// A value in a file is computed before the program can call other components. It can hold
+    /// functions that do.
     pub(crate) fn check_initializer(&self, value: DefId) -> Option<Diagnostic> {
-        let Some(diagnostic) = self.uses_import(value, "the value of") else {
-            return self.waits_too_early(value);
-        };
+        let calls = Calls::of(&self.state, value);
+        let found = calls.definitions().find(|(id, _)| self.is_outside(*id));
+        let Some((id, through)) = found else { return self.waits_too_early(value) };
         Some(
-            diagnostic
-                .note("values in files are initialized before imports can be called")
+            self.cant_use(value, "the value of", id, &through)
+                .note("values in files are computed before imports can be called")
                 .note("call it in a function, or define this at the REPL prompt"),
         )
     }
@@ -583,44 +585,27 @@ impl Compiler {
         let diagnostic = chain.fold(diagnostic, |d, (span, text)| d.label(*span, text));
         Some(
             diagnostic
-                .note("values in files are initialized before a program can wait")
+                .note("values in files are computed before a program can wait")
                 .note("call it in a function, or define this at the REPL prompt"),
         )
     }
 
-    /// Reports that a definition that can't use imports does. `what` comes before its name.
+    /// Reports that a definition uses imports, even if it may not call them. `what` comes before its
+    /// name.
     pub(crate) fn uses_import(&self, value: DefId, what: &str) -> Option<Diagnostic> {
         // Each definition that was reached, with the position of the one that uses it.
         let mut reached = vec![(value, 0)];
         let mut next = 0;
         while next < reached.len() {
             let id = reached[next].0;
-            let import = self.state.import(id);
-            let streams = self.state.standard_streams(id);
-            if import.is_some() || !streams.is_empty() {
-                let (def, name) = (self.state.def(value), &self.state.def(id).name);
-                let use_what = match streams {
-                    [] => "use an import",
-                    streams if streams == INPUT => "read standard input",
-                    _ => "print",
-                };
-                let message = format!("{what} `{}` can't {use_what}", def.name);
-                let mut diagnostic = Diagnostic::at(def.span, message, "");
+            if self.is_outside(id) {
+                let mut through = Vec::new();
                 let mut at = reached[next].1;
                 while at != 0 {
-                    let user = self.state.def(reached[at].0);
+                    through.push(reached[at].0);
                     at = reached[at].1;
-                    if self.state.is_library_file(user.span) {
-                        continue;
-                    }
-                    diagnostic = diagnostic.label(user.span, format!("through `{}`", user.name));
                 }
-                return Some(match import {
-                    Some(import) => {
-                        diagnostic.note(format!("`{name}` is imported from `{}`", import.module))
-                    }
-                    None => diagnostic,
-                });
+                return Some(self.cant_use(value, what, id, &through));
             }
             for dep in self.state.uses(id) {
                 if !reached.iter().any(|(known, _)| *known == dep) {
@@ -630,6 +615,34 @@ impl Compiler {
             next += 1;
         }
         None
+    }
+
+    /// Whether calling a definition itself reaches what is outside of the component.
+    fn is_outside(&self, id: DefId) -> bool {
+        self.state.import(id).is_some() || !self.state.standard_streams(id).is_empty()
+    }
+
+    /// Says that a definition can't use what is outside, which it does through others.
+    fn cant_use(&self, value: DefId, what: &str, id: DefId, through: &[DefId]) -> Diagnostic {
+        let import = self.state.import(id);
+        let (def, name) = (self.state.def(value), &self.state.def(id).name);
+        let use_what = match self.state.standard_streams(id) {
+            [] => "use an import",
+            streams if streams == INPUT => "read standard input",
+            _ => "print",
+        };
+        let message = format!("{what} `{}` can't {use_what}", def.name);
+        let users = through.iter().map(|id| self.state.def(*id));
+        let users = users.filter(|user| !self.state.is_library_file(user.span));
+        let diagnostic = users.fold(Diagnostic::at(def.span, message, ""), |diagnostic, user| {
+            diagnostic.label(user.span, format!("through `{}`", user.name))
+        });
+        match import {
+            Some(import) => {
+                diagnostic.note(format!("`{name}` is imported from `{}`", import.module))
+            }
+            None => diagnostic,
+        }
     }
 }
 
