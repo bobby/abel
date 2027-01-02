@@ -2,7 +2,7 @@
 
 use abel_compiler::emit::Options;
 use abel_compiler::{Compiler, NoLoader};
-use abel_session::{Error, Host, MacroHost, Session};
+use abel_session::{Error, Host, MacroHost, Restart, Session};
 use abel_syntax::read_all;
 use abel_wit::Packages;
 use std::path::Path;
@@ -108,7 +108,7 @@ fn resources_between_components() {
     let engine = Engine::default();
     let mut host = Host::new(&engine);
     host.add("things", &THINGS).unwrap();
-    let component = host.join(&build("app", APP).unwrap_or_else(|e| panic!("{e}"))).unwrap();
+    let component = host.join(Some(&build("app", APP).unwrap_or_else(|e| panic!("{e}")))).unwrap();
     let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
     runtime.block_on(async {
         let mut failures = Vec::new();
@@ -155,7 +155,7 @@ fn resources_leave_no_memory_behind() {
     let engine = Engine::default();
     let mut host = Host::new(&engine);
     host.add("things", &THINGS).unwrap();
-    let component = host.join(&build("app", APP).unwrap_or_else(|e| panic!("{e}"))).unwrap();
+    let component = host.join(Some(&build("app", APP).unwrap_or_else(|e| panic!("{e}")))).unwrap();
     let grown = |number: usize| {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
         runtime.block_on(async {
@@ -418,7 +418,7 @@ fn resources_of_a_program() {
     let mut host = Host::new(&engine);
     let program = build_with(COUNTING, "program", COUNTERS).unwrap_or_else(|e| panic!("{e}"));
     host.add("program", &program).unwrap();
-    let component = host.join(&rust("counting")).unwrap();
+    let component = host.join(Some(&rust("counting"))).unwrap();
     let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
     runtime.block_on(async {
         let mut failures = Vec::new();
@@ -555,6 +555,9 @@ fn failures_lose_resources() {
             ("(t/count)", Ok("1 : u32")),
         ],
     );
+    let module = Some("demo:things/things@1.0.0".to_owned());
+    let lost = Restart { module, streams: 0, futures: 0, resources: 2 };
+    assert_eq!(session.take_restarts(), [lost]);
 }
 
 /// Files of the host, and how many it has dropped.

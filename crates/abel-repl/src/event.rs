@@ -4,6 +4,7 @@
 use crate::hub::Cause;
 use crate::shadow::Built;
 use abel_compiler::{Description, Revision, Suspends};
+use abel_session::Restart;
 use abel_session::heap::Memory;
 use abel_session::wasi::Access;
 use abel_syntax::{Diagnostic, Located, Place, Sources};
@@ -70,6 +71,9 @@ pub enum What {
     Diagnostic(Located),
     /// The program wrote this.
     Output(Stream, String),
+    /// An import failed, so components were started again. Values of the session refer to some of what
+    /// was lost.
+    Restarted(Restart),
     /// Something was used that wasn't granted.
     Denied(Access),
     /// There is no function that can answer HTTP requests, so they wait.

@@ -1,12 +1,13 @@
 //! Wasmtime host for the REPL, macros and tests.
 
+mod adapter;
 mod asm;
-mod bridge;
-mod caller;
 mod calls;
 mod circles;
 mod component;
+mod copy;
 mod flow;
+mod groups;
 pub mod heap;
 mod host;
 mod image;
@@ -30,6 +31,7 @@ pub use host::{Host, ImportFailed};
 pub use image::{Image, Open};
 pub use macros::MacroHost;
 pub use project::{Directory, FILE, Project, Unsaved, tidy};
+pub use runtime::Restart;
 pub use serve::Event;
 pub use session::{Branch, Broken, Error, Evaluated, Interrupter, Observer, Outcome, Session};
 pub use trap::explain;

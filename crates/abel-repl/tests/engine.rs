@@ -8,6 +8,7 @@ use abel_repl::{
 use abel_session::Session;
 use abel_wit::Packages;
 use std::time::{Duration, Instant};
+use wasmtime::component::StreamReader;
 
 /// A client with what it hears.
 struct Guest {
@@ -207,5 +208,52 @@ fn places_are_those_of_the_file() {
         let place = &found[0].places[0];
         assert_eq!((&*place.file, place.line, place.column), ("a.abel", 8, 3));
         assert_eq!(place.excerpt, "  (quot 1 0)");
+    });
+}
+
+/// Whoever evaluates hears what was lost with the components, and with a task all hear it.
+#[test]
+fn lost_handles_are_told() {
+    let wit = "package demo:disk;
+interface disk { blocks: func() -> stream<u8>; crash: func(); crash-later: async func(); }";
+    let packages = Packages::parse(wit, None).unwrap();
+    let mut session = Session::new(Box::new(NoLoader), packages).unwrap();
+    let mut disk = session.host().linker.instance("demo:disk/disk").unwrap();
+    disk.func_wrap("blocks", |store, (): ()| Ok((StreamReader::new(store, vec![1u8])?,))).unwrap();
+    let fail = || -> wasmtime::Result<()> { Err(wasmtime::format_err!("it is full")) };
+    disk.func_wrap("crash", move |_, (): ()| fail()).unwrap();
+    disk.func_wrap_concurrent("crash-later", move |_, (): ()| Box::pin(async move { fail() }))
+        .unwrap();
+    let mut engine = Engine::new(session);
+    let door = engine.door();
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            let mut owner = Guest::new(&door, Role::Owner, LIMIT);
+            owner.value("(ns user (:require [\"demo:disk/disk\" :as disk]))");
+            let note = |what: &What| match what {
+                What::Restarted(all) => all.to_string(),
+                _ => panic!("{what:?}"),
+            };
+            let expected = "components were started again for `demo:disk/disk`; 1 stream is lost";
+            owner.value("(def blocks (disk/blocks))");
+            let id = owner.eval("(disk/crash)");
+            let (all, _) = owner.wait(&id);
+            assert!(matches!(all[0], What::Failed(_)), "{all:?}");
+            assert_eq!(all[1..].iter().map(note).collect::<Vec<_>>(), [expected]);
+            // Nothing is lost that was open.
+            let id = owner.eval("(disk/crash)");
+            assert_eq!(owner.wait(&id).0.len(), 1);
+
+            owner.value("(def blocks (disk/blocks))");
+            let mut other = guest(&door);
+            owner.value("(def t (spawn (disk/crash-later)))");
+            for client in [&mut owner, &mut other] {
+                let event = client.next();
+                assert!(matches!(event.what, What::Diagnostic(_)), "{event:?}");
+                let event = client.next();
+                assert_eq!((event.request.as_deref(), note(&event.what)), (None, expected.into()));
+            }
+        });
+        engine.run();
     });
 }

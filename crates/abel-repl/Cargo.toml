@@ -19,6 +19,7 @@ sha2 = "0.10"
 [dev-dependencies]
 postcard.workspace = true
 tempfile = "3"
+wasmtime.workspace = true
 
 [lints]
 workspace = true

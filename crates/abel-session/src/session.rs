@@ -3,7 +3,7 @@ use crate::heap;
 use crate::host::Host;
 use crate::image::Image;
 use crate::macros::MacroHost;
-use crate::runtime::{Failure, Runtime};
+use crate::runtime::{Failure, Restart, Runtime};
 use crate::serve::Exchanges;
 use crate::standard::Streams;
 use crate::trap::Trouble;
@@ -190,6 +190,12 @@ impl Session {
     /// running are stopped.
     pub fn host(&mut self) -> &mut Host {
         self.runtime.host()
+    }
+
+    /// What was lost since the last time because components were started again, as far as values of the
+    /// session refer to it.
+    pub fn take_restarts(&mut self) -> Vec<Restart> {
+        self.runtime.take_restarts()
     }
 
     pub(crate) fn exchanges(&self) -> &Exchanges {

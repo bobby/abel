@@ -239,7 +239,8 @@ impl Server {
                     None => self.link = None,
                     Some(message) if message.get("id").is_some() => return Some(message),
                     Some(message) => {
-                        if let Some(text) = message["diagnostic"]["rendered"].as_str() {
+                        let text = message["diagnostic"]["rendered"].as_str();
+                        if let Some(text) = text.or(message["note"].as_str()) {
                             self.news.push_back(text.to_owned());
                             self.news.truncate(10);
                         }
@@ -697,6 +698,8 @@ fn show(message: &Value, to: &mut Clip) {
         to.line(rendered.trim_end());
     } else if let Some(name) = text("broken") {
         to.line(&format!("This breaks `{name}`. Calling it fails until it is fixed."));
+    } else if let Some(note) = text("note") {
+        to.line(&format!("Note: {note}."));
     } else if let Some(hint) = text("hint") {
         to.line(&format!("{hint}. Only the user can do that, when the session starts."));
     }

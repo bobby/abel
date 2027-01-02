@@ -1705,10 +1705,9 @@ and one function table. Each form goes through the normal compiler and becomes a
 core module that imports them. Nothing is replayed, so state persists and effects
 happen once.
 
-A session has **two Wasmtime stores**: one for session code, and one for components
-(WASI, dependencies and the bridge's generated code). Wasmtime disables a store
-containing components after any trap or interrupt, so with one store, an overflow at
-the prompt would end the session.
+A session has **several Wasmtime stores**: one for session code, and others for components (WASI,
+dependencies and generated adapters, section 8.3). Wasmtime disables a store that contains
+components after any trap, so with one store, an overflow at the prompt would end the session.
 
 **The compiler gives a running session patches.** A patch is data: the module to add, which slots of
 the table and which globals it fills, what to run, and what must be known about types that are new.
@@ -1811,7 +1810,7 @@ things, so that starting involves no compilation:
   functions. It has 1.6 MB and is read in about 5 ms, while checking the library takes 45 ms and
   the namespaces that must be required up to 60 ms each.
 - **Native code** for a baseline processor: a module for each namespace, those of the library's
-  macros, and the bridge's components for the functions of WASI that the library uses. A session
+  macros, and the adapters for the functions of WASI that the library uses. A session
   loads each when something first uses it. Its code calls the library through the table, as it
   calls everything.
 - **The WebAssembly of all that**, by which native code is found. If there is none, or Wasmtime
@@ -1848,72 +1847,88 @@ reset.
 
 ### 8.3 Calling WIT imports
 
-Wasmtime applies the canonical ABI only at component boundaries, but session forms
-are core modules. The session therefore includes a **bridge** in Rust, which
-translates between Wasmtime's dynamic component values and session memory. It
-implements the same core signatures the compiler targets in components, so one
+Wasmtime applies the canonical ABI only at component boundaries, but session forms are core modules.
+So the session makes small components, **adapters**, and calls imports through them. An adapter
+imports what the session wants, and its own functions take and return only bytes and numbers:
+
+1. The host copies the arguments from session memory to one list of bytes, with all that they refer
+   to. It knows layouts, but not values: it copies blocks, and notes where there are pointers and
+   handles.
+2. The adapter adds the address at which the list arrived to each pointer, and calls the import.
+   Wasmtime lifts and lowers, and checks strings, characters and cases as for any component.
+3. The adapter returns the address of the result in its memory. The host reads it there, through a list
+   that covers all of this memory and isn't copied, and writes it to session memory in the same way.
+4. The next call says which blocks were read, so that the adapter can use their memory again.
+
+The session's code sees the same core signatures that the compiler targets in components, so one
 compiled form works in both.
 
-The bridge calls imports through small **generated components**:
+An adapter also does what the host can't do through Wasmtime's API:
 
-- **A forwarder for each interface that the host implements.** The exports of another
-  component can be called directly, but Wasmtime can't call a host function through
-  its component API. A forwarder has functions of its own that use the interface's types.
-  Exporting the interface again would make other types of its resources.
-- **A caller for each interface with async functions.** The host can't cancel a call that
-  it has started, but a component can. A caller therefore waits for either the result or a
-  signal from the host, and cancels the call in the second case.
-- **A stream component for each element type.** Wasmtime's host API needs a stream's
-  element type when the host is compiled. The generated component makes, reads and writes
-  streams or futures of one type, and exchanges chunks with the bridge as `list<T>`, which
-  works for any type. The session knows each end by a number. An operation that waits is
-  a call like any other, so it is cancelled in the same way as the calls of a caller. Bytes
-  take this path as well: a session passed about 30 MB/s through another component and
-  back (M4.11).
+- **It calls functions of the host.** Only components can.
+- **It cancels calls.** It waits for either the result or a signal from the host, and cancels the call
+  in the second case. If that comes before the call starts, the host drops what the call was given.
+- **It makes, reads and writes streams and futures of any type,** and has the session's ends of them.
+  The host's API needs the type of their elements when the host is compiled. An operation is a call
+  like any other.
+- **It has the session's resources.** So a function that borrows one gets it from the adapter directly.
 
-The session also knows each resource by a number, and its host has the real handle. What a
-call borrows goes to a generated component first, which must drop it before it returns. If
-a call is cancelled before it starts, that component drops what the call was given. The
-session drops a resource as a component does, straight after its last use.
+The session knows each end and resource by a number of its own. So a number never means something else
+after a component was started again. The session drops a resource as a component does, straight after
+its last use.
 
-These components depend only on layouts, so they are simple to generate. Compiling them is slow
-(hundreds of milliseconds for all of WASI), so those for WASI are precompiled and
-those for other interfaces are generated on first use and cached.
+**Each group of components has its own store.** Components that import from each other are in one group,
+and so are those that share resource types. Each group has an adapter, and both are joined into one
+component. The functions that the host implements have adapters too, one for each set of connected
+interfaces. A trap disables one store, so it ends only what that store has. Two things limit this:
 
-Their code is made with `wasm-encoder`, as the compiler's is. The bridge finds out on its own
-what a WIT type consists of, and shares only the arithmetic of the canonical ABI with the
-compiler: sizes of tags, places of fields, and how cases share flat values. That hides no
-mistake, because built components meet Wasmtime's implementation, and a test compares random
-types with `wit-parser`'s.
+- Streams, futures and the host's resources can't leave their store. Components whose functions have
+  them in their types therefore share the store of the host's functions.
+- Components that depend on each other fail together.
+
+A store that failed is started again when something next needs it. If the session's values refer to
+streams or resources that are lost, the prompt says so. An import that nothing implements, or that has
+another type, ends nothing, because it never runs.
+
+An interrupt ends the form and not the components, as long as these only wait. Code that is still
+running 100 ms after the interrupt is stopped, and then its store is lost.
+
+Adapters depend only on types, so they are simple to generate, and their code is made with
+`wasm-encoder`, as the compiler's is. Those for the host's functions that the library uses are
+precompiled. Others are made on first use and kept.
+
+Small calls take about 14 µs, or 17 µs if they are async, most of them for the way into the store. One
+that takes and returns 1000 records takes about 0.2 ms, and bytes in streams pass at 1.2 GB/s.
+
+A test compares the host's layouts of random types with `wit-parser`'s, and other tests pass random
+values through built components.
 
 Each of these parts can go once Wasmtime has what it stands in for. This is how things are in
 version 52, and a test fails when the version changes, so that somebody looks again:
 
 | Missing in Wasmtime | What it would make unnecessary | State |
 |---|---|---|
-| Calling a host function without a component | Forwarders | `get_func` doesn't return one that a component exports again |
-| Cancelling a call that the host has started | Callers | Only by dropping the store. Planned as issue 11833 |
-| Reading and writing streams of any type | Stream components | `StreamAny` can be passed on and closed. To read one, its type must be known when the host is compiled |
-| Going on after a trap in a component | Starting all components again | A trap still ends everything in its store |
+| Calling a host function without a component | Adapters for the host's functions | `get_func` doesn't return one that a component exports again |
+| Cancelling a call that the host has started | Waiting for the signal | Only by dropping the store. Planned as issue 11833 |
+| Reading and writing streams of any type | The adapters' operations for them | `StreamAny` can be passed on and closed. To read one, its type must be known when the host is compiled |
+| Going on after a trap in a component | Separate stores | A trap still ends everything in its store |
+| A promise that a list stays a view of memory | Nothing. It is used, but not documented | Results are read through such a list. A test checks it |
 
-The first three are independent of each other. None of them would replace the bridge itself:
-session code is made of core modules, so something has to translate its values. That would
-end only if Wasmtime could lower a component's function for a core module of the host's choice.
 For now nothing can be removed.
 
-The session alternates between two phases: running session code, and running the
-component store's event loop until a suspended task can continue. Results are written
+The session alternates between two phases: running session code, and running the event loops of all
+stores of components together until a suspended task can continue. Results are written
 to session memory only when their event is delivered. Session code uses the same state
 machines as a component (section 5.6), and the session implements the built-in functions
 of the canonical ABI that they need. An async import never returns at once in a session.
 
-The components that a session or a program uses are first joined into one, in which each
-imports from the others directly. The host can't pass calls between them itself, because a
-host function can't enter the event loop again while another call waits.
+Components that import from each other are joined into one, in which each calls the others directly.
+The host can't pass calls between them itself, because a host function can't enter the event loop
+again while another call waits.
 
-This lets the REPL load any WIT dependency, including another component. The main
-remaining risk is that the bridge is a second implementation of the canonical ABI and
-can disagree with the real one, so every test runs through both (section 11).
+This lets the REPL load any WIT dependency, including another component. Session code
+still has to agree with the canonical ABI about layouts, so every test runs as a component too
+(section 11).
 
 ### 8.4 Behavior
 
@@ -1936,15 +1951,15 @@ can disagree with the real one, so every test runs through both (section 11).
 - Suspending calls work at the prompt. The session runs the event loop until the form
   completes; spawned tasks continue in a session-wide root scope.
 - A trap ends only the task that it happens in, and the form only if that is its own code or a
-  task that the form is just starting. Nothing else is lost unless an imported component
-  fails, which ends all tasks that wait for imports.
+  task that the form is just starting. If an imported component fails, that also ends the tasks that
+  wait for something in its store (section 8.3).
 - If the input isn't a terminal, the session ends once its tasks do.
 - Spawned tasks also go on while the prompt is idle. If one fails, that is shown before the
   next prompt. Ctrl-C at an idle prompt leaves them alone, and `:repl/cancel` cancels them
   all. `abel test` cancels those that a test leaves behind.
-- Ctrl-C interrupts the running form. If the form is waiting for a call, the bridge
-  cancels the call through its caller, and the form cleans up as a cancelled task does. A
-  second Ctrl-C stops waiting for that and rebuilds the component store. If the interrupt
+- Ctrl-C interrupts the running form. If the form is waiting for a call, that is
+  cancelled, and the form cleans up as a cancelled task does. A second Ctrl-C stops waiting for
+  that, and the component's store is started again. If the interrupt
   hits a task or a component instead, that ends as well, but never without the form.
 - A `def` can hold a stream or future, and later forms can read it. They can't give it away
   or close it, because the name still owns it (section 4.3). A new definition of the name
@@ -1953,7 +1968,7 @@ can disagree with the real one, so every test runs through both (section 11).
 - A trap or interrupt returns to the prompt and keeps the session. The host then frees
   what the form had allocated, by following references from the top-level values, and
   closes the ends of streams that nothing refers to any more. A trap inside a component also
-  closes open streams, calls and resources, because the component store is rebuilt. Using
+  closes the streams, calls and resources of its store, which is started again. Using
   such a stream afterwards is an error. An atom interrupted during `swap!` is marked invalid until
   `reset!`.
 - What most programs need works without asking: arguments, the standard streams, exit, clocks
@@ -2250,8 +2265,8 @@ checks need no import and work in any code.
 ### 11.2 Tests of Abel itself
 
 - **Two paths, one corpus.** Each language test runs both in a session and as a built
-  component, and the results must match. This is the main defense against bridge
-  errors.
+  component, and the results must match. This is the main defense against errors
+  in how a session calls imports.
 - **Leak checks.** Every test that finishes normally must end with no live
   allocations or handles beyond those reachable from top-level values. In a session,
   every count must equal the number of references to the block. Random programs are
@@ -2271,9 +2286,8 @@ checks need no import and work in any code.
 
 | Risk | Response |
 |---|---|
-| The bridge depends on details of Wasmtime's component support | Pin the version; keep the M0 tests that record those details |
-| Byte streams are slow in the REPL | Measured in M4: about 30 MB/s. If that isn't enough, add a direct path for `stream<u8>` |
-| Bridge and component behavior drift apart | Run the whole corpus through both |
+| Adapters depend on details of Wasmtime's component support | Pin the version; keep the M0 tests that record those details |
+| Sessions and components behave differently | Run the whole corpus through both |
 | Specialization makes components large | Share identical layouts; track size in CI |
 | Compiled values don't survive suspension or cancellation correctly | Compile one small case at the start of M3 |
 | Automatic conversion hides a rounded or widened number | Only 64-bit integers round; narrowing is always written; `(type form)` shows the result |

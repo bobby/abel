@@ -29,7 +29,7 @@ There are five parts, each useful without the later ones:
 2. **The engine** has the only read-evaluate loop. Frontends send requests and receive events.
 3. **The log** makes history, forks and undo possible.
 4. **The shadow** is the component that the session would build, kept current in the background.
-5. **Adapters** let Wasmtime apply the canonical ABI, in place of most of the bridge.
+5. **Adapters** let Wasmtime apply the canonical ABI, in place of code that converted each value.
 
 ## 2. Goals
 
@@ -58,7 +58,7 @@ There are five parts, each useful without the later ones:
 | Emitting | `Session::execute` calls `emit::session` | The runtime drives a part of the compiler |
 | Values, leaks, traps | `value.rs`, `heap.rs`, `trap.rs` | They read layouts, names and spans from `State` |
 | Undoing a form that failed | `Session::run` with `Compiler::save` and `restore` | Compiles the old functions again |
-| Calling imports | `bridge.rs`, `caller.rs`, `calls.rs`, `flow.rs` | A second implementation of the canonical ABI |
+| Calling imports | `bridge.rs`, `caller.rs`, `calls.rs`, `flow.rs` | A second implementation of the canonical ABI. It went in R7 |
 
 That was before R1, which changed emitting, undoing, and what values, leaks and traps need, and before
 R2, which made one loop of the two.
@@ -229,14 +229,14 @@ Requests are what somebody wants. Events are what happened. Only events are in t
 | `failed` | The trap, or that it was interrupted. Definitions are as before |
 | `wrote` | Text for `out` or `err`, and for which request |
 | `task-failed`, `tasks-cancelled` | The diagnostic |
-| `components-restarted` | Why. Calls and streams are gone |
+| `components-restarted` | The import that failed, and how many streams, futures and resources are lost |
 | `log-failed` | Why nothing more is written to files |
 | `imaged` | An image, by its hash |
 | `forked`, `switched` | From which position, and to which branch |
 | `built` | What the shadow found, for which revision |
 
 The names of events in the code differ a little. R3 built all down to `log-failed`, except for
-`components-restarted`.
+`components-restarted`, which came in R7.
 
 Each has a position, a time and, from R5, a branch. `submitted` is written before anything is compiled, and
 `prepared` before anything runs. If the process dies in between, the log shows a form whose end isn't
@@ -394,9 +394,10 @@ This comes last. Streams make it the largest part for the least certain use, and
 
 ### 10.1 The idea, and what is wrong with its first form
 
-The bridge reads each argument from session memory into a `Val`, and Wasmtime then writes it into the
-memory of a component. The first idea was a generated component whose memory has everything at the
-same addresses as the session's, so that Wasmtime could lift it from there.
+The bridge, which was there before R7, read each argument from session memory into a `Val`, and
+Wasmtime then wrote it into the memory of a component. The first idea was a generated component whose
+memory has everything at the same addresses as the session's, so that Wasmtime could lift it from
+there.
 
 That doesn't work as such:
 
@@ -421,11 +422,12 @@ and another if not:
 interface adapter {
   /// `passed` has the core values of the arguments, as the session's code passed them, then all
   /// blocks that they refer to, and then the places of addresses in all that: `count` of them, from
-  /// `pointers` on. `finished` is how many results were copied since the last call.
-  call0: async func(ticket: u32, passed: list<u64>, pointers: u32, count: u32, finished: u32) -> u64;
-  call1: func(passed: list<u64>, pointers: u32, count: u32, finished: u32) -> u64;
+  /// `addresses` on. Of the results that were copied since the last call, `freed` blocks are in the
+  /// arena with the address `freed-at`.
+  call0: async func(ticket: u32, passed: list<u8>, addresses: u32, count: u32, freed-at: u32, freed: u32) -> u64;
+  call1: func(passed: list<u8>, addresses: u32, count: u32, freed-at: u32, freed: u32) -> u64;
   /// All of the adapter's memory, which the host reads without copying it.
-  memory: func() -> list<u8>;
+  memory: func(freed-at: u32, freed: u32) -> list<u8>;
 }
 ```
 
@@ -435,8 +437,8 @@ interface adapter {
 3. The result is in the adapter's memory. The answer is its address, with the size of memory in the
    upper half. The host walks it there, through the list that `memory` returned, with the same
    operation in the other direction. It allocates each block in the session with its tag.
-4. The next call says that the result was copied, and the adapter's memory is free again once nothing
-   is open. A call just for that would take as long as a small call itself: 16 µs, most of them for
+4. The next call says that the result was copied, and the adapter can use its memory again. A call just
+   for that would take as long as a small call itself: 16 µs, most of them for
    the way into the store.
 
 A test with Wasmtime 52.0.1 showed that such a list stays a view: it sees later writes, also after
@@ -446,12 +448,9 @@ copied once. The documentation doesn't promise this, so a test must watch it whe
 What this changes:
 
 - `Val` is gone from calls. With one type for all adapters, the host can use typed functions.
-- The bridge keeps layouts and one walk. It loses the conversion of every kind of value in each
-  direction. `structure`, which compares types, stays.
-- The adapter is `caller.rs` with a different entrance. Its cancellation and `stop` stay.
+- Only layouts and one walk stay. The conversion of every kind of value in each direction goes.
+- An adapter cancels calls as the component did that `caller.rs` generated.
 - A chunk of a stream is a copy of the same kind, so bytes no longer become one `Val` each.
-
-The prototype needed about half the lines, before what 10.5 lists is added.
 
 ### 10.3 Resources and streams
 
@@ -463,11 +462,19 @@ this for resources and for streams of bytes.
 A handle still means nothing in another adapter, and none after the components were started again. So
 the walk translates handles between the session's numbers and the adapter's.
 
-### 10.4 Generations
+### 10.4 What a failure costs
 
-A session's memory outlives its components. When an import is added that the running components don't
-have, they are joined again and restarted, which ends open calls and streams. That is so today. It
-becomes an event, `components-restarted`, and the frontend says what was lost.
+A session's memory outlives its components. At first any error in a component started all of them again,
+which ended all calls, streams and resources. Now each group of connected components has its own store,
+and only a real trap ends one (DESIGN.md, section 8.3). An import that nothing implements costs nothing,
+and neither does an interrupt while components wait.
+
+The event `components-restarted` is only there if the session's values refer to something that is lost.
+The prompt then shows, for example:
+
+    note: components were started again for `shop:db/orders`; 1 stream and 2 resources are lost
+
+Undo still starts all components again. That is next, and components and open handles will go along.
 
 This is also the answer to making **a new component for each form**. Components share no memory, so each
 would need a copy of all values, and atoms and closures would stop being the same. Forms stay core
@@ -475,23 +482,34 @@ modules in one memory. The component that grows with each form is the shadow.
 
 ### 10.5 What the prototype showed
 
-`prototypes/adapters` passes strings, nested lists, variants and results through sync and async calls,
-next to the code of now. **The bridge is replaced in R7**, because all conditions held:
+It passed strings, nested lists, variants and results through sync and async calls, next to the code of
+that time. **The bridge was replaced in R7**, because all conditions held:
 
 - Random values come back the same as through a built component.
-- A call with small arguments takes as long as now, and one with 1000 records a fifth of that.
+- A call with small arguments takes as long as before, and one with 1000 records a fifth of that.
 - Bytes in streams pass at 900 MB/s or more, without the session's own code. The condition was 90.
 - Two async calls at a time, one of them cancelled, leave nothing in any memory.
 - The host can read the adapter's memory while other calls are open.
-- It has about half the lines of what it replaces.
 
-R7 must still solve these, which `FINDINGS.md` there explains:
+The prototype is gone, because the real one is in `abel-session`: see the history for its findings.
 
-- the numbers of handles after the components were started again, and dropping what a call that never
-  started was given
-- functions of the host, which may be missing, so that not all can be in one adapter
-- memory while a call stays open for long
-- futures, and functions that belong to a world
+### 10.6 What R7 found
+
+| In a session | Before | Now |
+|---|---|---|
+| A small call | 13.5 µs | 13.5 µs |
+| The same, async | 16.6 µs | 16.6 µs |
+| 1000 records in and out | 652 µs | 208 µs |
+| Streams of bytes | 28 MB/s | 1.2 GB/s |
+| The first call of a component | 6.5 ms | 7.9 ms |
+
+- The first call takes longer because all functions of a group are compiled at once.
+- **There isn't less code.** It was about 3000 lines without tests, and is 3500. What handled values is
+  half as long, as the prototype said, but separate stores and what is lost with them are new.
+- An interrupt raises Wasmtime's epoch, which stops whatever runs next, even if it would be done at
+  once. So components get 100 ms to end by themselves.
+- The adapter has several arenas, and counts the blocks in each. So a call that stays open for long
+  doesn't keep the memory of others.
 
 ## 11. Interfaces
 
@@ -618,7 +636,7 @@ Each can be merged by itself and leaves `abel repl` working.
 | R4 (done) | The shadow, `:repl/build` | The time to evaluate a form is the same with and without it |
 | R5 (done) | Images, forks, undo | The corpus gives the same results if each session is restored from an image after every form |
 | R6 (done) | MCP | An agent can evaluate, fork and undo. The engine only got the branch of a request for it |
-| R7 | Adapters | `bridge.rs` no longer converts values. The corpus and random types pass |
+| R7 (done) | Adapters, and a store for each group of components | The host doesn't convert values any more. The corpus and random types pass. A component that fails leaves the others as they are |
 | R8 | Journal and replay | A session with HTTP and timers replays offline with the same log |
 
 R4, R5 and R6 need R3 and not each other. Forking in R6 needs R5, and can come later. R7 only needs R0.
@@ -635,7 +653,7 @@ nREPL isn't a step: once R2 and R6 are done, it is an adapter that anybody can w
   the order of the log, once.
 - **Shadow:** it agrees with `abel build` on the same definitions, byte for byte.
 - **Both ways:** the corpus still runs in a session and as a component. That stays the main defense,
-  with the bridge or with adapters.
+  also with adapters.
 
 ## 14. Risks
 

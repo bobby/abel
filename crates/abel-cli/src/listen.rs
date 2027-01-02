@@ -277,6 +277,13 @@ fn messages(event: &Event) -> Vec<Value> {
         What::Denied(access) if event.request.is_some() => {
             vec![json!({"denied": access_name(*access), "hint": hint(*access)})]
         }
+        What::Restarted(all) => vec![json!({
+            "restarted": all.module,
+            "streams": all.streams,
+            "futures": all.futures,
+            "resources": all.resources,
+            "note": all.to_string(),
+        })],
         // The prompt shows these.
         What::Denied(_)
         | What::NoHandler

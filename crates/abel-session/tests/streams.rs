@@ -36,7 +36,7 @@ impl App {
         let mut host = Host::new(&engine);
         let part = |world, text| build(world, text).unwrap_or_else(|e| panic!("{e}"));
         host.add("source", &part("provider", source)).unwrap();
-        let component = host.join(&part("app", app)).unwrap();
+        let component = host.join(Some(&part("app", app))).unwrap();
         Self { engine, component }
     }
 

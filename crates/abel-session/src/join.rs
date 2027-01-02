@@ -4,6 +4,7 @@
 //! function can't enter Wasmtime's event loop again. In one component, calls go directly
 //! from one part to another, and so do cancellations.
 
+use crate::groups::plain;
 use std::collections::HashMap;
 use wac_graph::types::{ItemKind, Package};
 use wac_graph::{CompositionGraph, EncodeOptions};
@@ -123,11 +124,6 @@ fn link(components: &[(String, Vec<u8>)], main: Option<&[u8]>) -> Result<(Vec<u8
     let bytes = graph.encode(EncodeOptions::default());
     let bytes = bytes.map_err(|e| format_err!("can't join the components: {}", reasons(&e)))?;
     Ok((bytes, used))
-}
-
-/// The name of an interface without its version.
-fn plain(name: &str) -> &str {
-    name.split_once('@').map_or(name, |(name, _)| name)
 }
 
 /// An error with everything that led to it.

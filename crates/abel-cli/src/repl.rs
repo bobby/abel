@@ -275,6 +275,7 @@ impl Screen {
                 Located { message, is_warning: true, ..one.clone() }.render(self.color)
             }
             What::Denied(access) => hint(*access).to_owned(),
+            What::Restarted(all) => format!("note: {all}"),
             What::NoHandler => {
                 "note: requests wait until there is a function with `^:http-handler`".to_owned()
             }

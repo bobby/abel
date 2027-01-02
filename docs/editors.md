@@ -202,6 +202,7 @@ While something is evaluated, these come before the last answer:
 | `out` or `err` | The program wrote this |
 | `diagnostic` | An error or a warning |
 | `denied`, `hint` | The program used `http` or `net`, which the session doesn't have. The hint names the flag |
+| `restarted`, `streams`, `futures`, `resources`, `note` | An import failed, so its components were started again. `restarted` is the import's module or `null`. The numbers say how much is lost that the session's values refer to. `note` says all of this in words |
 | `broken` | A definition that a change has broken. Diagnostics say why |
 
 `suspends` is `never`, `may`, or `depends` if it is up to the functions that are passed. It is only
@@ -284,7 +285,8 @@ changed.
 A `diagnostic` has a `severity`, which is `error` or `warning`, a `message`, `notes`, the text that
 the prompt would show as `rendered`, and `places`, with the most important one first. A place has
 `file`, `line`, `column`, `end-line`, `end-column`, and a `text` if there is something to say about
-it. If a task fails that no request waits for, all clients get its diagnostic, without an `id`.
+it. If a task fails that no request waits for, all clients get its diagnostic, without an `id`. The same is
+true of `restarted`.
 
 What `describe` finds has a `name`, `namespace` and `kind`, and if they are known a `type`,
 `suspends`, `docs` and `place`. The library's files, such as `abel/core.abel`, aren't on disk;

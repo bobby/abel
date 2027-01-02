@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, ready};
+use std::time::Instant;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::time::{Sleep, sleep};
 use wasmtime::component::{Accessor, Linker, ResourceTable};
@@ -28,6 +29,8 @@ pub struct Wasi {
     requests: Requests,
     net: bool,
     table: ResourceTable,
+    /// When its code noticed an interrupt.
+    pub(crate) interrupted: Option<Instant>,
 }
 
 /// What happens to the HTTP requests that components make.
@@ -241,6 +244,7 @@ impl Grants {
             requests: Requests { allowed: self.http, denied: self.denied.clone() },
             net: self.net,
             table: ResourceTable::new(),
+            interrupted: None,
         }
     }
 }

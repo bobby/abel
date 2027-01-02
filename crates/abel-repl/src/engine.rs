@@ -244,6 +244,9 @@ impl Engine {
         for one in locate(&self.session.compiler.sources, &failures) {
             self.hub().log(None, What::Diagnostic(one));
         }
+        for one in self.session.take_restarts() {
+            self.hub().log(None, What::Restarted(one));
+        }
     }
 
     fn handle(&mut self, id: u64, request: Request) {
@@ -356,7 +359,7 @@ impl Engine {
         reply.branches.line().revision = reply.revision;
         self.shadow_at = reply.revision;
         self.door.now.hub.lock().unwrap().revision = reply.revision;
-        reply.show_denied(&self.session);
+        reply.show_notes(&mut self.session);
         for access in std::mem::take(&mut reply.denied) {
             self.door.now.hub.lock().unwrap().tell_others(id, &What::Denied(access));
         }
@@ -799,7 +802,7 @@ impl Reply<'_> {
                     failed = true;
                 }
             }
-            self.show_denied(session);
+            self.show_notes(session);
             ok &= !failed;
             if failed && !goes_on {
                 return Ok((false, None));
@@ -807,7 +810,9 @@ impl Reply<'_> {
         }
     }
 
-    fn show_denied(&mut self, session: &Session) {
+    /// Tells what the client should know besides the outcome.
+    fn show_notes(&mut self, session: &mut Session) {
+        session.take_restarts().into_iter().for_each(|all| self.send(What::Restarted(all)));
         for access in session.grants().denied.take() {
             self.send(What::Denied(access));
             self.denied.insert(access);

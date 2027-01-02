@@ -1,6 +1,7 @@
 //! Passes values of generated types through a component in Rust, whose source is generated too.
 
 use abel_compiler::{Compiler, NoLoader};
+use abel_session::wasi::Wasi;
 use abel_session::{Error, Host, Session};
 use abel_syntax::read_all;
 use abel_wit::Packages;
@@ -8,9 +9,9 @@ use std::fmt::Write;
 use std::path::Path;
 use std::process::Command;
 use std::sync::LazyLock;
-use wasmtime::Engine;
 use wasmtime::component::types::{ComponentFunc, ComponentItem};
-use wasmtime::component::{Component, Val};
+use wasmtime::component::{Component, Func, Instance, Val};
+use wasmtime::{Engine, Store};
 use wit_component::ComponentEncoder;
 
 mod values;
@@ -340,6 +341,19 @@ fn functions(engine: &Engine, bytes: &[u8], interface: &str) -> Vec<ComponentFun
     (0..PROGRAM.functions.len()).map(function).collect()
 }
 
+/// Starts the components together.
+fn start(host: &Host) -> (Store<Wasi>, Instance) {
+    let mut store = host.store();
+    let instance = host.instantiate(&mut store, &host.join(None).unwrap()).unwrap();
+    (store, instance)
+}
+
+fn export(store: &mut Store<Wasi>, instance: &Instance, interface: &str, name: &str) -> Func {
+    let interface = instance.get_export_index(&mut *store, None, interface).unwrap();
+    let index = instance.get_export_index(&mut *store, Some(&interface), name).unwrap();
+    instance.get_func(store, index).unwrap()
+}
+
 #[test]
 fn components_pass_generated_types() {
     let engine = Engine::default();
@@ -347,14 +361,14 @@ fn components_pass_generated_types() {
     let mut host = Host::new(&engine);
     host.add("rust", &RUST).unwrap();
     host.add("abel", &relay).unwrap();
-    let mut running = host.start(&Packages::parse(&wit(), None).unwrap()).unwrap();
+    let (mut store, instance) = start(&host);
     let mut random = Generator(0x2545_f491_4f6c_dd1d);
     for (index, ty) in functions(&engine, &relay, RELAY).into_iter().enumerate() {
-        let func = running.export(RELAY, &format!("same{index}")).unwrap();
+        let func = export(&mut store, &instance, RELAY, &format!("same{index}"));
         for _ in 0..40 {
             let args: Vec<_> = ty.params().map(|(_, ty)| random.value(&ty)).collect();
             let mut results = [Val::Bool(false)];
-            func.call(&mut running.store, &args, &mut results)
+            func.call(&mut store, &args, &mut results)
                 .unwrap_or_else(|e| panic!("same{index} {args:?}: {e:?}"));
             let expected = if args.len() == 1 { args[0].clone() } else { Val::Tuple(args.clone()) };
             assert_eq!(results[0], expected, "same{index}");

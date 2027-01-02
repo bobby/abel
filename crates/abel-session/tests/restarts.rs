@@ -1,0 +1,244 @@
+//! What a session keeps when one of its components fails.
+
+use abel_compiler::NoLoader;
+use abel_compiler::emit::Options;
+use abel_session::wasi::Wasi;
+use abel_session::{Error, Restart, Session};
+use abel_syntax::read_all;
+use abel_wit::Packages;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
+use wasmtime::StoreContextMut;
+use wasmtime::component::StreamReader;
+
+const WIT: &str = "package demo:parts;
+interface one { next: func() -> u32; crash: func(); spin: func(); }
+interface two { next: func() -> u32; crash: func(); spin: func(); }
+interface host { next: func() -> u32; crash: func(); slow: async func(text: string) -> string;
+  numbers: func() -> stream<u8>; }
+interface nowhere { next: func() -> u32; later: async func(); }
+interface busy { block: func(); take: async func(data: stream<u8>) -> u32; }
+interface wrong { next: func() -> u32; }";
+
+/// A component that counts, and can fail in two ways.
+fn counter(name: &str) -> Vec<u8> {
+    let text = format!(
+        r#"(component
+  (core module $code
+    (global $count (mut i32) (i32.const 0))
+    (func (export "next") (result i32)
+      (global.set $count (i32.add (global.get $count) (i32.const 1)))
+      (global.get $count))
+    (func (export "crash") unreachable)
+    (func (export "spin") (loop (br 0))))
+  (core instance $code (instantiate $code))
+  (func $next (result u32) (canon lift (core func $code "next")))
+  (func $crash (canon lift (core func $code "crash")))
+  (func $spin (canon lift (core func $code "spin")))
+  (instance $all
+    (export "next" (func $next)) (export "crash" (func $crash)) (export "spin" (func $spin)))
+  (export "demo:parts/{name}" (instance $all)))"#
+    );
+    wat::parse_str(text).unwrap()
+}
+
+/// A component whose async function never starts once it has said that it is busy.
+fn busy() -> Vec<u8> {
+    let text = r#"(component
+  (type $bytes (stream u8))
+  (core func $busy (canon backpressure.inc))
+  (core module $code
+    (import "" "busy" (func $busy))
+    (func (export "block") (call $busy))
+    (func (export "take") (param i32) (result i32) (i32.const 5)))
+  (core instance $code (instantiate $code (with "" (instance (export "busy" (func $busy))))))
+  (func $block (canon lift (core func $code "block")))
+  (func $take async (param "data" $bytes) (result u32) (canon lift (core func $code "take")))
+  (instance $all (export "block" (func $block)) (export "take" (func $take)))
+  (export "demo:parts/busy" (instance $all)))"#;
+    wat::parse_str(text).unwrap()
+}
+
+/// A component where `next` has another type than the WIT says.
+fn wrong() -> Vec<u8> {
+    let text = r#"(component
+  (core module $code (func (export "next") (result i64) (i64.const 1)))
+  (core instance $code (instantiate $code))
+  (func $next (result u64) (canon lift (core func $code "next")))
+  (instance $all (export "next" (func $next)))
+  (export "demo:parts/wrong" (instance $all)))"#;
+    wat::parse_str(text).unwrap()
+}
+
+fn session() -> Session {
+    let packages = Packages::parse(WIT, None).unwrap();
+    let mut session = Session::with_options(
+        Box::new(NoLoader),
+        packages,
+        Options { checked: true, fault: None, names: false, naive: false },
+    )
+    .unwrap();
+    session.host().add("one", &counter("one")).unwrap();
+    session.host().add("two", &counter("two")).unwrap();
+    session.host().add("busy", &busy()).unwrap();
+    session.host().add("wrong", &wrong()).unwrap();
+    let mut host = session.host().linker.instance("demo:parts/host").unwrap();
+    let count = AtomicU32::new(1);
+    host.func_wrap("next", move |_, (): ()| Ok((count.fetch_add(1, Ordering::SeqCst),))).unwrap();
+    host.func_wrap("crash", |_, (): ()| -> wasmtime::Result<()> {
+        Err(wasmtime::format_err!("the disk is full"))
+    })
+    .unwrap();
+    host.func_wrap_concurrent("slow", |_, (text,): (String,)| {
+        Box::pin(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            Ok((text.to_uppercase(),))
+        })
+    })
+    .unwrap();
+    host.func_wrap("numbers", |store: StoreContextMut<'_, Wasi>, (): ()| {
+        Ok((StreamReader::new(store, vec![1u8, 2, 3])?,))
+    })
+    .unwrap();
+    let require = "(ns user (:require [\"demo:parts/one\" :as one] [\"demo:parts/two\" :as two]
+        [\"demo:parts/host\" :as host] [\"demo:parts/nowhere\" :as nowhere]
+        [\"demo:parts/wrong\" :as wrong] [\"demo:parts/busy\" :as busy]))";
+    eval(&mut session, require).unwrap();
+    session
+}
+
+fn eval(session: &mut Session, text: &str) -> Result<String, String> {
+    let file = session.compiler.sources.add("test", text);
+    let form = &read_all(file, text).unwrap()[0];
+    let result = session.eval(form).map(|value| value.typed());
+    session.check_memory().unwrap_or_else(|e| panic!("{text}: {e}"));
+    result.map_err(|error: Error| error.render(&session.compiler.sources, false))
+}
+
+fn check(session: &mut Session, forms: &[(&str, Result<&str, &str>)]) {
+    for (text, expected) in forms {
+        match (eval(session, text), expected) {
+            (Ok(found), Ok(expected)) => assert_eq!(found, *expected, "{text}"),
+            (Err(found), Err(expected)) => assert!(found.contains(expected), "{text}: {found}"),
+            (found, _) => panic!("{text}: {found:?}"),
+        }
+    }
+}
+
+#[test]
+fn others_keep_their_state() {
+    let session = &mut session();
+    check(
+        session,
+        &[
+            ("(one/next)", Ok("1 : u32")),
+            ("(one/next)", Ok("2 : u32")),
+            ("(two/next)", Ok("1 : u32")),
+            ("(one/crash)", Err("the import `crash` failed")),
+            ("(two/next)", Ok("2 : u32")),
+            ("(one/next)", Ok("1 : u32")),
+            // A failure of the host is one of its store only.
+            ("(host/crash)", Err("the disk is full")),
+            ("(host/next)", Ok("1 : u32")),
+            ("(two/next)", Ok("3 : u32")),
+            ("(one/next)", Ok("2 : u32")),
+            // These never run, so they end nothing.
+            ("(nowhere/next)", Err("nothing implements `demo:parts/nowhere#next`")),
+            ("(nowhere/later)", Err("nothing implements `demo:parts/nowhere#later`")),
+            ("(wrong/next)", Err("another type")),
+            ("(two/next)", Ok("4 : u32")),
+            ("(one/next)", Ok("3 : u32")),
+        ],
+    );
+    assert_eq!(session.take_restarts(), []);
+}
+
+#[test]
+fn tasks_of_others_go_on() {
+    let session = &mut session();
+    check(
+        session,
+        &[
+            ("(def t (spawn (str (host/slow \"a\") (host/slow \"b\"))))", Ok("t : (Task string)")),
+            ("(one/crash)", Err("the import `crash` failed")),
+            ("(join t)", Ok("\"AB\" : string")),
+            ("(def t (spawn (str (host/slow \"a\") (host/slow \"b\"))))", Ok("t : (Task string)")),
+            ("(host/crash)", Err("the disk is full")),
+            ("(join t)", Err("")),
+        ],
+    );
+}
+
+/// An interrupt ends what a component computes, and nothing else.
+#[test]
+fn interrupts_lose_only_what_computes() {
+    let session = &mut session();
+    check(
+        session,
+        &[
+            ("(one/next)", Ok("1 : u32")),
+            ("(two/next)", Ok("1 : u32")),
+            ("(def t (spawn (str (host/slow \"a\") (host/slow \"b\"))))", Ok("t : (Task string)")),
+        ],
+    );
+    for text in
+        ["(one/spin)", "(loop [i 0] (if (< i 0) i (recur (rem (inc i) 5))))", "(host/slow \"x\")"]
+    {
+        let interrupter = session.interrupter();
+        let thread = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            interrupter.interrupt();
+        });
+        check(session, &[(text, Err("interrupted"))]);
+        thread.join().unwrap();
+    }
+    check(
+        session,
+        &[
+            ("(join t)", Ok("\"AB\" : string")),
+            ("(one/next)", Ok("1 : u32")),
+            ("(two/next)", Ok("2 : u32")),
+        ],
+    );
+}
+
+/// Streams of others stay open, and the session says what is lost if its values refer to it.
+#[test]
+fn streams_of_others_stay() {
+    let session = &mut session();
+    check(
+        session,
+        &[
+            ("(def numbers (host/numbers))", Ok("numbers : (Reader u8)")),
+            ("(one/crash)", Err("the import `crash` failed")),
+            ("(read! numbers)", Ok("(some (array 1 2 3)) : (Option (Array u8))")),
+            ("(def more (host/numbers))", Ok("more : (Reader u8)")),
+        ],
+    );
+    assert_eq!(session.take_restarts(), []);
+    // The form's own stream isn't counted, because nothing refers to it any more.
+    check(
+        session,
+        &[
+            ("(let [mine (host/numbers)] (host/crash) (read! mine) 1)", Err("the disk is full")),
+            ("(read! more)", Err("the other end of this stream or future is gone")),
+        ],
+    );
+    let restarts = session.take_restarts();
+    let module = Some("demo:parts/host".to_owned());
+    assert_eq!(restarts, [Restart { module, streams: 2, futures: 0, resources: 0 }]);
+    let text = "components were started again for `demo:parts/host`; 2 streams are lost";
+    assert_eq!(restarts[0].to_string(), text);
+}
+
+/// A call that is cancelled before it starts drops what it was given.
+#[test]
+fn calls_that_never_start_drop_what_they_got() {
+    let session = &mut session();
+    let take = "(match (stream) (tuple w r)
+        (let [t (spawn (busy/take r))]
+          (host/slow \"a\")
+          (cancel t)
+          (let [is-taken (write! w (bytes \"x\"))] (close! w) is-taken)))";
+    check(session, &[("(busy/block)", Ok("unit : unit")), (take, Ok("false : bool"))]);
+}

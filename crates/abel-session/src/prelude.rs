@@ -165,7 +165,7 @@ pub fn build(native: Native) -> Result<Vec<u8>> {
     }
     // What calls the functions of WASI that the library uses.
     let mut host = Host::new(&Engine::new(&config())?);
-    let mut running = host.start(&packages)?;
+    let mut running = host.start();
     for import in state.library_imports() {
         host.find(&mut running, &import, &packages)?;
     }
