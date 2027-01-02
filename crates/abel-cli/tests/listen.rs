@@ -177,7 +177,9 @@ fn files_are_loaded_again() {
     let mut client = session.connect();
     let changed = "(ns shop)\n(defn quadruple [n] (double (double n)))\n(defn double [n] (* 2 n))";
     let answer = client.ask(json!({"op": "load", "file": "src/shop.abel", "text": changed}));
-    assert_eq!(answer, [json!({"done": true, "ok": true, "namespace": "shop"})]);
+    let revision = &answer[0]["revision"];
+    let expected = json!({"done": true, "ok": true, "namespace": "shop", "revision": revision});
+    assert_eq!(answer, [expected]);
     assert_eq!(client.eval("(quadruple 2)")[0]["value"], "8");
     let answer = client
         .ask(json!({"op": "load", "file": "src/shop.abel", "text": "(ns shop) (defn a [] b)"}));

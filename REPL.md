@@ -189,10 +189,11 @@ A frontend translates. It never reads a form, prints a value or touches `State`.
 | `--serve` | HTTP | Not a frontend: requests are work for the session's tasks. It stays as it is |
 
 **MCP.** `abel mcp` starts a session for the project, or uses a running one through `.abel-repl`.
-Its tools are `eval`, `load`, `type`, `describe`, `complete`, `build`, `fork`, `switch` and `undo`.
-Results have a limit on their size and say when something is left out. An agent can fork, try
-something, and switch or throw it away. If it uses a person's session, it works in a fork unless it is
-told otherwise.
+Its tools are `eval`, `load`, `type`, `describe`, `complete`, `build`, `fork`, `undo`, `branches` and
+`close`. Results have a limit on their size and say when something is left out. If an agent uses a
+person's session, it works in a fork unless it is told otherwise. MCP 2026-07-28 wants all that lasts
+between calls to be named in each, so a call names its branch, and there is no `switch`. Section 8.7 of
+DESIGN.md has the details.
 
 **nREPL.** DESIGN.md rejected it as *the* protocol, and the reasons hold: its clients evaluate
 Clojure to find out more, and it has no place for types or errors with several places. As one adapter
@@ -616,7 +617,7 @@ Each can be merged by itself and leaves `abel repl` working.
 | R3 (done) | The log, subscriptions, `--log` | A client that reconnects misses nothing. A process that is killed leaves a log that can be read |
 | R4 (done) | The shadow, `:repl/build` | The time to evaluate a form is the same with and without it |
 | R5 (done) | Images, forks, undo | The corpus gives the same results if each session is restored from an image after every form |
-| R6 | MCP | An agent can evaluate, fork and undo, and the engine didn't change for it |
+| R6 (done) | MCP | An agent can evaluate, fork and undo. The engine only got the branch of a request for it |
 | R7 | Adapters | `bridge.rs` no longer converts values. The corpus and random types pass |
 | R8 | Journal and replay | A session with HTTP and timers replays offline with the same log |
 

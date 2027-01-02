@@ -61,7 +61,7 @@ impl Validator for Unfinished {
     }
 }
 
-fn open_session(color: bool) -> Result<(Session, Option<Project>)> {
+pub fn open_session(color: bool) -> Result<(Session, Option<Project>)> {
     let error = |e| plain(format!("{e:#}"));
     let current = std::env::current_dir().map_err(plain)?;
     let Some(root) = Project::find(&current) else {
@@ -175,7 +175,7 @@ pub fn run(
 }
 
 /// The directory of the project, or else the current one.
-fn project_directory() -> Result<PathBuf> {
+pub fn project_directory() -> Result<PathBuf> {
     let current = std::env::current_dir().map_err(plain)?;
     Ok(Project::find(&current).unwrap_or(current))
 }

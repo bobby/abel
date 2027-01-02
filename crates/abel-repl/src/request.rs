@@ -9,6 +9,8 @@ pub struct Request {
     pub id: String,
     /// The namespace for this request. Without one, the client stays in the one it was in.
     pub namespace: Option<String>,
+    /// The branch that the client goes to first, without others. Without one, it stays where it is.
+    pub branch: Option<u32>,
     /// If definitions have changed since this revision, nothing is done.
     pub expected: Option<Revision>,
     pub action: Action,
@@ -16,7 +18,7 @@ pub struct Request {
 
 impl Request {
     pub fn new(id: impl Into<String>, action: Action) -> Self {
-        Self { id: id.into(), namespace: None, expected: None, action }
+        Self { id: id.into(), namespace: None, branch: None, expected: None, action }
     }
 }
 

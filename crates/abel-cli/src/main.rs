@@ -3,6 +3,7 @@
 mod fmt;
 mod lint;
 mod listen;
+mod mcp;
 mod repl;
 mod serve;
 mod sizes;
@@ -48,6 +49,12 @@ enum Command {
         /// Write all that is typed and printed to `.abel/sessions`
         #[arg(long)]
         log: bool,
+        #[command(flatten)]
+        access: Access,
+    },
+    /// Let an agent use a session, as an MCP server over standard input and output. It is the session
+    /// of `abel repl --listen` in this project, or else a new one that has what the flags give
+    Mcp {
         #[command(flatten)]
         access: Access,
     },
@@ -131,7 +138,7 @@ enum Command {
 }
 
 /// What programs can use besides the standard streams, clocks and random values.
-#[derive(clap::Args)]
+#[derive(Clone, clap::Args)]
 #[command(next_help_heading = "Access")]
 struct Access {
     /// A directory that programs can read and change, with everything in it. They can know it
@@ -206,6 +213,7 @@ fn run(command: Command) -> Result<ExitCode> {
         Command::Repl { listen, serve, log, access } => {
             return repl::run(&access, listen.as_deref(), serve.as_deref(), log);
         }
+        Command::Mcp { access } => return mcp::run(access),
         Command::Log { session } => return repl::show_log(session),
         Command::Test { file, filter, access } => {
             return test::run(file.as_deref(), &filter, &access);

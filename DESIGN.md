@@ -2021,11 +2021,33 @@ them apart, so Abel has its own for tree-sitter, in which they are different nod
 syntax to suit existing grammars was rejected: it already is Clojure's, which their structural
 editing handles, and only the highlighting would gain.
 
+### 8.7 Agents
+
+`abel mcp` lets agents use a session over MCP (`mcp.rs` in `abel-cli`). `docs/agents.md` describes it for
+users.
+
+- It translates tools to the protocol for editors, also for a session of its own, which it reaches through
+  pipes. So there is one way to use a session from outside, and agents can do nothing that editors can't.
+- **MCP has no sessions** since version 2026-07-28: one process can serve several conversations, and what
+  lasts between calls must have an explicit name. Branches are these names. Each call says its branch, and
+  an evaluation without one starts a branch and returns its number. So there is no tool to switch. The
+  process only remembers the namespace of each branch, and which branches it must close.
+- `switch` moves all clients of a branch, so an agent that used it would take the user along. Instead, a
+  request can name its branch, and the client goes there alone.
+- A session of its own has an owner that does nothing, because the first branch must stay as it was.
+- Results are text, as the prompt would show it. Agents read that better than JSON, and errors have their
+  excerpts. The middle of a long result is left out.
+- It joins only a session on the same computer. `.abel-repl` can be in a repository that somebody else
+  made, and could otherwise send an agent's code to them.
+- MCP is small enough to write without a library. Answers are checked against its JSON schemas by hand when
+  it gets a new version.
+
 ## 9. Command line
 
 | Command | Purpose |
 |---|---|
 | `abel repl` | Start a session, loading the project if there is one. `--listen` lets editors use it, and `--serve` answers HTTP requests with its current handler |
+| `abel mcp` | Let AI agents use the session of `abel repl --listen` in this project, or a new one, over standard input and output |
 | `abel run <file or component>` | Build if needed, then run the function marked `^:main`, with the arguments after `--`. `--invoke 'add(1, 2)'` calls another function |
 | `abel serve` | Answer HTTP requests with the function marked `^:http-handler`, or with any component that exports `wasi:http/handler`. `--addr` says where, and is `127.0.0.1:8080` otherwise |
 | `abel build` | Produce a component. `--sizes` shows which namespaces and definitions its code comes from |

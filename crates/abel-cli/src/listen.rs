@@ -1,18 +1,19 @@
 //! Lets editors use a session. `docs/editors.md` describes the messages, which this translates to
 //! requests of the engine, and from its events.
 
-use crate::{Result, plain};
+use crate::{Result, hint, plain};
 use abel_compiler::Suspends;
 use abel_repl::{
     Action, Answer, BranchInfo, Built, Client, Code, Door, Event, Events, Found, LIMIT, Outcome,
     Request, Role, Stream, What, queue,
 };
 use abel_session::heap::{Memory, Usage};
+use abel_session::wasi::Access;
 use abel_syntax::{Located, Place};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 
 /// The version of the messages. It changes if clients must.
@@ -63,7 +64,15 @@ impl Server {
         std::thread::spawn(move || {
             for stream in self.listener.incoming().flatten() {
                 let (token, door) = (self.token.clone(), door.clone());
-                std::thread::spawn(move || read(stream, &token, &door));
+                std::thread::spawn(move || {
+                    let _ = stream.set_nodelay(true);
+                    let (Ok(writer), Ok(whole)) = (stream.try_clone(), stream.try_clone()) else {
+                        return;
+                    };
+                    // The reading side finds out.
+                    let close = move || _ = whole.shutdown(Shutdown::Both);
+                    attend(stream, writer, Some(&token), &door, close);
+                });
             }
         });
     }
@@ -83,12 +92,17 @@ fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
     options.open(path)?.write_all(text.as_bytes())
 }
 
-/// The reading side of a connection, which has its own thread.
-/// Passes on what an editor asks for, until it leaves.
-fn read(stream: TcpStream, token: &str, door: &Door) {
-    let _ = stream.set_nodelay(true);
-    let Ok(mut writer) = stream.try_clone() else { return };
-    let mut lines = BufReader::new(stream);
+/// Passes on what a client asks for, until it leaves. This is the reading side of a connection, which
+/// has a thread of its own. If there is a token, the client must know it. `close` ends the reading if
+/// nothing can be written any more.
+pub fn attend(
+    reader: impl Read,
+    mut writer: impl Write + Send + 'static,
+    token: Option<&str>,
+    door: &Door,
+    close: impl FnOnce() + Send + 'static,
+) {
+    let mut lines = BufReader::new(reader);
     let mut next = || -> Option<std::result::Result<Object, String>> {
         let mut line = Vec::new();
         let count = lines.by_ref().take(MAX_REQUEST).read_until(b'\n', &mut line).ok()?;
@@ -103,7 +117,7 @@ fn read(stream: TcpStream, token: &str, door: &Door) {
         _ => return,
     };
     let id = hello.get("id").cloned().unwrap_or_default();
-    let is_known = hello.get("token").and_then(Value::as_str) == Some(token);
+    let is_known = hello.get("token").and_then(Value::as_str) == token;
     if hello.get("op").and_then(Value::as_str) != Some("hello") || !is_known {
         let problem = format!("the first request must be `hello` with the token in {FILE}");
         let _ = writeln!(writer, "{}", json!({"id": id, "done": true, "problem": problem}));
@@ -117,7 +131,10 @@ fn read(stream: TcpStream, token: &str, door: &Door) {
     let (ear, events) = queue(LIMIT);
     let client: Client = door.join(Role::Guest, ear);
     let own = client.id();
-    std::thread::spawn(move || write(writer, events, own));
+    std::thread::spawn(move || {
+        write(writer, events, own);
+        close();
+    });
     while let Some(Ok(request)) = next() {
         if request.get("op") == Some(&json!("interrupt")) {
             client.interrupt();
@@ -126,6 +143,8 @@ fn read(stream: TcpStream, token: &str, door: &Door) {
         let text = |name: &str| request.get(name).and_then(Value::as_str).map(str::to_owned);
         let number = |name: &str| request.get(name).and_then(Value::as_u64);
         let id = request.get("id").cloned().unwrap_or_default().to_string();
+        // For these it is what they are about, and not where the client goes before.
+        let names_target = matches!(text("op").as_deref(), Some("switch" | "close"));
         if request.get("op") == Some(&json!("subscribe")) {
             client.subscribe(id, number("after"));
             continue;
@@ -133,6 +152,9 @@ fn read(stream: TcpStream, token: &str, door: &Door) {
         client.send(Request {
             id,
             namespace: text("namespace"),
+            branch: number("branch")
+                .filter(|_| !names_target)
+                .map(|number| number.try_into().unwrap_or(u32::MAX)),
             // No session gets to a revision that is larger.
             expected: number("expected").map(|number| number.try_into().unwrap_or(u32::MAX)),
             action: action(&request).unwrap_or_else(Action::Reject),
@@ -141,7 +163,7 @@ fn read(stream: TcpStream, token: &str, door: &Door) {
 }
 
 /// Sends an editor what it should know, until it leaves or is too far behind.
-fn write(mut stream: TcpStream, events: Events, own: u64) {
+fn write(mut stream: impl Write, events: Events, own: u64) {
     let mut is_subscribed = false;
     for event in events {
         is_subscribed |= matches!(event.what, What::Done(Ok(Answer::Subscribed { .. })));
@@ -166,11 +188,6 @@ fn write(mut stream: TcpStream, events: Events, own: u64) {
                 message["id"] = serde_json::from_str(id).expect("it was written as JSON");
             }
         }
-        if !is_subscribed && matches!(event.what, What::Done(Ok(Answer::Evaluated { .. }))) {
-            for message in &mut all {
-                message.as_object_mut().expect("all messages are").remove("revision");
-            }
-        }
         // Who goes on after this position has all messages of the event.
         if is_subscribed
             && let Some(last) = all.last_mut()
@@ -183,8 +200,6 @@ fn write(mut stream: TcpStream, events: Events, own: u64) {
             break;
         }
     }
-    // The reading side finds out.
-    let _ = stream.shutdown(Shutdown::Both);
 }
 
 /// What a request asks for.
@@ -259,6 +274,9 @@ fn messages(event: &Event) -> Vec<Value> {
             last["done"] = true.into();
             vec![last]
         }
+        What::Denied(access) if event.request.is_some() => {
+            vec![json!({"denied": access_name(*access), "hint": hint(*access)})]
+        }
         // The prompt shows these.
         What::Denied(_)
         | What::NoHandler
@@ -275,6 +293,14 @@ fn messages(event: &Event) -> Vec<Value> {
         What::Closed(branch) => vec![json!({"closed": branch})],
         // These are only for the log.
         What::Started { .. } | What::Read { .. } | What::Prepared { .. } => Vec::new(),
+    }
+}
+
+/// The flag that allows it.
+fn access_name(access: Access) -> &'static str {
+    match access {
+        Access::Http => "http",
+        Access::Net => "net",
     }
 }
 
@@ -329,6 +355,7 @@ fn show_answer(answer: &Answer) -> Value {
                     "clients": one.clients,
                     "tasks": one.has_tasks,
                     "current": one.is_current,
+                    "home": one.is_home,
                 })
             };
             json!({"branches": all.iter().map(show).collect::<Vec<_>>()})

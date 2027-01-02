@@ -215,7 +215,12 @@ impl Branches {
     }
 
     /// Describes all of them, given how many clients use each.
-    pub fn list(&self, session: &Session, clients: impl Fn(Number) -> usize) -> Vec<BranchInfo> {
+    pub fn list(
+        &self,
+        session: &Session,
+        home: Number,
+        clients: impl Fn(Number) -> usize,
+    ) -> Vec<BranchInfo> {
         let describe = |(number, line): (&Number, &Line)| BranchInfo {
             branch: *number,
             revision: line.revision,
@@ -223,6 +228,7 @@ impl Branches {
             last: line.steps.last().map(|step| step.text.to_string()),
             clients: clients(*number),
             is_current: *number == self.current,
+            is_home: *number == home,
             has_tasks: line.paused.as_ref().map_or(session.has_tasks(), Branch::has_tasks),
         };
         self.lines.iter().map(describe).collect()

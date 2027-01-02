@@ -235,6 +235,8 @@ pub struct BranchInfo {
     pub has_tasks: bool,
     /// Whether it is that of the client who asks.
     pub is_current: bool,
+    /// Whether it is that of the session's owner.
+    pub is_home: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

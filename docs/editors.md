@@ -8,6 +8,8 @@ Abel helps editors in two ways:
 - `abel repl --listen` is a session in which an editor can evaluate code. See [the
   protocol](#the-protocol).
 
+AI agents can use a session too, as [agents.md](agents.md) describes.
+
 `editors/` has what editors need for Abel:
 
 | Directory | For | Has |
@@ -162,7 +164,7 @@ know. `protocol` changes when they can't go on as before.
 → {"id": 2, "op": "eval", "text": "(defn twice [^s64 n] (* n 2)) (twice 21)"}
 ← {"id": 2, "defined": "twice", "type": "(Fn [s64] s64)", "suspends": "never"}
 ← {"id": 2, "value": "42", "type": "s64"}
-← {"id": 2, "done": true, "ok": true, "namespace": "user"}
+← {"id": 2, "done": true, "ok": true, "namespace": "user", "revision": 1}
 ```
 
 | `op` | Fields | Purpose |
@@ -182,7 +184,8 @@ know. `protocol` changes when they can't go on as before.
 | `interrupt` | | Stops what this client is evaluating. It isn't answered |
 | `subscribe` | maybe `after` | Brings what all clients do. See [below](#following-a-session) |
 
-All of them can have a `namespace`. Without it, a client stays in the one it was in, which starts as
+All but `switch` and `close` can have a `branch`, in which they are done. The client goes there alone, and
+stays. All of them can have a `namespace`. Without it, a client stays in the one it was in, which starts as
 the prompt's and which `ns` and `load` change. The namespace must be loaded, unless the code
 starts with its `ns`.
 
@@ -198,6 +201,7 @@ While something is evaluated, these come before the last answer:
 | `namespace` | `ns` was evaluated |
 | `out` or `err` | The program wrote this |
 | `diagnostic` | An error or a warning |
+| `denied`, `hint` | The program used `http` or `net`, which the session doesn't have. The hint names the flag |
 | `broken` | A definition that a change has broken. Diagnostics say why |
 
 `suspends` is `never`, `may`, or `depends` if it is up to the functions that are passed. It is only
@@ -229,7 +233,8 @@ first, there is only branch 1.
   the last form up to there.
 - `switch` goes on in another branch, and `close` forgets one that no client uses.
 - `branches` lists them: `branch`, `revision`, how many `forms`, the `last` one, how many `clients`,
-  whether it has `tasks`, and whether it is the `current` one of the client.
+  whether it has `tasks`, whether it is the `current` one of the client, and
+  whether it is `home`, which is that of the terminal.
 
 A `fork` moves only the client who asks. `undo` and `switch` move all clients of the branch. The answer to
 these has:

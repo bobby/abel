@@ -247,9 +247,27 @@ impl Engine {
     }
 
     fn handle(&mut self, id: u64, request: Request) {
-        let Some(member) = self.clients.get(&id) else { return };
+        let Some(member) = self.clients.get_mut(&id) else { return };
+        if let Some(branch) = request.branch {
+            if !self.branches.has(branch) {
+                let cause = Cause { client: id, request: request.id };
+                let problem = format!("there is no branch {branch}");
+                self.hub().tell(&cause, What::Done(Err(problem)));
+                return;
+            }
+            member.branch = branch;
+        }
         let branch = member.branch;
         self.enter(branch);
+        if request.branch.is_some() {
+            let compiler = &mut self.session.compiler;
+            let home = compiler.namespace().to_owned();
+            let member = self.clients.get_mut(&id).expect("it is there");
+            if !compiler.enter(&member.namespace) {
+                member.namespace.clone_from(&home);
+            }
+            compiler.enter(&home);
+        }
         self.do_request(id, request);
         // What this started can have failed meanwhile.
         if self.branches.current != self.home() {
@@ -366,7 +384,7 @@ impl Engine {
             Action::Branches => {
                 let count =
                     |branch| self.clients.values().filter(|member| member.branch == branch).count();
-                return Ok(Answer::Branches(self.branches.list(&self.session, count)));
+                return Ok(Answer::Branches(self.branches.list(&self.session, self.home(), count)));
             }
             Action::Close(branch) => {
                 if !self.branches.has(branch) {
@@ -424,8 +442,12 @@ impl Engine {
         let branch = self.branches.current;
         let compiler = &mut self.session.compiler;
         let home = compiler.namespace().to_owned();
+        let mut others = Vec::new();
         for (other, member) in &mut self.clients {
             if member.branch == from && (*other == id || !goes_alone) {
+                if *other != id {
+                    others.push(*other);
+                }
                 member.branch = branch;
                 if !compiler.enter(&member.namespace) {
                     member.namespace.clone_from(&home);
@@ -436,9 +458,7 @@ impl Engine {
         if branch != from {
             self.hub().log(Some(cause), what.clone());
         }
-        if !goes_alone && branch != from {
-            let on_it = self.clients.iter().filter(|(_, member)| member.branch == branch);
-            let others: Vec<_> = on_it.map(|(other, _)| *other).filter(|one| *one != id).collect();
+        if branch != from {
             self.hub().tell_these(&others, &what);
         }
         moved.branch = branch;

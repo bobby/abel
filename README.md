@@ -451,6 +451,8 @@ completes, renames, formats and fixes. There is support for Emacs, VS Code and Z
 tree-sitter grammar for others. With `abel repl --listen`, Emacs and VS Code also evaluate code in a running
 session. See [docs/editors.md](docs/editors.md).
 
+`abel mcp` lets AI agents use a session over MCP, in branches of their own. See [docs/agents.md](docs/agents.md).
+
 ## How Abel was made
 
 Bobby Calderwood decides what Abel is and what comes next. Most of its code, tests and documentation

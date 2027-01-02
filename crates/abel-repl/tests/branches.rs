@@ -295,3 +295,29 @@ fn interrupts_reach_every_branch() {
         }
     });
 }
+
+/// A client can name the branch of a request, and goes there alone. Nobody who is there hears of it.
+#[test]
+fn requests_name_their_branch() {
+    with(|mut owner, door| {
+        owner.eval("(def n (atom 1))");
+        let mut agent = Person::join(door, Role::Guest);
+        let fork = agent.go(Action::Fork { at: None }).branch;
+        agent.eval("(ns later)");
+        agent.eval("(def here 2)");
+        agent.client.send(Request { branch: Some(1), ..Request::new("1", Action::Branches) });
+        let (_, answer) = agent.answer();
+        let Ok(Answer::Branches(all)) = answer else { panic!("{answer:?}") };
+        assert!(all[0].is_current && all[0].is_home && !all[1].is_home);
+        assert_eq!((all[0].clients, all[1].clients), (2, 0));
+        // Its namespace isn't there.
+        assert_eq!(agent.eval("(swap! n inc)"), "2");
+        agent.client.send(Request { branch: Some(9), ..Request::new("1", Action::Branches) });
+        assert_eq!(agent.answer().1, Err("there is no branch 9".into()));
+        agent.go(Action::Fork { at: None });
+        agent.go(Action::Switch(1));
+        let (heard, _) = owner.ask(Action::Branches);
+        assert!(!heard.iter().any(|one| matches!(one, What::Switched { .. })), "{heard:?}");
+        assert!(owner.ask(Action::Close(fork)).1.is_ok());
+    });
+}
