@@ -1,4 +1,5 @@
 use abel_compiler::Revision;
+use std::path::PathBuf;
 
 /// What a client asks for.
 #[derive(Clone, Debug)]
@@ -46,6 +47,11 @@ pub enum Action {
     /// Lets tasks go on until none of them can, and cancels those that are left. Nothing else is
     /// done meanwhile.
     Finish,
+    /// Builds the component that the session's definitions would make, and says how they differ from
+    /// the files. With a path, it is also written there. Others can go on meanwhile.
+    Build { path: Option<PathBuf> },
+    /// Chooses whether all are told what works in the session and not in a file.
+    Notes(bool),
     /// Is answered with this problem. A frontend that can't make sense of a request uses it, so that
     /// answers stay in order.
     Reject(String),

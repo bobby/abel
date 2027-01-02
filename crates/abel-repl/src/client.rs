@@ -3,6 +3,7 @@
 use crate::event::{Event, Position};
 use crate::hub::{Cause, Now};
 use crate::request::Request;
+use crate::shadow::Report;
 use abel_session::Interrupter;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
@@ -35,6 +36,8 @@ pub(crate) enum Message {
     Joined(u64, Role),
     Request(u64, Request),
     Left(u64),
+    /// The shadow has something to say.
+    Shadow(Report),
 }
 
 /// Lets clients in, from any thread.
@@ -66,7 +69,7 @@ impl Door {
         Client { id, door: self.clone() }
     }
 
-    fn send(&self, message: Message) {
+    pub(crate) fn send(&self, message: Message) {
         // Nobody listens at the end.
         let _ = self.sender.send(message);
         let is_idle = self.shared.is_idle.lock().unwrap();

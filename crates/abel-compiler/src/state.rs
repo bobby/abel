@@ -143,6 +143,13 @@ pub(crate) struct Namespace {
     pub unsupported: BTreeMap<String, String>,
 }
 
+impl Namespace {
+    /// Whether nothing was defined or required in it.
+    pub fn is_empty(&self) -> bool {
+        self.defs.is_empty() && self.aliases.is_empty() && self.refers.is_empty()
+    }
+}
+
 /// An `^:export` mark.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Export {

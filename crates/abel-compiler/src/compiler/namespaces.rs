@@ -25,7 +25,10 @@ impl Compiler {
             }
             return Err(one(diagnostic));
         }
-        if self.state.has_namespace(namespace) || self.wake(namespace) {
+        // `user` is there from the start, but can have a file too.
+        let is_untouched = namespace == "user"
+            && self.state.namespaces.get(namespace).is_some_and(Namespace::is_empty);
+        if !is_untouched && (self.state.has_namespace(namespace) || self.wake(namespace)) {
             return Ok(());
         }
         let message = |text: String| {
@@ -43,6 +46,7 @@ impl Compiler {
         let (name, text) = match found.map_or_else(|| self.loader.load(namespace), |f| Ok(Some(f)))
         {
             Ok(Some(found)) => found,
+            Ok(None) if is_untouched => return Ok(()),
             Ok(None) => return Err(message(format!("can't find the namespace `{namespace}`"))),
             Err(error) => return Err(message(error)),
         };

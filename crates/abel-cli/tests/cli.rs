@@ -1040,3 +1040,36 @@ fn likely_mistakes() {
     project.write("a.abel", "(defn f [] x)");
     assert!(stderr(project.abel(&["lint", "a.abel"])).contains("unknown name `x`"));
 }
+
+/// The prompt says what component its definitions would make, and can write it.
+#[test]
+fn prompts_build_components() {
+    let project = Project::empty();
+    let text =
+        "(defn ^:export triple ^s64 [^s64 x] (* x 3))\n:repl/build \"out.wasm\"\n:repl/build\n";
+    let shown = stdout(project.abel_with(&["repl"], text));
+    assert!(shown.contains("wrote out.wasm, a component of "), "{shown}");
+    assert!(shown.contains("This makes a component of "), "{shown}");
+    assert!(shown.contains("No file has user/triple."), "{shown}");
+    project.write("user.abel", "(defn ^:export triple ^s64 [^s64 x] (* x 3))");
+    stdout(project.abel(&["build", "user.abel", "-o", "file.wasm"]));
+    let read = |name| std::fs::read(project.path().join(name)).unwrap();
+    assert!(read("out.wasm") == read("file.wasm"));
+
+    // What only works at the prompt makes this fail.
+    let text = "(def n 1) (+ n 1)\n(def last *1)\n:repl/build\n";
+    let output = project.abel_with(&["repl"], text);
+    let shown = String::from_utf8(output.stdout).unwrap();
+    assert!(!output.status.success() && shown.contains("only the prompt has `*1`"), "{shown}");
+    assert!(shown.contains("This makes no component yet."), "{shown}");
+}
+
+/// A project can have a file for the namespace that prompts start in.
+#[test]
+fn a_file_for_user() {
+    let project = Project::empty();
+    project.write("abel.edn", "{}");
+    project.write("src/user.abel", "(ns user)\n(defn ^:export one ^s64 [] 1)");
+    assert_eq!(stdout(project.abel(&["run", "--invoke", "one()"])), "1\n");
+    assert_eq!(stdout(project.abel_with(&["repl"], "(one)")), "1\n");
+}

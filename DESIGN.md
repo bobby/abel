@@ -1757,6 +1757,22 @@ such as for a type, change nothing and aren't in it.
 - If the process is killed, the log says what was running. That is never evaluated again by itself,
   because it may have had effects.
 
+**A shadow says what component the session would make** (`shadow.rs` and `draft.rs` in `abel-repl`). The
+prompt allows more than a file, such as a `def` that calls an import. Without the shadow, that would only
+be found out by `abel build`.
+
+- A thread keeps the files that would have the session's definitions: those that were loaded, with what
+  was typed in the place of what it replaces, or at the end. Each form that defined something goes there.
+- After a change, it compiles these files from the start, with a compiler of its own and as `abel build`
+  does. So there are no second rules, and it can't touch the session. That takes 20 ms for a small
+  program. It starts when nothing has changed for 100 ms, so that it doesn't compete with forms that follow
+  each other. If more changes came meanwhile, only the last one counts.
+- At a terminal, a problem in a form that was typed is shown, once. The session shows itself which
+  functions a change breaks, so these aren't shown again. `:repl/shadow off` stops all of that.
+- `:repl/build` shows all problems or the size, and which definitions differ from the files. With a path, it
+  writes the component. For the same definitions it has the same bytes as that of `abel build`, which
+  a test checks with the corpus.
+
 An interrupt can come between any two steps of the library's code for printing. What was being written
 then is given up, and the next text is printed as always.
 

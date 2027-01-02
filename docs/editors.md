@@ -176,6 +176,7 @@ know. `protocol` changes when they can't go on as before.
 | `source` | `file` | The `text` of a file of Abel's library |
 | `memory` | | What is in memory: `values`, `handles`, `circles` and what is `lost` |
 | `cancel` | | Cancels the session's tasks |
+| `build` | maybe `path` | Says what component the session's definitions make, and writes it if there is a `path`. See [below](#building) |
 | `interrupt` | | Stops what this client is evaluating. It isn't answered |
 | `subscribe` | maybe `after` | Brings what all clients do. See [below](#following-a-session) |
 
@@ -200,6 +201,19 @@ While something is evaluated, these come before the last answer:
 `suspends` is `never`, `may`, or `depends` if it is up to the functions that are passed. It is only
 there for functions.
 
+### Building
+
+`build` compiles the session's definitions as if they were in files. Others can go on meanwhile. Its
+answer has:
+
+| Field | Meaning |
+|---|---|
+| `ok` | Whether there are no problems |
+| `problems` | Why it makes no component, as for `diagnostic` |
+| `size` | The size of the component in bytes, or `null` if there is a problem or nothing is exported |
+| `only-here`, `changed`, `only-in-files` | Definitions that no file has, that are different in a file, and that the session doesn't have |
+| `file` | Where it was written to |
+
 ### Following a session
 
 A client that sends `subscribe` hears what the prompt and all other clients do, and what tasks write
@@ -220,6 +234,9 @@ between requests. It doesn't wait for its turn.
 - `client` is who did it, if it wasn't this client, whose messages have the `id` as always. Its own number
   is in the answer. What nobody asked for has neither.
 - `submitted` is a form that is evaluated next, or with `load` the text of a file.
+
+A message with `unbuildable` has a diagnostic for something that works in the session, but not in a file.
+It comes once for each such problem, if the session is at a terminal and `:repl/shadow off` wasn't used.
 
 `revision` is the number of the last change of definitions. `eval`, `load` and every other request can
 have an `expected` revision. If definitions have changed since, nothing is done, and the answer has

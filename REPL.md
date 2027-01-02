@@ -265,7 +265,7 @@ customers' data. So writing is off unless it is asked for, only the user can rea
 |---|---|---|
 | Compiler state | Texts of changes that were committed | Yes |
 | Live session | Patches, and values in memory | Only from an image, or by replaying with a journal |
-| Shadow | Compiler state | Yes |
+| Shadow | Texts of changes that were committed | Yes |
 | Transcript, history of a name, what broke when | Events | Yes |
 
 The second line is the honest limit. Patches say which code there is, not what an atom holds after an
@@ -327,40 +327,36 @@ forms again to get closer.
 
 ## 8. The shadow component
 
-After each change that is committed, a worker builds what `abel build` would make of the definitions
-that the session has now. If there are newer changes, it skips to the last one.
+Built in R4, and described in section 8.1 of DESIGN.md. After each change that is committed, a worker
+builds what `abel build` would make of the definitions that the session has now. If there are newer
+changes, it skips to the last one.
 
-It reports only what is new:
+At a terminal, it says by itself only what is new and works there but not in a file:
 
 ```
 user=> (def started (time/now))
 ; started : Instant
-note: this works here, but not in a file: the value of `started` can't use an import
+warning: this works here, but not in a file: the value of `started` can't use an import
 ```
 
-| Finding | Meaning |
-|---|---|
-| `fails` | It doesn't build, with diagnostics. Broken functions that an export uses are one cause |
-| `size` | It builds, with its size and the change. Shown by `:repl/build`, or if the change is large |
-| `drift` | Definitions in the session that no file has, or that differ from the files |
+`:repl/build` shows problems or the size, and the definitions that no file has or that differ.
 
 - It is a **second state that is managed independently**. It can't slow the prompt or break the
   session, and it has no values: a component starts with fresh atoms.
-- A session outside of a project has no exports. Then the shadow only checks what definitions could be
-  built, and is silent about the missing world.
-- It works on a copy of `State`, which is cheap because its parts are shared. `Packages::build` takes a
-  `Compiler` now and must take a `State`. If that can't go to another thread, the worker has its own
-  compiler and follows the log.
-- **A copy isn't enough by itself.** The rules for files, such as the one above and the order of values,
-  are checked by `load` and not when a component is built. The shadow must apply them to what was
-  defined at the prompt, so they have to become a check of their own. Issue `11e63d9` touches the same
-  code.
-- It is on at a terminal, and off for `abel test` and when input isn't a terminal.
+- **It compiles text, not a copy of `State`.** The first design used a copy. But the rules for files, such
+  as the one above and the order of values, are checked when a file is loaded and not when a component is
+  built, so they would have had to become a check of their own. Since the log has the text of each form,
+  the worker can write the files that would have them, and load those. Compiling everything again takes 20
+  ms for a small program and 180 ms for `examples/shop`, next to the prompt.
+- A session outside of a project has no world. Then a component has what is exported, and if nothing
+  is, the shadow only checks that the definitions could be in files.
+- Definitions in test namespaces aren't checked, because `abel build` doesn't build these.
+- It tells nothing by itself when input isn't a terminal. `abel test` has none.
 
 `:repl/compare form` evaluates an expression both ways: in a fresh fork of definitions without the
 session's values, and in a component built with it as an export. It shows both results if they
 differ. It is explicit, because it can have effects twice. It shares its way of calling a component
-with `abel test --component` (issue `fb2c642`).
+with `abel test --component` (issue `fb2c642`). It isn't a part of R4, and has issue `ed5df78`.
 
 ## 9. Journal and replay
 
@@ -607,7 +603,7 @@ Each can be merged by itself and leaves `abel repl` working.
 | R1 (done) | The patch, with commit and abort | The runtime doesn't name `State` or `Compiler`. All tests pass, and the times of 10.2 in DESIGN.md hold |
 | R2 (done) | The engine. Terminal and editors use it | There is one evaluation loop. The tests of protocol 1 pass unchanged |
 | R3 (done) | The log, subscriptions, `--log` | A client that reconnects misses nothing. A process that is killed leaves a log that can be read |
-| R4 | The shadow, `:repl/build` | The time to evaluate a form is the same with and without it |
+| R4 (done) | The shadow, `:repl/build` | The time to evaluate a form is the same with and without it |
 | R5 | Images, forks, undo | The corpus gives the same results if each session is restored from an image after every form |
 | R6 | MCP | An agent can evaluate, fork and undo, and the engine didn't change for it |
 | R7 | Adapters | `bridge.rs` no longer converts values. The corpus and random types pass |
@@ -658,7 +654,7 @@ nREPL isn't a step: once R2 and R6 are done, it is an adapter that anybody can w
 
 1. Should images be made before each form by default, or only with `:repl/undo on`? Proposed: by
    default, below the limit on memory.
-2. Should the shadow be on at the prompt from the start? Proposed: yes, for errors only.
+2. Should the shadow be on at the prompt from the start? Decided: yes, for errors only.
 3. Should an agent that joins a person's session work in a fork unless told otherwise? Proposed: yes.
    Until R5 it gets a session of its own.
 4. Is `*1` one value for the session or one for each client? Proposed: one, as now.

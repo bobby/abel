@@ -259,6 +259,11 @@ impl Packages {
         self.inner.world.map_or("", |id| &self.inner.resolve.worlds[id].name)
     }
 
+    /// Whether something says what must be exported, so that it isn't inferred.
+    pub fn has_world(&self) -> bool {
+        self.inner.world.is_some()
+    }
+
     /// Compiles the program's exports and wraps them as a component. A program without
     /// a world gets one with the inferred types of its exports.
     pub fn build(&self, compiler: &Compiler) -> Result<Component, Vec<Diagnostic>> {

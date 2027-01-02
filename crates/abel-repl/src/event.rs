@@ -2,6 +2,7 @@
 //! the session.
 
 use crate::hub::Cause;
+use crate::shadow::Built;
 use abel_compiler::{Description, Revision, Suspends};
 use abel_session::heap::Memory;
 use abel_session::wasi::Access;
@@ -75,6 +76,8 @@ pub enum What {
     HandlerBroken(Vec<Located>),
     /// The handler returned this error.
     HandlerFailed(String),
+    /// This works in the session, but not in a file.
+    Unbuildable(Located),
     /// Nothing more is written to the files of the log, for this reason.
     LogFailed(String),
     /// The request is done. If it couldn't be done at all, this says why.
@@ -155,6 +158,7 @@ pub enum Answer {
         /// The last change of definitions.
         revision: Revision,
     },
+    Built(Box<Built>),
     /// Nothing was done, because the request expected another revision than this one.
     Stale(Revision),
     /// All events come from now on. Old ones that were asked for are next.

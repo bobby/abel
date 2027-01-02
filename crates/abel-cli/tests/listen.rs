@@ -332,3 +332,17 @@ user=> (loop [i 0] (if (< i 0) i (recur (inc i))))
 ";
     assert_eq!(String::from_utf8(shown.stdout).unwrap(), expected);
 }
+
+#[test]
+fn editors_can_build() {
+    let session = Session::new(SHOP, &[]);
+    let mut client = session.connect();
+    client.eval("(ns shop (:require [abel.time :as t])) (defn triple [n] (* 3 n))");
+    let built = client.ask(json!({"op": "build"})).remove(0);
+    assert_eq!((&built["ok"], &built["only-here"]), (&json!(true), &json!(["shop/triple"])));
+    client.eval("(defn ^:export f ^s64 [] 1) (def start (t/now))");
+    let built = client.ask(json!({"op": "build"})).remove(0);
+    assert_eq!((&built["ok"], &built["size"]), (&json!(false), &json!(null)));
+    let message = built["problems"][0]["message"].as_str().unwrap();
+    assert!(message.contains("`start` can't use an import"), "{message}");
+}

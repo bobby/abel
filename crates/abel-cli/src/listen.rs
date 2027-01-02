@@ -4,7 +4,7 @@
 use crate::{Result, plain};
 use abel_compiler::Suspends;
 use abel_repl::{
-    Action, Answer, Client, Code, Door, Event, Events, Found, LIMIT, Outcome, Request, Role,
+    Action, Answer, Built, Client, Code, Door, Event, Events, Found, LIMIT, Outcome, Request, Role,
     Stream, What, queue,
 };
 use abel_session::heap::{Memory, Usage};
@@ -146,7 +146,8 @@ fn write(mut stream: TcpStream, events: Events, own: u64) {
     for event in events {
         is_subscribed |= matches!(event.what, What::Done(Ok(Answer::Subscribed { .. })));
         // Others don't expect it.
-        if !is_subscribed && event.client.is_none() && matches!(event.what, What::Output(..)) {
+        let is_new = matches!(event.what, What::Output(..) | What::Unbuildable(_));
+        if !is_subscribed && event.client.is_none() && is_new {
             continue;
         }
         let mut all = messages(&event);
@@ -200,6 +201,7 @@ fn action(request: &Object) -> Result<Action> {
         "source" => Action::Source(needed("file")?),
         "memory" => Action::Memory,
         "cancel" => Action::Cancel,
+        "build" => Action::Build { path: text("path").map(Into::into) },
         op => return Err(format!("there is no operation `{op}`")),
     })
 }
@@ -218,6 +220,7 @@ fn messages(event: &Event) -> Vec<Value> {
             all
         }
         What::Diagnostic(one) => vec![json!({"diagnostic": show_diagnostic(one)})],
+        What::Unbuildable(one) => vec![json!({"unbuildable": show_diagnostic(one)})],
         What::Rejected(all) | What::Failed(all) => {
             all.iter().map(|one| json!({"diagnostic": show_diagnostic(one)})).collect()
         }
@@ -282,6 +285,7 @@ fn show_answer(answer: &Answer) -> Value {
             "last": last,
             "complete": is_complete,
         }),
+        Answer::Built(built) => show_built(built),
         Answer::Type(ty) => json!({"type": ty}),
         Answer::Found(Some(found)) => json!({"found": show_found(found)}),
         Answer::Names(all) => {
@@ -298,6 +302,19 @@ fn show_answer(answer: &Answer) -> Value {
             json!({})
         }
     }
+}
+
+fn show_built(built: &Built) -> Value {
+    json!({
+        "ok": built.problems.is_empty(),
+        "revision": built.revision,
+        "problems": built.problems.iter().map(show_diagnostic).collect::<Vec<_>>(),
+        "size": built.size.map(|size| size.component),
+        "only-here": built.only_here,
+        "changed": built.changed,
+        "only-in-files": built.only_in_files,
+        "file": built.file,
+    })
 }
 
 fn show_place(place: &Place) -> Value {

@@ -1,20 +1,22 @@
 use crate::client::{Door, Message, Role, Shared};
+use crate::draft::Origin;
 use crate::event::{
     Answer, Broken, Command, Found, Granted, Outcome, Stream, Submitted, What, locate,
 };
 use crate::files::Files;
 use crate::hub::{Cause, Hub, Now};
 use crate::request::{Action, Code, Request};
+use crate::shadow::{Change, Report};
 use abel_compiler::{Compiler, Patch, Revision};
 use abel_session::standard::{Input, Ready, Streams};
 use abel_session::wasi::{self, Access, Written};
-use abel_session::{Error, Evaluated, Session};
+use abel_session::{Error, Evaluated, Project, Session};
 use abel_syntax::{Diagnostic, FileId, Kind, Sources, Symbol, read_one};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, channel};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 /// The largest line or column that code can start at.
@@ -34,6 +36,8 @@ pub struct Engine {
     /// The last change of definitions.
     revision: Revision,
     reading: Arc<Mutex<Reading>>,
+    /// Gets each change of definitions.
+    shadow: Option<Sender<Change>>,
 }
 
 /// Logs changes before they run.
@@ -43,6 +47,8 @@ struct Reading {
     known: usize,
     /// The file that is being loaded, which is logged already.
     loads: Option<String>,
+    /// What was read for the current change, for the shadow.
+    reads: Vec<(String, String)>,
 }
 
 struct Member {
@@ -84,7 +90,7 @@ impl Engine {
         let (abel, granted) = (env!("CARGO_PKG_VERSION").to_owned(), granted(&session));
         now.hub.lock().unwrap().revision = revision;
         now.hub.lock().unwrap().log(None, What::Started { abel, revision, granted });
-        let mut reading = Reading { now: now.clone(), known: 0, loads: None };
+        let mut reading = Reading { now: now.clone(), known: 0, loads: None, reads: Vec::new() };
         reading.note(&session.compiler);
         let reading = Arc::new(Mutex::new(reading));
         let observer = reading.clone();
@@ -92,7 +98,16 @@ impl Engine {
             observer.lock().unwrap().prepared(compiler, patch);
         }));
         let door = Door { sender, shared, now, interrupter };
-        Self { session, door, messages, clients: BTreeMap::new(), serving: None, revision, reading }
+        Self {
+            session,
+            door,
+            messages,
+            clients: BTreeMap::new(),
+            serving: None,
+            revision,
+            reading,
+            shadow: None,
+        }
     }
 
     /// Also writes all events to files in the directory of a project. Returns where.
@@ -101,6 +116,16 @@ impl Engine {
         let directory = files.directory().to_owned();
         self.hub().log.write_to(files)?;
         Ok(directory)
+    }
+
+    /// Keeps the component that the session's definitions would make, on a thread of its own. With
+    /// `notes`, all clients hear what works in the session and not in a file.
+    pub fn shadow(&mut self, project: Option<Project>, notes: bool) {
+        let shadow = crate::shadow::start(project, notes, self.door());
+        for (name, text) in std::mem::take(&mut self.reading.lock().unwrap().reads) {
+            let _ = shadow.send(Change::File { name, text });
+        }
+        self.shadow = Some(shadow);
     }
 
     fn hub(&self) -> MutexGuard<'_, Hub> {
@@ -134,6 +159,15 @@ impl Engine {
                     self.hub().leave(id);
                     if left.is_some_and(|client| client.role == Role::Owner) {
                         return;
+                    }
+                }
+                Some(Message::Shadow(Report { notes, answers })) => {
+                    for note in notes {
+                        self.hub().log(None, What::Unbuildable(note));
+                    }
+                    for (cause, built) in answers {
+                        let built = built.map(|built| Answer::Built(Box::new(built)));
+                        self.hub().log(Some(&cause), What::Done(built));
                     }
                 }
                 None => {}
@@ -211,12 +245,28 @@ impl Engine {
             denied: BTreeSet::new(),
             revision: self.revision,
             reading: self.reading.clone(),
+            shadow: self.shadow.clone(),
         };
         let namespace = request.namespace.unwrap_or_else(|| reply.namespace.clone());
         *reply.now.running.lock().unwrap() = Some(cause);
         let result = match request.expected.filter(|expected| *expected != self.revision) {
             Some(_) => Ok(Answer::Stale(self.revision)),
-            None => reply.answer(&mut self.session, &namespace, request.action),
+            None => match (request.action, &self.shadow) {
+                (Action::Build { .. } | Action::Notes(_), None) => {
+                    Err("this session doesn't build anything".to_owned())
+                }
+                // The answer comes once it is built.
+                (Action::Build { path }, Some(shadow)) => {
+                    *reply.now.running.lock().unwrap() = None;
+                    let _ = shadow.send(Change::Build { cause: reply.cause, path });
+                    return;
+                }
+                (Action::Notes(has_notes), Some(shadow)) => {
+                    let _ = shadow.send(Change::Notes(has_notes));
+                    Ok(Answer::Nothing)
+                }
+                (action, _) => reply.answer(&mut self.session, &namespace, action),
+            },
         };
         *reply.now.running.lock().unwrap() = None;
         self.revision = reply.revision;
@@ -250,6 +300,7 @@ impl Reading {
             let is_new = self.loads.as_deref() != Some(name) && !is_library(compiler, name);
             if is_new && name.ends_with(".abel") {
                 let (file, text) = (name.to_owned(), sources.text(file).to_string());
+                self.reads.push((file.clone(), text.clone()));
                 self.log(What::Read { file, text });
             }
         }
@@ -278,7 +329,8 @@ impl Reading {
 }
 
 fn is_library(compiler: &Compiler, name: &str) -> bool {
-    compiler.state().library_source(&compiler.sources, name).is_some()
+    // The last has only uses of generic functions, which are compiled with the library.
+    compiler.state().library_source(&compiler.sources, name).is_some() || name == "abel/common.abel"
 }
 
 /// Answers one request.
@@ -293,6 +345,7 @@ struct Reply {
     /// The last change of definitions.
     revision: Revision,
     reading: Arc<Mutex<Reading>>,
+    shadow: Option<Sender<Change>>,
 }
 
 impl Reply {
@@ -334,7 +387,20 @@ impl Reply {
         reading.loads = None;
     }
 
+    /// Definitions have changed. The files that were read for that come first.
+    fn changed(&mut self, session: &Session, change: Change, broken: &[Broken]) {
+        self.revision = session.compiler.revision();
+        let reads = std::mem::take(&mut self.reading.lock().unwrap().reads);
+        let Some(shadow) = &self.shadow else { return };
+        let reads = reads.into_iter().map(|(name, text)| Change::File { name, text });
+        let reasons = broken.iter().flat_map(|one| one.reasons.clone()).collect();
+        let others = [change, Change::Known(reasons), Change::Revision(self.revision)];
+        // Without it, the session goes on as before.
+        reads.chain(others).for_each(|change| _ = shadow.send(change));
+    }
+
     fn error(&self, session: &Session, error: &Error) {
+        self.reading.lock().unwrap().reads.clear();
         let all = explain(&session.compiler.sources, error);
         self.send(match error {
             Error::Compile(_) => What::Rejected(all),
@@ -378,7 +444,8 @@ impl Reply {
                     match &result {
                         Ok(all) => {
                             let broken = broken(&session.compiler.sources, all);
-                            reply.revision = session.compiler.revision();
+                            let (name, text) = (file.clone(), text.clone());
+                            reply.changed(session, Change::File { name, text }, &broken);
                             reply.send(What::Evaluated { outcome: Outcome::Loaded, broken });
                         }
                         Err(error) => reply.error(session, error),
@@ -438,6 +505,7 @@ impl Reply {
                 session.cancel_tasks();
                 Answer::Finished(!self.show_problems(session))
             }
+            Action::Build { .. } | Action::Notes(_) => unreachable!("the engine does that"),
             Action::Reject(problem) => return Err(problem),
         })
     }
@@ -502,10 +570,17 @@ impl Reply {
             match result {
                 Ok(evaluated) => {
                     use abel_session::Outcome as Found;
-                    if !matches!(evaluated.outcome, Found::Value(_) | Found::Type(_)) {
-                        self.revision = session.compiler.revision();
-                    }
                     let broken = broken(&session.compiler.sources, &evaluated.broken);
+                    if !matches!(evaluated.outcome, Found::Value(_) | Found::Type(_)) {
+                        let before = text[..start].rsplit('\n').next().unwrap_or_default();
+                        let line = text[..start].matches('\n').count() + 1;
+                        let (file, before) = (code.file.clone(), before.to_owned());
+                        let origin = Origin { file, line, before };
+                        // An `ns` form says itself which one it is for.
+                        let namespace = session.compiler.namespace().to_owned();
+                        let text = text[start..end].to_owned();
+                        self.changed(session, Change::Form { namespace, text, origin }, &broken);
+                    }
                     self.send(What::Evaluated { outcome: outcome(session, evaluated), broken });
                 }
                 Err(error) => {

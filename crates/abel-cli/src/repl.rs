@@ -4,12 +4,13 @@ use crate::listen::Server;
 use crate::{Access, Result, hint, plain, use_color, warn};
 use abel_compiler::NoLoader;
 use abel_repl::{
-    Action, Answer, Broken, Client, Code, Command, Engine, Event, Listener, Outcome, Request, Role,
-    Stream, What, is_unfinished,
+    Action, Answer, Broken, Built, Client, Code, Command, Engine, Event, Listener, Outcome,
+    Request, Role, Size, Stream, What, is_unfinished,
 };
 use abel_session::heap::{Memory, Usage};
 use abel_session::standard::{Process, Source};
 use abel_session::{Project, Session};
+use abel_syntax::{Kind, Located, Sources, read_one};
 use abel_wit::Packages;
 use rustyline::error::ReadlineError;
 use rustyline::history::DefaultHistory;
@@ -28,11 +29,14 @@ Type an expression or a definition to evaluate it.
 
   (ns user (:require [shop.pricing :as p]))   use a namespace of the project
   (type form)                                 show a type, without evaluating the form
+  :repl/build                                 say what component this makes, and what no file has
+  :repl/build \"shop.wasm\"                     also write it
   :repl/cancel                                cancel all tasks that `spawn` started
   :repl/help                                  show this
   :repl/mark                                  remember what is in memory now
   :repl/memory                                list what is in memory, and changes since then
   :repl/quit                                  leave, as Ctrl-D does
+  :repl/shadow off                            don't say what works here but not in a file
 
 With `abel repl --serve`, requests are answered by the last function with `^:http-handler`.
 
@@ -52,11 +56,12 @@ impl Validator for Unfinished {
     }
 }
 
-fn open_session(color: bool) -> Result<Session> {
+fn open_session(color: bool) -> Result<(Session, Option<Project>)> {
     let error = |e| plain(format!("{e:#}"));
     let current = std::env::current_dir().map_err(plain)?;
     let Some(root) = Project::find(&current) else {
-        return Session::new(Box::new(NoLoader), Packages::wasi()).map_err(error);
+        let session = Session::new(Box::new(NoLoader), Packages::wasi()).map_err(error)?;
+        return Ok((session, None));
     };
     let mut project = Project::open(&root, color)?;
     project.finds_tests = true;
@@ -69,7 +74,7 @@ fn open_session(color: bool) -> Result<Session> {
     }
     let warnings = session.take_warnings();
     warn(&session.compiler.sources, warnings);
-    Ok(session)
+    Ok((session, Some(project)))
 }
 
 /// Starts a session. With `listen`, editors can connect to that address, and with `web`, the
@@ -82,10 +87,11 @@ pub fn run(
 ) -> Result<ExitCode> {
     let interactive = std::io::stdin().is_terminal();
     let color = use_color(std::io::stdout());
-    let mut session = open_session(color)?;
+    let (mut session, project) = open_session(color)?;
     access.grant(session.host())?;
     let interrupter = session.interrupter();
     let mut engine = Engine::new(session);
+    engine.shadow(project, interactive);
     if log {
         let directory = engine.record(&project_directory()?);
         let directory = directory.map_err(|e| plain(format!("can't write a log: {e}")))?;
@@ -257,6 +263,10 @@ impl Screen {
     fn describe(&self, what: &What) -> Option<String> {
         Some(match what {
             What::Diagnostic(one) => one.render(self.color),
+            What::Unbuildable(one) => {
+                let message = format!("this works here, but not in a file: {}", one.message);
+                Located { message, is_warning: true, ..one.clone() }.render(self.color)
+            }
             What::Denied(access) => hint(*access).to_owned(),
             What::NoHandler => {
                 "note: requests wait until there is a function with `^:http-handler`".to_owned()
@@ -361,7 +371,11 @@ impl Terminal {
                     if name == "quit" {
                         return None;
                     }
-                    self.command(&name);
+                    let (value, end) = match &*name {
+                        "build" | "shadow" => argument(&code.text, end),
+                        _ => (None, end),
+                    };
+                    all_ok &= self.command(&name, value);
                     code.start = end;
                 }
                 Ok(_) => unreachable!("that is no answer to this"),
@@ -373,8 +387,40 @@ impl Terminal {
         }
     }
 
-    fn command(&mut self, name: &str) {
+    /// Returns whether it worked.
+    fn command(&mut self, name: &str, value: Option<Kind>) -> bool {
         match name {
+            "build" => {
+                let path = match value {
+                    Some(Kind::String(path)) => Some(PathBuf::from(&*path)),
+                    _ => None,
+                };
+                match self.ask(Action::Build { path }) {
+                    Ok(Answer::Built(built)) => {
+                        let color = self.screen.lock().unwrap().color;
+                        print!("{}", describe_built(&built, color));
+                        return built.problems.is_empty();
+                    }
+                    Ok(_) => unreachable!("that is no answer to this"),
+                    Err(problem) => println!("{}", plain(problem)),
+                }
+                return false;
+            }
+            "shadow" => {
+                let has_notes = match value {
+                    Some(Kind::Symbol(word)) if *word.name == *"off" => false,
+                    Some(Kind::Symbol(word)) if *word.name == *"on" => true,
+                    _ => {
+                        println!("{}", plain("`:repl/shadow` needs `on` or `off`"));
+                        return false;
+                    }
+                };
+                match self.ask(Action::Notes(has_notes)) {
+                    Ok(_) if has_notes => println!("What works here but not in a file is shown."),
+                    Ok(_) => println!("`:repl/build` still says what wouldn't work in a file."),
+                    Err(problem) => println!("{}", plain(problem)),
+                }
+            }
             "help" => println!("{HELP}"),
             "mark" | "memory" => match self.ask(Action::Memory) {
                 Ok(Answer::Memory(memory)) if name == "mark" => {
@@ -393,6 +439,7 @@ impl Terminal {
             },
             _ => println!("{}", plain(format!("unknown command `:repl/{name}`"))),
         }
+        true
     }
 
     /// Waits until everything was shown. Returns the namespace.
@@ -448,6 +495,50 @@ impl Terminal {
         }
         result
     }
+}
+
+/// What follows a command on its line, if it is a string or a word. Returns where that ends, too.
+fn argument(text: &str, start: usize) -> (Option<Kind>, usize) {
+    let line = text[start..].lines().next().unwrap_or_default();
+    let file = Sources::default().add("", text);
+    match read_one(file, &text[..start + line.len()], start) {
+        Ok(Some((form, end))) if matches!(form.kind, Kind::String(_) | Kind::Symbol(_)) => {
+            (Some(form.kind), end)
+        }
+        _ => (None, start),
+    }
+}
+
+fn describe_built(built: &Built, color: bool) -> String {
+    let mut out = String::new();
+    built.problems.iter().for_each(|one| writeln!(out, "{}", one.render(color)).unwrap());
+    match &built.size {
+        _ if !built.problems.is_empty() => out.push_str("This makes no component yet.\n"),
+        None => out.push_str(
+            "All of this could be in files. Nothing is exported, so there is no component.\n",
+        ),
+        Some(Size { component, code, before }) => {
+            let change = match before.map(|before| *component as i64 - before as i64) {
+                None | Some(0) => String::new(),
+                Some(change) => format!(", {change:+} since the last time"),
+            };
+            let what = format!("component of {component} bytes, of which {code} are code{change}");
+            match &built.file {
+                Some(file) => writeln!(out, "wrote {file}, a {what}").unwrap(),
+                None => writeln!(out, "This makes a {what}.").unwrap(),
+            }
+        }
+    }
+    for (title, names) in [
+        ("No file has", &built.only_here),
+        ("Different in a file:", &built.changed),
+        ("Only in a file:", &built.only_in_files),
+    ] {
+        if !names.is_empty() {
+            writeln!(out, "{title} {}.", names.join(", ")).unwrap();
+        }
+    }
+    out
 }
 
 fn history_file() -> Option<PathBuf> {
