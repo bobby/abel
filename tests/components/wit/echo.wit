@@ -16,11 +16,14 @@ interface types {
     deep(result<option<s64>, string>),
   }
   type points = list<point>;
+  /// Maps in maps and lists, next to others.
+  record index { names: map<string, u32>, pages: list<map<char, list<string>>>, size: u8 }
+  type counts = map<string, s64>;
 }
 
 /// Functions that return what they are given.
 interface echo {
-  use types.{point, mixed, color, shape, points as places};
+  use types.{point, mixed, color, shape, points as places, index, counts};
 
   nothing: func();
   /// Returns the text.
@@ -42,6 +45,10 @@ interface echo {
   same-success: func(value: result<string>) -> result<string>;
   same-failure: func(value: result<_, f64>) -> result<_, f64>;
   same-plain: func(value: result) -> result;
+  same-counts: func(value: counts) -> counts;
+  same-flags: func(value: map<bool, option<map<u64, point>>>) -> map<bool, option<map<u64, point>>>;
+  same-index: func(value: index) -> index;
+  same-indexes: func(value: map<s8, index>) -> map<s8, index>;
   same-pair: func(value: tuple<u8, shape, bool>) -> tuple<u8, shape, bool>;
   /// Its parameters are too many to pass directly.
   same-all: func(a: point, b: mixed, c: shape, d: list<point>, e: u64)
@@ -50,7 +57,7 @@ interface echo {
 
 /// The same functions under another name.
 interface relay {
-  use types.{point, mixed, color, shape, points as places};
+  use types.{point, mixed, color, shape, points as places, index, counts};
 
   nothing: func();
   same-text: func(value: string) -> string;
@@ -71,6 +78,10 @@ interface relay {
   same-success: func(value: result<string>) -> result<string>;
   same-failure: func(value: result<_, f64>) -> result<_, f64>;
   same-plain: func(value: result) -> result;
+  same-counts: func(value: counts) -> counts;
+  same-flags: func(value: map<bool, option<map<u64, point>>>) -> map<bool, option<map<u64, point>>>;
+  same-index: func(value: index) -> index;
+  same-indexes: func(value: map<s8, index>) -> map<s8, index>;
   same-pair: func(value: tuple<u8, shape, bool>) -> tuple<u8, shape, bool>;
   same-all: func(a: point, b: mixed, c: shape, d: list<point>, e: u64)
     -> tuple<point, mixed, shape, list<point>, u64>;

@@ -142,6 +142,7 @@ fn mentions(resolve: &Resolve, ty: &Type, owners: &mut BTreeSet<String>) -> bool
         TypeDefKind::Type(ty) | TypeDefKind::List(ty) | TypeDefKind::Option(ty) => all(&[*ty]),
         TypeDefKind::Record(record) => all(&record.fields.iter().map(|f| f.ty).collect::<Vec<_>>()),
         TypeDefKind::Tuple(tuple) => all(&tuple.types),
+        TypeDefKind::Map(key, value) => all(&[*key, *value]),
         TypeDefKind::Variant(variant) => {
             all(&variant.cases.iter().filter_map(|case| case.ty).collect::<Vec<_>>())
         }

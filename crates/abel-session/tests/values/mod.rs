@@ -50,6 +50,22 @@ impl Generator {
                 let length = [0, 1, 2, 9][self.below(4)];
                 Val::List((0..length).map(|_| self.value(&list.ty())).collect())
             }
+            Type::Map(map) => {
+                // Enough for a tree with some levels, if that isn't too much data.
+                let is_small = !matches!(
+                    map.value(),
+                    Type::List(_) | Type::Map(_) | Type::Record(_) | Type::Tuple(_)
+                );
+                let length = [0, 1, 2, 9, if is_small { 70 } else { 3 }][self.below(5)];
+                let mut entries: Vec<(Val, Val)> = Vec::new();
+                for _ in 0..length {
+                    let key = self.value(&map.key());
+                    if entries.iter().all(|(known, _)| *known != key) {
+                        entries.push((key, self.value(&map.value())));
+                    }
+                }
+                Val::Map(entries)
+            }
             Type::Record(record) => {
                 let field = record.fields().map(|f| (f.name.to_owned(), self.value(&f.ty)));
                 Val::Record(field.collect())
@@ -80,5 +96,29 @@ impl Generator {
 
     fn payload(&mut self, ty: Option<Type>) -> Option<Box<Val>> {
         ty.map(|ty| Box::new(self.value(&ty)))
+    }
+}
+
+/// The same value with the entries of each map in one order, since Abel's maps have none.
+pub fn sorted(value: &Val) -> Val {
+    let all = |values: &[Val]| values.iter().map(sorted).collect();
+    let payload = |value: &Option<Box<Val>>| value.as_ref().map(|value| Box::new(sorted(value)));
+    match value {
+        Val::Map(entries) => {
+            let mut entries: Vec<_> =
+                entries.iter().map(|(key, value)| (key.clone(), sorted(value))).collect();
+            entries.sort_by_cached_key(|(key, _)| format!("{key:?}"));
+            Val::Map(entries)
+        }
+        Val::List(items) => Val::List(all(items)),
+        Val::Tuple(parts) => Val::Tuple(all(parts)),
+        Val::Record(fields) => {
+            Val::Record(fields.iter().map(|(name, value)| (name.clone(), sorted(value))).collect())
+        }
+        Val::Variant(name, value) => Val::Variant(name.clone(), payload(value)),
+        Val::Option(value) => Val::Option(payload(value)),
+        Val::Result(Ok(value)) => Val::Result(Ok(payload(value))),
+        Val::Result(Err(value)) => Val::Result(Err(payload(value))),
+        _ => value.clone(),
     }
 }

@@ -149,6 +149,10 @@ impl TypeTable {
 }
 
 impl Types for TypeTable {
+    fn is_map(&self, ty: &Type) -> bool {
+        self.role(ty) == Role::Collection(Collection::Map)
+    }
+
     fn shape(&self, ty: &Type) -> Option<Shape> {
         Some(self.info(ty)?.shape)
     }

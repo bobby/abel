@@ -75,17 +75,29 @@
     (conj (conj (concat out (bytes "\\u00")) (digit (quot byte 16)))
           (digit (rem byte 16)))))
 
+(defn ^:private plain-end
+  "The position of the next byte that means something else in a string than itself: a quote, a
+  backslash or a control character. Without one it is the end."
+  ^s64 [^(Array u8) all ^s64 from]
+  (loop [at from]
+    (if (= at (count all))
+      at
+      (let [byte (nth all at)]
+        (if (or (= byte (u8 \")) (= byte (u8 \\)) (< byte 32)) at (recur (+ at 1)))))))
+
 (defn ^:private write-text ^(Array u8) [^(Array u8) out ^string value]
-  (conj
-    (reduce (fn [^(Array u8) out ^u8 byte]
-              (cond (= byte (u8 \")) (concat out (bytes "\\\""))
-                    (= byte (u8 \\)) (concat out (bytes "\\\\"))
-                    (= byte 10) (concat out (bytes "\\n"))
-                    (< byte 32) (write-hex out byte)
-                    :else (conj out byte)))
-            (conj out (u8 \"))
-            (bytes value))
-    (u8 \")))
+  (let [all (bytes value)]
+    (loop [out (conj out (u8 \")) from 0]
+      (let [at (plain-end all from)
+            out (concat out (if (= (- at from) (count all)) all (slice all from at)))]
+        (if (= at (count all))
+          (conj out (u8 \"))
+          (let [byte (nth all at)]
+            (recur (cond (= byte (u8 \")) (concat out (bytes "\\\""))
+                         (= byte (u8 \\)) (concat out (bytes "\\\\"))
+                         (= byte 10) (concat out (bytes "\\n"))
+                         :else (write-hex out byte))
+                   (+ at 1))))))))
 
 (defn ^:private write-to ^(Array u8) [^(Array u8) out ^Json value]
   (match value
@@ -130,7 +142,7 @@
     (if (< at (count (:all in))) (nth (:all in) at) 0)))
 
 (defn ^:private skip ^unit [^Input in ^s64 count]
-  (swap! (:at in) + count)
+  (reset! (:at in) (+ @(:at in) count))
   unit)
 
 (defn ^:private wrong ^(Result a Problem) [^Input in ^string message]
@@ -223,16 +235,20 @@
 (defn ^:private read-text "The rest of a string, after its first quote."
   ^(Result string Problem) [^Input in]
   (loop [^(Array u8) out (array)]
-    (let [byte (peek in)]
-      (cond (= byte (u8 \"))
-              (do (skip in 1)
-                  (match (bytes->string out)
-                    (some text) (ok text)
-                    (none) (wrong in "this isn't UTF-8")))
-            (= byte (u8 \\))
-              (do (skip in 1) (recur (concat out (bytes (? (read-escape in))))))
-            (< byte 32) (wrong in "this string has no end")
-            :else (do (skip in 1) (recur (conj out byte)))))))
+    (let [start @(:at in)
+          end (plain-end (:all in) start)
+          part (slice (:all in) start end)
+          out (if (= (count out) 0) part (concat out part))]
+      (reset! (:at in) end)
+      (let [byte (peek in)]
+        (cond (= byte (u8 \"))
+                (do (skip in 1)
+                    (match (bytes->string out)
+                      (some text) (ok text)
+                      (none) (wrong in "this isn't UTF-8")))
+              (= byte (u8 \\))
+                (do (skip in 1) (recur (concat out (bytes (? (read-escape in))))))
+              :else (wrong in "this string has no end"))))))
 
 (defn ^:private read-items ^(Result Json Problem) [^Input in ^s64 depth]
   (if (next-is in \])
@@ -343,7 +359,10 @@
         (loop [i 0 found []]
           (if (= i (count all))
             (ok found)
-            (recur (+ i 1) (conj found (? (inside (str "[" i "]") (decode (nth all i))))))))
+            (match (decode (nth all i))
+              (ok value) (recur (+ i 1) (conj found value))
+              ;; The place is only made now, as most items have no problem.
+              (err problem) (inside (str "[" i "]") (err problem)))))
       _ (expected "an array"))))
 
 (defn as-array "Like `as-vec`, for an `Array`."
@@ -376,10 +395,12 @@
   [^Json json ^string name ^(Fn [Json] (Result a Problem)) decode]
   (match json
     (object fields)
-      (let [value (reduce (fn [found (tuple key value)] (if (= key name) value found))
-                          (null)
-                          fields)]
-        (inside name (decode value)))
+      (inside name
+        (decode (loop [i (- (count fields) 1)]
+                  (if (< i 0)
+                    (null)
+                    (let [(tuple key value) (nth fields i)]
+                      (if (= key name) value (recur (- i 1))))))))
     _ (expected "an object")))
 
 ;;; Records

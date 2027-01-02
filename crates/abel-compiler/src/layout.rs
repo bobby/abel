@@ -52,9 +52,16 @@ pub trait Types {
     /// Gives `visit` the type of each field in order, with the index of its case. The arguments of
     /// `ty` are in place of its parameters.
     fn fields(&self, ty: &Type, visit: &mut dyn FnMut(usize, &Type));
+
+    /// Whether it is the library's type of maps.
+    fn is_map(&self, ty: &Type) -> bool;
 }
 
 impl Types for State {
+    fn is_map(&self, ty: &Type) -> bool {
+        State::is_map(self, ty)
+    }
+
     fn shape(&self, ty: &Type) -> Option<Shape> {
         let named = ty.named()?;
         if self.is_dynamic(named.id) {
@@ -197,10 +204,13 @@ impl<'a, T: Types> Layouts<'a, T> {
             |cases: Vec<Vec<Slot>>| Some(Cases { tag: abi::tag_size(cases.len()), cases });
         match con {
             Con::Named(_) => {
+                // So a map has as many bytes as a list, which WIT's maps are in memory.
+                let is_map = self.types.is_map(ty);
                 let slots = |count: usize| {
                     let mut cases = vec![Vec::new(); count];
                     self.types.fields(ty, &mut |case, inner| {
-                        let boxed = self.contains(inner, ty, &mut HashSet::new());
+                        let boxed = is_map && inner.named().is_some()
+                            || self.contains(inner, ty, &mut HashSet::new());
                         cases[case].push(Slot { ty: inner.clone(), boxed });
                     });
                     cases

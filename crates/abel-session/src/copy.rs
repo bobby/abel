@@ -142,6 +142,7 @@ impl Types<'_> {
         let layout = match &self.resolve.types[*id].kind {
             TypeDefKind::Type(ty) => return self.layout(ty, is_flat),
             TypeDefKind::List(item) => return block(self.layout(item, false)?),
+            TypeDefKind::Map(key, value) => return block(self.tuple(&[*key, *value], false)?),
             TypeDefKind::Enum(_) | TypeDefKind::Flags(_) => return of_kind(Kind::Plain),
             kind @ (TypeDefKind::Stream(_) | TypeDefKind::Future(_) | TypeDefKind::Handle(_)) => {
                 return of_kind(Kind::Handle((self.handle)(kind).ok_or_else(unsupported)?));

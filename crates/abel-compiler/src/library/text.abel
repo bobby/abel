@@ -127,11 +127,10 @@
   (let [out (reduce (fn [out entry]
                       (match entry
                         (tuple key value)
-                          (write-text (write-value (write-text (write-value out key) " ") value)
-                                      ", ")))
+                          (write-text (write-value (write-text (write-value out key) " ") value) " ")))
                     (write-text out "{")
                     entries)]
-    (write-close out (= (count entries) 0) 2 "}")))
+    (write-close out (= (count entries) 0) 1 "}")))
 
 ;;; Syntax
 

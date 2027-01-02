@@ -71,12 +71,13 @@ impl<'a> Lowering<'a> {
     /// Lowers a program that is called through some of its definitions.
     pub fn program(state: &'a State, exports: &[DefId], naive: bool) -> Self {
         let mut this = Self::session(state, naive);
-        // The code that passes streams and futures to other components calls these.
+        // The code that passes streams, futures and maps to other components calls these.
         let reachable: BTreeSet<_> = exports.iter().flat_map(|id| state.reachable(*id)).collect();
-        let imports = reachable.into_iter().filter(|id| state.import(*id).is_some());
+        let items = reachable.iter().flat_map(|id| state.item_converters(*id));
+        let imports = reachable.iter().copied().filter(|id| state.import(*id).is_some());
         let callers = exports.iter().copied().chain(imports);
         let functions = callers.filter(|id| state.def(*id).class == Class::Function);
-        let used = functions.flat_map(|id| state.converters_of(state.signature(id)));
+        let used = functions.flat_map(|id| state.converters_of(state.signature(id))).chain(items);
         let mut roots = exports.to_vec();
         for id in used {
             if !roots.contains(&id) {

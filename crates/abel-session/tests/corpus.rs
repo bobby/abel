@@ -246,6 +246,7 @@ fn component_results(cases: &[Case], program: &str, results: &mut [String]) {
                 "is empty",
                 "it holds functions",
                 "use an `Array`",
+                "WIT only allows maps",
             ];
             assert!(reasons.iter().any(|reason| message.contains(reason)), "{message}");
             let name = message.split('`').nth(1).unwrap();
@@ -313,6 +314,12 @@ fn show(state: &State, ty: &Type, value: Option<&component::Val>) -> String {
                     call("array", items.iter().map(|v| show(state, &parts[0], Some(v))).collect())
                 }
                 V::Tuple(values) => call("tuple", tuple(parts, values)),
+                V::Map(entries) if entries.len() > 100 => panic!("too long to compare"),
+                V::Map(entries) => {
+                    let show =
+                        |(key, v): &(V, V)| tuple(parts, &[key.clone(), v.clone()]).join(" ");
+                    format!("{{{}}}", entries.iter().map(show).collect::<Vec<_>>().join(" "))
+                }
                 V::Option(None) => call("none", vec![]),
                 V::Option(some) => call("some", vec![show(state, &parts[0], some.as_deref())]),
                 V::Result(Ok(v)) => call("ok", vec![show(state, &parts[0], v.as_deref())]),

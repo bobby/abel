@@ -162,6 +162,7 @@
         items @(:items flow)
         all (array-count items)
         count (if (:single flow) (if (= status 0) 1 0) (s64 (quot result 16)))]
+    (channel-returned @(:room flow) all)
     (reset! (:room flow) (array))
     (when (> count 0)
       (channel-given items count)

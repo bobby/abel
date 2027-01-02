@@ -237,7 +237,7 @@ impl fmt::Display for Data {
                 if *hidden > 0 {
                     all.push(format!("#<{hidden} more>"));
                 }
-                write!(f, "{{{}}}", all.join(", "))
+                write!(f, "{{{}}}", all.join(" "))
             }
             Data::Keyword(name) => {
                 let text = format!(":{name}");

@@ -33,6 +33,24 @@
     (is (ok? (json/read (str (apply-times "[" 100) (apply-times "]" 100)))))
     (is (err? (json/read (apply-times "[" 100000))))))
 
+(deftest plain-parts-and-escapes
+  (doseq [text ["\"\\\"\"" "\"\\\\\"" "\"\\\"\\\\\\n\"" "\"ab\\\"\"" "\"\\\"ab\"" "\"ab\\\\cd\\\"ef\\ngh\""
+                "\"\\u0000a\\u001f\"" "\"🍵\\n🍵\\\"æ\"" "{\"\":\"\",\"a\\\"b\":\"c\\\\\"}"]]
+    (is (= (ok text) (again text))))
+  (testing "every character below 128"
+    (let [all (into-array (map char (range 128)))
+          text (chars->string all)]
+      (is (= (ok (json/text text)) (json/read (json/write text))))))
+  (testing "where a problem is"
+    (doseq [(tuple text at message)
+              [(tuple "\"abc" 4 "this string has no end") (tuple "\"" 1 "this string has no end")
+               (tuple "\"ab\ncd\"" 3 "this string has no end")
+               (tuple "\"a\\nbc\td\"" 6 "this string has no end")
+               (tuple "\"ab\\x\"" 5 "there is no such escape")
+               (tuple "\"ab\\" 5 "there is no such escape")
+               (tuple "[\"ab\" \"c\"]" 6 "expected `,` or `]`")]]
+      (is (= (err (json/->Problem (str "byte " at) message)) (json/read text))))))
+
 (defn ^:private apply-times ^string [^string text ^s64 count]
   (loop [all "" left count] (if (= left 0) all (recur (str all text) (- left 1)))))
 
@@ -113,6 +131,10 @@
 (deftest the-last-of-several-fields-counts
   (is (= (ok 2) (decode "{\"a\":1,\"a\":2}"
                         (fn [^json/Json json] (json/field json "a" json/as-int))))))
+
+(deftest the-place-in-a-list
+  (is (= (err (json/->Problem "[1][0]" "expected a whole number"))
+         (decode "[[1],[null,2],[\"x\"]]" (json/as-vec (json/as-vec json/as-int))))))
 
 ;; The conversions for a record that WIT defines.
 (json/defjson clock/instant [^s64 seconds ^u32 nanoseconds])

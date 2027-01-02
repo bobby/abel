@@ -132,6 +132,7 @@ impl Names {
             TypeDefKind::List(item) => format!("list<{}>", all(&[*item])?),
             TypeDefKind::Option(some) => format!("option<{}>", all(&[*some])?),
             TypeDefKind::Tuple(tuple) => format!("tuple<{}>", all(&tuple.types)?),
+            TypeDefKind::Map(key, value) => format!("map<{}>", all(&[*key, *value])?),
             TypeDefKind::Result(result) => match (result.ok, result.err) {
                 (None, None) => "result".into(),
                 (Some(ok), None) => format!("result<{}>", all(&[ok])?),

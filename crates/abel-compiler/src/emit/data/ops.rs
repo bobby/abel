@@ -153,11 +153,15 @@ impl Emitter<'_> {
                     slots[0].iter().for_each(|slot| word(body, slot));
                 }
             }
-            Op::ChannelGiven | Op::ChannelTaken => {
+            Op::ChannelGiven | Op::ChannelReturned | Op::ChannelTaken => {
                 let item = item.as_ref().unwrap();
                 let is_taken = op == Op::ChannelTaken;
-                if self.state.has_handle(item) {
-                    let how = if is_taken { Convert::Take } else { Convert::Given };
+                let (how, converts) = match op {
+                    Op::ChannelReturned => (Convert::Return, self.state.has_map(item)),
+                    _ if is_taken => (Convert::Take, self.state.has_handle(item)),
+                    _ => (Convert::Given, self.state.has_handle(item)),
+                };
+                if converts {
                     let [array, count] = [(); 2].map(|()| body.new_local(ValType::I32));
                     word(body, &slots[0][0]);
                     body.push(I::LocalSet(array));
