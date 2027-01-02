@@ -1,9 +1,9 @@
 //! The `abel` command.
 
-mod events;
 mod fmt;
 mod lint;
 mod listen;
+mod mcp;
 mod repl;
 mod serve;
 mod sizes;
@@ -46,8 +46,34 @@ enum Command {
             default_missing_value = serve::ADDRESS
         )]
         serve: Option<String>,
+        /// Write what happens to `.abel/sessions`
+        #[arg(
+            long,
+            value_name = "WHAT",
+            num_args = 0..=1,
+            require_equals = true,
+            default_missing_value = "events"
+        )]
+        log: Option<repl::Log>,
         #[command(flatten)]
         access: Access,
+    },
+    /// Let an agent use a session, as an MCP server over standard input and output. It is the session
+    /// of `abel repl --listen` in this project, or else a new one that has what the flags give
+    Mcp {
+        #[command(flatten)]
+        access: Access,
+    },
+    /// Show what happened in a session that wrote a log, by default the last one
+    Log {
+        /// A directory in `.abel/sessions`
+        session: Option<PathBuf>,
+    },
+    /// Do again what a session did that wrote a log with `--log=effects`, by default the last one,
+    /// without reaching anything outside. At a terminal, a prompt follows
+    Replay {
+        /// A directory in `.abel/sessions`
+        session: Option<PathBuf>,
     },
     /// Run a source file, a component, or the current project
     Run {
@@ -124,7 +150,7 @@ enum Command {
 }
 
 /// What programs can use besides the standard streams, clocks and random values.
-#[derive(clap::Args)]
+#[derive(Clone, clap::Args)]
 #[command(next_help_heading = "Access")]
 struct Access {
     /// A directory that programs can read and change, with everything in it. They can know it
@@ -196,9 +222,12 @@ fn main() -> ExitCode {
 
 fn run(command: Command) -> Result<ExitCode> {
     match command {
-        Command::Repl { listen, serve, access } => {
-            return repl::run(&access, listen.as_deref(), serve.as_deref());
+        Command::Repl { listen, serve, log, access } => {
+            return repl::run(&access, listen.as_deref(), serve.as_deref(), log);
         }
+        Command::Mcp { access } => return mcp::run(access),
+        Command::Log { session } => return repl::show_log(session),
+        Command::Replay { session } => return repl::replay(session),
         Command::Test { file, filter, access } => {
             return test::run(file.as_deref(), &filter, &access);
         }
@@ -309,12 +338,15 @@ fn arguments(file: Option<&Path>, args: Vec<String>) -> Vec<String> {
 }
 
 /// Says which flags allow what was denied since the last time.
-fn hints(grants: &wasi::Grants) -> Vec<String> {
-    let hint = |access| match access {
+fn hints(grants: &wasi::Grants) -> Vec<&'static str> {
+    grants.denied.take().into_iter().map(hint).collect()
+}
+
+fn hint(access: wasi::Access) -> &'static str {
+    match access {
         wasi::Access::Http => "note: an HTTP request was denied; `--http` allows them",
         wasi::Access::Net => "note: the use of the network was denied; `--net` allows it",
-    };
-    grants.denied.take().into_iter().map(|access| hint(access).to_owned()).collect()
+    }
 }
 
 /// Uses a component, or what a source file or the current project is compiled to.

@@ -177,7 +177,9 @@ fn files_are_loaded_again() {
     let mut client = session.connect();
     let changed = "(ns shop)\n(defn quadruple [n] (double (double n)))\n(defn double [n] (* 2 n))";
     let answer = client.ask(json!({"op": "load", "file": "src/shop.abel", "text": changed}));
-    assert_eq!(answer, [json!({"done": true, "ok": true, "namespace": "shop"})]);
+    let revision = &answer[0]["revision"];
+    let expected = json!({"done": true, "ok": true, "namespace": "shop", "revision": revision});
+    assert_eq!(answer, [expected]);
     assert_eq!(client.eval("(quadruple 2)")[0]["value"], "8");
     let answer = client
         .ask(json!({"op": "load", "file": "src/shop.abel", "text": "(ns shop) (defn a [] b)"}));
@@ -256,4 +258,117 @@ fn a_new_namespace_starts_with_its_form() {
     let last = client.ask(request("; Prices.\n(ns shop) (def price 3)")).pop().unwrap();
     assert_eq!((&last["ok"], &last["namespace"]), (&json!(true), &json!("shop")));
     assert_eq!(client.ask(request("price"))[0]["value"], "3");
+}
+
+/// Clients that subscribe learn what others do, and can go on where they were.
+#[test]
+fn subscribers_hear_everything() {
+    let session = Session::new(&[], &[]);
+    let (mut watcher, mut other) = (session.connect(), session.connect());
+    other.eval("(def x 1)");
+    let next = |client: &mut Client| {
+        let mut line = String::new();
+        client.lines.read_line(&mut line).unwrap();
+        serde_json::from_str::<Value>(&line).unwrap()
+    };
+    let answer = watcher.ask(json!({"op": "subscribe", "after": 0})).remove(0);
+    assert_eq!((&answer["done"], &answer["complete"]), (&json!(true), &json!(true)));
+    let own = &answer["client"];
+    let submitted = next(&mut watcher);
+    assert_eq!((&submitted["submitted"], &submitted["line"]), (&json!("(def x 1)"), &json!(1)));
+    assert!(submitted["client"].is_u64() && submitted["client"] != *own);
+    assert_eq!(next(&mut watcher)["defined"], "x");
+    let done = next(&mut watcher);
+    assert_eq!((&done["done"], &done["revision"]), (&json!(true), &answer["revision"]));
+    let last = done["position"].as_u64().unwrap();
+    assert_eq!(last, answer["last"]);
+
+    // Someone who doesn't subscribe hears nothing of it.
+    watcher.send(json!({"op": "eval", "text": "(println 5)"}));
+    let mine = [next(&mut watcher), next(&mut watcher), next(&mut watcher), next(&mut watcher)];
+    assert!(mine.iter().all(|message| message["id"] == watcher.count), "{mine:?}");
+    assert_eq!((&mine[0]["submitted"], &mine[1]["out"]), (&json!("(println 5)"), &json!("5\n")));
+    assert_eq!(other.eval("(+ x 1)"), [json!({"value": "2", "type": "s64"})]);
+
+    // Definitions that someone else changed meanwhile aren't overwritten.
+    let revision = &answer["revision"];
+    other.eval("(def x 2)");
+    let request = json!({"op": "eval", "text": "(def x 3)", "expected": revision});
+    let refused = other.ask(request).remove(0);
+    assert_eq!((&refused["ok"], refused["problem"].is_string()), (&json!(false), true));
+    assert_eq!(other.eval("x")[0]["value"], "2");
+
+    drop(watcher);
+    let mut watcher = session.connect();
+    watcher.ask(json!({"op": "subscribe", "after": last}));
+    let again = next(&mut watcher);
+    assert_eq!((&again["submitted"], &again["client"]), (&json!("(println 5)"), own));
+}
+
+/// The log of a killed session can be read, and says what was running.
+#[test]
+fn killed_sessions_leave_a_log() {
+    let mut session = Session::new(&[], &["--log"]);
+    let mut client = session.connect();
+    client.eval("(println \"on\") (def x 41)");
+    client
+        .send(json!({"op": "eval", "text": "(inc x) (loop [i 0] (if (< i 0) i (recur (inc i))))"}));
+    let mut line = String::new();
+    client.lines.read_line(&mut line).unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    session.kill();
+    let shown = std::process::Command::new(env!("CARGO_BIN_EXE_abel"))
+        .arg("log")
+        .current_dir(session.directory.path())
+        .output()
+        .unwrap();
+    let expected = "user=> (println \"on\")
+on
+unit
+user=> (def x 41)
+; x : s64
+user=> (inc x)
+42
+user=> (loop [i 0] (if (< i 0) i (recur (inc i))))
+; The session ended while this ran. It may have had effects.
+";
+    assert_eq!(String::from_utf8(shown.stdout).unwrap(), expected);
+}
+
+#[test]
+fn editors_can_build() {
+    let session = Session::new(SHOP, &[]);
+    let mut client = session.connect();
+    client.eval("(ns shop (:require [abel.time :as t])) (defn triple [n] (* 3 n))");
+    let built = client.ask(json!({"op": "build"})).remove(0);
+    assert_eq!((&built["ok"], &built["only-here"]), (&json!(true), &json!(["shop/triple"])));
+    client.eval("(defn ^:export f ^s64 [] 1) (def start (t/now))");
+    let built = client.ask(json!({"op": "build"})).remove(0);
+    assert_eq!((&built["ok"], &built["size"]), (&json!(false), &json!(null)));
+    let message = built["problems"][0]["message"].as_str().unwrap();
+    assert!(message.contains("`start` can't use an import"), "{message}");
+}
+
+#[test]
+fn editors_can_go_back() {
+    let session = Session::new(SHOP, &[]);
+    let (mut client, mut other) = (session.connect(), session.connect());
+    client.eval("(def n (atom 1))");
+    other.eval("1");
+    client.eval("(reset! n 2)");
+    let moved = client.ask(json!({"op": "undo"})).remove(0);
+    assert_eq!(moved["undone"], json!(["(reset! n 2)"]));
+    assert_eq!((&moved["branch"], &moved["back"]), (&json!(2), &json!(1)));
+    // The other one has moved too. Since it didn't subscribe, it hears nothing that it may not know.
+    assert_eq!(other.eval("@n"), client.eval("@n"));
+    assert_eq!(client.eval("@n")[0]["value"], "1");
+    client.ask(json!({"op": "fork"}));
+    client.eval("(reset! n 5)");
+    assert_eq!(other.eval("@n")[0]["value"], "1");
+    let all = client.ask(json!({"op": "branches"})).remove(0);
+    let current = |one: &Value| one["current"] == true;
+    let found = all["branches"].as_array().unwrap().iter().find(|one| current(one)).unwrap();
+    assert_eq!((&found["branch"], &found["clients"]), (&json!(3), &json!(1)));
+    let problem = client.ask(json!({"op": "switch"})).remove(0);
+    assert_eq!(problem["problem"], "`branch` must be a number");
 }

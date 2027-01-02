@@ -2,12 +2,15 @@
 
 use abel_compiler::{Compiler, NoLoader};
 use abel_session::wasi::Directory;
-use abel_session::{MacroHost, Program, Session};
-use abel_syntax::read_all;
+use abel_session::{MacroHost, Program};
 use abel_wit::Packages;
 use std::path::Path;
 use tempfile::TempDir;
 use wasmtime::component::Val;
+
+mod again;
+
+use again::Again;
 
 const REQUIRE: &str = "(ns user (:require [abel.fs :as fs] [\"wasi:filesystem/types\" :as wasi]))
 (defn problem ^string [^fs/Error error] (str (:path error) \": \" (:reason error)))
@@ -135,22 +138,9 @@ fn before(case: &str, root: &TempDir) {
 #[test]
 fn a_session_uses_files() {
     let (root, given) = directories();
-    let options =
-        abel_compiler::emit::Options { checked: true, fault: None, names: false, naive: false };
-    let mut session = Session::with_options(Box::new(NoLoader), Packages::wasi(), options).unwrap();
+    let mut session = Again::new(Packages::wasi());
     session.host().grants.dirs = given;
-    let mut eval = |text: &str| {
-        let file = session.compiler.sources.add("test", text);
-        let mut last = String::new();
-        for form in read_all(file, text).unwrap() {
-            last = match session.eval(&form) {
-                Ok(found) => found.typed(),
-                Err(error) => error.render(&session.compiler.sources, false),
-            };
-            session.check_memory().unwrap_or_else(|e| panic!("{text}: {e}"));
-        }
-        last
-    };
+    let mut eval = |text: &str| session.eval(text).unwrap_or_else(|error| error);
     eval(REQUIRE);
     for (text, expected) in CASES {
         before(text, &root);

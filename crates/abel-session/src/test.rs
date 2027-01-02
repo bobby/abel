@@ -50,7 +50,7 @@ impl Session {
         // It is in an atom.
         let value = self.kept(failures).data;
         let [Data::Items(_, found, _, hidden)] = value.parts() else { return Vec::new() };
-        if found.is_empty() {
+        if !self.takes_failures(!found.is_empty()) {
             return Vec::new();
         }
         let mut all: Vec<_> = found.iter().map(|failure| self.failure(failure)).collect();

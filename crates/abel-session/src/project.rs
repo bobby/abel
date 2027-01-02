@@ -1,3 +1,5 @@
+use crate::journal::Bytes;
+use crate::packed::{Packed, Tree};
 use crate::{Host, MacroHost, Session};
 use abel_compiler::{Compiler, Loader};
 use abel_syntax::{Diagnostic, Form, Kind, Sources, Span, read_all, read_one};
@@ -30,6 +32,10 @@ pub struct Project {
     pub packages: Packages,
     /// Their names and contents.
     components: Vec<(String, Vec<u8>)>,
+    /// Where the packages are from, and the world that was chosen.
+    wit: Vec<PathBuf>,
+    other_wit: Vec<(String, Vec<PathBuf>)>,
+    world: Option<String>,
     /// What editors have that isn't saved.
     pub unsaved: Unsaved,
 }
@@ -214,6 +220,9 @@ impl Project {
             finds_tests: false,
             packages,
             components,
+            wit: own.wit.clone(),
+            other_wit: wit,
+            world: own.world.map(|(name, _)| name),
             unsaved: Unsaved::default(),
         };
         project.check_namespaces().map_err(Diagnostic::new)?;
@@ -263,6 +272,29 @@ impl Project {
             host.add(name, bytes).map_err(|e| e.context(name.clone()))?;
         }
         Ok(())
+    }
+
+    /// What a session needs of it besides the text of namespaces.
+    pub fn pack(&self) -> std::io::Result<Packed> {
+        let trees = |paths: &[PathBuf]| -> std::io::Result<Vec<Tree>> {
+            paths.iter().map(|path| Tree::read(path)).collect()
+        };
+        let own = self.paths.iter().chain(&self.test_paths).map(|path| (path, false));
+        let others = self.dependencies.iter().flat_map(|found| &found.paths);
+        let paths = own.chain(others.map(|path| (path, true)));
+        let other_wit = self.other_wit.iter();
+        let components = self.components.iter();
+        Ok(Packed {
+            paths: paths.map(|(path, is_other)| (shown(&self.root, path), is_other)).collect(),
+            wit: trees(&self.wit)?,
+            other_wit: other_wit
+                .map(|(name, paths)| Ok((name.clone(), trees(paths)?)))
+                .collect::<std::io::Result<_>>()?,
+            components: components
+                .map(|(name, bytes)| (name.clone(), Bytes(bytes.clone())))
+                .collect(),
+            world: self.world.clone(),
+        })
     }
 
     /// Every namespace that the source paths contain, in a fixed order.

@@ -7,6 +7,7 @@ use self::syntax::*;
 pub(crate) use self::syntax::{def_name, export_mark, head, implementations, is_definition};
 use crate::DefId;
 use crate::derive::READ;
+use crate::emit::Options;
 use crate::expand::{
     Expansion, Macros, NoMacros, explain_expansion, explain_result, macro_function,
 };
@@ -80,10 +81,23 @@ pub struct Unit {
     pub replaced: Vec<(u32, Type)>,
 }
 
+impl Unit {
+    /// Whether there is nothing to run and no code to add.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.functions.is_empty()
+            && self.values.is_empty()
+            && self.replaced.is_empty()
+            && self.entry.is_none()
+            && self.last.is_none()
+            && self.modules.is_empty()
+    }
+}
+
 /// The definitions and current namespace at some time.
-pub struct Saved {
-    state: State,
-    namespace: String,
+#[derive(Clone)]
+pub(crate) struct Saved {
+    pub(crate) state: State,
+    pub(crate) namespace: String,
 }
 
 pub struct Compiler {
@@ -115,6 +129,9 @@ pub struct Compiler {
     previous: HashMap<DefId, TypeId>,
     /// Runs macros.
     pub macros: Box<dyn Macros>,
+    /// Choices for the code of sessions.
+    pub options: Options,
+    pub(crate) history: crate::patch::History,
     /// Where the current change uses macros.
     pub(crate) expansions: Vec<Expansion>,
     pub(crate) expansion_count: Cell<u32>,
@@ -202,6 +219,8 @@ impl Compiler {
             rechecking: false,
             previous: HashMap::new(),
             macros: Box::new(NoMacros),
+            options: Options::default(),
+            history: Default::default(),
             expansions: Vec::new(),
             expansion_count: Cell::new(0),
             stale: BTreeSet::new(),
@@ -220,28 +239,14 @@ impl Compiler {
         self.loader = loader;
     }
 
-    /// What `restore` needs to undo later changes.
-    pub fn save(&self) -> Saved {
+    /// What is needed to undo later changes.
+    pub(crate) fn save(&self) -> Saved {
         Saved { state: self.state.clone(), namespace: self.namespace.clone() }
     }
 
-    /// Undoes the change that made `unit`, for when running it failed. Returns the
-    /// functions whose old code must be put back.
-    pub fn restore(&mut self, saved: Saved, unit: &Unit) -> Unit {
+    /// Undoes changes that no session has seen.
+    pub(crate) fn restore(&mut self, saved: Saved) {
         (self.state, self.namespace) = (saved.state, saved.namespace);
-        let existed = |id: &DefId| {
-            self.state.defs.get(id.0 as usize).is_some_and(|d| d.class == Class::Function)
-        };
-        let functions = unit.functions.iter().copied().filter(existed).collect();
-        Unit { functions, ..Unit::default() }
-    }
-
-    /// Keeps those values that belong to the library, although the change that used them first
-    /// is undone: tasks that go on can use them.
-    pub fn keep_values(&mut self, done: &[DefId]) {
-        let existed = |id: &DefId| (id.0 as usize) < self.state.defs.len();
-        let values = done.iter().copied().filter(|id| existed(id) && self.state.is_library(*id));
-        self.state.installed.extend(values.collect::<Vec<_>>());
     }
 
     pub fn namespace(&self) -> &str {
@@ -249,7 +254,7 @@ impl Compiler {
     }
 
     /// Table slots allocated so far.
-    pub fn slots(&self) -> u32 {
+    pub(crate) fn slots(&self) -> u32 {
         self.slots
     }
 
@@ -259,7 +264,7 @@ impl Compiler {
     }
 
     /// Allocates slots for a module's own functions.
-    pub fn reserve_slots(&mut self, count: u32) {
+    pub(crate) fn reserve_slots(&mut self, count: u32) {
         self.slots += count;
     }
 
@@ -288,7 +293,7 @@ impl Compiler {
                 Ok(std::mem::take(&mut self.unit))
             }
             Err(mut diagnostics) => {
-                self.restore(saved, &Unit::default());
+                self.restore(saved);
                 for diagnostic in &mut diagnostics {
                     explain_expansion(diagnostic, &self.expansions);
                 }

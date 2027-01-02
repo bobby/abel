@@ -5,9 +5,9 @@
 //! counted in instructions, not in time, so the limit is the same on every computer.
 
 use crate::prelude;
+use crate::read::bits;
 use crate::syntax::{Known, Problem, Reader, Tree};
 use crate::trap::explain;
-use crate::value::bits;
 use abel_compiler::emit::{self, Output, REALLOC};
 use abel_compiler::ir::Code;
 use abel_compiler::{Con, DefId, Failure, Macros, State, Type};
@@ -42,7 +42,7 @@ struct Compiled {
 
 /// The memory of a macro while its arguments are written.
 struct Writer<'a> {
-    known: Known<'a>,
+    known: Known<'a, State>,
     store: &'a mut Store<StoreLimits>,
     memory: Memory,
     allocate: TypedFunc<(u32, u32, u32, u32), u32>,

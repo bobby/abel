@@ -33,13 +33,16 @@ struct Session {
     output: BufReader<ChildStdout>,
     port: u16,
     editor: BufReader<TcpStream>,
-    _directory: tempfile::TempDir,
+    directory: tempfile::TempDir,
 }
 
 impl Drop for Session {
     fn drop(&mut self) {
         let _ = self.process.kill();
         let _ = self.process.wait();
+        if !std::thread::panicking() {
+            self.replay();
+        }
     }
 }
 
@@ -50,7 +53,7 @@ impl Session {
         std::fs::write(directory.path().join("abel.edn"), "{:paths [\"src\"]}").unwrap();
         std::fs::write(directory.path().join("src/app.abel"), app).unwrap();
         let mut process = Command::new(env!("CARGO_BIN_EXE_abel"))
-            .args(["repl", "--serve", "0", "--listen"])
+            .args(["repl", "--serve", "0", "--listen", "--log=effects"])
             .current_dir(directory.path())
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -65,9 +68,19 @@ impl Session {
         let stream = TcpStream::connect(file["address"].as_str().unwrap()).unwrap();
         stream.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
         let editor = BufReader::new(stream);
-        let mut session = Self { process, output, port, editor, _directory: directory };
+        let mut session = Self { process, output, port, editor, directory };
         session.ask(json!({ "op": "hello", "token": file["token"] }));
         session
+    }
+
+    /// Does all of it again without the server. The process was killed, so the log can end anywhere.
+    fn replay(&self) {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_abel"));
+        let replay = command.arg("replay").current_dir(self.directory.path());
+        let found = replay.stdin(Stdio::null()).output().unwrap();
+        let text = [found.stdout, found.stderr].map(|text| String::from_utf8(text).unwrap());
+        assert!(found.status.success(), "{}", text.concat());
+        assert!(text[0].contains("with the same results."), "{}", text.concat());
     }
 
     fn ask(&mut self, request: Value) -> Vec<Value> {
@@ -205,4 +218,54 @@ fn many_requests_leave_nothing() {
     let handles = memory[0]["handles"].as_array().unwrap();
     let count: u64 = handles.iter().map(|all| all["count"].as_u64().unwrap()).sum();
     assert!(count < 200, "{count} streams and futures are open");
+}
+
+/// Requests go to the handler of the branch that is used, also after going back and forth.
+#[test]
+fn undone_handlers_answer_no_more() {
+    let app = "(ns app (:require [abel.http :as http]))
+        (def count (atom 0))
+        (defn ^:http-handler handle [request] (http/response (str \"old \" (swap! count inc))))";
+    let mut session = Session::new(app);
+    assert_eq!(session.get("/"), (200, "old 1".into()));
+    session.eval(
+        "(defn ^:http-handler handle [request] (http/response (str \"new \" (swap! count inc))))",
+    );
+    assert_eq!(session.get("/"), (200, "new 2".into()));
+    let undone = session.ask(json!({"op": "undo"})).pop().unwrap();
+    assert_eq!((&undone["branch"], &undone["back"]), (&json!(2), &json!(1)), "{undone}");
+    // The request before the form that was undone is in memory, and the one after it isn't.
+    assert_eq!(session.get("/"), (200, "old 2".into()));
+    session.ask(json!({"op": "switch", "branch": 1}));
+    assert_eq!(session.get("/"), (200, "new 3".into()));
+    session.ask(json!({"op": "switch", "branch": 2}));
+    assert_eq!(session.get("/"), (200, "old 3".into()));
+    session.eval("(defn ^:http-handler handle [request] (http/response \"newest\"))");
+    assert_eq!(session.get("/"), (200, "newest".into()));
+}
+
+/// A request that is being answered waits while its branch is paused.
+#[test]
+fn requests_wait_for_their_branch() {
+    let app = "(ns app (:require [abel.http :as http] [abel.time :as t]))
+        (def started (atom 0))
+        (defn ^:http-handler handle [^http/Request _request]
+          (swap! started inc) (t/sleep (t/ms 1500)) (http/response \"late\"))";
+    let mut session = Session::new(app);
+    session.eval("(+ 1 2)");
+    std::thread::scope(|scope| {
+        let port = session.port;
+        let answer = scope.spawn(move || request(port, "/", ""));
+        while session.eval("@started")[0]["value"] != "1" {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let moved = session.ask(json!({"op": "undo"})).pop().unwrap();
+        // The library can have one of its own for the request.
+        assert!(moved["lost"]["tasks"].as_u64() >= Some(1), "{moved}");
+        // This is longer than the handler sleeps.
+        std::thread::sleep(Duration::from_millis(2000));
+        assert!(!answer.is_finished());
+        session.ask(json!({"op": "switch", "branch": moved["back"]}));
+        assert_eq!(answer.join().unwrap(), (200, "late".into()));
+    });
 }

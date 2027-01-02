@@ -115,12 +115,12 @@ impl Check<'_> {
                 let rest = missing.split_off(fields.len());
                 let value = match first {
                     Type::Con(con, _) => {
-                        let name = self.layouts.state.case_name(con, case);
+                        let name = self.layouts.types.case_name(con, case);
                         match con {
-                            _ if self.layouts.state.is_library_type(first, "Keyword") => "_".into(),
+                            _ if self.layouts.types.is_library_type(first, "Keyword") => "_".into(),
                             // Named fields are clearer, and only some matter.
                             Con::Named(_) if name.starts_with("->") => {
-                                let fields = self.layouts.state.record(first).unwrap();
+                                let fields = self.layouts.types.record(first).unwrap();
                                 let shown: Vec<_> = (fields.iter().zip(&missing))
                                     .filter(|(_, value)| *value != "_")
                                     .map(|(field, value)| format!(":{} {value}", field.name))

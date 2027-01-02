@@ -1,9 +1,7 @@
 //! Resources of a component that is written in Rust, or of the host.
 
-use abel_compiler::emit::Options;
 use abel_compiler::{Compiler, NoLoader};
-use abel_session::{Error, Host, MacroHost, Session};
-use abel_syntax::read_all;
+use abel_session::{Error, Host, MacroHost, Restart, Session};
 use abel_wit::Packages;
 use std::path::Path;
 use std::process::Command;
@@ -13,6 +11,10 @@ use std::time::Duration;
 use wasmtime::component::{FutureReader, Linker, Resource, ResourceType};
 use wasmtime::{Engine, ResourceLimiter, Store, StoreContextMut};
 use wit_component::ComponentEncoder;
+
+mod again;
+
+use again::Again;
 
 const WIT: &str = include_str!("../../../tests/components/things/wit/things.wit");
 const APP: &str = include_str!("resources/app.abel");
@@ -108,7 +110,7 @@ fn resources_between_components() {
     let engine = Engine::default();
     let mut host = Host::new(&engine);
     host.add("things", &THINGS).unwrap();
-    let component = host.join(&build("app", APP).unwrap_or_else(|e| panic!("{e}"))).unwrap();
+    let component = host.join(Some(&build("app", APP).unwrap_or_else(|e| panic!("{e}")))).unwrap();
     let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
     runtime.block_on(async {
         let mut failures = Vec::new();
@@ -155,7 +157,7 @@ fn resources_leave_no_memory_behind() {
     let engine = Engine::default();
     let mut host = Host::new(&engine);
     host.add("things", &THINGS).unwrap();
-    let component = host.join(&build("app", APP).unwrap_or_else(|e| panic!("{e}"))).unwrap();
+    let component = host.join(Some(&build("app", APP).unwrap_or_else(|e| panic!("{e}")))).unwrap();
     let grown = |number: usize| {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
         runtime.block_on(async {
@@ -193,10 +195,9 @@ fn resources_leave_no_memory_behind() {
     });
 }
 
-fn session() -> Session {
+fn session() -> Again {
     let packages = Packages::parse(WIT, None).unwrap();
-    let options = Options { checked: true, fault: None, names: false, naive: false };
-    let mut session = Session::with_options(Box::new(NoLoader), packages, options).unwrap();
+    let mut session = Again::new(packages);
     session.host().add("things", &THINGS).unwrap();
     session
 }
@@ -205,17 +206,8 @@ fn show(session: &Session, error: &Error) -> String {
     error.render(&session.compiler.sources, false)
 }
 
-fn eval(session: &mut Session, text: &str) -> Result<String, String> {
-    let file = session.compiler.sources.add("prompt", text);
-    let mut last = String::new();
-    for form in read_all(file, text).unwrap() {
-        match session.eval(&form) {
-            Ok(found) => last = found.typed(),
-            Err(error) => return Err(show(session, &error)),
-        }
-        session.check_memory().unwrap_or_else(|e| panic!("{text}: {e}"));
-    }
-    Ok(last)
+fn eval(session: &mut Again, text: &str) -> Result<String, String> {
+    session.eval(text)
 }
 
 #[test]
@@ -246,7 +238,7 @@ const REQUIRE: &str = "(ns user (:require [\"demo:things/things\" :as t]
                                          [\"demo:things/unsupported\" :as u]))";
 
 /// Forms, each with its result or a part of its error.
-fn check_forms(session: &mut Session, forms: &[(&str, Result<&str, &str>)]) {
+fn check_forms(session: &mut Again, forms: &[(&str, Result<&str, &str>)]) {
     for (form, expected) in forms {
         match (eval(session, form), expected) {
             (Ok(found), Ok(expected)) if *expected == found => {}
@@ -418,7 +410,7 @@ fn resources_of_a_program() {
     let mut host = Host::new(&engine);
     let program = build_with(COUNTING, "program", COUNTERS).unwrap_or_else(|e| panic!("{e}"));
     host.add("program", &program).unwrap();
-    let component = host.join(&rust("counting")).unwrap();
+    let component = host.join(Some(&rust("counting"))).unwrap();
     let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
     runtime.block_on(async {
         let mut failures = Vec::new();
@@ -454,8 +446,7 @@ fn resources_of_a_program() {
 #[test]
 fn resources_of_a_program_in_a_session() {
     let packages = Packages::parse(COUNTING, Some("program")).unwrap();
-    let options = Options { checked: true, fault: None, names: false, naive: false };
-    let session = &mut Session::with_options(Box::new(NoLoader), packages, options).unwrap();
+    let session = &mut Again::new(packages);
     session.load_file("app.abel", COUNTERS).unwrap_or_else(|e| panic!("{}", show(session, &e)));
     check_forms(
         session,
@@ -555,6 +546,9 @@ fn failures_lose_resources() {
             ("(t/count)", Ok("1 : u32")),
         ],
     );
+    let module = Some("demo:things/things@1.0.0".to_owned());
+    let lost = Restart { module, resources: 2, ..Restart::default() };
+    assert_eq!(session.take_restarts(), [lost]);
 }
 
 /// Files of the host, and how many it has dropped.
@@ -645,4 +639,76 @@ fn resources_of_the_host() {
     assert_eq!(dropped.load(SeqCst), 4);
     check_forms(session, &[("(def a 1)", Ok("a : s64"))]);
     assert_eq!(dropped.load(SeqCst), 5);
+}
+
+/// A copy of a session has its values, but not what components gave it. The original still does.
+#[test]
+fn copies_have_no_resources() {
+    let session = &mut session();
+    let make = [
+        (REQUIRE, Ok("in user")),
+        ("(def a (t/->item \"a\"))", Ok("a : item")),
+        ("(def n (atom 1))", Ok("n : (Atom s64)")),
+    ];
+    check_forms(session, &make);
+    let image = session.image();
+    assert_eq!(image.open().handles, 1);
+    let first = session.go_to(&image).unwrap();
+    session.check_memory().unwrap();
+    // The new resource has another number, so the old name doesn't mean it.
+    let copy = [
+        ("(def b (t/->item \"b\"))", Ok("b : item")),
+        ("(t/item.name a)", Err("this resource is gone")),
+        ("(t/item.name b)", Ok("\"b\" : string")),
+        ("(def a 1)", Ok("a : s64")),
+        ("(t/item.name b)", Ok("\"b\" : string")),
+        ("(reset! n 2)", Ok("2 : s64")),
+    ];
+    check_forms(session, &copy);
+    session.check_memory().unwrap();
+    let second = session.switch(first);
+    check_forms(session, &[("(t/item.name a)", Ok("\"a\" : string")), ("@n", Ok("1 : s64"))]);
+    session.check_memory().unwrap();
+    session.switch(second);
+    check_forms(session, &[("(t/item.name b)", Ok("\"b\" : string")), ("@n", Ok("2 : s64"))]);
+    session.check_memory().unwrap();
+}
+
+/// A session that goes back keeps the resources that it had then. Newer ones are dropped.
+#[test]
+fn going_back_keeps_resources() {
+    let session = &mut session();
+    let make = [
+        (REQUIRE, Ok("in user")),
+        ("(def a (t/->item \"a\"))", Ok("a : item")),
+        ("(def b (t/->item \"b\"))", Ok("b : item")),
+    ];
+    check_forms(session, &make);
+    let image = session.image();
+    // The new resource can get the number that `b` had.
+    let change = [
+        ("(def b 1)", Ok("b : s64")),
+        ("(def c (t/->item \"c\"))", Ok("c : item")),
+        ("(t/count)", Ok("2 : u32")),
+    ];
+    check_forms(session, &change);
+    let (first, lost) = session.go_back(&image).unwrap();
+    assert_eq!((lost.tasks, lost.handles), (0, 1));
+    session.check_memory().unwrap();
+    let after = [
+        ("(t/count)", Ok("1 : u32")),
+        ("(t/item.name a)", Ok("\"a\" : string")),
+        ("(def d (t/->item \"d\"))", Ok("d : item")),
+        ("(t/item.name b)", Err("this resource is gone")),
+        ("(t/count)", Ok("2 : u32")),
+    ];
+    check_forms(session, &after);
+    assert_eq!(session.take_restarts(), []);
+    let second = session.switch(first);
+    assert_eq!(session.take_restarts(), [Restart { resources: 2, ..Restart::default() }]);
+    let old = [("(t/item.name c)", Err("this resource is gone")), ("(t/count)", Ok("0 : u32"))];
+    check_forms(session, &old);
+    session.switch(second);
+    check_forms(session, &[("(t/item.name d)", Ok("\"d\" : string"))]);
+    assert_eq!(session.take_restarts(), []);
 }

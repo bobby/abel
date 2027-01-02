@@ -17,21 +17,76 @@ fn assertion(sources: &Sources, span: Span) -> Option<String> {
     }
 }
 
-/// Explains a trap, using the source position of the instruction that caused it.
-/// `find` returns the sites of the module with a given name.
+/// Why code stopped, and where. Saying that to people takes the definitions and their source, which
+/// whoever runs the code doesn't know.
+#[derive(Clone, Debug)]
+pub struct Trouble {
+    cause: Cause,
+    /// Where each function was that ran, innermost first, if that is known.
+    sites: Vec<Option<Site>>,
+}
+
+#[derive(Clone, Debug)]
+enum Cause {
+    /// An import failed, which says why.
+    Import(String, Vec<String>),
+    /// `?` found a failure at the prompt.
+    Stopped(String),
+    StackOverflow,
+    Interrupt,
+    /// Any other error, with its text. The first site says more, if it is known.
+    Other(String),
+}
+
+/// Explains a trap. `find` returns the sites of the module with a given name.
 pub fn explain<'a>(
     error: &wasmtime::Error,
     state: &State,
     sources: &Sources,
     find: impl Fn(Option<&str>) -> Option<&'a [Site]>,
 ) -> Diagnostic {
-    if let Some(ImportFailed { message, notes }) = error.downcast_ref() {
-        return notes.iter().fold(Diagnostic::new(message), |d, note| d.note(note));
+    Trouble::new(error, find).explain(state, sources)
+}
+
+impl Trouble {
+    pub fn new<'a>(
+        error: &wasmtime::Error,
+        find: impl Fn(Option<&str>) -> Option<&'a [Site]>,
+    ) -> Self {
+        let cause = match error.downcast_ref() {
+            _ if let Some(ImportFailed { message, notes }) = error.downcast_ref() => {
+                Cause::Import(message.clone(), notes.clone())
+            }
+            _ if let Some(stopped) = error.downcast_ref::<Stopped>() => {
+                Cause::Stopped(stopped.to_string())
+            }
+            Some(wasmtime::Trap::StackOverflow) => Cause::StackOverflow,
+            Some(wasmtime::Trap::Interrupt) => Cause::Interrupt,
+            _ => Cause::Other(format!("{error:#}")),
+        };
+        // Where it was says nothing about why.
+        let sites = match cause {
+            Cause::Interrupt => Vec::new(),
+            _ => sites(error, find),
+        };
+        Self { cause, sites }
     }
+
+    /// Explains it, using the source of the instruction that caused it.
+    pub fn explain(&self, state: &State, sources: &Sources) -> Diagnostic {
+        explain_cause(&self.cause, self.sites.iter().map(Option::as_ref), state, sources)
+    }
+}
+
+/// Finds what each function on the stack was doing.
+fn sites<'a>(
+    error: &wasmtime::Error,
+    find: impl Fn(Option<&str>) -> Option<&'a [Site]>,
+) -> Vec<Option<Site>> {
     let is_unreachable =
         matches!(error.downcast_ref(), Some(wasmtime::Trap::UnreachableCodeReached));
     let frames = error.downcast_ref::<WasmBacktrace>().map_or(&[][..], |b| b.frames());
-    let mut sites = frames.iter().map(|frame| {
+    let sites = frames.iter().map(|frame| {
         let sites = find(frame.module().name())?;
         let offset = frame.func_offset()? as u32;
         let mut own = sites.iter().filter(|s| s.function == frame.func_index());
@@ -41,13 +96,25 @@ pub fn explain<'a>(
                 .filter(|_| is_unreachable)
         })
     });
-    if let Some(stopped) = error.downcast_ref::<Stopped>() {
+    sites.map(|site| site.copied()).collect()
+}
+
+fn explain_cause<'a>(
+    cause: &Cause,
+    mut sites: impl Iterator<Item = Option<&'a Site>>,
+    state: &State,
+    sources: &Sources,
+) -> Diagnostic {
+    if let Cause::Import(message, notes) = cause {
+        return notes.iter().fold(Diagnostic::new(message), |d, note| d.note(note));
+    }
+    if let Cause::Stopped(message) = cause {
         // The library does this for the program's own code.
         let is_own = |span: &Span| !state.is_library_file(*span);
         let span = sites.flatten().filter_map(|site| site.span).find(is_own);
         return match span {
-            Some(span) => Diagnostic::at(span, stopped.to_string(), ""),
-            None => Diagnostic::new(stopped.to_string()),
+            Some(span) => Diagnostic::at(span, message, ""),
+            None => Diagnostic::new(message),
         };
     }
     let site = sites.next().flatten().map(|site| {
@@ -119,10 +186,10 @@ pub fn explain<'a>(
             None => Diagnostic::new(message),
         };
     }
-    match error.downcast_ref::<wasmtime::Trap>() {
-        Some(wasmtime::Trap::StackOverflow) => Diagnostic::new("stack overflow")
+    match cause {
+        Cause::StackOverflow => Diagnostic::new("stack overflow")
             .note("a call that isn't in tail position uses stack until it returns"),
-        Some(wasmtime::Trap::Interrupt) => Diagnostic::new("interrupted"),
-        _ => Diagnostic::new(format!("{error:#}")),
+        Cause::Interrupt => Diagnostic::new("interrupted"),
+        Cause::Import(text, _) | Cause::Stopped(text) | Cause::Other(text) => Diagnostic::new(text),
     }
 }

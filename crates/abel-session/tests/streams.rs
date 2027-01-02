@@ -1,13 +1,15 @@
 //! Streams and futures that go from one component to another, both written in Abel.
 
-use abel_compiler::emit::Options;
 use abel_compiler::{Compiler, NoLoader};
 use abel_session::{Error, Host, MacroHost, Session};
-use abel_syntax::read_all;
 use abel_wit::Packages;
 use std::time::Duration;
 use wasmtime::component::{Component, Linker};
 use wasmtime::{Config, Engine, Result, Store, StoreLimitsBuilder};
+
+mod again;
+
+use again::Again;
 
 const WIT: &str = include_str!("streams/streams.wit");
 const SOURCE: &str = include_str!("streams/source.abel");
@@ -36,7 +38,7 @@ impl App {
         let mut host = Host::new(&engine);
         let part = |world, text| build(world, text).unwrap_or_else(|e| panic!("{e}"));
         host.add("source", &part("provider", source)).unwrap();
-        let component = host.join(&part("app", app)).unwrap();
+        let component = host.join(Some(&part("app", app))).unwrap();
         Self { engine, component }
     }
 
@@ -184,10 +186,9 @@ fn streams_of_streams_arent_supported() {
 }
 
 /// A session with the component that `SOURCE` makes.
-fn session() -> Session {
+fn session() -> Again {
     let packages = Packages::parse(WIT, None).unwrap();
-    let options = Options { checked: true, fault: None, names: false, naive: false };
-    let mut session = Session::with_options(Box::new(NoLoader), packages, options).unwrap();
+    let mut session = Again::new(packages);
     session.host().add("source", &build("provider", SOURCE).unwrap()).unwrap();
     session.load_file("app.abel", APP).unwrap_or_else(|e| panic!("{}", show(&session, &e)));
     session
@@ -197,17 +198,8 @@ fn show(session: &Session, error: &Error) -> String {
     error.render(&session.compiler.sources, false)
 }
 
-fn eval(session: &mut Session, text: &str) -> std::result::Result<String, String> {
-    let file = session.compiler.sources.add("prompt", text);
-    let mut last = String::new();
-    for form in read_all(file, text).unwrap() {
-        match session.eval(&form) {
-            Ok(found) => last = found.typed(),
-            Err(error) => return Err(show(session, &error)),
-        }
-        session.check_memory().unwrap_or_else(|e| panic!("{text}: {e}"));
-    }
-    Ok(last)
+fn eval(session: &mut Again, text: &str) -> std::result::Result<String, String> {
+    session.eval(text)
 }
 
 #[test]
@@ -229,7 +221,7 @@ fn streams_in_a_session() {
 const REQUIRE: &str = "(ns user (:require [\"demo:streams/source\" :as s]))";
 
 /// Forms, each with its result or a part of its error.
-fn check_forms(session: &mut Session, forms: &[(&str, std::result::Result<&str, &str>)]) {
+fn check_forms(session: &mut Again, forms: &[(&str, std::result::Result<&str, &str>)]) {
     for (form, expected) in forms {
         match (eval(session, form), expected) {
             (Ok(found), Ok(expected)) if *expected == found => {}
@@ -267,6 +259,84 @@ fn a_session_holds_streams() {
             ("(read! numbers)", Ok("(none) : (Option (Array u32))")),
         ],
     );
+}
+
+/// A copy can't read what the original reads, and doesn't disturb it.
+#[test]
+fn copies_have_no_streams() {
+    let session = &mut session();
+    let make = [
+        (REQUIRE, Ok("in user")),
+        ("(def numbers (s/count-up 6))", Ok("numbers : (Reader u32)")),
+        ("(read! numbers 1)", Ok("(some (array 0)) : (Option (Array u32))")),
+        ("(def waits (spawn (await (s/never))))", Ok("waits : (Task string)")),
+    ];
+    check_forms(session, &make);
+    let image = session.image();
+    assert!(image.open().handles >= 1);
+    assert_eq!(image.open().tasks, 1);
+    let first = session.go_to(&image).unwrap();
+    session.check_memory().unwrap();
+    assert!(!session.has_tasks());
+    let copy = [
+        ("(read! numbers 1)", Err("is gone")),
+        ("(def others (s/count-up 2))", Ok("others : (Reader u32)")),
+        ("(read! others 1)", Ok("(some (array 0)) : (Option (Array u32))")),
+    ];
+    check_forms(session, &copy);
+    let second = session.switch(first);
+    assert!(session.has_tasks());
+    check_forms(session, &[("(read! numbers 1)", Ok("(some (array 1)) : (Option (Array u32))"))]);
+    session.switch(second);
+    check_forms(session, &[("(read! others 1)", Ok("(some (array 1)) : (Option (Array u32))"))]);
+    session.check_memory().unwrap();
+}
+
+/// A session that goes back can read on, but what was read since is gone.
+#[test]
+fn going_back_keeps_streams() {
+    let session = &mut session();
+    let make = [
+        (REQUIRE, Ok("in user")),
+        ("(def numbers (s/count-up 6))", Ok("numbers : (Reader u32)")),
+        ("(def few (s/count-up 2))", Ok("few : (Reader u32)")),
+        ("(def text (s/later \"x\"))", Ok("text : (Future string)")),
+        ("(read! numbers 1)", Ok("(some (array 0)) : (Option (Array u32))")),
+        // This one reads when the session goes back.
+        ("(def waits (spawn (await (s/never))))", Ok("waits : (Task string)")),
+    ];
+    check_forms(session, &make);
+    let image = session.image();
+    let change = [
+        ("(read! numbers 1)", Ok("(some (array 1)) : (Option (Array u32))")),
+        ("(read! few)", Ok("(some (array 0)) : (Option (Array u32))")),
+        ("(read! few)", Ok("(some (array 1)) : (Option (Array u32))")),
+        ("(read! few)", Ok("(none) : (Option (Array u32))")),
+        ("(await text)", Ok("\"x...\" : string")),
+        ("(def more (s/count-up 9))", Ok("more : (Reader u32)")),
+        ("(def reads (spawn (await (s/never))))", Ok("reads : (Task string)")),
+    ];
+    check_forms(session, &change);
+    let (first, lost) = session.go_back(&image).unwrap();
+    assert_eq!((lost.tasks, lost.handles), (1, 1));
+    session.check_memory().unwrap();
+    assert!(!session.has_tasks());
+    // The session doesn't know any more that `few` has ended, but its component does.
+    let after = [
+        ("(read! few)", Ok("(none) : (Option (Array u32))")),
+        ("(read! few)", Ok("(none) : (Option (Array u32))")),
+        ("(read! numbers 1)", Ok("(some (array 2)) : (Option (Array u32))")),
+        ("(await text)", Err("the other end of this stream or future is gone")),
+        ("(def more (s/count-up 1))", Ok("more : (Reader u32)")),
+        ("(read! more)", Ok("(some (array 0)) : (Option (Array u32))")),
+    ];
+    check_forms(session, &after);
+    assert_eq!(session.take_restarts(), []);
+    session.switch(first);
+    let restarts = session.take_restarts();
+    assert_eq!((restarts.len(), restarts[0].streams, restarts[0].tasks), (1, 3, 2), "{restarts:?}");
+    check_forms(session, &[("(read! numbers 1)", Err("is gone"))]);
+    assert!(!session.has_tasks());
 }
 
 /// Tasks read while no form is evaluated.
@@ -383,8 +453,8 @@ world app { import echo; }";
     let packages = Packages::parse(WIT, Some("app")).unwrap();
     let mut session = Session::new(Box::new(NoLoader), packages).unwrap();
     session.host().add("echo", &echo).unwrap();
-    eval(&mut session, "(ns user (:require [\"demo:bytes/echo\" :as e]))").unwrap();
-    eval(
+    again::eval(&mut session, "(ns user (:require [\"demo:bytes/echo\" :as e]))").unwrap();
+    again::eval(
         &mut session,
         "(def block (bytes (reduce str \"\" (map (fn [i] \"x\") (range 0 65536)))))",
     )
@@ -394,7 +464,7 @@ world app { import echo; }";
         (spawn (loop [i 0] (when (< i 160) (write! w block) (recur (inc i)))) (close! w))
         (loop [n 0] (match (read! same) (some all) (recur (+ n (count all))) (none) n))))";
     let start = std::time::Instant::now();
-    assert_eq!(eval(&mut session, form).unwrap(), "10485760 : s64");
+    assert_eq!(again::eval(&mut session, form).unwrap(), "10485760 : s64");
     let time = start.elapsed().as_secs_f64();
     println!("{:.1} MB/s", 10.485760 / time);
 }
@@ -412,8 +482,7 @@ world app { import pipes; }";
     use wasmtime::component::{FutureReader, StreamReader};
     type Outcome = std::result::Result<(), String>;
     let packages = Packages::parse(HOST, None).unwrap();
-    let options = Options { checked: true, fault: None, names: false, naive: false };
-    let mut session = Session::with_options(Box::new(NoLoader), packages, options).unwrap();
+    let mut session = Again::new(packages);
     let written = Arc::new(Mutex::new(Vec::new()));
     let known = written.clone();
     let mut pipes = session.host().linker.instance("demo:host/pipes").unwrap();

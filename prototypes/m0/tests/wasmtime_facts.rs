@@ -1,6 +1,6 @@
-//! Wasmtime behavior the bridge design depends on. If an upgrade changes one of
-//! these, revisit the bridge.
-use wasmtime::component::{Component, Linker, Val};
+//! Wasmtime behavior that adapters depend on. If an upgrade changes one of these, revisit them
+//! (section 8.3 of DESIGN.md).
+use wasmtime::component::{Component, Linker, Val, WasmList};
 use wasmtime::{Engine, Module, Store};
 
 /// A host function re-exported by a component can't be called from the host, so
@@ -93,6 +93,46 @@ fn a_trap_ends_everything_in_a_store() {
     bad.call(&mut store, &[], &mut []).unwrap_err();
     let error = good.call(&mut store, &[], &mut []).unwrap_err();
     assert!(format!("{error:?}").contains("cannot enter component instance"), "{error:?}");
+}
+
+/// Adapters return a list that covers all of their memory, and the host reads results through it. It
+/// sees what is written later, also once memory has grown, but it keeps its length.
+#[test]
+fn a_list_stays_a_view_of_memory() {
+    let engine = Engine::default();
+    let source = r#"(component
+        (core module $m
+            (memory (export "memory") 1)
+            (func (export "all") (result i32)
+                (i32.store (i32.const 12) (i32.shl (memory.size) (i32.const 16)))
+                (i32.const 8))
+            (func (export "write") (param i32 i32)
+                (i32.store8 (local.get 0) (local.get 1)))
+            (func (export "grow") (drop (memory.grow (i32.const 2000)))))
+        (core instance $i (instantiate $m))
+        (func (export "all") (result (list u8))
+            (canon lift (core func $i "all") (memory (core memory $i "memory"))))
+        (func (export "write") (param "at" u32) (param "value" u32)
+            (canon lift (core func $i "write")))
+        (func (export "grow") (canon lift (core func $i "grow"))))"#;
+    // With little room reserved, memory must move to grow.
+    let mut config = wasmtime::Config::new();
+    config.memory_reservation(1 << 16).memory_reservation_for_growth(0);
+    for engine in [engine, Engine::new(&config).unwrap()] {
+        let component = Component::new(&engine, source).unwrap();
+        let mut store = Store::new(&engine, ());
+        let instance = Linker::new(&engine).instantiate(&mut store, &component).unwrap();
+        let all = instance.get_typed_func::<(), (WasmList<u8>,)>(&mut store, "all").unwrap();
+        let write = instance.get_typed_func::<(u32, u32), ()>(&mut store, "write").unwrap();
+        let grow = instance.get_typed_func::<(), ()>(&mut store, "grow").unwrap();
+        let (view,) = all.call(&mut store, ()).unwrap();
+        write.call(&mut store, (1000, 7)).unwrap();
+        assert_eq!(view.as_le_slice(&store)[1000], 7);
+        grow.call(&mut store, ()).unwrap();
+        write.call(&mut store, (1000, 8)).unwrap();
+        assert_eq!((view.len(), view.as_le_slice(&store)[1000]), (1 << 16, 8));
+        assert_eq!(all.call(&mut store, ()).unwrap().0.len(), 2001 << 16);
+    }
 }
 
 /// Not everything can be tested: a function that doesn't exist yet can't be called. So a new

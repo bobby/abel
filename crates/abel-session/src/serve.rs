@@ -16,9 +16,11 @@ use http::{Response, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper::service::service_fn;
+use std::future::poll_fn;
 use std::pin::pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -225,7 +227,8 @@ const NAMESPACE: &str = "abel.session";
 /// What the host and the code that answers requests in a session have in common.
 #[derive(Default)]
 pub struct Exchanges {
-    waiting: tokio::sync::Mutex<Option<mpsc::Receiver<Call>>>,
+    /// This is locked only for a moment, since a task that asks can be paused.
+    waiting: Mutex<Option<mpsc::Receiver<Call>>>,
     /// The number of the task that asks for requests, or will do so once tasks go on, or 0.
     asking: watch::Sender<u64>,
     last: AtomicU64,
@@ -241,6 +244,21 @@ struct Exchange {
 }
 
 impl Exchanges {
+    /// Whether a handler has returned an error since the last time.
+    pub(crate) fn has_failures(&self) -> bool {
+        !self.failures.lock().unwrap().is_empty()
+    }
+
+    /// Whether a task asks for requests.
+    pub(crate) fn is_asking(&self) -> bool {
+        *self.asking.borrow() != 0
+    }
+
+    /// Makes another task the one that asks for requests, or none with 0. Returns which one was.
+    pub(crate) fn replace_asking(&self, number: u64) -> u64 {
+        self.asking.send_replace(number)
+    }
+
     /// Notes that no task asks for requests any more, or that a certain one doesn't.
     pub(crate) fn stop_asking(&self, only: Option<u64>) {
         self.asking.send_if_modified(|asking| {
@@ -320,11 +338,9 @@ pub(crate) fn add_exchanges(
             let call = {
                 // The task can be cancelled, and then another one gets the next request.
                 let is_over = pin!(current.wait_for(|current| *current != number));
-                let next = pin!(async {
-                    match &mut *own.waiting.lock().await {
-                        Some(waiting) => waiting.recv().await,
-                        None => None,
-                    }
+                let next = poll_fn(|cx| match &mut *own.waiting.lock().unwrap() {
+                    Some(waiting) => waiting.poll_recv(cx),
+                    None => Poll::Ready(None),
                 });
                 match select(is_over, next).await {
                     Either::Left(_) => None,
@@ -363,7 +379,7 @@ impl Session {
             });
         });
         let exchanges = self.exchanges();
-        *exchanges.waiting.try_lock().expect("nothing asks yet") = Some(waiting);
+        *exchanges.waiting.lock().unwrap() = Some(waiting);
         Ok(())
     }
 
@@ -380,11 +396,9 @@ impl Session {
             return Ok(true);
         }
         let (namespace, name) = handler.split_once('/').expect("it was put there");
-        let before = self.compiler.namespace().to_owned();
         let mut text = String::new();
         if asking != 0 {
             // Code that runs already calls what it was compiled for.
-            self.compiler.enter(NAMESPACE);
             text += "(cancel server)";
         }
         text += &format!(
@@ -395,13 +409,7 @@ impl Session {
         let exchanges = self.exchanges();
         let number = exchanges.last.fetch_add(1, Ordering::SeqCst) + 1;
         exchanges.asking.send_replace(number);
-        let file = self.compiler.sources.add("the server", &*text);
-        let forms = read_all(file, &text).expect("this is valid");
-        // The value of `*1` is the user's.
-        let keeps_last = std::mem::take(&mut self.compiler.keep_last);
-        let result = forms.iter().try_for_each(|form| self.eval(form).map(drop));
-        self.compiler.keep_last = keeps_last;
-        self.compiler.enter(&before);
+        let result = self.start_server(&text, asking != 0);
         match &result {
             Ok(()) => self.served = Some(handler),
             Err(_) => self.exchanges().stop_asking(None),
@@ -409,8 +417,21 @@ impl Session {
         result.map(|()| true)
     }
 
-    pub(crate) fn has_handler_failures(&self) -> bool {
-        !self.exchanges().failures.lock().unwrap().is_empty()
+    /// Evaluates the code that answers requests. If it stops another server, that is defined already.
+    pub(crate) fn start_server(&mut self, text: &str, stops_other: bool) -> Result<(), Error> {
+        self.record_server(text, stops_other);
+        let before = self.compiler.namespace().to_owned();
+        if stops_other {
+            self.compiler.enter(NAMESPACE);
+        }
+        let file = self.compiler.sources.add("the server", text);
+        let forms = read_all(file, text).expect("this is valid");
+        // The value of `*1` is the user's.
+        let keeps_last = std::mem::take(&mut self.compiler.keep_last);
+        let result = forms.iter().try_for_each(|form| self.eval(form).map(drop));
+        self.compiler.keep_last = keeps_last;
+        self.compiler.enter(&before);
+        result
     }
 
     /// The errors that the handler returned since the last call.

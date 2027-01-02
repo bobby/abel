@@ -134,7 +134,7 @@ impl Program {
         let ty = func.ty(&*store);
         let args = args(path, &ty)?;
         let mut results = vec![Val::Bool(false); ty.results().len()];
-        self.host.call(store, func, &args, &mut results).map_err(explained)?;
+        self.host.block_on(func.call_async(store, &args, &mut results)).map_err(explained)?;
         Ok(results.pop())
     }
 
@@ -147,7 +147,7 @@ impl Program {
         match &*joined {
             Some((known, component)) if *known == count => Ok(component.clone()),
             _ => {
-                let component = self.host.join(&self.bytes)?;
+                let component = self.host.join(Some(&self.bytes))?;
                 *joined = Some((count, component.clone()));
                 Ok(component)
             }

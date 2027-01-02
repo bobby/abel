@@ -1723,6 +1723,7 @@ such as the chain of calls that makes a function suspend.
 | `abel-compiler` | Expansion through Wasm emission; no Wasmtime dependency |
 | `abel-wit` | WIT resolution, type mapping, component output |
 | `abel-session` | Wasmtime host for the REPL, macros and tests |
+| `abel-repl` | The engine that the prompt and editors share; no terminal or connections |
 | `abel-tools` | The linter and the language server |
 | `abel-cli` | The `abel` binary |
 
@@ -1744,10 +1745,136 @@ and one function table. Each form goes through the normal compiler and becomes a
 core module that imports them. Nothing is replayed, so state persists and effects
 happen once.
 
-A session has **two Wasmtime stores**: one for session code, and one for components
-(WASI, dependencies and the bridge's generated code). Wasmtime disables a store
-containing components after any trap or interrupt, so with one store, an overflow at
-the prompt would end the session.
+A session has **several Wasmtime stores**: one for session code, and others for components (WASI,
+dependencies and generated adapters, section 8.3). Wasmtime disables a store that contains
+components after any trap, so with one store, an overflow at the prompt would end the session.
+
+**The compiler gives a running session patches.** A patch is data: the module to add, which slots of
+the table and which globals it fills, what to run, and what must be known about types that are new.
+The part that runs the code (`runtime.rs` in `abel-session`) knows nothing else about the program. It
+returns values without the names of their constructors, and says where a trap was. The other side
+turns that into text. Builds with debug assertions, and so the tests, write each patch to bytes and
+apply what they read from these.
+
+The compiler is ahead while a patch is applied. If the patch fails, the compiler goes back to the
+definitions before it, and the runtime puts back the functions that were in the table and the values
+that were replaced. So old values are dropped last, when nothing can fail any more. Two things stay:
+values of the library, because tasks that go on can use them, and the numbers of slots, globals and
+types, which are never used for something else.
+
+**An engine evaluates for everybody.** `Engine` in `abel-repl` has the only loop that reads forms and
+evaluates them. The prompt and editors are its clients: they send requests, and get events that are
+data, such as a value with its type, or a diagnostic with its places and the lines there. They decide
+how that looks.
+
+- The engine does one request at a time and lets tasks go on between them. Only an interrupt doesn't
+  wait, and it stops nothing that another client started. Ctrl-C at the terminal does: whoever
+  waits there may be waiting for an editor's code.
+- Each client has its own namespace. `*1` is the same for all.
+- A request says whether to go on with the next form after one fails. The prompt does, and editors don't.
+- The terminal gets its events on the engine's thread. Others get them through a queue, and the session
+  never waits for them. A client that is 64 MB behind is disconnected, and what it was evaluating is
+  stopped.
+- What programs and components write is an event too, for the request that led to it. What tasks write
+  between requests belongs to none.
+- Input is that of the client that started the session. Programs get a line at a time, so that what
+  they don't use is there for the next. What others start sees the end of input, each time anew.
+- `abel test` uses a session without the engine.
+
+**What happens is in a log** (`log.rs` in `abel-repl`). Each event has a position, a time, and the client
+and request that led to it. A form is there before it is compiled, and again before it runs. Questions,
+such as for a type, change nothing and aren't in it.
+
+- A client that subscribes gets the events of all clients. If it was disconnected, it gets those after
+  the last position that it saw, or learns that some are gone: 64 MB stay in memory, and old output is
+  dropped first.
+- Each answer to a subscriber has the revision, which is the number of the last change of definitions.
+  A request can name the one that it expects, and isn't done if there is a later one.
+- `abel repl --log` also writes the events to `.abel/sessions`, a line for each, and the patches next to
+  them. Only the user can read these files. They have all that is typed and printed, so nothing is
+  written unless it is asked for. `abel log` shows them.
+- If the process is killed, the log says what was running. That is never evaluated again by itself,
+  because it may have had effects.
+
+**A session can be replayed** (`journal.rs` in `abel-session`, `replay.rs` in `abel-repl`). With
+`abel repl --log=effects`, the log also has what came from outside. `abel replay` compiles the forms and
+files of the log again, and answers from it.
+
+- All that the code of a session learns from outside are the results of the host's functions, what these
+  write to its memory, and which of its calls ended. Each of these is an effect in the log, in order. A
+  stream or resource is only a number there, so a replay needs no components.
+- Blocks are allocated again, and not copied, so that the allocator has the same state.
+- The host also decides something by what happened to components: which tasks lost what they waited for,
+  and when it cleans up. Such a decision is an effect too.
+- Code can be interrupted anywhere. After that, the log has all memory that isn't zero and all globals,
+  and the replay starts there. So an interrupted form can make the log as large as the session.
+- No code runs while a form is compiled. So an interrupt is looked for just before the code starts, and is an
+  effect of its own.
+- An effect has to be exactly what the session asks for. Otherwise the replay stops and says what each of
+  them was. It never asks the real one instead. It also compares the code of patches, so another version
+  of Abel can say that it isn't the same.
+- Output isn't compared, since it follows from the rest.
+- Images aren't in the log. A replay makes those again that an undo or fork needs.
+
+**A shadow says what component the session would make** (`shadow.rs` and `draft.rs` in `abel-repl`). The
+prompt allows more than a file, such as a `def` that calls an import. Without the shadow, that would only
+be found out by `abel build`.
+
+- A thread keeps the files that would have the session's definitions: those that were loaded, with what
+  was typed in the place of what it replaces, or at the end. Each form that defined something goes there.
+- After a change, it compiles these files from the start, with a compiler of its own and as `abel build`
+  does. So there are no second rules, and it can't touch the session. That takes 20 ms for a small
+  program. It starts when nothing has changed for 100 ms, so that it doesn't compete with forms that follow
+  each other. If more changes came meanwhile, only the last one counts.
+- At a terminal, a problem in a form that was typed is shown, once. The session shows itself which
+  functions a change breaks, so these aren't shown again. `:repl/shadow off` stops all of that.
+- `:repl/build` shows all problems or the size, and which definitions differ from the files. With a path, it
+  writes the component. For the same definitions it has the same bytes as that of `abel build`, which
+  a test checks with the corpus.
+
+**An image is enough to go on from a position** (`image.rs` in `abel-session`). It has memory, all
+globals, what the compiler knew, and which steps made the code. Restoring makes another store and
+repeats the steps, without running code. That makes the same globals in the same order, and then they
+get their values.
+
+- Modules of sessions export all their globals, also those with the addresses of string literals.
+  Otherwise a copy would make the literals again.
+- A patch that failed is a step too, since tasks can use its functions. The step says which slots of the
+  table got back what they had.
+- Images share pages of memory that are the same, and compiled modules.
+- The lists of definitions, globals and steps aren't shared. They are most of an image of a small session,
+  about 200 KB, and grow by about 100 bytes with each form. So they count for the limit below.
+- **An image has no tasks, streams or resources.** But values can have the numbers of tasks, such as what
+  `spawn` returns. So the tasks of a copy are cancelled, which puts these values right. Meanwhile it is cut
+  off: no import works, and output is dropped. So nothing outside notices that there is a copy.
+- Revisions, and the numbers of streams and resources, never mean two things in one session.
+
+**After an undo, the components go on as they are.** Otherwise, taking back a typo could cost an open
+connection. An image notes the serial numbers of the streams and resources that there are. Those that
+are still there stay valid, and newer ones are closed.
+
+- What a component did stays done. So a stream goes on after what was read from it, and one that has
+  ended stays at its end.
+- The branch that was left loses what went along. If somebody goes back to it, its components start again,
+  and the prompt says how many streams, resources and tasks are lost.
+- The store of the host's functions has no state besides handles. If the restored values need none of them,
+  and no component shares it, it stays with the old branch, so that tasks that wait for a timer go on
+  after a switch back.
+- A fork always starts its own components, since two sessions can't have the same handles.
+
+**Branches** (`branches.rs` in `abel-repl`) each have a store of their own, and except after an undo
+their own components. The session switches between them. The engine makes an image before each form if
+memory has less than 16 MB. Above that, making them takes at most a twentieth of the time. All together
+have at most about 256 MB, and there are at most 1000. The oldest go first.
+
+- An undo starts a branch from the image before the last form. Undoing again without evaluating anything
+  doesn't leave a branch behind.
+- Between requests, only the tasks of the owner's branch go on.
+- HTTP requests go to the branch that the session is in. One that a paused branch was answering waits.
+- The shadow remembers the files that there would be at each revision.
+
+An interrupt can come between any two steps of the library's code for printing. What was being written
+then is given up, and the next text is printed as always.
 
 The build script of `abel` compiles the library with the compiler itself and embeds three
 things, so that starting involves no compilation:
@@ -1756,7 +1883,7 @@ things, so that starting involves no compilation:
   functions. It has 1.6 MB and is read in about 5 ms, while checking the library takes 45 ms and
   the namespaces that must be required up to 60 ms each.
 - **Native code** for a baseline processor: a module for each namespace, those of the library's
-  macros, and the bridge's components for the functions of WASI that the library uses. A session
+  macros, and the adapters for the functions of WASI that the library uses. A session
   loads each when something first uses it. Its code calls the library through the table, as it
   calls everything.
 - **The WebAssembly of all that**, by which native code is found. If there is none, or Wasmtime
@@ -1793,72 +1920,88 @@ reset.
 
 ### 8.3 Calling WIT imports
 
-Wasmtime applies the canonical ABI only at component boundaries, but session forms
-are core modules. The session therefore includes a **bridge** in Rust, which
-translates between Wasmtime's dynamic component values and session memory. It
-implements the same core signatures the compiler targets in components, so one
+Wasmtime applies the canonical ABI only at component boundaries, but session forms are core modules.
+So the session makes small components, **adapters**, and calls imports through them. An adapter
+imports what the session wants, and its own functions take and return only bytes and numbers:
+
+1. The host copies the arguments from session memory to one list of bytes, with all that they refer
+   to. It knows layouts, but not values: it copies blocks, and notes where there are pointers and
+   handles.
+2. The adapter adds the address at which the list arrived to each pointer, and calls the import.
+   Wasmtime lifts and lowers, and checks strings, characters and cases as for any component.
+3. The adapter returns the address of the result in its memory. The host reads it there, through a list
+   that covers all of this memory and isn't copied, and writes it to session memory in the same way.
+4. The next call says which blocks were read, so that the adapter can use their memory again.
+
+The session's code sees the same core signatures that the compiler targets in components, so one
 compiled form works in both.
 
-The bridge calls imports through small **generated components**:
+An adapter also does what the host can't do through Wasmtime's API:
 
-- **A forwarder for each interface that the host implements.** The exports of another
-  component can be called directly, but Wasmtime can't call a host function through
-  its component API. A forwarder has functions of its own that use the interface's types.
-  Exporting the interface again would make other types of its resources.
-- **A caller for each interface with async functions.** The host can't cancel a call that
-  it has started, but a component can. A caller therefore waits for either the result or a
-  signal from the host, and cancels the call in the second case.
-- **A stream component for each element type.** Wasmtime's host API needs a stream's
-  element type when the host is compiled. The generated component makes, reads and writes
-  streams or futures of one type, and exchanges chunks with the bridge as `list<T>`, which
-  works for any type. The session knows each end by a number. An operation that waits is
-  a call like any other, so it is cancelled in the same way as the calls of a caller. Bytes
-  take this path as well: a session passed about 30 MB/s through another component and
-  back (M4.11).
+- **It calls functions of the host.** Only components can.
+- **It cancels calls.** It waits for either the result or a signal from the host, and cancels the call
+  in the second case. If that comes before the call starts, the host drops what the call was given.
+- **It makes, reads and writes streams and futures of any type,** and has the session's ends of them.
+  The host's API needs the type of their elements when the host is compiled. An operation is a call
+  like any other.
+- **It has the session's resources.** So a function that borrows one gets it from the adapter directly.
 
-The session also knows each resource by a number, and its host has the real handle. What a
-call borrows goes to a generated component first, which must drop it before it returns. If
-a call is cancelled before it starts, that component drops what the call was given. The
-session drops a resource as a component does, straight after its last use.
+The session knows each end and resource by a number of its own. So a number never means something else
+after a component was started again. The session drops a resource as a component does, straight after
+its last use.
 
-These components depend only on layouts, so they are simple to generate. Compiling them is slow
-(hundreds of milliseconds for all of WASI), so those for WASI are precompiled and
-those for other interfaces are generated on first use and cached.
+**Each group of components has its own store.** Components that import from each other are in one group,
+and so are those that share resource types. Each group has an adapter, and both are joined into one
+component. The functions that the host implements have adapters too, one for each set of connected
+interfaces. A trap disables one store, so it ends only what that store has. Two things limit this:
 
-Their code is made with `wasm-encoder`, as the compiler's is. The bridge finds out on its own
-what a WIT type consists of, and shares only the arithmetic of the canonical ABI with the
-compiler: sizes of tags, places of fields, and how cases share flat values. That hides no
-mistake, because built components meet Wasmtime's implementation, and a test compares random
-types with `wit-parser`'s.
+- Streams, futures and the host's resources can't leave their store. Components whose functions have
+  them in their types therefore share the store of the host's functions.
+- Components that depend on each other fail together.
+
+A store that failed is started again when something next needs it. If the session's values refer to
+streams or resources that are lost, the prompt says so. An import that nothing implements, or that has
+another type, ends nothing, because it never runs.
+
+An interrupt ends the form and not the components, as long as these only wait. Code that is still
+running 100 ms after the interrupt is stopped, and then its store is lost.
+
+Adapters depend only on types, so they are simple to generate, and their code is made with
+`wasm-encoder`, as the compiler's is. Those for the host's functions that the library uses are
+precompiled. Others are made on first use and kept.
+
+Small calls take about 14 µs, or 17 µs if they are async, most of them for the way into the store. One
+that takes and returns 1000 records takes about 0.2 ms, and bytes in streams pass at 1.2 GB/s.
+
+A test compares the host's layouts of random types with `wit-parser`'s, and other tests pass random
+values through built components.
 
 Each of these parts can go once Wasmtime has what it stands in for. This is how things are in
 version 52, and a test fails when the version changes, so that somebody looks again:
 
 | Missing in Wasmtime | What it would make unnecessary | State |
 |---|---|---|
-| Calling a host function without a component | Forwarders | `get_func` doesn't return one that a component exports again |
-| Cancelling a call that the host has started | Callers | Only by dropping the store. Planned as issue 11833 |
-| Reading and writing streams of any type | Stream components | `StreamAny` can be passed on and closed. To read one, its type must be known when the host is compiled |
-| Going on after a trap in a component | Starting all components again | A trap still ends everything in its store |
+| Calling a host function without a component | Adapters for the host's functions | `get_func` doesn't return one that a component exports again |
+| Cancelling a call that the host has started | Waiting for the signal | Only by dropping the store. Planned as issue 11833 |
+| Reading and writing streams of any type | The adapters' operations for them | `StreamAny` can be passed on and closed. To read one, its type must be known when the host is compiled |
+| Going on after a trap in a component | Separate stores | A trap still ends everything in its store |
+| A promise that a list stays a view of memory | Nothing. It is used, but not documented | Results are read through such a list. A test checks it |
 
-The first three are independent of each other. None of them would replace the bridge itself:
-session code is made of core modules, so something has to translate its values. That would
-end only if Wasmtime could lower a component's function for a core module of the host's choice.
 For now nothing can be removed.
 
-The session alternates between two phases: running session code, and running the
-component store's event loop until a suspended task can continue. Results are written
+The session alternates between two phases: running session code, and running the event loops of all
+stores of components together until a suspended task can continue. Results are written
 to session memory only when their event is delivered. Session code uses the same state
 machines as a component (section 5.6), and the session implements the built-in functions
 of the canonical ABI that they need. An async import never returns at once in a session.
 
-The components that a session or a program uses are first joined into one, in which each
-imports from the others directly. The host can't pass calls between them itself, because a
-host function can't enter the event loop again while another call waits.
+Components that import from each other are joined into one, in which each calls the others directly.
+The host can't pass calls between them itself, because a host function can't enter the event loop
+again while another call waits.
 
-This lets the REPL load any WIT dependency, including another component. The main
-remaining risk is that the bridge is a second implementation of the canonical ABI and
-can disagree with the real one, so every test runs through both (section 11).
+This lets the REPL load any WIT dependency, including another component. Session code
+still has to agree with the canonical ABI about layouts, so every test runs as a component too
+(section 11).
 
 ### 8.4 Behavior
 
@@ -1881,15 +2024,15 @@ can disagree with the real one, so every test runs through both (section 11).
 - Suspending calls work at the prompt. The session runs the event loop until the form
   completes; spawned tasks continue in a session-wide root scope.
 - A trap ends only the task that it happens in, and the form only if that is its own code or a
-  task that the form is just starting. Nothing else is lost unless an imported component
-  fails, which ends all tasks that wait for imports.
+  task that the form is just starting. If an imported component fails, that also ends the tasks that
+  wait for something in its store (section 8.3).
 - If the input isn't a terminal, the session ends once its tasks do.
 - Spawned tasks also go on while the prompt is idle. If one fails, that is shown before the
   next prompt. Ctrl-C at an idle prompt leaves them alone, and `:repl/cancel` cancels them
   all. `abel test` cancels those that a test leaves behind.
-- Ctrl-C interrupts the running form. If the form is waiting for a call, the bridge
-  cancels the call through its caller, and the form cleans up as a cancelled task does. A
-  second Ctrl-C stops waiting for that and rebuilds the component store. If the interrupt
+- Ctrl-C interrupts the running form. If the form is waiting for a call, that is
+  cancelled, and the form cleans up as a cancelled task does. A second Ctrl-C stops waiting for
+  that, and the component's store is started again. If the interrupt
   hits a task or a component instead, that ends as well, but never without the form.
 - A `def` can hold a stream or future, and later forms can read it. They can't give it away
   or close it, because the name still owns it (section 4.3). A new definition of the name
@@ -1898,7 +2041,7 @@ can disagree with the real one, so every test runs through both (section 11).
 - A trap or interrupt returns to the prompt and keeps the session. The host then frees
   what the form had allocated, by following references from the top-level values, and
   closes the ends of streams that nothing refers to any more. A trap inside a component also
-  closes open streams, calls and resources, because the component store is rebuilt. Using
+  closes the streams, calls and resources of its store, which is started again. Using
   such a stream afterwards is an error. An atom interrupted during `swap!` is marked invalid until
   `reset!`.
 - What most programs need works without asking: arguments, the standard streams, exit, clocks
@@ -1966,11 +2109,33 @@ them apart, so Abel has its own for tree-sitter, in which they are different nod
 syntax to suit existing grammars was rejected: it already is Clojure's, which their structural
 editing handles, and only the highlighting would gain.
 
+### 8.7 Agents
+
+`abel mcp` lets agents use a session over MCP (`mcp.rs` in `abel-cli`). `docs/agents.md` describes it for
+users.
+
+- It translates tools to the protocol for editors, also for a session of its own, which it reaches through
+  pipes. So there is one way to use a session from outside, and agents can do nothing that editors can't.
+- **MCP has no sessions** since version 2026-07-28: one process can serve several conversations, and what
+  lasts between calls must have an explicit name. Branches are these names. Each call says its branch, and
+  an evaluation without one starts a branch and returns its number. So there is no tool to switch. The
+  process only remembers the namespace of each branch, and which branches it must close.
+- `switch` moves all clients of a branch, so an agent that used it would take the user along. Instead, a
+  request can name its branch, and the client goes there alone.
+- A session of its own has an owner that does nothing, because the first branch must stay as it was.
+- Results are text, as the prompt would show it. Agents read that better than JSON, and errors have their
+  excerpts. The middle of a long result is left out.
+- It joins only a session on the same computer. `.abel-repl` can be in a repository that somebody else
+  made, and could otherwise send an agent's code to them.
+- MCP is small enough to write without a library. Answers are checked against its JSON schemas by hand when
+  it gets a new version.
+
 ## 9. Command line
 
 | Command | Purpose |
 |---|---|
 | `abel repl` | Start a session, loading the project if there is one. `--listen` lets editors use it, and `--serve` answers HTTP requests with its current handler |
+| `abel mcp` | Let AI agents use the session of `abel repl --listen` in this project, or a new one, over standard input and output |
 | `abel run <file or component>` | Build if needed, then run the function marked `^:main`, with the arguments after `--`. `--invoke 'add(1, 2)'` calls another function |
 | `abel serve` | Answer HTTP requests with the function marked `^:http-handler`, or with any component that exports `wasi:http/handler`. `--addr` says where, and is `127.0.0.1:8080` otherwise |
 | `abel build` | Produce a component. `--sizes` shows which namespaces and definitions its code comes from |
@@ -2173,8 +2338,8 @@ checks need no import and work in any code.
 ### 11.2 Tests of Abel itself
 
 - **Two paths, one corpus.** Each language test runs both in a session and as a built
-  component, and the results must match. This is the main defense against bridge
-  errors.
+  component, and the results must match. This is the main defense against errors
+  in how a session calls imports.
 - **Leak checks.** Every test that finishes normally must end with no live
   allocations or handles beyond those reachable from top-level values. In a session,
   every count must equal the number of references to the block. Random programs are
@@ -2194,9 +2359,8 @@ checks need no import and work in any code.
 
 | Risk | Response |
 |---|---|
-| The bridge depends on details of Wasmtime's component support | Pin the version; keep the M0 tests that record those details |
-| Byte streams are slow in the REPL | Measured in M4: about 30 MB/s. If that isn't enough, add a direct path for `stream<u8>` |
-| Bridge and component behavior drift apart | Run the whole corpus through both |
+| Adapters depend on details of Wasmtime's component support | Pin the version; keep the M0 tests that record those details |
+| Sessions and components behave differently | Run the whole corpus through both |
 | Specialization makes components large | Share identical layouts; track size in CI |
 | Compiled values don't survive suspension or cancellation correctly | Compile one small case at the start of M3 |
 | Automatic conversion hides a rounded or widened number | Only 64-bit integers round; narrowing is always written; `(type form)` shows the result |

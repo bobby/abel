@@ -53,6 +53,9 @@ abel lint fact.abel                      # finds likely mistakes
 abel lsp                                 # helps your editor with all of that
 abel repl                                # evaluates forms as you type them
 abel repl --serve                        # and answers HTTP requests with what you define
+abel repl --log                          # and writes what happens to files, which `abel log` shows
+abel repl --log=effects                  # and what came from outside, so that it can be replayed
+abel replay                              # does again what that session did, without reaching anything
 ```
 
 A program starts with the function that is marked `^:main`. It works wherever WASI 0.3 does:
@@ -449,6 +452,8 @@ Somebody who comes from Clojure finds all that differs in
 completes, renames, formats and fixes. There is support for Emacs, VS Code and Zed, and a
 tree-sitter grammar for others. With `abel repl --listen`, Emacs and VS Code also evaluate code in a running
 session. See [docs/editors.md](docs/editors.md).
+
+`abel mcp` lets AI agents use a session over MCP, in branches of their own. See [docs/agents.md](docs/agents.md).
 
 ## How Abel was made
 

@@ -21,6 +21,14 @@
 (defn ^:private new-output ^Output []
   (->Output (atom (array)) (atom (array)) (atom 0) (atom 0) (atom (array)) (atom 0)))
 
+;; What is in an atom, which is empty afterwards. An interrupt at the prompt can come at any step, and
+;; an atom that `swap!` was changing then can't be used again. So nothing here uses that: these atoms
+;; stay for the whole session. This way bytes can be added without a copy too.
+(defn ^:private take-bytes ^(Array u8) [^(Atom (Array u8)) from]
+  (let [all @from]
+    (reset! from (array))
+    all))
+
 (def ^:private standard-output (new-output))
 (def ^:private standard-error (new-output))
 
@@ -46,7 +54,8 @@
   (let [lost @(:lost out)]
     (when (> lost 0)
       (reset! (:lost out) 0)
-      (swap! (:bytes out) write-text (str "[" lost " bytes of output were lost]\n"))
+      (reset! (:bytes out)
+        (write-text (take-bytes (:bytes out)) (str "[" lost " bytes of output were lost]\n")))
       unit)))
 
 ;; Offers all bytes, until the host leaves some for later.
@@ -119,10 +128,10 @@
     (if (and (is-offered? out)
              (not (can-wait-here?))
              (> (+ size (array-count @(:bytes out))) (output-limit)))
-      (do (swap! (:lost out) + size) unit)
+      (do (reset! (:lost out) (+ @(:lost out) size)) unit)
       (do
         (report-lost out)
-        (swap! (:bytes out) write-text text)
+        (reset! (:bytes out) (write-text (take-bytes (:bytes out)) text))
         (if (is-offered? out)
           (advance-output out error (output-limit))
           (start-output out error))
@@ -165,8 +174,8 @@
 ;; Waits until the task that waits for the host is done.
 (defn ^:private wait-for-reader ^(~> unit) [^Input in]
   (let [me (task-current)]
-    (swap! (:others in) array-conj me)
-    (finally (fn [] (task-wait)) (fn [] (swap! (:others in) without me) unit))))
+    (reset! (:others in) (array-conj @(:others in) me))
+    (finally (fn [] (task-wait)) (fn [] (reset! (:others in) (without @(:others in) me)) unit))))
 
 ;; The text of bytes. What isn't UTF-8 becomes U+FFFD.
 (defn ^:private lossy-text ^string [^(Array u8) bytes]
@@ -201,8 +210,13 @@
 (defn ^:private end-input ^unit [^Input in ^u32 result]
   (let [room @(:lent in)]
     (reset! (:lent in) (array))
-    (swap! (:bytes in) array-concat (array-filled room (s64 (quot result 16))))
-    (when (= (bit-and result 15) 1) (reset! (:ended in) true) unit)))
+    (reset! (:bytes in)
+      (array-concat (take-bytes (:bytes in)) (array-filled room (s64 (quot result 16)))))
+    (match (bit-and result 15)
+      1 (do (reset! (:ended in) true) unit)
+      ;; In a session, this is the end only for now, and the stream is opened again.
+      3 (do (reset! (:ended in) true) (reset! (:stream in) 0) unit)
+      _ unit)))
 
 ;; Waits for more bytes.
 (defn ^:private read-input ^(~> unit) [^Input in]
@@ -234,6 +248,9 @@
   (let [in standard-input
         line (take-line in)]
     (cond
-      (or (some? line) @(:ended in)) line
+      (or (some? line) @(:ended in))
+        (do
+          (when (= @(:stream in) 0) (reset! (:ended in) false) unit)
+          line)
       (not= @(:reader in) 0) (do (wait-for-reader in) (recur))
       :else (do (read-input in) (recur)))))

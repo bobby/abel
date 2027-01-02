@@ -7,6 +7,7 @@ name = "abel-cli"
 version = "0.1.0"
 dependencies = [
  "abel-compiler",
+ "abel-repl",
  "abel-session",
  "abel-syntax",
  "abel-tools",
@@ -35,12 +36,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "abel-repl"
+version = "0.1.0"
+dependencies = [
+ "abel-compiler",
+ "abel-session",
+ "abel-syntax",
+ "abel-wit",
+ "postcard",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "wasmtime",
+]
+
+[[package]]
 name = "abel-session"
 version = "0.1.0"
 dependencies = [
  "abel-compiler",
  "abel-syntax",
  "abel-wit",
+ "base64",
  "futures",
  "http",
  "http-body-util",
@@ -48,6 +66,7 @@ dependencies = [
  "postcard",
  "rustix",
  "serde",
+ "serde_json",
  "tempfile",
  "tokio",
  "wac-graph",
@@ -1154,6 +1173,19 @@ checksum = "cb68373c0d6620ef8105e855e7745e18b0d00d3bdb07fb532e434244cdb9a714"
 dependencies = [
  "icu_normalizer",
  "icu_properties",
+]
+
+[[package]]
+name = "images"
+version = "0.1.0"
+dependencies = [
+ "abel-compiler",
+ "abel-session",
+ "abel-syntax",
+ "abel-wit",
+ "wasm-encoder 0.258.0",
+ "wasmparser 0.258.0",
+ "wasmtime",
 ]
 
 [[package]]

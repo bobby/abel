@@ -2,7 +2,7 @@
 //! session then behaves like a new one that loads the current definitions.
 
 use abel_compiler::NoLoader;
-use abel_session::Session;
+use abel_session::{Error, Session};
 use abel_syntax::read_all;
 use abel_wit::Packages;
 
@@ -126,12 +126,18 @@ fn sessions_agree_with_new_ones() {
         let mut current: Vec<&str> = DEFINITIONS.iter().map(|versions| versions[0]).collect();
         let mut old = session();
         old.load_file("first", &current.join("\n")).unwrap();
+        eval(&mut old, "(defmacro then-fail [form] (ok `(do ~form (quot 1 0))))").unwrap();
         let mut history = Vec::new();
         for _ in 0..25 {
             let index = random.below(DEFINITIONS.len());
             // Return to what fits often enough.
             let version = random.below(2 * DEFINITIONS[index].len());
             let text = DEFINITIONS[index].get(version).unwrap_or(&DEFINITIONS[index][0]);
+            // First it fails, which must change nothing.
+            if random.below(3) == 0 {
+                assert_eq!(eval(&mut old, &format!("(then-fail {text})")), None);
+                history.push("a failure");
+            }
             history.push(*text);
             if eval(&mut old, text).is_some() {
                 current[index] = text;
@@ -151,6 +157,71 @@ fn sessions_agree_with_new_ones() {
     }
     println!("{compared} results compared, {unfit} times the definitions didn't fit");
     assert!(compared > 300 && unfit > 100);
+}
+
+/// Values that are replaced, or whose types change, are there again if the form fails: in an
+/// initializer, or only after all of them.
+#[test]
+fn values_survive_failures() {
+    let ends = ["(def failing (quot 1 0))", "(quot 1 0)"];
+    let changes = [
+        "(def x (str \"new\" 1))",
+        "(def x [1 2 3])",
+        "(def ^(Atom string) x (atom (str \"in \" 1)))",
+        "(defn get-x [] (str \"other \" x))",
+        "(defrecord Box [^string text ^s64 count])",
+    ];
+    for end in ends {
+        for change in changes {
+            let s = &mut session();
+            for text in [
+                "(defmacro then [a b] (ok `(do ~a ~b)))",
+                "(defrecord Box [^string text])",
+                "(def x (str \"old\" 1))",
+                "(def box (->Box (str \"in a box\" 1)))",
+                "(defn get-x [] (str x x))",
+            ] {
+                eval(s, text).unwrap_or_else(|| panic!("{text}"));
+            }
+            for _ in 0..2 {
+                let text = format!("(then {change} {end})");
+                let file = s.compiler.sources.add("test", &*text);
+                let form = read_all(file, &text).unwrap().remove(0);
+                let result = s.eval(&form);
+                assert!(matches!(result, Err(Error::Trap(_))), "{text}: {result:?}");
+                s.check_memory().unwrap_or_else(|e| panic!("{text}: {e}"));
+                let expected = [
+                    ("(str x)", "\"old1\" : string"),
+                    ("(get-x)", "\"old1old1\" : string"),
+                    ("(:text box)", "\"in a box1\" : string"),
+                    ("(->Box x)", "(->Box \"old1\") : Box"),
+                ];
+                for (form, result) in expected {
+                    assert_eq!(eval(s, form).as_deref(), Some(result), "{form} after {text}");
+                }
+            }
+            eval(s, change).unwrap_or_else(|| panic!("{change}"));
+        }
+    }
+}
+
+/// A macro can define the same value more than once. Only the last one counts.
+#[test]
+fn a_form_can_define_a_value_twice() {
+    for before in ["(def y 1)", "(def x (str \"old\" 1))", "(def x [1 2])"] {
+        for (first, second) in
+            [("(str \"a\" 1)", "(str \"b\" 1)"), ("[1]", "(str \"b\" 1)"), ("(str \"a\" 1)", "[1]")]
+        {
+            let s = &mut session();
+            eval(s, "(defmacro both [a b] (ok `(do (def ~'x ~a) (def ~'x ~b))))").unwrap();
+            eval(s, before).unwrap();
+            let text = format!("(both {first} {second})");
+            eval(s, &text).unwrap_or_else(|| panic!("{text} after {before}"));
+            let expected = if second == "[1]" { "[1] : (Vec s64)" } else { "\"b1\" : string" };
+            assert_eq!(eval(s, "x").as_deref(), Some(expected), "{text} after {before}");
+            eval(s, "(def x 3)").unwrap();
+        }
+    }
 }
 
 /// Loading an edited file again has the same effect as loading it in a new session.

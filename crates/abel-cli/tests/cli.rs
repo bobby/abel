@@ -50,6 +50,19 @@ impl Project {
         self.abel_in("", args, input)
     }
 
+    /// Records a session in one of its directories, and replays it where nothing of the project is.
+    /// Returns what the session printed.
+    fn recorded(&self, directory: &str, input: &str) -> String {
+        let shown = stdout(self.abel_in(directory, &["repl", "--log=effects"], input));
+        let logs = self.path().join(directory).join(".abel/sessions");
+        let log = std::fs::read_dir(logs).unwrap().next().unwrap().unwrap().path();
+        let elsewhere = Self::empty();
+        std::fs::rename(log, elsewhere.path().join("log")).unwrap();
+        let replayed = stdout(elsewhere.abel(&["replay", "log"]));
+        assert!(replayed.ends_with(", with the same results.\n"), "{replayed}");
+        shown
+    }
+
     /// Runs `abel` in one of the project's directories.
     fn abel_in(&self, directory: &str, args: &[&str], input: &str) -> Output {
         let mut child = Command::new(env!("CARGO_BIN_EXE_abel"))
@@ -513,6 +526,7 @@ world till { import stock; export price: func(name: string) -> string; }";
 (till/price \"tea\")";
     let expected = "; in user\n(some (s/->item \"tea\" 450))\n\"high\"\n";
     assert_eq!(stdout(till.abel_with(&["repl"], input)), expected);
+    assert_eq!(till.recorded("", input), expected);
 }
 
 /// A project uses the source, the WIT and the components of others.
@@ -567,6 +581,7 @@ world shop { export stock; }";
     let input = "(ns user (:require [till] [money]))\n(till/price \"pie\")\n(money/show 200)";
     let expected = "; in user\n\"unknown!\"\n\"$2\"\n";
     assert_eq!(stdout(abel("till", &["repl"], input)), expected);
+    assert_eq!(all.recorded("till", input), expected);
 
     // Two namespaces require one with a mistake, which is reported once.
     let money = std::fs::read_to_string(all.path().join("money/src/money.abel")).unwrap();
@@ -677,6 +692,7 @@ world app { import names; import greetings; export both: async func(id: u32) -> 
     let expected = "; in user\n\"hello n1, n2\"\n; name : string\n\"n7n8\"\n\
                     \"n7n8\"\n";
     assert_eq!(stdout(app.abel_with(&["repl"], input)), expected);
+    assert_eq!(app.recorded("", input), expected);
     app.write(
         "test/app_test.abel",
         "(ns app_test (:require [abel.test :refer [deftest is]] [app]
@@ -1039,4 +1055,70 @@ fn likely_mistakes() {
     assert_eq!(stdout(project.abel(&["lint", "--fix", "a.abel"])), "fixed a.abel\n");
     project.write("a.abel", "(defn f [] x)");
     assert!(stderr(project.abel(&["lint", "a.abel"])).contains("unknown name `x`"));
+}
+
+/// The prompt says what component its definitions would make, and can write it.
+#[test]
+fn prompts_build_components() {
+    let project = Project::empty();
+    let text =
+        "(defn ^:export triple ^s64 [^s64 x] (* x 3))\n:repl/build \"out.wasm\"\n:repl/build\n";
+    let shown = stdout(project.abel_with(&["repl"], text));
+    assert!(shown.contains("wrote out.wasm, a component of "), "{shown}");
+    assert!(shown.contains("This makes a component of "), "{shown}");
+    assert!(shown.contains("No file has user/triple."), "{shown}");
+    project.write("user.abel", "(defn ^:export triple ^s64 [^s64 x] (* x 3))");
+    stdout(project.abel(&["build", "user.abel", "-o", "file.wasm"]));
+    let read = |name| std::fs::read(project.path().join(name)).unwrap();
+    assert!(read("out.wasm") == read("file.wasm"));
+
+    // What only works at the prompt makes this fail.
+    let text = "(def n 1) (+ n 1)\n(def last *1)\n:repl/build\n";
+    let output = project.abel_with(&["repl"], text);
+    let shown = String::from_utf8(output.stdout).unwrap();
+    assert!(!output.status.success() && shown.contains("only the prompt has `*1`"), "{shown}");
+    assert!(shown.contains("This makes no component yet."), "{shown}");
+}
+
+/// A project can have a file for the namespace that prompts start in.
+#[test]
+fn a_file_for_user() {
+    let project = Project::empty();
+    project.write("abel.edn", "{}");
+    project.write("src/user.abel", "(ns user)\n(defn ^:export one ^s64 [] 1)");
+    assert_eq!(stdout(project.abel(&["run", "--invoke", "one()"])), "1\n");
+    assert_eq!(stdout(project.abel_with(&["repl"], "(one)")), "1\n");
+}
+
+#[test]
+fn prompts_go_back_and_forth() {
+    let project = Project::empty();
+    let text = "(def n (atom 1))\n(reset! n 2)\n:repl/undo\n@n\n:repl/switch 1\n@n\n:repl/fork\n(reset! n 9)
+:repl/branches\n:repl/switch 1\n@n\n:repl/close 3\n";
+    let shown = stdout(project.abel_with(&["repl"], text));
+    let expected = "\
+; n : (Atom s64)
+2
+Undone: (reset! n 2)
+Files, requests, output and what components did stay as they are.
+This is branch 2 now. `:repl/switch 1` goes back.
+1
+This is branch 1 now.
+2
+This is branch 3 now.
+9
+    1  3 forms, last @n
+    2  2 forms, last @n
+*   3  4 forms, last (reset! n 9)
+This is branch 1 now.
+2
+It is closed.
+";
+    assert_eq!(shown, expected);
+    let output = project.abel_with(&["repl"], ":repl/undo\n:repl/switch\n:repl/close 1\n");
+    assert!(!output.status.success());
+    let shown = String::from_utf8(output.stdout).unwrap();
+    for problem in ["nothing to undo", "needs the number of a branch", "branch 1 is in use"] {
+        assert!(shown.contains(problem), "{shown}");
+    }
 }

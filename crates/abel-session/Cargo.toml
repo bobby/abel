@@ -11,6 +11,7 @@ publish.workspace = true
 abel-compiler.workspace = true
 abel-syntax.workspace = true
 abel-wit.workspace = true
+base64 = "0.22"
 postcard.workspace = true
 serde.workspace = true
 tokio.workspace = true
@@ -23,6 +24,7 @@ http = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "server"] }
 futures.workspace = true
+tempfile = "3"
 wit-component.workspace = true
 wit-parser.workspace = true
 
@@ -30,8 +32,8 @@ wit-parser.workspace = true
 rustix = { version = "1.1", features = ["event", "stdio"] }
 
 [dev-dependencies]
+serde_json = "1.0"
 wat.workspace = true
-tempfile = "3"
 tokio = { workspace = true, features = ["io-util", "test-util"] }
 wasmprinter = "=0.258.0"
 

@@ -42,6 +42,63 @@ fn session_results(cases: &[Case]) -> Vec<String> {
         .collect()
 }
 
+/// The same, but each form is first tried in ways that fail at their very end. That must leave no
+/// trace, except for what expressions did to atoms, arrays and lazy values. Those that change what
+/// later ones give aren't tried.
+fn results_after_failures(cases: &[Case]) -> Vec<String> {
+    let mut session =
+        Session::with_options(Box::new(NoLoader), Packages::default(), CHECKED).unwrap();
+    let eval = |session: &mut Session, text: &str| {
+        let form = read(&mut session.compiler.sources, text);
+        session.eval(&form)
+    };
+    let macros = "(defmacro fail-after [form] (ok `(do ~form (quot 1 0))))
+        (defmacro fail-with [form] (ok `(do ~form (def failing (quot 1 0)))))";
+    for text in macros.lines() {
+        eval(&mut session, text).unwrap_or_else(|e| panic!("{}", describe(&e)));
+    }
+    let definitions = |session: &Session| -> Vec<String> {
+        let state = session.compiler.state();
+        let named = state.defs().filter(|(_, def)| def.is_written());
+        named.map(|(id, def)| format!("{}: {}", def.name, state.show_definition(id))).collect()
+    };
+    let changes =
+        |case: &Case| ["swap!", "reset!", "(hit)"].iter().any(|name| case.source.contains(name));
+    (cases.iter())
+        .map(|case| {
+            let source = &case.source;
+            let failing = match is_definition(case) {
+                true => vec![format!("(fail-after {source})"), format!("(fail-with {source})")],
+                false if changes(case) => Vec::new(),
+                false => vec![format!("(let [result {source}] (quot 1 0))")],
+            };
+            let snapshot = |session: &mut Session| {
+                // An expression can compute a lazy value, which stays.
+                let memory = is_definition(case).then(|| session.memory());
+                (definitions(session), memory)
+            };
+            let before = snapshot(&mut session);
+            for text in failing {
+                if eval(&mut session, &text).is_ok() {
+                    return format!("`{text}` works");
+                }
+                if let Err(problems) = session.check_memory() {
+                    return format!("`{text}` leaves in memory: {problems}");
+                }
+                let after = snapshot(&mut session);
+                if before != after {
+                    return format!("`{text}` changes {before:?} to {after:?}");
+                }
+            }
+            match eval(&mut session, source) {
+                Ok(_) if is_definition(case) => "defined".to_owned(),
+                Ok(evaluated) => evaluated.typed(),
+                Err(error) => describe(&error),
+            }
+        })
+        .collect()
+}
+
 /// What the prompt shows for a value is one form. If it has something that can't be read, the
 /// reader says so.
 fn check_readable(evaluated: &Evaluated) {
@@ -301,7 +358,10 @@ fn show(state: &State, ty: &Type, value: Option<&component::Val>) -> String {
 
 /// The results for each way of running the cases, with its name.
 fn run(cases: &[Case]) -> Vec<(&'static str, Vec<String>)> {
-    let mut all = vec![("session", session_results(cases))];
+    let mut all = vec![
+        ("session", session_results(cases)),
+        ("session with failures", results_after_failures(cases)),
+    ];
     let (program, results) = whole_program(cases);
     let compiler = match compile(&program) {
         Ok(compiler) => compiler,

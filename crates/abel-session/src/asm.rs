@@ -161,7 +161,6 @@ impl Module {
     }
 }
 
-#[derive(Clone)]
 enum Op {
     Call(Func),
     Plain(Instruction<'static>),
@@ -188,16 +187,6 @@ impl Code {
     pub fn local_as(&mut self, ty: ValType) -> Local {
         self.locals.push(ty);
         Local(self.params + self.locals.len() as u32 - 1)
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.ops.is_empty()
-    }
-
-    /// Adds code that uses the locals of this function.
-    pub fn append(&mut self, other: &Code) -> &mut Self {
-        self.ops.extend(other.ops.iter().cloned());
-        self
     }
 
     pub fn op(&mut self, instruction: Instruction<'static>) -> &mut Self {
@@ -233,16 +222,6 @@ impl Code {
     /// Reads from the address in a local.
     pub fn load(&mut self, from: Local, offset: u32) -> &mut Self {
         self.get(from).op(Instruction::I32Load(memory(offset)))
-    }
-
-    /// Reads a number of 1, 2 or 4 bytes without a sign.
-    pub fn load_sized(&mut self, from: Local, offset: u32, size: u32) -> &mut Self {
-        let memory = memory(offset);
-        self.get(from).op(match size {
-            1 => Instruction::I32Load8U(memory),
-            2 => Instruction::I32Load16U(memory),
-            _ => Instruction::I32Load(memory),
-        })
     }
 
     /// Writes what `value` puts on the stack to the address in a local.
@@ -326,6 +305,13 @@ impl Code {
         self.op(Instruction::End)
     }
 
+    /// Does something again and again. Only a branch or `ret` ends it.
+    pub fn repeat(&mut self, body: impl FnOnce(&mut Self)) -> &mut Self {
+        self.op(Instruction::Loop(BlockType::Empty));
+        body(self);
+        self.op(Instruction::Br(0)).op(Instruction::End)
+    }
+
     pub fn when_else(
         &mut self,
         then: impl FnOnce(&mut Self),
@@ -336,23 +322,5 @@ impl Code {
             code.op(Instruction::Else);
             other(code);
         })
-    }
-
-    /// Does something if a condition holds, and leaves out both if there is nothing to do.
-    pub fn when_needed(
-        &mut self,
-        condition: impl FnOnce(&mut Self),
-        then: impl FnOnce(&mut Self),
-    ) -> &mut Self {
-        let start = self.ops.len();
-        condition(self);
-        self.op(Instruction::If(BlockType::Empty));
-        let inside = self.ops.len();
-        then(self);
-        if self.ops.len() == inside {
-            self.ops.truncate(start);
-            return self;
-        }
-        self.op(Instruction::End)
     }
 }

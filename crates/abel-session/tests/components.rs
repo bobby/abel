@@ -3,6 +3,7 @@
 //! Rust, in Abel and by the host, and random values go through each combination.
 
 use abel_compiler::{Compiler, NoLoader};
+use abel_session::wasi::Wasi;
 use abel_session::{Error, Host, Session};
 use abel_syntax::read_all;
 use abel_wit::Packages;
@@ -11,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::LazyLock;
 use wasmtime::component::types::{ComponentFunc, ComponentItem};
-use wasmtime::component::{Component, Func, Linker, Val};
+use wasmtime::component::{Component, Func, Instance, Linker, Val};
 use wasmtime::{Engine, Store};
 use wit_component::ComponentEncoder;
 
@@ -141,6 +142,19 @@ fn functions(engine: &Engine, bytes: &[u8], interface: &str) -> Vec<(String, Com
     instance.exports(engine).filter_map(function).collect()
 }
 
+/// Starts a component with those that it imports.
+fn start(host: &Host, component: &[u8]) -> (Store<Wasi>, Instance) {
+    let mut store = host.store();
+    let instance = host.instantiate(&mut store, &host.join(Some(component)).unwrap()).unwrap();
+    (store, instance)
+}
+
+fn export(store: &mut Store<Wasi>, instance: &Instance, interface: &str, name: &str) -> Func {
+    let interface = instance.get_export_index(&mut *store, None, interface).unwrap();
+    let index = instance.get_export_index(&mut *store, Some(&interface), name).unwrap();
+    instance.get_func(store, index).unwrap()
+}
+
 /// Passes random values to every function of a component and expects them back.
 fn returns_everything(component: &[u8], interface: &str, provider: Option<&[u8]>) {
     let engine = Engine::default();
@@ -148,15 +162,14 @@ fn returns_everything(component: &[u8], interface: &str, provider: Option<&[u8]>
     if let Some(provider) = provider {
         host.add("provider", provider).unwrap();
     }
-    host.add("tested", component).unwrap();
-    let mut running = host.start(&packages(None)).unwrap();
+    let (mut store, instance) = start(&host, component);
     let mut generator = Generator(0x9e37_79b9_7f4a_7c15);
     for (name, ty) in functions(&engine, component, interface) {
-        let func = running.export(interface, &name).unwrap();
+        let func = export(&mut store, &instance, interface, &name);
         for _ in 0..100 {
             let args: Vec<_> = ty.params().map(|(_, ty)| generator.value(&ty)).collect();
             let mut results = vec![Val::Bool(false); ty.results().len()];
-            func.call(&mut running.store, &args, &mut results)
+            func.call(&mut store, &args, &mut results)
                 .unwrap_or_else(|e| panic!("{name} {args:?}: {e:?}"));
             assert_eq!(results.first().map(sorted), expected(&args).as_ref().map(sorted), "{name}");
         }
@@ -211,7 +224,7 @@ fn eval(session: &mut Session, text: &str) -> Result<String, String> {
 const REQUIRE: &str = "(ns user (:require [\"demo:echo/echo\" :as echo] [\"demo:echo/types\" :as t]
                                           [\"demo:echo/trouble\" :as trouble]))";
 
-/// Does the same from a session, whose bridge takes the place of the canonical ABI.
+/// Does the same from a session, whose adapters take the place of a component.
 fn session_returns_everything(session: &mut Session) {
     let engine = Engine::default();
     eval(session, REQUIRE).unwrap();
@@ -680,12 +693,11 @@ fn replacing_imports_in_a_component() {
     let bytes = build(packages(Some("relayed")), &relay.replace(plain, replaced)).unwrap();
     let mut host = Host::new(&Engine::default());
     host.add("echo", &RUST).unwrap();
-    host.add("relay", &bytes).unwrap();
-    let mut running = host.start(&packages(None)).unwrap();
-    let func = running.export(RELAY, "same-text").unwrap();
+    let (mut store, instance) = start(&host, &bytes);
+    let func = export(&mut store, &instance, RELAY, "same-text");
     for _ in 0..3 {
         let mut results = [Val::Bool(false)];
-        func.call(&mut running.store, &[Val::String("a".into())], &mut results).unwrap();
+        func.call(&mut store, &[Val::String("a".into())], &mut results).unwrap();
         assert_eq!(results[0], Val::String("a!a a".into()));
     }
 }
@@ -797,7 +809,7 @@ world app { import maps; import lists; export run: func(what: u32, entries: u32,
     let engine = Engine::new(wasmtime::Config::new().consume_fuel(true)).unwrap();
     let mut host = Host::new(&engine);
     host.add("provider", &part("provider", provider)).unwrap();
-    let component = host.join(&part("app", app)).unwrap();
+    let component = host.join(Some(&part("app", app))).unwrap();
     let mut store = Store::new(&engine, ());
     store.set_fuel(u64::MAX).unwrap();
     let instance = Linker::new(&engine).instantiate(&mut store, &component).unwrap();

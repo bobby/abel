@@ -79,6 +79,19 @@ pub struct Site {
     pub trap: Trap,
 }
 
+/// What explains the traps of a session's module, and what a session needs to find references in
+/// memory.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Details {
+    pub sites: Vec<Site>,
+    /// Names for the type tags in the headers of allocated blocks.
+    pub tags: BTreeMap<u32, String>,
+    /// What blocks hold that refer to a function in the table which drops them.
+    pub holders: Vec<(u32, Holder)>,
+    /// The functions in the table that put back what `with-redefs` replaced.
+    pub restores: Vec<u32>,
+}
+
 /// A function of a module, to explain the module's size.
 #[derive(Clone, Debug)]
 pub struct Part {
@@ -113,10 +126,9 @@ pub struct Output {
     pub imports: Vec<Import>,
     /// Whether it has maps, sets or other hashes.
     pub hashes: bool,
-    /// The types of the values that are initialized in turn.
+    /// The types of the values that are initialized in turn, by `INIT_ONE` and not by `INIT`.
     pub steps: Vec<(DefId, Type)>,
-    /// The session globals whose values `init` must be given to drop, if values are
-    /// initialized in turn.
+    /// The session globals whose old values `INIT` must be given to drop, at the very end.
     pub old: Vec<String>,
 }
 
@@ -202,6 +214,9 @@ pub const KEEP_ONE: &str = "keep-";
 /// How the names of exported globals start that must be zero when no code is running.
 /// A trap can leave them in another state.
 pub const RESET: &str = "reset-";
+/// How the names of a session module's other globals start. All are exported, so that a session can be
+/// copied. These have the addresses of string literals.
+pub const LITERAL: &str = "literal-";
 /// The module name of what a session's modules share.
 pub const SESSION: &str = "session";
 pub const TABLE: &str = "table";
@@ -324,6 +339,32 @@ pub fn session(state: &State, unit: &Unit, name: &str, free_slot: u32, options: 
     emitter.finish(exports, &slots, &unit.values)
 }
 
+impl Output {
+    /// Takes what a session must know about the module.
+    pub fn take_details(&mut self) -> Details {
+        Details {
+            sites: std::mem::take(&mut self.sites),
+            tags: std::mem::take(&mut self.tags),
+            holders: std::mem::take(&mut self.holders),
+            restores: std::mem::take(&mut self.restores),
+        }
+    }
+}
+
+impl Holder {
+    /// The types of what a block holds.
+    pub fn types(&self) -> Vec<&Type> {
+        match self {
+            Holder::Environment(types) => types.iter().collect(),
+            Holder::Arguments(ty, _) => vec![ty],
+            Holder::Frame(points) => {
+                points.iter().flat_map(|(_, saved)| saved).map(|(_, ty)| ty).collect()
+            }
+            Holder::Finally => Vec::new(),
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum Key {
     /// A definition's code, and an index into its functions.
@@ -419,8 +460,6 @@ enum Key {
 const OWN_GLOBALS: u32 = 1 << 24;
 /// The same for imported functions, which come before the module's own.
 const IMPORTED: u32 = 1 << 24;
-/// The same for globals with old values, which come between the two.
-const OLD_GLOBALS: u32 = 1 << 23;
 
 /// The function that is called once a component's imports are there.
 const INITIALIZE: &str = "_initialize";
@@ -452,8 +491,6 @@ struct Emitter<'a> {
     /// Values in use, with the index of the first global of each.
     globals: Vec<(DefId, u32)>,
     global_count: u32,
-    /// Parts of values that were replaced: the session's global, the part and its type.
-    old_globals: Vec<(u32, usize, ValType)>,
     /// What other globals are for, and their indices.
     own_globals: Vec<(Key, u32)>,
     options: Options,
@@ -529,7 +566,6 @@ impl<'a> Emitter<'a> {
             index: HashMap::new(),
             globals: Vec::new(),
             global_count: 0,
-            old_globals: Vec::new(),
             own_globals: Vec::new(),
             options,
             tags: runtime::TAGS.map(|(tag, name)| (tag, name.to_owned())).into(),
@@ -561,7 +597,7 @@ impl<'a> Emitter<'a> {
     }
 
     fn layouts(&self) -> Layouts<'a> {
-        Layouts { state: self.state, weak: self.weak }
+        Layouts { types: self.state, weak: self.weak }
     }
 
     /// Finds out whether a component makes weak references. Atoms are smaller if it doesn't.
@@ -740,8 +776,9 @@ impl<'a> Emitter<'a> {
         let replaced = std::mem::take(&mut self.replaced);
         let counted = |(_, ty): &&(u32, Type)| self.layouts().is_counted(ty);
         let replaced: Vec<_> = replaced.iter().filter(counted).cloned().collect();
-        if init.iter().any(|id| self.suspends(*id)) {
-            // The host runs the steps, since it has to wait between some of them.
+        if !replaced.is_empty() || init.iter().any(|id| self.suspends(*id)) {
+            // The host runs the steps. It has to wait between some of them, and old values are
+            // dropped only once nothing can go wrong, so that they can be restored.
             for (step, id) in init.iter().enumerate() {
                 self.steps.push((*id, self.type_of(*id).clone()));
                 let first = match self.suspends(*id) {
@@ -761,25 +798,11 @@ impl<'a> Emitter<'a> {
             let types = replaced.into_iter().map(|(_, ty)| ty).collect();
             exports.push((INIT.to_owned(), self.function(Key::DropAll(types))));
             self.compile(&mut bodies);
-        } else if !init.is_empty() || !replaced.is_empty() {
+        } else if !init.is_empty() {
             let index = self.function(Key::Init);
             let (ty, mut body) = self.new_function(Vec::new(), Vec::new());
-            // Old values are dropped only once nothing can go wrong, so that they can
-            // be restored.
-            let mut old = Vec::new();
-            for (global, ty) in &replaced {
-                let flat = self.flat(ty);
-                for (part, ty) in flat.iter().enumerate() {
-                    let index = self.imported_global(*global, part, *ty);
-                    body.push(I::GlobalGet(index));
-                }
-                old.push(body.pop(&flat));
-            }
             for id in init {
                 self.initialize(&mut body, id);
-            }
-            for (slots, (_, ty)) in old.iter().zip(&replaced) {
-                self.drop(&mut body, slots, ty);
             }
             bodies.push((ty, body));
             // In a session, the initializers themselves are compiled only now.
@@ -833,22 +856,6 @@ impl<'a> Emitter<'a> {
         }
     }
 
-    /// The index of a session's global that holds part of a value that was replaced.
-    fn imported_global(&mut self, global: u32, part: usize, ty: ValType) -> u32 {
-        for (id, first) in &self.globals {
-            if matches!(self.state.def(*id).kind, Some(DefKind::Value { global: g, .. }) if g == global)
-            {
-                return first + part as u32;
-            }
-        }
-        let known = self.old_globals.iter().position(|g| (g.0, g.1) == (global, part));
-        let index = known.unwrap_or_else(|| {
-            self.old_globals.push((global, part, ty));
-            self.old_globals.len() - 1
-        });
-        OLD_GLOBALS + index as u32
-    }
-
     fn type_of(&self, id: DefId) -> &'a Type {
         self.state.value_type(id)
     }
@@ -895,20 +902,14 @@ impl<'a> Emitter<'a> {
             if self.uses_memory {
                 imports.import(SESSION, MEMORY, EntityType::Memory(runtime::memory_type()));
             }
-            let mut import = |global: u32, part: usize, val_type: ValType| {
-                let ty = GlobalType { val_type, mutable: true, shared: false };
-                imports.import(SESSION, &global_name(global, part), EntityType::Global(ty));
-            };
             for (id, _) in &self.globals {
                 let Some(DefKind::Value { ty, global, .. }) = &self.state.def(*id).kind else {
                     unreachable!()
                 };
                 for (part, val_type) in self.flat(ty).into_iter().enumerate() {
-                    import(*global, part, val_type);
+                    let ty = GlobalType { val_type, mutable: true, shared: false };
+                    imports.import(SESSION, &global_name(*global, part), EntityType::Global(ty));
                 }
-            }
-            for (global, part, ty) in &self.old_globals {
-                import(*global, *part, *ty);
             }
         } else {
             for (id, _) in self.globals.clone() {
@@ -925,8 +926,7 @@ impl<'a> Emitter<'a> {
         if !imports.is_empty() {
             module.section(&imports);
         }
-        let old_base = self.global_count;
-        let own_base = old_base + self.old_globals.len() as u32;
+        let own_base = self.global_count;
         let own: u32 = self.own_globals.iter().map(|(key, _)| own_count(key)).sum();
         for _ in 0..own {
             let ty = GlobalType { val_type: ValType::I32, mutable: true, shared: false };
@@ -934,7 +934,6 @@ impl<'a> Emitter<'a> {
         }
         let global_index = |index: u32| match index {
             OWN_GLOBALS.. => index - OWN_GLOBALS + own_base,
-            OLD_GLOBALS.. => index - OLD_GLOBALS + old_base,
             _ => index,
         };
 
@@ -978,11 +977,10 @@ impl<'a> Emitter<'a> {
         }
         if self.session {
             for (key, index) in &self.own_globals {
-                if !matches!(key, Key::Literal(..)) {
-                    for index in *index..index + own_count(key) {
-                        let name = format!("{RESET}{index}");
-                        section.export(&name, ExportKind::Global, own_base + index);
-                    }
+                let prefix = if matches!(key, Key::Literal(..)) { LITERAL } else { RESET };
+                for index in *index..index + own_count(key) {
+                    let name = format!("{prefix}{index}");
+                    section.export(&name, ExportKind::Global, own_base + index);
                 }
             }
         }
