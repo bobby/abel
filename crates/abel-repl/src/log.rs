@@ -45,6 +45,21 @@ impl Log {
         Some(format!("the log can't be written any more: {error}"))
     }
 
+    /// Writes something else to the files. Returns what is wrong if that isn't possible.
+    pub fn write(
+        &mut self,
+        write: impl FnOnce(&mut Files) -> std::io::Result<()>,
+    ) -> Option<String> {
+        let error = write(self.files.as_mut()?).err()?;
+        self.files = None;
+        Some(format!("the log can't be written any more: {error}"))
+    }
+
+    /// Gives the next event the position after this one.
+    pub fn skip_to(&mut self, last: Position) {
+        self.last = self.last.max(last);
+    }
+
     /// Drops output first, because it can be large and nothing else follows from it.
     fn shrink(&mut self) {
         let goal = self.limit / 4 * 3;

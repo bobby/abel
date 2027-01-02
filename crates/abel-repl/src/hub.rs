@@ -2,6 +2,7 @@
 
 use crate::client::Listener;
 use crate::event::{Answer, Event, Position, What};
+use crate::files::Files;
 use crate::log::{KEPT, Log};
 use abel_compiler::Revision;
 use abel_session::Interrupter;
@@ -57,6 +58,13 @@ impl Hub {
             self.log(None, What::LogFailed(problem));
         }
         listens
+    }
+
+    /// Writes something to the files of the log that isn't an event.
+    pub fn write(&mut self, write: impl FnOnce(&mut Files) -> std::io::Result<()>) {
+        if let Some(problem) = self.log.write(write) {
+            self.log(None, What::LogFailed(problem));
+        }
     }
 
     fn event(&self, cause: Option<&Cause>, what: What) -> Event {

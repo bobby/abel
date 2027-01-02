@@ -1,15 +1,18 @@
 //! What a session keeps when one of its components fails.
 
-use abel_compiler::NoLoader;
-use abel_compiler::emit::Options;
+use abel_session::Restart;
 use abel_session::wasi::Wasi;
-use abel_session::{Error, Restart, Session};
-use abel_syntax::read_all;
 use abel_wit::Packages;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use wasmtime::StoreContextMut;
 use wasmtime::component::StreamReader;
+
+mod again;
+
+use again::Again;
 
 const WIT: &str = "package demo:parts;
 interface one { next: func() -> u32; crash: func(); spin: func(); }
@@ -70,14 +73,9 @@ fn wrong() -> Vec<u8> {
     wat::parse_str(text).unwrap()
 }
 
-fn session() -> Session {
+fn session() -> Again {
     let packages = Packages::parse(WIT, None).unwrap();
-    let mut session = Session::with_options(
-        Box::new(NoLoader),
-        packages,
-        Options { checked: true, fault: None, names: false, naive: false },
-    )
-    .unwrap();
+    let mut session = Again::new(packages);
     session.host().add("one", &counter("one")).unwrap();
     session.host().add("two", &counter("two")).unwrap();
     session.host().add("busy", &busy()).unwrap();
@@ -107,15 +105,11 @@ fn session() -> Session {
     session
 }
 
-fn eval(session: &mut Session, text: &str) -> Result<String, String> {
-    let file = session.compiler.sources.add("test", text);
-    let form = &read_all(file, text).unwrap()[0];
-    let result = session.eval(form).map(|value| value.typed());
-    session.check_memory().unwrap_or_else(|e| panic!("{text}: {e}"));
-    result.map_err(|error: Error| error.render(&session.compiler.sources, false))
+fn eval(session: &mut Again, text: &str) -> Result<String, String> {
+    session.eval(text)
 }
 
-fn check(session: &mut Session, forms: &[(&str, Result<&str, &str>)]) {
+fn check(session: &mut Again, forms: &[(&str, Result<&str, &str>)]) {
     for (text, expected) in forms {
         match (eval(session, text), expected) {
             (Ok(found), Ok(expected)) => assert_eq!(found, *expected, "{text}"),
@@ -169,6 +163,20 @@ fn tasks_of_others_go_on() {
     );
 }
 
+/// Tells a thread that a form prints something.
+struct Started(Sender<()>);
+
+impl std::io::Write for Started {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.send(()).unwrap();
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// An interrupt ends what a component computes, and nothing else.
 #[test]
 fn interrupts_lose_only_what_computes() {
@@ -181,15 +189,22 @@ fn interrupts_lose_only_what_computes() {
             ("(def t (spawn (str (host/slow \"a\") (host/slow \"b\"))))", Ok("t : (Task string)")),
         ],
     );
-    for text in
-        ["(one/spin)", "(loop [i 0] (if (< i 0) i (recur (rem (inc i) 5))))", "(host/slow \"x\")"]
-    {
-        let interrupter = session.interrupter();
+    let (started, starts) = std::sync::mpsc::channel();
+    session.streams().output = Box::new(Started(started));
+    let starts = Arc::new(Mutex::new(starts));
+    for text in [
+        "(one/spin)",
+        "(loop [i 0] (if (< i 0) i (recur (rem (inc i) 5))))",
+        "(loop [i 0] (if (< i 0) \"\" (do (host/slow \"x\") (recur (rem (inc i) 5)))))",
+    ] {
+        let (interrupter, starts) = (session.interrupter(), starts.clone());
         let thread = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(20));
+            starts.lock().unwrap().recv().unwrap();
+            // The form calls the component next.
+            std::thread::sleep(Duration::from_millis(100));
             interrupter.interrupt();
         });
-        check(session, &[(text, Err("interrupted"))]);
+        check(session, &[(&format!("(do (println \"\") {text})"), Err("interrupted"))]);
         thread.join().unwrap();
     }
     check(
@@ -200,6 +215,40 @@ fn interrupts_lose_only_what_computes() {
             ("(two/next)", Ok("2 : u32")),
         ],
     );
+}
+
+/// An interrupt isn't forgotten while a form becomes machine code, where no code of it runs yet.
+#[test]
+fn interrupts_come_before_the_start() {
+    let session = &mut session();
+    // How long the form that runs waits for it, and how often one wasn't enough.
+    let (running, missed) = (Arc::new(AtomicU32::new(NONE)), Arc::new(AtomicU32::new(0)));
+    const NONE: u32 = u32::MAX;
+    let (known, count) = (running.clone(), missed.clone());
+    let interrupter = session.interrupter();
+    session.observer = Some(Box::new(move |_, _| {
+        let (interrupter, known, count) = (interrupter.clone(), known.clone(), count.clone());
+        let time = known.load(Ordering::SeqCst);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(time.into()));
+            interrupter.interrupt();
+            // Without this, a mistake would be a test that never ends.
+            std::thread::sleep(Duration::from_secs(5));
+            if known.load(Ordering::SeqCst) == time {
+                count.fetch_add(1, Ordering::SeqCst);
+                interrupter.interrupt();
+            }
+        });
+    }));
+    // Much code, which takes a while.
+    let parts: String = (0..60).map(|i| format!("(str i \"{i}\" (* i {i})) ")).collect();
+    let form = format!("(loop [i 0] (if (< i 0) (str {parts}) (recur (rem (inc i) 5))))");
+    for time in (0..40).step_by(4) {
+        running.store(time, Ordering::SeqCst);
+        check(session, &[(&form, Err("interrupted"))]);
+        running.store(NONE, Ordering::SeqCst);
+        assert_eq!(missed.load(Ordering::SeqCst), 0, "after {time} ms");
+    }
 }
 
 /// Streams of others stay open, and the session says what is lost if its values refer to it.

@@ -1796,6 +1796,26 @@ such as for a type, change nothing and aren't in it.
 - If the process is killed, the log says what was running. That is never evaluated again by itself,
   because it may have had effects.
 
+**A session can be replayed** (`journal.rs` in `abel-session`, `replay.rs` in `abel-repl`). With
+`abel repl --log=effects`, the log also has what came from outside. `abel replay` compiles the forms and
+files of the log again, and answers from it.
+
+- All that the code of a session learns from outside are the results of the host's functions, what these
+  write to its memory, and which of its calls ended. Each of these is an effect in the log, in order. A
+  stream or resource is only a number there, so a replay needs no components.
+- Blocks are allocated again, and not copied, so that the allocator has the same state.
+- The host also decides something by what happened to components: which tasks lost what they waited for,
+  and when it cleans up. Such a decision is an effect too.
+- Code can be interrupted anywhere. After that, the log has all memory that isn't zero and all globals,
+  and the replay starts there. So an interrupted form can make the log as large as the session.
+- No code runs while a form is compiled. So an interrupt is looked for just before the code starts, and is an
+  effect of its own.
+- An effect has to be exactly what the session asks for. Otherwise the replay stops and says what each of
+  them was. It never asks the real one instead. It also compares the code of patches, so another version
+  of Abel can say that it isn't the same.
+- Output isn't compared, since it follows from the rest.
+- Images aren't in the log. A replay makes those again that an undo or fork needs.
+
 **A shadow says what component the session would make** (`shadow.rs` and `draft.rs` in `abel-repl`). The
 prompt allows more than a file, such as a `def` that calls an import. Without the shadow, that would only
 be found out by `abel build`.

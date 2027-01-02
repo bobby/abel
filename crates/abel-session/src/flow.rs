@@ -103,6 +103,10 @@ impl Memory for Results<'_> {
         self.memory.data()
     }
 
+    fn wrote(&mut self, at: u32, size: u32) {
+        self.memory.wrote(at, size);
+    }
+
     fn allocate(&mut self, size: u32, align: u32) -> Result<u32> {
         self.memory.allocate(size, align)
     }

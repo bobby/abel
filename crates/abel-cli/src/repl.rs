@@ -5,7 +5,7 @@ use crate::{Access, Result, hint, plain, use_color, warn};
 use abel_compiler::NoLoader;
 use abel_repl::{
     Action, Answer, BranchInfo, Broken, Built, Client, Code, Command, Engine, Event, Listener,
-    Moved, Outcome, Request, Role, Size, Stream, What, is_unfinished,
+    Moved, Outcome, Recording, Replayed, Request, Role, Size, Stream, What, is_unfinished,
 };
 use abel_session::heap::{Memory, Usage};
 use abel_session::standard::{Process, Source};
@@ -61,16 +61,32 @@ impl Validator for Unfinished {
     }
 }
 
-pub fn open_session(color: bool) -> Result<(Session, Option<Project>)> {
+/// What the files of a log have.
+#[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum Log {
+    /// What is typed and printed
+    Events,
+    /// Also all that came from outside, so that `abel replay` can do the same again
+    Effects,
+}
+
+/// Opens the project in this directory. With `records`, the session keeps what it gets from outside.
+pub fn open_session(color: bool, records: bool) -> Result<(Session, Option<Project>)> {
     let error = |e| plain(format!("{e:#}"));
     let current = std::env::current_dir().map_err(plain)?;
     let Some(root) = Project::find(&current) else {
-        let session = Session::new(Box::new(NoLoader), Packages::wasi()).map_err(error)?;
+        let mut session = Session::new(Box::new(NoLoader), Packages::wasi()).map_err(error)?;
+        if records {
+            session.record();
+        }
         return Ok((session, None));
     };
     let mut project = Project::open(&root, color)?;
     project.finds_tests = true;
     let mut session = project.session().map_err(error)?;
+    if records {
+        session.record();
+    }
     // A broken project is no reason not to start: the session can help to fix it.
     for namespace in project.namespaces().map_err(plain)? {
         if let Err(error) = session.require(&namespace) {
@@ -88,22 +104,28 @@ pub fn run(
     access: &Access,
     listen: Option<&str>,
     web: Option<&str>,
-    log: bool,
+    log: Option<Log>,
 ) -> Result<ExitCode> {
     let interactive = std::io::stdin().is_terminal();
     let color = use_color(std::io::stdout());
-    let (mut session, project) = open_session(color)?;
+    let (mut session, project) = open_session(color, log == Some(Log::Effects))?;
+    let packed = project.as_ref().map(Project::pack).transpose().map_err(plain)?;
     access.grant(session.host())?;
     let interrupter = session.interrupter();
     let mut engine = Engine::new(session);
     engine.shadow(project, interactive);
-    if log {
-        let directory = engine.record(&project_directory()?);
+    if let Some(log) = log {
+        let project = project_directory()?;
+        let directory = match log {
+            Log::Events => engine.record(&project),
+            Log::Effects => engine.record_effects(&project, &packed.unwrap_or_default()),
+        };
         let directory = directory.map_err(|e| plain(format!("can't write a log: {e}")))?;
-        eprintln!(
-            "All that is typed and printed is written to {}, also passwords.",
-            directory.display()
-        );
+        let what = match log {
+            Log::Events => "All that is typed and printed",
+            Log::Effects => "All that is typed, printed and received from outside",
+        };
+        eprintln!("{what} is written to {}, also passwords.", directory.display());
     }
     let server = match listen {
         Some(address) => Some(Server::new(address, &project_directory()?)?),
@@ -174,21 +196,88 @@ pub fn run(
     result.map(|()| ExitCode::SUCCESS)
 }
 
+/// Does again what a session did whose log has effects, and compares the results. At a terminal, a
+/// prompt follows that has the values of then. Without a directory, it is the last session of this
+/// project.
+pub fn replay(directory: Option<PathBuf>) -> Result<ExitCode> {
+    let (interactive, color) = (std::io::stdin().is_terminal(), use_color(std::io::stdout()));
+    let mut recording = Recording::read(&find_log(directory)?).map_err(plain)?;
+    if !recording.is_of_this_version() {
+        eprintln!(
+            "This log is from Abel {}, and this is {}, which can do something else.",
+            recording.abel,
+            env!("CARGO_PKG_VERSION")
+        );
+    }
+    let session = recording.session().map_err(plain)?;
+    let interrupter = session.interrupter();
+    let mut engine = Engine::new(session);
+    ctrlc::set_handler(move || interrupter.interrupt()).map_err(plain)?;
+    let replayed = engine.replay(&recording);
+    drop(recording);
+    println!("{}", describe_replayed(&replayed));
+    if interactive {
+        println!("The prompt goes on from there. Nothing outside of the session can be reached.");
+        let (signals, answers) = channel();
+        let screen = Arc::new(Mutex::new(Screen { color, ..Screen::default() }));
+        let printer = Printer { screen: screen.clone(), signals };
+        let client = engine.door().join(Role::Owner, printer);
+        let terminal = Terminal { client, answers, screen, mark: None };
+        std::thread::scope(|scope| {
+            let lines = scope.spawn(move || terminal.read_lines());
+            engine.run();
+            lines.join().unwrap()
+        })?;
+    }
+    Ok(if replayed.problem.is_none() { ExitCode::SUCCESS } else { ExitCode::FAILURE })
+}
+
+fn describe_replayed(replayed: &Replayed) -> String {
+    let Replayed { forms, skipped, problem, unfinished, is_cut_off } = replayed;
+    let forms = if *forms == 1 { "1 form".to_owned() } else { format!("{forms} forms") };
+    let mut out = match problem {
+        None => format!("Replayed {forms}, with the same results."),
+        Some((form, problem)) => {
+            let place = match form {
+                Some(form) => format!("in `{}`", short(form)),
+                None => "after that".to_owned(),
+            };
+            format!("Replayed {forms} with the same results. Then, {place}, {problem}.")
+        }
+    };
+    if *skipped > 0 {
+        write!(out, "\nLeft out, since a macro was interrupted in them: {skipped}.").unwrap();
+    }
+    if let Some(form) = unfinished {
+        write!(out, "\nThe session ended while this ran, which is left out: {}", short(form))
+            .unwrap();
+    }
+    if *is_cut_off {
+        out += "\nThe session ended while tasks were busy, so these are stopped.";
+    }
+    out
+}
+
 /// The directory of the project, or else the current one.
 pub fn project_directory() -> Result<PathBuf> {
     let current = std::env::current_dir().map_err(plain)?;
     Ok(Project::find(&current).unwrap_or(current))
 }
 
+/// The directory of a log, by default that of the last session of this project.
+fn find_log(directory: Option<PathBuf>) -> Result<PathBuf> {
+    match directory {
+        Some(directory) => Ok(directory),
+        None => abel_repl::last_log(&project_directory()?)
+            .map_err(plain)?
+            .ok_or_else(|| plain("no session has a log here; `abel repl --log` writes one")),
+    }
+}
+
 /// Shows what happened in a session whose log is in a directory. Without one, it is the last session
 /// of this project.
 pub fn show_log(directory: Option<PathBuf>) -> Result<ExitCode> {
-    let directory = match directory {
-        Some(directory) => directory,
-        None => abel_repl::last_log(&project_directory()?)
-            .map_err(plain)?
-            .ok_or_else(|| plain("no session has a log here; `abel repl --log` writes one"))?,
-    };
+    let directory = find_log(directory)?;
     let events = abel_repl::read_log(&directory)
         .map_err(|e| plain(format!("can't read the log in {}: {e}", directory.display())))?;
     let mut screen = Screen { color: use_color(std::io::stdout()), ..Screen::default() };

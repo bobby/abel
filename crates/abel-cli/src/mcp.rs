@@ -602,7 +602,7 @@ impl Server {
         // Long expressions nest deeply.
         let thread = std::thread::Builder::new().stack_size(256 << 20);
         let session = move || {
-            let opened = open_session(false).and_then(|(mut session, project)| {
+            let opened = open_session(false, false).and_then(|(mut session, project)| {
                 access.grant(session.host()).map(|()| (session, project))
             });
             let (session, project) = match opened {

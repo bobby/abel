@@ -6,23 +6,16 @@ use abel_syntax::read_all;
 use abel_wit::Packages;
 use wasmtime::component::Val;
 
+mod again;
+
+use again::Again;
+
 const REQUIRE: &str = "(ns user (:require [abel.time :as time] [abel.random :as random]))";
 
 /// Evaluates expressions that are strings in both ways.
 fn both(definitions: &str, cases: &[&str]) -> [Vec<String>; 2] {
-    let mut session = Session::new(Box::new(NoLoader), Packages::wasi()).unwrap();
-    let mut eval = |text: &str| {
-        let file = session.compiler.sources.add("test", text);
-        let mut last = String::new();
-        for form in read_all(file, text).unwrap() {
-            let found = session.eval(&form);
-            last = found
-                .unwrap_or_else(|e| panic!("{}", e.render(&session.compiler.sources, false)))
-                .typed();
-            session.check_memory().unwrap_or_else(|e| panic!("{text}: {e}"));
-        }
-        last
-    };
+    let mut session = Again::with_options(Packages::wasi(), Default::default());
+    let mut eval = |text: &str| session.eval(text).unwrap_or_else(|e| panic!("{e}"));
     eval(REQUIRE);
     eval(definitions);
     let here = cases.iter().map(|case| {

@@ -64,7 +64,12 @@ impl Trouble {
             Some(wasmtime::Trap::Interrupt) => Cause::Interrupt,
             _ => Cause::Other(format!("{error:#}")),
         };
-        Self { cause, sites: sites(error, find) }
+        // Where it was says nothing about why.
+        let sites = match cause {
+            Cause::Interrupt => Vec::new(),
+            _ => sites(error, find),
+        };
+        Self { cause, sites }
     }
 
     /// Explains it, using the source of the instruction that caused it.

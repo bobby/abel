@@ -3,6 +3,7 @@
 use crate::event::{BranchInfo, Position};
 use abel_compiler::Revision;
 use abel_session::{Branch, Image, Session};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -18,6 +19,15 @@ const COUNT: usize = 1000;
 const UNDONE: usize = 8;
 
 pub(crate) type Number = u32;
+
+/// A change of the branch that the session is in.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum Move {
+    Enter(Number),
+    /// A new branch from before the form at a position, or from now.
+    Fork(Option<Position>),
+    Undo(Position),
+}
 
 /// A form that was evaluated, or a file that was loaded.
 #[derive(Clone)]
@@ -43,6 +53,9 @@ pub(crate) struct Line {
     paused: Option<Branch>,
 }
 
+/// Is told about each move before it.
+pub(crate) type Observer = Box<dyn FnMut(&Move) + Send>;
+
 pub(crate) struct Branches {
     lines: BTreeMap<Number, Line>,
     pub current: Number,
@@ -52,6 +65,9 @@ pub(crate) struct Branches {
     size: usize,
     /// When the last image was made, and how long that took.
     made: Option<(Instant, Duration)>,
+    pub observer: Option<Observer>,
+    /// The positions whose images must be there, since a replay goes back to them.
+    pub needed: BTreeSet<Position>,
 }
 
 impl Branches {
@@ -71,6 +87,8 @@ impl Branches {
             images: BTreeMap::new(),
             size: 0,
             made: None,
+            observer: None,
+            needed: BTreeSet::new(),
         }
     }
 
@@ -85,7 +103,8 @@ impl Branches {
     /// Makes an image, unless that would take too long. This comes before each form.
     pub fn prepare(&mut self, session: &mut Session, position: Position) {
         let is_soon = self.made.is_some_and(|(when, took)| when.elapsed() < took * SHARE);
-        if session.memory_used() > SMALL && is_soon {
+        let is_needed = self.needed.contains(&position);
+        if session.memory_used() > SMALL && is_soon && !is_needed {
             return;
         }
         let start = Instant::now();
@@ -96,8 +115,9 @@ impl Branches {
         while self.images.len() > 1
             && (self.images.len() > COUNT || session.images_size() + self.size > LIMIT)
         {
-            let (_, oldest) = self.images.pop_first().expect("there are some");
-            self.size -= oldest.size();
+            let all = self.images.keys();
+            let Some(oldest) = all.copied().find(|one| !self.needed.contains(one)) else { break };
+            self.forget(oldest);
         }
     }
 
@@ -123,11 +143,18 @@ impl Branches {
             .rposition(|step| step.position <= position && self.images.contains_key(&step.position))
     }
 
+    fn tell(&mut self, one: Move) {
+        if let Some(observer) = &mut self.observer {
+            observer(&one);
+        }
+    }
+
     /// Goes on with a branch.
     pub fn enter(&mut self, session: &mut Session, number: Number) {
         if number == self.current {
             return;
         }
+        self.tell(Move::Enter(number));
         let paused = self.lines.get_mut(&number).expect("it is there").paused.take();
         let old = session.switch(paused.expect("only the current one isn't paused"));
         self.line().paused = Some(old);
@@ -152,6 +179,11 @@ impl Branches {
         step: Option<usize>,
         goes_back: bool,
     ) -> Result<abel_session::Open, String> {
+        let position = step.map(|index| self.lines[&self.current].steps[index].position);
+        self.tell(match position.filter(|_| goes_back) {
+            Some(position) => Move::Undo(position),
+            None => Move::Fork(position),
+        });
         let now = step.is_none().then(|| session.image());
         let line = &self.lines[&self.current];
         let (count, revision) = match step {

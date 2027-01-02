@@ -1,13 +1,15 @@
 //! Streams and futures that go from one component to another, both written in Abel.
 
-use abel_compiler::emit::Options;
 use abel_compiler::{Compiler, NoLoader};
 use abel_session::{Error, Host, MacroHost, Session};
-use abel_syntax::read_all;
 use abel_wit::Packages;
 use std::time::Duration;
 use wasmtime::component::{Component, Linker};
 use wasmtime::{Config, Engine, Result, Store, StoreLimitsBuilder};
+
+mod again;
+
+use again::Again;
 
 const WIT: &str = include_str!("streams/streams.wit");
 const SOURCE: &str = include_str!("streams/source.abel");
@@ -184,10 +186,9 @@ fn streams_of_streams_arent_supported() {
 }
 
 /// A session with the component that `SOURCE` makes.
-fn session() -> Session {
+fn session() -> Again {
     let packages = Packages::parse(WIT, None).unwrap();
-    let options = Options { checked: true, fault: None, names: false, naive: false };
-    let mut session = Session::with_options(Box::new(NoLoader), packages, options).unwrap();
+    let mut session = Again::new(packages);
     session.host().add("source", &build("provider", SOURCE).unwrap()).unwrap();
     session.load_file("app.abel", APP).unwrap_or_else(|e| panic!("{}", show(&session, &e)));
     session
@@ -197,17 +198,8 @@ fn show(session: &Session, error: &Error) -> String {
     error.render(&session.compiler.sources, false)
 }
 
-fn eval(session: &mut Session, text: &str) -> std::result::Result<String, String> {
-    let file = session.compiler.sources.add("prompt", text);
-    let mut last = String::new();
-    for form in read_all(file, text).unwrap() {
-        match session.eval(&form) {
-            Ok(found) => last = found.typed(),
-            Err(error) => return Err(show(session, &error)),
-        }
-        session.check_memory().unwrap_or_else(|e| panic!("{text}: {e}"));
-    }
-    Ok(last)
+fn eval(session: &mut Again, text: &str) -> std::result::Result<String, String> {
+    session.eval(text)
 }
 
 #[test]
@@ -229,7 +221,7 @@ fn streams_in_a_session() {
 const REQUIRE: &str = "(ns user (:require [\"demo:streams/source\" :as s]))";
 
 /// Forms, each with its result or a part of its error.
-fn check_forms(session: &mut Session, forms: &[(&str, std::result::Result<&str, &str>)]) {
+fn check_forms(session: &mut Again, forms: &[(&str, std::result::Result<&str, &str>)]) {
     for (form, expected) in forms {
         match (eval(session, form), expected) {
             (Ok(found), Ok(expected)) if *expected == found => {}
@@ -461,8 +453,8 @@ world app { import echo; }";
     let packages = Packages::parse(WIT, Some("app")).unwrap();
     let mut session = Session::new(Box::new(NoLoader), packages).unwrap();
     session.host().add("echo", &echo).unwrap();
-    eval(&mut session, "(ns user (:require [\"demo:bytes/echo\" :as e]))").unwrap();
-    eval(
+    again::eval(&mut session, "(ns user (:require [\"demo:bytes/echo\" :as e]))").unwrap();
+    again::eval(
         &mut session,
         "(def block (bytes (reduce str \"\" (map (fn [i] \"x\") (range 0 65536)))))",
     )
@@ -472,7 +464,7 @@ world app { import echo; }";
         (spawn (loop [i 0] (when (< i 160) (write! w block) (recur (inc i)))) (close! w))
         (loop [n 0] (match (read! same) (some all) (recur (+ n (count all))) (none) n))))";
     let start = std::time::Instant::now();
-    assert_eq!(eval(&mut session, form).unwrap(), "10485760 : s64");
+    assert_eq!(again::eval(&mut session, form).unwrap(), "10485760 : s64");
     let time = start.elapsed().as_secs_f64();
     println!("{:.1} MB/s", 10.485760 / time);
 }
@@ -490,8 +482,7 @@ world app { import pipes; }";
     use wasmtime::component::{FutureReader, StreamReader};
     type Outcome = std::result::Result<(), String>;
     let packages = Packages::parse(HOST, None).unwrap();
-    let options = Options { checked: true, fault: None, names: false, naive: false };
-    let mut session = Session::with_options(Box::new(NoLoader), packages, options).unwrap();
+    let mut session = Again::new(packages);
     let written = Arc::new(Mutex::new(Vec::new()));
     let known = written.clone();
     let mut pipes = session.host().linker.instance("demo:host/pipes").unwrap();

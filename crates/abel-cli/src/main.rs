@@ -46,9 +46,15 @@ enum Command {
             default_missing_value = serve::ADDRESS
         )]
         serve: Option<String>,
-        /// Write all that is typed and printed to `.abel/sessions`
-        #[arg(long)]
-        log: bool,
+        /// Write what happens to `.abel/sessions`
+        #[arg(
+            long,
+            value_name = "WHAT",
+            num_args = 0..=1,
+            require_equals = true,
+            default_missing_value = "events"
+        )]
+        log: Option<repl::Log>,
         #[command(flatten)]
         access: Access,
     },
@@ -60,6 +66,12 @@ enum Command {
     },
     /// Show what happened in a session that wrote a log, by default the last one
     Log {
+        /// A directory in `.abel/sessions`
+        session: Option<PathBuf>,
+    },
+    /// Do again what a session did that wrote a log with `--log=effects`, by default the last one,
+    /// without reaching anything outside. At a terminal, a prompt follows
+    Replay {
         /// A directory in `.abel/sessions`
         session: Option<PathBuf>,
     },
@@ -215,6 +227,7 @@ fn run(command: Command) -> Result<ExitCode> {
         }
         Command::Mcp { access } => return mcp::run(access),
         Command::Log { session } => return repl::show_log(session),
+        Command::Replay { session } => return repl::replay(session),
         Command::Test { file, filter, access } => {
             return test::run(file.as_deref(), &filter, &access);
         }

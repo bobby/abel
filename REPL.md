@@ -381,20 +381,33 @@ with `abel test --component` (issue `fb2c642`). It isn't a part of R4, and has i
 To rebuild values without an image, or to reproduce a bug elsewhere, a session can also record what
 came from outside. `--log=effects` adds:
 
-- the result of each call of an import, including reads of streams, input, clocks and random values
-- the order in which results were given to the session's code
+- what each call of an import did: its results, the blocks that it allocated and what it wrote to
+  memory. That includes reads of streams, input, clocks and random values
+- which call ended next, each time that the session's code waited
+- what the host decided because of its components, such as which tasks lost what they waited for
+- undo, forks and switches between branches
+- the project's WIT and components, so that the log is enough
 
-**Replay** runs the same patches with a host that answers from the journal and touches nothing.
-Session code runs on one thread, so with the same answers in the same order it does the same. Exceptions:
+This is recorded where the session's core module ends, and not for each kind of import. So streams,
+resources, requests and a server needed nothing of their own: there, all of these are numbers.
 
-- **Interrupts** come between any two instructions. An image is made after each, and replay goes on
-  from it.
+**Replay** (`abel replay`) compiles the same texts and runs them with a host that answers from the
+journal and touches nothing. Session code runs on one thread, so with the same answers in the same order
+it does the same. It compares the code of each patch and each result. At a terminal, a prompt with the
+values of then follows, where imports fail. Exceptions:
+
+- **Interrupts** come between any two instructions. What memory and globals have is recorded after each,
+  and replay goes on from that. The same is done when the stack is full.
+- **A macro that was interrupted** isn't expanded again. It had changed nothing.
+- **A process that was killed** leaves a log that ends anywhere. The form that ran isn't done again, and
+  tasks stop where the log does.
 - **Bits of NaN** can differ between processors. Replay on another computer compares text, and the
   configuration can make them canonical if this turns out to matter.
 - **If replay asks for a call that the journal doesn't have next,** it stops and shows both. It never
   falls back to the real one.
 
-This comes last. Streams make it the largest part for the least certain use, and nothing else needs it.
+A log has everything as it was, also passwords, since leaving something out would change what the
+session does. So it is only written if it is asked for, and the first line that is shown says so.
 
 ## 10. Adapters
 
@@ -643,7 +656,7 @@ Each can be merged by itself and leaves `abel repl` working.
 | R5 (done) | Images, forks, undo | The corpus gives the same results if each session is restored from an image after every form |
 | R6 (done) | MCP | An agent can evaluate, fork and undo. The engine only got the branch of a request for it |
 | R7 (done) | Adapters, and a store for each group of components | The host doesn't convert values any more. The corpus and random types pass. A component that fails leaves the others as they are |
-| R8 | Journal and replay | A session with HTTP and timers replays offline with the same log |
+| R8 (done) | Journal and replay | A session with HTTP and timers replays offline with the same log |
 
 R4, R5 and R6 need R3 and not each other. Forking in R6 needs R5, and can come later. R7 only needs R0.
 nREPL isn't a step: once R2 and R6 are done, it is an adapter that anybody can write.
@@ -658,6 +671,8 @@ nREPL isn't a step: once R2 and R6 are done, it is an adapter that anybody can w
 - **Order:** two clients with random requests, interrupts and disconnections. Each sees the events in
   the order of the log, once.
 - **Shadow:** it agrees with `abel build` on the same definitions, byte for byte.
+- **Replay:** the session tests with components, timers, files, sockets and requests record what they do.
+  At its end, each does all of it again without these.
 - **Both ways:** the corpus still runs in a session and as a component. That stays the main defense,
   also with adapters.
 
@@ -694,4 +709,5 @@ nREPL isn't a step: once R2 and R6 are done, it is an adapter that anybody can w
 3. Should an agent that joins a person's session work in a fork unless told otherwise? Decided: yes.
    It has the grants of the session, and only a person can give more.
 4. Is `*1` one value for the session or one for each client? Decided: one for each branch.
-5. Is a log on disk worth its risk for privacy before replay exists? Proposed: yes, with `--log`.
+5. Is a log on disk worth its risk for privacy before replay exists? Decided: yes, with `--log`. What
+   came from outside is only in it with `--log=effects`.

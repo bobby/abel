@@ -33,13 +33,16 @@ struct Session {
     output: BufReader<ChildStdout>,
     port: u16,
     editor: BufReader<TcpStream>,
-    _directory: tempfile::TempDir,
+    directory: tempfile::TempDir,
 }
 
 impl Drop for Session {
     fn drop(&mut self) {
         let _ = self.process.kill();
         let _ = self.process.wait();
+        if !std::thread::panicking() {
+            self.replay();
+        }
     }
 }
 
@@ -50,7 +53,7 @@ impl Session {
         std::fs::write(directory.path().join("abel.edn"), "{:paths [\"src\"]}").unwrap();
         std::fs::write(directory.path().join("src/app.abel"), app).unwrap();
         let mut process = Command::new(env!("CARGO_BIN_EXE_abel"))
-            .args(["repl", "--serve", "0", "--listen"])
+            .args(["repl", "--serve", "0", "--listen", "--log=effects"])
             .current_dir(directory.path())
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -65,9 +68,19 @@ impl Session {
         let stream = TcpStream::connect(file["address"].as_str().unwrap()).unwrap();
         stream.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
         let editor = BufReader::new(stream);
-        let mut session = Self { process, output, port, editor, _directory: directory };
+        let mut session = Self { process, output, port, editor, directory };
         session.ask(json!({ "op": "hello", "token": file["token"] }));
         session
+    }
+
+    /// Does all of it again without the server. The process was killed, so the log can end anywhere.
+    fn replay(&self) {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_abel"));
+        let replay = command.arg("replay").current_dir(self.directory.path());
+        let found = replay.stdin(Stdio::null()).output().unwrap();
+        let text = [found.stdout, found.stderr].map(|text| String::from_utf8(text).unwrap());
+        assert!(found.status.success(), "{}", text.concat());
+        assert!(text[0].contains("with the same results."), "{}", text.concat());
     }
 
     fn ask(&mut self, request: Value) -> Vec<Value> {

@@ -50,6 +50,19 @@ impl Project {
         self.abel_in("", args, input)
     }
 
+    /// Records a session in one of its directories, and replays it where nothing of the project is.
+    /// Returns what the session printed.
+    fn recorded(&self, directory: &str, input: &str) -> String {
+        let shown = stdout(self.abel_in(directory, &["repl", "--log=effects"], input));
+        let logs = self.path().join(directory).join(".abel/sessions");
+        let log = std::fs::read_dir(logs).unwrap().next().unwrap().unwrap().path();
+        let elsewhere = Self::empty();
+        std::fs::rename(log, elsewhere.path().join("log")).unwrap();
+        let replayed = stdout(elsewhere.abel(&["replay", "log"]));
+        assert!(replayed.ends_with(", with the same results.\n"), "{replayed}");
+        shown
+    }
+
     /// Runs `abel` in one of the project's directories.
     fn abel_in(&self, directory: &str, args: &[&str], input: &str) -> Output {
         let mut child = Command::new(env!("CARGO_BIN_EXE_abel"))
@@ -513,6 +526,7 @@ world till { import stock; export price: func(name: string) -> string; }";
 (till/price \"tea\")";
     let expected = "; in user\n(some (s/->item \"tea\" 450))\n\"high\"\n";
     assert_eq!(stdout(till.abel_with(&["repl"], input)), expected);
+    assert_eq!(till.recorded("", input), expected);
 }
 
 /// A project uses the source, the WIT and the components of others.
@@ -567,6 +581,7 @@ world shop { export stock; }";
     let input = "(ns user (:require [till] [money]))\n(till/price \"pie\")\n(money/show 200)";
     let expected = "; in user\n\"unknown!\"\n\"$2\"\n";
     assert_eq!(stdout(abel("till", &["repl"], input)), expected);
+    assert_eq!(all.recorded("till", input), expected);
 
     // Two namespaces require one with a mistake, which is reported once.
     let money = std::fs::read_to_string(all.path().join("money/src/money.abel")).unwrap();
@@ -677,6 +692,7 @@ world app { import names; import greetings; export both: async func(id: u32) -> 
     let expected = "; in user\n\"hello n1, n2\"\n; name : string\n\"n7n8\"\n\
                     \"n7n8\"\n";
     assert_eq!(stdout(app.abel_with(&["repl"], input)), expected);
+    assert_eq!(app.recorded("", input), expected);
     app.write(
         "test/app_test.abel",
         "(ns app_test (:require [abel.test :refer [deftest is]] [app]

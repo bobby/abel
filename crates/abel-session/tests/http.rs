@@ -1,8 +1,7 @@
 //! `abel.http`: handlers that are called directly, services, and requests to a real server.
 
 use abel_compiler::{Compiler, NoLoader};
-use abel_session::{MacroHost, Program, Session};
-use abel_syntax::read_all;
+use abel_session::{MacroHost, Program};
 use abel_wit::Packages;
 use http_body_util::{BodyExt, Full};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -14,30 +13,24 @@ use wasmtime::component::Component;
 use wasmtime_wasi_http::p3::Request;
 use wasmtime_wasi_http::p3::bindings::Service;
 
+mod again;
+
+use again::Again;
+
 const REQUIRE: &str = "(ns user (:require [abel.http :as http] [abel.string :as string]
                                            [\"wasi:http/types\" :as wasi]))";
 
-struct Test(Session);
+struct Test(Again);
 
 impl Test {
     fn new() -> Self {
-        let mut test = Self(Session::new(Box::new(NoLoader), Packages::wasi()).unwrap());
+        let mut test = Self(Again::with_options(Packages::wasi(), Default::default()));
         assert_eq!(test.eval(REQUIRE), "in user");
         test
     }
 
     fn eval(&mut self, text: &str) -> String {
-        let session = &mut self.0;
-        let file = session.compiler.sources.add("test", text);
-        let mut last = String::new();
-        for form in read_all(file, text).unwrap() {
-            last = match session.eval(&form) {
-                Ok(found) => found.typed(),
-                Err(error) => error.render(&session.compiler.sources, false),
-            };
-            session.check_memory().unwrap_or_else(|e| panic!("{text}: {e}"));
-        }
-        last
+        self.0.eval(text).unwrap_or_else(|error| error)
     }
 
     fn check(&mut self, cases: &[(&str, &str)]) {

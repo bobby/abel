@@ -10,6 +10,7 @@ use crate::hub::{Cause, Hub, Now};
 use crate::request::{Action, Code, Request};
 use crate::shadow::{Change, Report};
 use abel_compiler::{Compiler, Patch, Revision};
+use abel_session::packed::Packed;
 use abel_session::standard::{Input, Ready, Streams};
 use abel_session::wasi::{self, Access, Written};
 use abel_session::{Error, Evaluated, Project, Session};
@@ -30,13 +31,13 @@ type Result<T> = std::result::Result<T, String>;
 /// Owns a session, and does what its clients ask for, one request at a time. Tasks go on between
 /// them.
 pub struct Engine {
-    session: Session,
-    door: Door,
+    pub(crate) session: Session,
+    pub(crate) door: Door,
     messages: Receiver<Message>,
     clients: BTreeMap<u64, Member>,
     serving: Option<Serving>,
-    branches: Branches,
-    reading: Arc<Mutex<Reading>>,
+    pub(crate) branches: Branches,
+    pub(crate) reading: Arc<Mutex<Reading>>,
     /// Gets each change of definitions.
     shadow: Option<Sender<Change>>,
     /// The revision of the definitions that the shadow has.
@@ -44,7 +45,7 @@ pub struct Engine {
 }
 
 /// Logs changes before they run.
-struct Reading {
+pub(crate) struct Reading {
     now: Now,
     /// How many sources were there when they were looked at last.
     known: usize,
@@ -52,6 +53,10 @@ struct Reading {
     loads: Option<String>,
     /// What was read for the current change, for the shadow.
     reads: Vec<(String, String)>,
+    /// The code of each patch, if somebody wants to compare it.
+    pub patches: Option<Vec<Vec<u8>>>,
+    /// Whether changes come now that were made before there was an engine.
+    pub is_early: bool,
 }
 
 struct Member {
@@ -94,7 +99,14 @@ impl Engine {
         let (abel, granted) = (env!("CARGO_PKG_VERSION").to_owned(), granted(&session));
         now.hub.lock().unwrap().revision = revision;
         now.hub.lock().unwrap().log(None, What::Started { abel, revision, granted });
-        let mut reading = Reading { now: now.clone(), known: 0, loads: None, reads: Vec::new() };
+        let mut reading = Reading {
+            now: now.clone(),
+            known: 0,
+            loads: None,
+            reads: Vec::new(),
+            patches: None,
+            is_early: false,
+        };
         reading.note(&session.compiler);
         let reading = Arc::new(Mutex::new(reading));
         let observer = reading.clone();
@@ -113,6 +125,22 @@ impl Engine {
             shadow: None,
             shadow_at: revision,
         }
+    }
+
+    /// Like `record`, but also with what the session gets from outside, so that it can be replayed.
+    /// That needs what it uses of its project, and `Session::record` before anything was evaluated.
+    pub fn record_effects(&mut self, project: &Path, packed: &Packed) -> std::io::Result<PathBuf> {
+        let directory = self.record(project)?;
+        self.hub().write(|files| files.write_packed(packed));
+        let hub = self.door.now.hub.clone();
+        self.session.record_to(Box::new(move |effect| {
+            hub.lock().unwrap().write(|files| files.write_effect(effect));
+        }));
+        let hub = self.door.now.hub.clone();
+        self.branches.observer = Some(Box::new(move |one| {
+            hub.lock().unwrap().write(|files| files.write_move(one));
+        }));
+        Ok(directory)
     }
 
     /// Also writes all events to files in the directory of a project. Returns where.
@@ -135,7 +163,7 @@ impl Engine {
         self.shadow = Some(shadow);
     }
 
-    fn hub(&self) -> MutexGuard<'_, Hub> {
+    pub(crate) fn hub(&self) -> MutexGuard<'_, Hub> {
         self.door.now.hub.lock().unwrap()
     }
 
@@ -239,7 +267,7 @@ impl Engine {
     }
 
     /// Tells all clients why tasks stopped that no request waited for.
-    fn tell_failures(&mut self) {
+    pub(crate) fn tell_failures(&mut self) {
         let failures = failures(&mut self.session);
         for one in locate(&self.session.compiler.sources, &failures) {
             self.hub().log(None, What::Diagnostic(one));
@@ -290,7 +318,7 @@ impl Engine {
         self.note_branch();
     }
 
-    fn note_branch(&mut self) {
+    pub(crate) fn note_branch(&mut self) {
         let (branch, revision) = (self.branches.current, self.branches.line().revision);
         let mut hub = self.hub();
         (hub.branch, hub.revision) = (branch, revision);
@@ -499,6 +527,12 @@ impl Reading {
 
     fn prepared(&mut self, compiler: &Compiler, patch: &Patch) {
         self.note(compiler);
+        if self.is_early {
+            return;
+        }
+        if let Some(patches) = &mut self.patches {
+            patches.push(patch.wasm.clone());
+        }
         let kept = match self.now.hub.lock().unwrap().log.files() {
             // The event can't be written either then, which says why.
             Some(files) => files.keep(&patch.to_bytes()).ok(),
@@ -514,19 +548,19 @@ fn is_library(compiler: &Compiler, name: &str) -> bool {
 }
 
 /// Answers one request.
-struct Reply<'a> {
-    cause: Cause,
-    role: Role,
-    now: Now,
+pub(crate) struct Reply<'a> {
+    pub cause: Cause,
+    pub role: Role,
+    pub now: Now,
     /// That of the client after the request.
-    namespace: String,
+    pub namespace: String,
     /// What was used without being granted.
-    denied: BTreeSet<Access>,
+    pub denied: BTreeSet<Access>,
     /// The last change of definitions.
-    revision: Revision,
-    branches: &'a mut Branches,
-    reading: Arc<Mutex<Reading>>,
-    shadow: Option<Sender<Change>>,
+    pub revision: Revision,
+    pub branches: &'a mut Branches,
+    pub reading: Arc<Mutex<Reading>>,
+    pub shadow: Option<Sender<Change>>,
 }
 
 impl Reply<'_> {
@@ -604,7 +638,12 @@ impl Reply<'_> {
     }
 
     /// Does what a request asks for.
-    fn answer(&mut self, session: &mut Session, namespace: &str, action: Action) -> Result<Answer> {
+    pub fn answer(
+        &mut self,
+        session: &mut Session,
+        namespace: &str,
+        action: Action,
+    ) -> Result<Answer> {
         // `ns` is what makes a namespace, and a file starts with it.
         let makes_it = match &action {
             Action::Load { .. } => true,

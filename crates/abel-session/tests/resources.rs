@@ -1,9 +1,7 @@
 //! Resources of a component that is written in Rust, or of the host.
 
-use abel_compiler::emit::Options;
 use abel_compiler::{Compiler, NoLoader};
 use abel_session::{Error, Host, MacroHost, Restart, Session};
-use abel_syntax::read_all;
 use abel_wit::Packages;
 use std::path::Path;
 use std::process::Command;
@@ -13,6 +11,10 @@ use std::time::Duration;
 use wasmtime::component::{FutureReader, Linker, Resource, ResourceType};
 use wasmtime::{Engine, ResourceLimiter, Store, StoreContextMut};
 use wit_component::ComponentEncoder;
+
+mod again;
+
+use again::Again;
 
 const WIT: &str = include_str!("../../../tests/components/things/wit/things.wit");
 const APP: &str = include_str!("resources/app.abel");
@@ -193,10 +195,9 @@ fn resources_leave_no_memory_behind() {
     });
 }
 
-fn session() -> Session {
+fn session() -> Again {
     let packages = Packages::parse(WIT, None).unwrap();
-    let options = Options { checked: true, fault: None, names: false, naive: false };
-    let mut session = Session::with_options(Box::new(NoLoader), packages, options).unwrap();
+    let mut session = Again::new(packages);
     session.host().add("things", &THINGS).unwrap();
     session
 }
@@ -205,17 +206,8 @@ fn show(session: &Session, error: &Error) -> String {
     error.render(&session.compiler.sources, false)
 }
 
-fn eval(session: &mut Session, text: &str) -> Result<String, String> {
-    let file = session.compiler.sources.add("prompt", text);
-    let mut last = String::new();
-    for form in read_all(file, text).unwrap() {
-        match session.eval(&form) {
-            Ok(found) => last = found.typed(),
-            Err(error) => return Err(show(session, &error)),
-        }
-        session.check_memory().unwrap_or_else(|e| panic!("{text}: {e}"));
-    }
-    Ok(last)
+fn eval(session: &mut Again, text: &str) -> Result<String, String> {
+    session.eval(text)
 }
 
 #[test]
@@ -246,7 +238,7 @@ const REQUIRE: &str = "(ns user (:require [\"demo:things/things\" :as t]
                                          [\"demo:things/unsupported\" :as u]))";
 
 /// Forms, each with its result or a part of its error.
-fn check_forms(session: &mut Session, forms: &[(&str, Result<&str, &str>)]) {
+fn check_forms(session: &mut Again, forms: &[(&str, Result<&str, &str>)]) {
     for (form, expected) in forms {
         match (eval(session, form), expected) {
             (Ok(found), Ok(expected)) if *expected == found => {}
@@ -454,8 +446,7 @@ fn resources_of_a_program() {
 #[test]
 fn resources_of_a_program_in_a_session() {
     let packages = Packages::parse(COUNTING, Some("program")).unwrap();
-    let options = Options { checked: true, fault: None, names: false, naive: false };
-    let session = &mut Session::with_options(Box::new(NoLoader), packages, options).unwrap();
+    let session = &mut Again::new(packages);
     session.load_file("app.abel", COUNTERS).unwrap_or_else(|e| panic!("{}", show(session, &e)));
     check_forms(
         session,

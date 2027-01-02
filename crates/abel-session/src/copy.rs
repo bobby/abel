@@ -38,6 +38,8 @@ pub enum Handle {
 /// Memory that grows while values are written.
 pub trait Memory {
     fn data(&mut self) -> &mut [u8];
+    /// Is told where something was written.
+    fn wrote(&mut self, _at: u32, _size: u32) {}
     fn allocate(&mut self, size: u32, align: u32) -> Result<u32>;
 }
 
@@ -213,6 +215,7 @@ impl Layout {
         let Some(size) = self.size.checked_mul(count) else { bail!("a list is too long") };
         let bytes = part(from, at, size)?;
         to.data()[place as usize..][..size as usize].copy_from_slice(bytes);
+        to.wrote(place, size);
         if let Kind::Plain = self.kind {
             return Ok(());
         }

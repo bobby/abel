@@ -735,6 +735,12 @@ of an address, and `url-encode` makes a text fit into one.
 The flags for requests to others and for other connections are `--http` and `--net`. They and `--dir`
 work with `abel repl` and `abel test` as well.
 
+To look again at what happened in a session, start it with `abel repl --log=effects`. It writes what you
+type and all that comes from outside to `.abel/sessions`: responses, files, times, random numbers and
+input. `abel replay` does the same again, without sending a request or opening a file. Then there is
+a prompt with the values of that time. The log is for your eyes: **it can have passwords and what
+customers sent you**.
+
 ## Projects and tests
 
 A project is a directory with a file `abel.edn`. Each file of code is a namespace, whose name says

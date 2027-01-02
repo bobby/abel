@@ -8,6 +8,7 @@ use crate::flow::{self, Lost};
 use crate::heap::{self, Heap};
 use crate::host::{Host, Kind, Losses, Running};
 use crate::image::{Open, Pages, Runtime as Image, Step};
+use crate::journal::{self, Effect, Moment, Notes, Problem, Stop, Written};
 use crate::prelude;
 use crate::read::{Tree, bits, number};
 use crate::serve::Exchanges;
@@ -183,6 +184,12 @@ struct Outside {
     host: Option<Box<Host>>,
     /// How to stop calls, while the session is paused.
     stops: HashMap<u32, oneshot::Receiver<()>>,
+    /// What is recorded or replayed, if anything is.
+    tape: Option<journal::Shared>,
+    /// What a function of the host has done to memory, while that is recorded.
+    /// What the current call of the session's code has printed, if that is recorded.
+    printed: Vec<(bool, journal::Bytes)>,
+    notes: Option<Notes>,
     /// The task that asks for requests, while the session is paused.
     asking: u64,
     /// Whether nothing may reach what is outside of the session.
@@ -240,7 +247,16 @@ impl copy::Memory for Guest<'_> {
         self.memory.data_mut(&mut self.store)
     }
 
+    fn wrote(&mut self, at: u32, size: u32) {
+        if let Some(notes) = &mut self.store.data_mut().notes {
+            notes.write(at, size);
+        }
+    }
+
     fn allocate(&mut self, size: u32, align: u32) -> wasmtime::Result<u32> {
+        if let Some(notes) = &mut self.store.data_mut().notes {
+            notes.allocated.push((size, align));
+        }
         let args = [0, 0, align, size].map(|word| Val::I32(word as i32));
         let mut result = [Val::I32(0)];
         let allocate = self.store.data().support.unwrap().allocate;
@@ -267,6 +283,9 @@ fn with<T>(
     if outside.is_cut_off {
         return Err(Lost::End.into());
     }
+    if outside.tape.as_ref().is_some_and(|tape| tape.lock().is_closed()) {
+        return Err(journal::over());
+    }
     let mut host = outside.host.take().expect(PAUSED);
     let mut running = outside.running.take().unwrap_or_else(|| host.start());
     let packages = outside.packages.clone();
@@ -279,9 +298,107 @@ fn with<T>(
     result
 }
 
+impl Outside {
+    /// The journal, unless nothing reaches the outside anyway.
+    fn tape(&self) -> Option<&journal::Shared> {
+        self.tape.as_ref().filter(|_| !self.is_cut_off)
+    }
+}
+
+/// Runs something that writes results to the session's memory. Also returns what it did, if that is
+/// recorded.
+fn note<T>(
+    store: &mut StoreContextMut<'_, Outside>,
+    action: impl FnOnce(&mut StoreContextMut<'_, Outside>) -> wasmtime::Result<T>,
+    results: impl FnOnce(&T) -> Vec<u64>,
+) -> (wasmtime::Result<T>, std::result::Result<Written, Problem>) {
+    store.data_mut().notes = Some(Notes::default());
+    let result = action(store);
+    let notes = store.data_mut().notes.take().unwrap_or_default();
+    let memory = store.data().memory.unwrap();
+    let written = match &result {
+        Ok(value) => Ok(notes.finish(results(value), memory.data(&*store))),
+        Err(error) => Err(Problem::new(error)),
+    };
+    (result, written)
+}
+
+/// Does again what a function of the host did.
+fn write_again(store: StoreContextMut<'_, Outside>, written: &Written) -> wasmtime::Result<()> {
+    use copy::Memory;
+    let mut guest = Guest::new(store);
+    for (size, align) in &written.allocated {
+        guest.allocate(*size, *align)?;
+    }
+    for (at, bytes) in &written.memory {
+        let room =
+            guest.data().get_mut(*at as usize..).and_then(|all| all.get_mut(..bytes.0.len()));
+        room.ok_or(wasmtime::Trap::MemoryOutOfBounds)?.copy_from_slice(&bytes.0);
+    }
+    Ok(())
+}
+
+/// Asks what is outside for something, or the journal. `name` says what, and `action` does it. The
+/// results have the types `returns`.
+fn ask(
+    caller: &mut Caller<'_, Outside>,
+    name: impl Fn() -> String,
+    params: &[Val],
+    (results, returns): (&mut [Val], &[ValType]),
+    action: impl FnOnce(&mut StoreContextMut<'_, Outside>, &mut [Val]) -> wasmtime::Result<()>,
+) -> wasmtime::Result<()> {
+    let Some(tape) = caller.data().tape().cloned() else {
+        return action(&mut caller.as_context_mut(), results);
+    };
+    let params: Vec<_> = params.iter().map(bits).collect();
+    if tape.lock().is_recording() {
+        let mut store = caller.as_context_mut();
+        let (result, written) = note(
+            &mut store,
+            |store| action(store, results).map(|()| results.iter().map(bits).collect()),
+            Vec::clone,
+        );
+        tape.lock().record(Effect::Called { name: name(), params, result: written });
+        return result.map(|_| ());
+    }
+    if tape.lock().is_over()
+        && let Some(result) = after_replay(&name())
+    {
+        results.iter_mut().for_each(|to| *to = Val::I32(result as i32));
+        return Ok(());
+    }
+    let written = tape.lock().expect(
+        || format!("a call of `{}`", name()),
+        |next| match next {
+            Effect::Called { name: found, params: with, result }
+                if *found == name() && *with == params =>
+            {
+                Some(result.clone())
+            }
+            _ => None,
+        },
+    )??;
+    write_again(caller.as_context_mut(), &written)?;
+    for ((to, ty), bits) in results.iter_mut().zip(returns).zip(&written.results) {
+        *to = core_value(ty, *bits);
+    }
+    Ok(())
+}
+
+/// What the code is told after a replay about what it needs nobody for. All else fails.
+fn after_replay(name: &str) -> Option<u32> {
+    Some(match name {
+        "stream cancel-read" | "stream cancel-write" => flow::CANCELLED,
+        "[subtask-cancel]" => CANCELLED as u32,
+        "input_read" => standard::ENDED,
+        _ if name.starts_with("stream drop") => 0,
+        _ => return None,
+    })
+}
+
 /// Calls an import for the session's code.
 fn call_import(
-    mut caller: Caller<'_, Outside>,
+    mut caller: StoreContextMut<'_, Outside>,
     import: &Import,
     ty: &FuncType,
     params: &[Val],
@@ -324,7 +441,7 @@ const DONE: i32 = 1;
 /// Starts a call of an async import. It never returns at once, so its result is written
 /// when the session's code is told about it.
 fn begin_import(
-    mut caller: Caller<'_, Outside>,
+    mut caller: StoreContextMut<'_, Outside>,
     import: &Import,
     params: &[Val],
 ) -> wasmtime::Result<i32> {
@@ -354,6 +471,7 @@ fn write_result(
                 let to = call.to;
                 running.calls.remove(&id);
                 let code = standard::store_input(copy::Memory::data(memory), to, &Ok(bytes))?;
+                copy::Memory::wrote(memory, to, code >> 4);
                 return Ok([EVENT_READ, code as i32]);
             }
         };
@@ -372,7 +490,10 @@ fn write_result(
 }
 
 /// Ends a call before it is done. It may have been done already.
-fn cancel(caller: &mut Caller<'_, Outside>, call: u32) -> wasmtime::Result<Option<Answer>> {
+fn cancel(
+    caller: &mut StoreContextMut<'_, Outside>,
+    call: u32,
+) -> wasmtime::Result<Option<Answer>> {
     let signal = caller.data().signal.clone();
     let count = caller.data().signals;
     with(caller.as_context_mut(), |host, running, _, _| {
@@ -382,14 +503,20 @@ fn cancel(caller: &mut Caller<'_, Outside>, call: u32) -> wasmtime::Result<Optio
 
 /// What the standard streams need.
 fn standard(
-    mut caller: Caller<'_, Outside>,
+    mut caller: StoreContextMut<'_, Outside>,
     name: &str,
     params: &[Val],
     results: &mut [Val],
 ) -> wasmtime::Result<()> {
-    let outside = caller.data_mut();
-    let memory = outside.memory.unwrap();
-    let mut streams = std::mem::take(&mut outside.streams);
+    let memory = caller.data().memory.unwrap();
+    if name == "output_write" && caller.data().tape().is_some_and(|tape| tape.lock().is_recording())
+    {
+        let [at, count, to] = [0, 1, 2].map(|i| params[i].unwrap_i32() as u32 as usize);
+        let bytes = memory.data(&caller).get(at..).and_then(|all| all.get(..count));
+        let printed = (to == 2, journal::Bytes(bytes.unwrap_or_default().to_vec()));
+        caller.data_mut().printed.push(printed);
+    }
+    let mut streams = std::mem::take(&mut caller.data_mut().streams);
     let result = streams.call(name, params, (memory, caller.as_context_mut()));
     let ready = match &streams.input {
         Input::Process(ready) => Some(ready.clone()),
@@ -403,6 +530,12 @@ fn standard(
     {
         running.calls.remove(&standard::INPUT);
     }
+    if let ("input_read", Some(Val::I32(code)), Some(notes)) =
+        (name, &result, &mut caller.data_mut().notes)
+        && *code != -1
+    {
+        notes.write(params[0].unwrap_i32() as u32, *code as u32 >> 4);
+    }
     if let (Some(ready), "input_read", Some(Val::I32(-1))) = (ready, name, &result) {
         let to = params[0].unwrap_i32() as u32;
         with(caller.as_context_mut(), |host, running, _, _| host.read_input(running, to, ready))?;
@@ -413,7 +546,7 @@ fn standard(
 
 /// The operations of streams and futures whose other end is in a component.
 fn channel(
-    mut caller: Caller<'_, Outside>,
+    mut caller: StoreContextMut<'_, Outside>,
     name: &str,
     params: &[Val],
     results: &mut [Val],
@@ -486,17 +619,16 @@ fn builtin(
         }
         "[subtask-cancel]" => {
             let call = word(0) as u32;
-            if caller.data().running.as_ref().is_none_or(|r| !r.calls.contains_key(&call)) {
-                results[0] = Val::I32(CANCELLED);
-                return Ok(());
-            }
-            match cancel(&mut caller, call)? {
-                Some(value) => {
-                    write_result(caller.as_context_mut(), call, value)?;
-                    RETURNED
-                }
-                None => CANCELLED,
-            }
+            return ask(
+                &mut caller,
+                || name.to_owned(),
+                params,
+                (results, &[ValType::I32]),
+                |store, results| {
+                    results[0] = Val::I32(cancel_call(store, call)?);
+                    Ok(())
+                },
+            );
         }
         "[subtask-drop]" => {
             if let Some(running) = &mut caller.data_mut().running {
@@ -510,6 +642,20 @@ fn builtin(
     };
     results[0] = Val::I32(result);
     Ok(())
+}
+
+/// Cancels a call of an import. Returns whether it was done before that.
+fn cancel_call(store: &mut StoreContextMut<'_, Outside>, call: u32) -> wasmtime::Result<i32> {
+    if store.data().running.as_ref().is_none_or(|r| !r.calls.contains_key(&call)) {
+        return Ok(CANCELLED);
+    }
+    Ok(match cancel(store, call)? {
+        Some(value) => {
+            write_result(store.as_context_mut(), call, value)?;
+            RETURNED
+        }
+        None => CANCELLED,
+    })
 }
 
 fn is_interrupt(error: &wasmtime::Error) -> bool {
@@ -546,6 +692,9 @@ impl Runtime {
             running: None,
             losses: None,
             has_asked: false,
+            tape: None,
+            notes: None,
+            printed: Vec::new(),
             memory: None,
             support: None,
             signal,
@@ -625,7 +774,9 @@ impl Runtime {
     pub fn restore(&mut self, image: &Image) -> wasmtime::Result<Self> {
         let outside = self.store.data();
         let (packages, signal) = ((*outside.packages).clone(), outside.signal.clone());
+        let tape = outside.tape.clone();
         let mut new = Self::empty(self.store.engine(), packages, self.options, signal)?;
+        new.store.data_mut().tape = tape;
         new.table.grow(&mut new.store, image.table, Ref::Func(None))?;
         for step in &image.steps {
             new.repeat(step)?;
@@ -665,7 +816,12 @@ impl Runtime {
         handles.retain(|id, _| links.contains(id));
         let (old, outside) = (self.store.data_mut(), new.store.data_mut());
         let (host, signal) = (outside.host.as_mut().expect(PAUSED), outside.signal.clone());
-        let Some(running) = &mut old.running else { return Ok((new, handles.len())) };
+        let Some(running) = &mut old.running else {
+            if new.takes(&Effect::WentBack) {
+                new.clean_up();
+            }
+            return Ok((new, 0));
+        };
         let mut running = running.split(host, &handles);
         old.losses = Some(running.losses());
         if running.stores.contains_key(&0) {
@@ -678,6 +834,7 @@ impl Runtime {
         // If this fails, its store is lost, and `clean_up` does the rest.
         let _ = host.go_back(&mut running, &handles, (&signal, signal.count()));
         outside.running = Some(running);
+        new.record(|| Effect::WentBack);
         new.clean_up();
         new.restarts.clear();
         let running = new.store.data().running.as_ref().expect("nothing takes it");
@@ -689,10 +846,16 @@ impl Runtime {
     /// Ends what waited for components that another runtime got.
     fn lose_components(&mut self) {
         let outside = self.store.data_mut();
-        let Some(losses) = outside.losses.take() else { return };
+        let Some(losses) = outside.losses.take() else {
+            if self.takes(&Effect::Left) {
+                self.clean_up();
+            }
+            return;
+        };
         let host = outside.host.as_ref().expect(PAUSED);
         outside.running.get_or_insert_with(|| host.start()).lost = losses;
         let has_asked = std::mem::take(&mut outside.has_asked);
+        self.record(|| Effect::Left);
         let before = self.fibers().len();
         self.clean_up();
         let ended = before.saturating_sub(self.fibers().len() + usize::from(has_asked));
@@ -751,7 +914,7 @@ impl Runtime {
             let args = [fiber.address, root].map(|word| Val::I32(word as i32));
             let support = self.store.data().support.unwrap();
             self.store.set_epoch_deadline(1);
-            if support.lost.call(&mut self.store, &args, &mut []).is_err() {
+            if self.call(support.lost, &args, &mut []).is_err() {
                 self.clean_up();
             }
             left -= 1;
@@ -792,6 +955,9 @@ impl Runtime {
         host.forget_adapters();
         if let Some(running) = &mut outside.running {
             running.lose_all(host);
+            self.record(|| Effect::Changed);
+            self.clean_up();
+        } else if self.takes(&Effect::Changed) {
             self.clean_up();
         }
         self.store.data_mut().host.as_mut().expect(PAUSED)
@@ -908,7 +1074,7 @@ impl Runtime {
             let args = [Val::I32(fiber.address as i32)];
             let support = self.store.data().support.unwrap();
             self.store.set_epoch_deadline(1);
-            if support.bury.call(&mut self.store, &args, &mut []).is_err() {
+            if self.call(support.bury, &args, &mut []).is_err() {
                 self.repair_memory();
             }
         }
@@ -925,11 +1091,16 @@ impl Runtime {
             waiting.extend(heap::watched(memory));
             let running = self.store.data().running.as_ref();
             let is_lost = |call| running.is_none_or(|running| running.lost.calls.contains(call));
-            if let Some((fiber, _)) = waiting.iter().find(|(_, call)| is_lost(call)) {
-                let args = [*fiber, root].map(|word| Val::I32(word as i32));
+            let lost = match self.replay() {
+                Some(tape) => tape.lock().take_lost(),
+                None => waiting.iter().find(|(_, call)| is_lost(call)).map(|(fiber, _)| *fiber),
+            };
+            if let Some(fiber) = lost {
+                self.record(|| Effect::TaskLost(fiber));
+                let args = [fiber, root].map(|word| Val::I32(word as i32));
                 let support = self.store.data().support.unwrap();
                 self.store.set_epoch_deadline(1);
-                let _ = support.lost.call(&mut self.store, &args, &mut []);
+                let _ = self.call(support.lost, &args, &mut []);
                 // Stopping one can stop others.
                 return self.clean_up();
             }
@@ -953,8 +1124,11 @@ impl Runtime {
             });
             if kept.is_err() {
                 // The components are gone.
+                self.record(|| Effect::LostMore);
                 self.clean_up();
             }
+        } else if self.takes(&Effect::LostMore) {
+            self.clean_up();
         }
     }
 
@@ -1033,6 +1207,8 @@ impl Runtime {
 
     /// Cancels all tasks, except for those that send what a component still relies on.
     pub fn cancel_tasks(&mut self) {
+        self.record(|| Effect::Cancels);
+        self.takes(&Effect::Cancels);
         self.listen();
         self.exchanges().stop_asking(None);
         if self.has_tasks() {
@@ -1069,11 +1245,15 @@ impl Runtime {
     }
 
     fn run_until(&mut self, is_enough: &AtomicBool, until_failure: bool) {
+        if self.replay().is_some_and(|tape| !tape.lock().is_over()) {
+            return self.run_again();
+        }
         while !self.has_failures() || !until_failure {
             self.listen();
             let Some(root) = self.root().filter(|_| !is_enough.load(Ordering::SeqCst)) else {
                 return;
             };
+            self.record(|| Effect::Proceeds);
             let support = self.store.data().support.unwrap();
             self.step(support.proceed, &[root as i32]).expect("no form runs");
             let set = self.root().map_or(0, |root| self.word(root + root::SET));
@@ -1086,8 +1266,29 @@ impl Runtime {
         }
     }
 
+    /// Lets tasks go on as they did when this was recorded.
+    fn run_again(&mut self) {
+        while self.takes(&Effect::Proceeds) {
+            self.listen();
+            let Some(root) = self.root() else {
+                self.fail("the journal has tasks that go on, but there are none".to_owned());
+                return;
+            };
+            let support = self.store.data().support.unwrap();
+            self.step(support.proceed, &[root as i32]).expect("no form runs");
+            let set = self.root().map_or(0, |root| self.word(root + root::SET));
+            let signal = self.signal();
+            if !self.can_go_on(set) || self.next(set, &signal, 0).is_err() {
+                return;
+            }
+        }
+    }
+
     /// Whether something can still come for the tasks that wait.
     fn can_go_on(&self, set: u32) -> bool {
+        if let Some(tape) = self.replay() {
+            return matches!(tape.lock().peek(), Some(Effect::Ended(_)));
+        }
         let mut calls = self.store.data().running.iter().flat_map(|r| r.calls.values());
         calls.any(|call| call.set == set)
     }
@@ -1104,12 +1305,7 @@ impl Runtime {
         assert_eq!(patch.base, self.revision, "a patch is for what the ones before it made");
         self.stopped = None;
         let mut undo = Undo::default();
-        let outside = self.store.data();
-        // It may have been interrupted while it was compiled.
-        let result = match outside.signal.count() > outside.signals {
-            true => Err(wasmtime::Trap::Interrupt.into()),
-            false => self.try_apply(patch, &mut undo),
-        };
+        let result = self.check_interrupt(false).and_then(|()| self.try_apply(patch, &mut undo));
         self.replaced.clear();
         match result {
             Ok(value) => {
@@ -1123,6 +1319,20 @@ impl Runtime {
                 self.clean_up();
                 Err(Failure { trouble, kept })
             }
+        }
+    }
+
+    /// Fails if an interrupt came while no code of the session ran, which that can't notice.
+    fn check_interrupt(&self, has_code: bool) -> wasmtime::Result<()> {
+        let outside = self.store.data();
+        let effect = Effect::Unstarted { has_code };
+        let is_interrupted = outside.signal.count() > outside.signals;
+        if is_interrupted {
+            self.record(|| effect.clone());
+        }
+        match self.takes(&effect) || is_interrupted {
+            true => Err(wasmtime::Trap::Interrupt.into()),
+            false => Ok(()),
         }
     }
 
@@ -1207,6 +1417,8 @@ impl Runtime {
             let before = parts.into_iter().map(|part| (*id, part, part.get(&mut self.store)));
             undo.globals.extend(before);
         }
+        // That took a while, and the deadline for the code is new.
+        self.check_interrupt(true)?;
         let old: Vec<_> = patch.old.iter().map(|name| self.globals[name]).collect();
         let old: Vec<_> = old.iter().map(|global| global.get(&mut self.store)).collect();
         self.initialize(&instance, &patch.steps, &mut undo.done)?;
@@ -1214,7 +1426,7 @@ impl Runtime {
         // In steps, it only drops what they replaced.
         let drops = !patch.steps.is_empty() || !old.is_empty();
         if let Some(init) = init.filter(|_| !drops) {
-            init.call(&mut self.store, &[], &mut [])?;
+            self.call(init, &[], &mut [])?;
         }
         undo.done = patch.values.iter().map(|value| value.id).collect();
         let value = match &patch.run {
@@ -1230,7 +1442,7 @@ impl Runtime {
             }
         }
         if let Some(init) = init.filter(|_| drops)
-            && init.call(&mut self.store, &old, &mut []).is_err()
+            && self.call(init, &old, &mut []).is_err()
         {
             // It was interrupted. This frees the rest.
             self.clean_up();
@@ -1247,10 +1459,10 @@ impl Runtime {
         if finish.is_some() {
             self.start(eval, ty)?;
         }
-        last.call(&mut self.store, &[], &mut results)?;
+        self.call(last, &[], &mut results)?;
         let value = Tree::read(&self.types, ty, &results, self.memory.data(&self.store));
         if let Some(release) = instance.get_func(&mut self.store, RELEASE) {
-            release.call(&mut self.store, &results, &mut [])?;
+            self.call(release, &results, &mut [])?;
         }
         Ok(value)
     }
@@ -1344,9 +1556,9 @@ impl Runtime {
             match instance.get_func(&mut self.store, &format!("{KEEP_ONE}{step}")) {
                 Some(keep) => {
                     self.start(first, ty)?;
-                    keep.call(&mut self.store, &[], &mut [])?;
+                    self.call(keep, &[], &mut [])?;
                 }
-                None => first.call(&mut self.store, &[], &mut [])?,
+                None => self.call(first, &[], &mut [])?,
             }
             done.push(*id);
         }
@@ -1389,7 +1601,7 @@ impl Runtime {
             let mut code = [Val::I32(DONE)];
             let words: Vec<_> = args.iter().map(|word| Val::I32(*word)).collect();
             self.store.set_epoch_deadline(1);
-            if let Err(error) = func.call(&mut self.store, &words, &mut code) {
+            if let Err(error) = self.call(func, &words, &mut code) {
                 let is_interrupt = is_interrupt(&error);
                 failure = self.recover(error).or(failure);
                 if is_interrupt && self.has_form() {
@@ -1412,12 +1624,39 @@ impl Runtime {
     fn next(&mut self, set: u32, signal: &Signal, count: u64) -> wasmtime::Result<Option<i32>> {
         if !self.can_go_on(set) {
             let interrupt = self.store.data().support.unwrap().interrupt;
+            let is_over = self.replay().is_some_and(|tape| tape.lock().is_over());
+            self.record(|| Effect::NothingComes);
+            let is_known = self.takes(&Effect::NothingComes);
+            if !is_known && !is_over && self.replay().is_some() {
+                self.fail("a form waits, but the journal doesn't say for what".to_owned());
+            }
             self.step(interrupt, &[])?;
-            return Err(Deadlock.into());
+            return Err(if is_over { journal::over() } else { Deadlock.into() });
         }
-        let next = with(self.store.as_context_mut(), |host, running, _, _| {
-            host.next_ended(running, |_, call| call.set == set, (signal, count))
-        });
+        let next = match self.replay().cloned() {
+            Some(tape) => {
+                let ended = tape.lock().expect(
+                    || "the end of a call".to_owned(),
+                    |next| match next {
+                        Effect::Ended(ended) => Some(ended.clone()),
+                        _ => None,
+                    },
+                )?;
+                ended.map(|call| call.map(|call| (call, None))).map_err(Into::into)
+            }
+            None => {
+                let next = with(self.store.as_context_mut(), |host, running, _, _| {
+                    host.next_ended(running, |_, call| call.set == set, (signal, count))
+                });
+                self.record(|| {
+                    Effect::Ended(match &next {
+                        Ok(next) => Ok(next.as_ref().map(|(call, _)| *call)),
+                        Err(error) => Err(Problem::new(error)),
+                    })
+                });
+                next.map(|next| next.map(|(call, answer)| (call, Some(answer))))
+            }
+        };
         let (call, answer) = match next {
             Ok(Some(next)) => next,
             Ok(None) => return Ok(None),
@@ -1441,9 +1680,142 @@ impl Runtime {
         };
         // An interrupt that came with it must not stop this. It is noticed after it.
         self.store.set_epoch_deadline(1);
-        let [event, code] = write_result(self.store.as_context_mut(), call, answer)?;
+        let [event, code] = match answer {
+            Some(answer) => self.deliver(call, answer)?,
+            None => self.deliver_again()?,
+        };
         let deliver = self.store.data().support.unwrap().deliver;
         self.step(deliver, &[event, call as i32, code]).map(Some)
+    }
+
+    /// Writes the result of a call that has ended.
+    fn deliver(&mut self, call: u32, answer: Answer) -> wasmtime::Result<[i32; 2]> {
+        let mut store = self.store.as_context_mut();
+        let Some(tape) = store.data().tape().cloned() else {
+            return write_result(store, call, answer);
+        };
+        let (result, written) = note(
+            &mut store,
+            |store| write_result(store.as_context_mut(), call, answer),
+            |told| told.iter().map(|word| *word as u32 as u64).collect(),
+        );
+        tape.lock().record(Effect::Delivered(written));
+        result
+    }
+
+    fn deliver_again(&mut self) -> wasmtime::Result<[i32; 2]> {
+        let tape = self.replay().expect("this is a replay").clone();
+        let written = tape.lock().expect(
+            || "the result of a call".to_owned(),
+            |next| match next {
+                Effect::Delivered(written) => Some(written.clone()),
+                _ => None,
+            },
+        )??;
+        write_again(self.store.as_context_mut(), &written)?;
+        let word = |index: usize| written.results.get(index).map_or(0, |bits| *bits as i32);
+        Ok([word(0), word(1)])
+    }
+
+    /// Runs some of the session's code. All of it runs from here, so that a replay can stop where an
+    /// interrupt did.
+    fn call(&mut self, func: Func, params: &[Val], results: &mut [Val]) -> wasmtime::Result<()> {
+        let Some(tape) = self.store.data().tape.clone() else {
+            return func.call(&mut self.store, params, results);
+        };
+        let (number, stopped) = tape.lock().call();
+        self.store.data_mut().printed.clear();
+        if let Some((why, at, printed)) = stopped {
+            self.go_to_moment(&at)?;
+            for (is_error, bytes) in printed {
+                self.streams().write(&bytes.0, is_error);
+            }
+            return Err(match why {
+                Stop::Interrupt => wasmtime::Trap::Interrupt,
+                Stop::StackOverflow => wasmtime::Trap::StackOverflow,
+            }
+            .into());
+        }
+        let result = func.call(&mut self.store, params, results);
+        let why = match result.as_ref().err().and_then(|error| error.downcast_ref()) {
+            Some(wasmtime::Trap::Interrupt) => Stop::Interrupt,
+            Some(wasmtime::Trap::StackOverflow) => Stop::StackOverflow,
+            _ => return result,
+        };
+        if tape.lock().is_recording() {
+            let at = self.moment();
+            let printed = std::mem::take(&mut self.store.data_mut().printed);
+            tape.lock().record(Effect::Stopped { call: number, why, at, printed });
+        } else {
+            tape.lock().fail("it was interrupted".to_owned());
+        }
+        result
+    }
+
+    fn moment(&mut self) -> Moment {
+        const PART: usize = 4096;
+        let memory = self.memory.data(&self.store);
+        let parts = memory.chunks(PART).enumerate();
+        let parts = parts.filter(|(_, part)| part.iter().any(|byte| *byte != 0));
+        let parts = parts.map(|(i, part)| ((i * PART) as u64, journal::Bytes(part.to_vec())));
+        let (size, memory) = (memory.len() as u64, parts.collect());
+        let cells = self.cells.iter().map(|global| bits(&global.get(&mut self.store))).collect();
+        let outside = self.store.data();
+        Moment { size, memory, cells, context: outside.context, last_set: outside.last_set }
+    }
+
+    fn go_to_moment(&mut self, at: &Moment) -> wasmtime::Result<()> {
+        let missing = (at.size as usize).saturating_sub(self.memory.data_size(&self.store));
+        self.memory.grow(&mut self.store, missing.div_ceil(1 << 16) as u64)?;
+        let memory = self.memory.data_mut(&mut self.store);
+        memory.fill(0);
+        for (address, bytes) in &at.memory {
+            let room = memory.get_mut(*address as usize..);
+            let room = room.and_then(|room| room.get_mut(..bytes.0.len()));
+            room.ok_or(wasmtime::Trap::MemoryOutOfBounds)?.copy_from_slice(&bytes.0);
+        }
+        for (global, bits) in self.cells.iter().zip(&at.cells) {
+            let ty = global.ty(&self.store).content().clone();
+            global.set(&mut self.store, core_value(&ty, *bits))?;
+        }
+        let outside = self.store.data_mut();
+        (outside.context, outside.last_set) = (at.context, at.last_set);
+        Ok(())
+    }
+
+    /// Starts to record or to replay.
+    pub(crate) fn set_tape(&mut self, tape: journal::Shared) {
+        self.store.data_mut().tape = Some(tape);
+    }
+
+    /// What is recorded or replayed by this session and its branches.
+    pub(crate) fn tape(&self) -> Option<&journal::Shared> {
+        self.store.data().tape.as_ref()
+    }
+
+    /// The journal, if it replaces what is outside.
+    fn replay(&self) -> Option<&journal::Shared> {
+        self.store.data().tape().filter(|tape| tape.lock().is_closed())
+    }
+
+    /// In a replay, whether this is next, which is then over.
+    pub(crate) fn takes(&self, effect: &Effect) -> bool {
+        self.replay().is_some_and(|tape| tape.lock().take_if(effect))
+    }
+
+    /// Records something, if anything is.
+    pub(crate) fn record(&self, effect: impl FnOnce() -> Effect) {
+        if let Some(tape) = self.store.data().tape()
+            && tape.lock().is_recording()
+        {
+            tape.lock().record(effect());
+        }
+    }
+
+    fn fail(&self, problem: String) {
+        if let Some(tape) = self.replay() {
+            tape.lock().fail(problem);
+        }
     }
 
     /// The function that stands for an import in the session's modules.
@@ -1479,19 +1851,33 @@ impl Runtime {
             self.store.data_mut().support = Some(support);
         }
         let name = import.clone();
-        let func = Func::new(&mut self.store, ty.clone(), move |caller, params, results| {
+        let returns: Vec<_> = ty.results().collect();
+        let func = Func::new(&mut self.store, ty.clone(), move |mut caller, params, results| {
             if is_builtin {
-                builtin(caller, &import.name, params, results)
-            } else if is_standard {
-                standard(caller, &import.name, params, results)
-            } else if is_channel {
-                channel(caller, &import.name, params, results)
-            } else if import.suspends {
-                results[0] = Val::I32(begin_import(caller, &import, params)?);
-                Ok(())
-            } else {
-                call_import(caller, &import, &ty, params, results)
+                return builtin(caller, &import.name, params, results);
             }
+            // These write, or do nothing.
+            if is_standard && import.name != "input_read" {
+                return standard(caller.as_context_mut(), &import.name, params, results);
+            }
+            let name = || match is_standard {
+                true => import.name.clone(),
+                false if is_channel => format!("stream {}", import.name),
+                false => format!("{}.{}", import.module, import.name),
+            };
+            ask(&mut caller, name, params, (results, &returns), |store, results| {
+                let caller = store.as_context_mut();
+                if is_standard {
+                    standard(caller, &import.name, params, results)
+                } else if is_channel {
+                    channel(caller, &import.name, params, results)
+                } else if import.suspends {
+                    results[0] = Val::I32(begin_import(caller, &import, params)?);
+                    Ok(())
+                } else {
+                    call_import(caller, &import, &ty, params, results)
+                }
+            })
         });
         self.imports.insert(name, func);
         Ok(func)

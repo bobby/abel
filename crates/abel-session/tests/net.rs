@@ -1,10 +1,13 @@
 //! `abel.net`, in a session and in a component, with real sockets of this computer.
 
 use abel_compiler::{Compiler, NoLoader};
-use abel_session::{MacroHost, Program, Session};
-use abel_syntax::read_all;
+use abel_session::{MacroHost, Program};
 use abel_wit::Packages;
 use wasmtime::component::Val;
+
+mod again;
+
+use again::Again;
 
 const REQUIRE: &str = "
 (ns user (:require [abel.net :as net] [abel.time :as time] [\"wasi:sockets/types\" :as wasi]))
@@ -171,22 +174,9 @@ const NEVER: &str = "
 ";
 
 fn session(net: bool) -> impl FnMut(&str) -> String {
-    let options =
-        abel_compiler::emit::Options { checked: true, fault: None, names: false, naive: false };
-    let mut session = Session::with_options(Box::new(NoLoader), Packages::wasi(), options).unwrap();
+    let mut session = Again::new(Packages::wasi());
     session.host().grants.net = net;
-    let mut eval = move |text: &str| {
-        let file = session.compiler.sources.add("test", text);
-        let mut last = String::new();
-        for form in read_all(file, text).unwrap() {
-            last = match session.eval(&form) {
-                Ok(found) => found.typed(),
-                Err(error) => error.render(&session.compiler.sources, false),
-            };
-            session.check_memory().unwrap_or_else(|e| panic!("{text}: {e}"));
-        }
-        last
-    };
+    let mut eval = move |text: &str| session.eval(text).unwrap_or_else(|error| error);
     eval(&format!("{REQUIRE}{NEVER}"));
     eval
 }

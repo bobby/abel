@@ -8,12 +8,15 @@ use self::cases::CASES;
 use self::random::{Generator, TYPES};
 use abel_compiler::emit::Options;
 use abel_compiler::{Compiler, NoLoader};
-use abel_session::{Error, Interrupter, Session};
-use abel_syntax::read_all;
+use abel_session::{Error, Interrupter};
 use abel_wit::Packages;
 use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+mod again;
+
+use again::Again;
 
 const WIT: &str = include_str!("suspend/wait.wit");
 const APP: &str = include_str!("suspend/app.abel");
@@ -54,7 +57,7 @@ fn wait(shared: &Arc<Shared>) -> impl Future<Output = ()> + Send + use<> {
 }
 
 struct Test {
-    session: Session,
+    session: Again,
     shared: Arc<Shared>,
 }
 
@@ -65,7 +68,7 @@ impl Test {
 
     fn for_world(world: &str) -> Self {
         let packages = Packages::parse(WIT, Some(world)).unwrap();
-        let mut session = Session::with_options(Box::new(NoLoader), packages, CHECKED).unwrap();
+        let mut session = Again::with_options(packages, CHECKED);
         let shared = Arc::new(Shared::default());
         *shared.interrupter.lock().unwrap() = Some(session.interrupter());
         let mut source = session.host().linker.instance("demo:wait/source").unwrap();
@@ -120,12 +123,9 @@ impl Test {
 
     /// Evaluates a form. It must leave nothing behind.
     fn eval(&mut self, text: &str) -> Result<String, String> {
-        let file = self.session.compiler.sources.add("test", text);
-        let form = &read_all(file, text).unwrap()[0];
-        let result = self.session.eval(form).map(|value| value.typed());
-        self.session.check_memory().unwrap_or_else(|e| panic!("{text}: {e}"));
+        let result = self.session.eval(text);
         assert_eq!(self.shared.active.load(SeqCst), 0, "{text}");
-        result.map_err(|e| e.render(&self.session.compiler.sources, false))
+        result
     }
 
     fn calls(&self) -> u32 {
@@ -307,7 +307,7 @@ fn a_component_with_another_type_is_refused() {
     compiler.load_file("a", "(defn ^:export get [] 5) (defn ^:export other [] 6)").unwrap();
     let bytes = provider.build(&compiler).ok().unwrap().bytes;
     let packages = Packages::parse(&wit("string"), None).unwrap();
-    let mut session = Session::with_options(Box::new(NoLoader), packages, CHECKED).unwrap();
+    let mut session = Again::with_options(packages, CHECKED);
     session.host().add("api", &bytes).unwrap();
     let mut test = Test { session, shared: Arc::default() };
     test.eval("(ns user (:require [\"demo:app/api\" :as api]))").unwrap();
@@ -587,7 +587,7 @@ const STUCK: &str = r#"(component
 fn a_second_interrupt_gives_up() {
     let wit = "package demo:stuck; interface stuck { polite: async func(); deaf: async func(); }";
     let packages = Packages::parse(wit, None).unwrap();
-    let mut session = Session::with_options(Box::new(NoLoader), packages, CHECKED).unwrap();
+    let mut session = Again::with_options(packages, CHECKED);
     session.host().add("stuck", &wat::parse_str(STUCK).unwrap()).unwrap();
     let mut test = Test { session, shared: Arc::default() };
     test.eval("(ns user (:require [\"demo:stuck/stuck\" :as stuck]))").unwrap();
@@ -620,11 +620,7 @@ fn a_second_interrupt_gives_up() {
 
 /// Evaluates forms while tasks go on, checking memory after each.
 fn eval_with_tasks(test: &mut Test, text: &str) -> Result<String, String> {
-    let file = test.session.compiler.sources.add("test", text);
-    let form = &read_all(file, text).unwrap()[0];
-    let result = test.session.eval(form).map(|value| value.typed());
-    test.session.check_memory().unwrap_or_else(|e| panic!("{text}: {e}"));
-    result.map_err(|e| e.render(&test.session.compiler.sources, false))
+    test.session.eval(text)
 }
 
 fn failures(test: &mut Test) -> String {
@@ -1029,7 +1025,7 @@ fn tests_leave_no_tasks() {
          (deftest fails-later (let [t (spawn (do (source/pause 1) (is (= 1 3)) unit))] (join t)))",
     );
     let tests = test.session.tests();
-    let failed: Vec<_> = tests.iter().map(|(id, _)| test.session.run_test(*id).len()).collect();
+    let failed: Vec<_> = tests.iter().map(|(id, _)| test.session.run_test(*id)).collect();
     assert_eq!(failed, [0, 1]);
     assert!(!test.session.has_tasks());
     assert_eq!(test.shared.active.load(SeqCst), 0);

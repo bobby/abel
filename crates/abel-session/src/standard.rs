@@ -16,7 +16,7 @@ const CANCELLED: u32 = 2;
 pub const BLOCKED: u32 = u32::MAX;
 
 /// What a read returns at the end of input. More can come later, such as for somebody else.
-const ENDED: u32 = 3;
+pub const ENDED: u32 = 3;
 
 /// The number of the stream from standard input, which no other stream has.
 pub const INPUT: u32 = 1;
@@ -172,7 +172,7 @@ fn read_process(bytes: &mut [u8]) -> std::io::Result<usize> {
 }
 
 impl Streams {
-    fn write(&mut self, bytes: &[u8], is_error: bool) -> u32 {
+    pub(crate) fn write(&mut self, bytes: &[u8], is_error: bool) -> u32 {
         let to = if is_error { &mut self.error } else { &mut self.output };
         match to.write_all(bytes).and_then(|()| to.flush()) {
             Ok(()) => (bytes.len() as u32) << 4,

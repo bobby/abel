@@ -2,6 +2,7 @@ use crate::calls::Signal;
 use crate::heap;
 use crate::host::Host;
 use crate::image::{Image, Open};
+use crate::journal::{self, Effect, Recorder};
 use crate::macros::MacroHost;
 use crate::runtime::{Failure, Restart, Runtime};
 use crate::serve::Exchanges;
@@ -13,6 +14,7 @@ use abel_compiler::emit::Options;
 use abel_compiler::{Checkpoint, Compiler, DefId, Loader, Patch, Unit};
 use abel_syntax::{Diagnostic, Form, Sources};
 use abel_wit::Packages;
+use std::collections::VecDeque;
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -229,6 +231,7 @@ impl Session {
     }
 
     pub fn require(&mut self, namespace: &str) -> Result<(), Error> {
+        self.runtime.record(|| Effect::Requires(namespace.to_owned()));
         self.run(|compiler| compiler.require(namespace)).map(|_| ())
     }
 
@@ -272,6 +275,108 @@ impl Session {
         let symbol = head.symbol().filter(|_| head.name() == Some("type"))?;
         let own = self.compiler.state().describe(self.compiler.namespace(), symbol);
         own.is_none().then_some(asked)
+    }
+
+    /// Keeps what reaches the session from outside from now on, until `record_to` says what to do with
+    /// it. This must come before anything is evaluated.
+    pub fn record(&mut self) {
+        self.runtime.set_tape(journal::Shared::recording());
+    }
+
+    /// Passes on what was recorded, and all that follows.
+    pub fn record_to(&mut self, recorder: Recorder) {
+        if let Some(tape) = self.runtime.tape() {
+            tape.lock().record_to(recorder);
+        }
+    }
+
+    /// Answers the session from a journal instead of what is outside. Each effect has a place, and they
+    /// are in order. This must come before anything is evaluated.
+    pub fn replay(&mut self, effects: VecDeque<(usize, Effect)>) {
+        self.runtime.set_tape(journal::Shared::replaying(effects));
+    }
+
+    /// Lets what comes next use the effects before a place.
+    pub fn allow(&mut self, place: usize) {
+        if let Some(tape) = self.runtime.tape() {
+            tape.lock().allow(place);
+        }
+    }
+
+    /// Leaves out the effects from a place on.
+    pub fn forget_effects(&mut self, place: usize) {
+        if let Some(tape) = self.runtime.tape() {
+            tape.lock().cut(place);
+        }
+    }
+
+    /// The place of the next effect.
+    pub fn next_place(&self) -> Option<usize> {
+        self.runtime.tape()?.lock().place()
+    }
+
+    /// Whether the next effect is that a namespace was loaded.
+    pub fn goes_on_with_load(&self) -> bool {
+        let Some(tape) = self.runtime.tape() else { return false };
+        matches!(tape.lock().front(), Some(Effect::Requires(_)))
+    }
+
+    /// Does what the next effect says that no form led to, with those before a place. Returns whether
+    /// that is possible.
+    pub fn go_on(&mut self, end: usize) -> bool {
+        self.allow(end);
+        let Some(next) = self.runtime.tape().and_then(|tape| tape.lock().peek().cloned()) else {
+            return false;
+        };
+        match next {
+            Effect::Proceeds => self.run_tasks(&AtomicBool::new(false)),
+            Effect::Cancels => self.cancel_tasks(),
+            Effect::Changed => _ = self.host(),
+            Effect::Requires(name) => {
+                self.runtime.takes(&Effect::Requires(name.clone()));
+                // Whoever recorded this was told if it failed.
+                let _ = self.require(&name);
+            }
+            Effect::Serves { ref text, stops_other } => {
+                self.runtime.takes(&next);
+                let _ = self.start_server(text, stops_other);
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    pub(crate) fn record_server(&self, text: &str, stops_other: bool) {
+        self.runtime.record(|| Effect::Serves { text: text.to_owned(), stops_other });
+    }
+
+    /// Whether a replay goes on.
+    pub fn is_replaying(&self) -> bool {
+        self.runtime.tape().is_some_and(|tape| {
+            let tape = tape.lock();
+            tape.is_closed() && !tape.is_over()
+        })
+    }
+
+    /// Whether a replay needed more than there was, which is so if the recording was cut off.
+    pub fn has_run_out(&self) -> bool {
+        self.runtime.tape().is_some_and(|tape| tape.lock().has_run_out())
+    }
+
+    /// Ends a replay. From then on, what is outside can't be reached. Returns what was wrong.
+    pub fn end_replay(&mut self) -> Option<String> {
+        self.runtime.tape()?.lock().finish()
+    }
+
+    /// Whether the checks that have failed are to be told now.
+    pub(crate) fn takes_failures(&self, has_failures: bool) -> bool {
+        if has_failures {
+            self.runtime.record(|| Effect::TakesFailures);
+        }
+        match self.is_replaying() {
+            true => self.runtime.takes(&Effect::TakesFailures),
+            false => has_failures,
+        }
     }
 
     /// Copies the session's definitions and values, to go on from there later.

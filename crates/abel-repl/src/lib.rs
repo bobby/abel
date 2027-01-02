@@ -10,6 +10,7 @@ mod files;
 mod hub;
 mod log;
 mod queue;
+mod replay;
 mod request;
 mod shadow;
 
@@ -21,6 +22,7 @@ pub use event::{
 };
 pub use files::{DIRECTORY, last_log, read_log, unfinished};
 pub use queue::{Events, LIMIT, Queue, queue};
+pub use replay::{Recording, Replayed};
 pub use request::{Action, Code, Request};
 pub use shadow::{Built, Size};
 

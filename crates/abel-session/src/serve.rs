@@ -396,11 +396,9 @@ impl Session {
             return Ok(true);
         }
         let (namespace, name) = handler.split_once('/').expect("it was put there");
-        let before = self.compiler.namespace().to_owned();
         let mut text = String::new();
         if asking != 0 {
             // Code that runs already calls what it was compiled for.
-            self.compiler.enter(NAMESPACE);
             text += "(cancel server)";
         }
         text += &format!(
@@ -411,18 +409,29 @@ impl Session {
         let exchanges = self.exchanges();
         let number = exchanges.last.fetch_add(1, Ordering::SeqCst) + 1;
         exchanges.asking.send_replace(number);
-        let file = self.compiler.sources.add("the server", &*text);
-        let forms = read_all(file, &text).expect("this is valid");
-        // The value of `*1` is the user's.
-        let keeps_last = std::mem::take(&mut self.compiler.keep_last);
-        let result = forms.iter().try_for_each(|form| self.eval(form).map(drop));
-        self.compiler.keep_last = keeps_last;
-        self.compiler.enter(&before);
+        let result = self.start_server(&text, asking != 0);
         match &result {
             Ok(()) => self.served = Some(handler),
             Err(_) => self.exchanges().stop_asking(None),
         }
         result.map(|()| true)
+    }
+
+    /// Evaluates the code that answers requests. If it stops another server, that is defined already.
+    pub(crate) fn start_server(&mut self, text: &str, stops_other: bool) -> Result<(), Error> {
+        self.record_server(text, stops_other);
+        let before = self.compiler.namespace().to_owned();
+        if stops_other {
+            self.compiler.enter(NAMESPACE);
+        }
+        let file = self.compiler.sources.add("the server", text);
+        let forms = read_all(file, text).expect("this is valid");
+        // The value of `*1` is the user's.
+        let keeps_last = std::mem::take(&mut self.compiler.keep_last);
+        let result = forms.iter().try_for_each(|form| self.eval(form).map(drop));
+        self.compiler.keep_last = keeps_last;
+        self.compiler.enter(&before);
+        result
     }
 
     /// The errors that the handler returned since the last call.

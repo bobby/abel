@@ -1,7 +1,11 @@
 //! A log in the files of a directory: `log.jsonl` has an event in each line, and `blobs` what is too
 //! large for that, by its hash.
 
+use crate::branches::Move;
 use crate::event::{Event, What};
+use abel_session::journal::Effect;
+use abel_session::packed::Packed;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::{DirBuilder, File, OpenOptions};
 use std::io::{ErrorKind, Result, Write};
@@ -12,6 +16,28 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub const DIRECTORY: &str = ".abel/sessions";
 const EVENTS: &str = "log.jsonl";
 const BLOBS: &str = "blobs";
+
+/// How long a line can be before its content is kept as a blob.
+const LONG: usize = 4096;
+
+/// What a log with effects has besides events.
+#[derive(Serialize, Deserialize)]
+enum Line<E, P> {
+    Effect(E),
+    Move(Move),
+    Packed(P),
+    /// One of these lines, by the hash of its text.
+    Blob(String),
+}
+
+/// Something in a log.
+#[derive(Debug)]
+pub(crate) enum Item {
+    Event(Event),
+    Effect(Effect),
+    Move(Move),
+    Packed(Box<Packed>),
+}
 
 pub(crate) struct Files {
     directory: PathBuf,
@@ -64,9 +90,33 @@ impl Files {
 
     /// Writes a line at once, so that it is there if the process is killed.
     pub fn write(&mut self, event: &Event) -> Result<()> {
-        let mut line = serde_json::to_vec(event)?;
+        self.write_line(serde_json::to_vec(event)?)
+    }
+
+    fn write_line(&mut self, mut line: Vec<u8>) -> Result<()> {
         line.push(b'\n');
         self.events.write_all(&line)
+    }
+
+    fn write_other(&mut self, line: &Line<&Effect, &Packed>) -> Result<()> {
+        let mut text = serde_json::to_vec(line)?;
+        if text.len() > LONG {
+            let hash = self.keep(&text)?;
+            text = serde_json::to_vec(&Line::<&Effect, &Packed>::Blob(hash))?;
+        }
+        self.write_line(text)
+    }
+
+    pub fn write_effect(&mut self, effect: &Effect) -> Result<()> {
+        self.write_other(&Line::Effect(effect))
+    }
+
+    pub fn write_move(&mut self, one: &Move) -> Result<()> {
+        self.write_other(&Line::Move(one.clone()))
+    }
+
+    pub fn write_packed(&mut self, packed: &Packed) -> Result<()> {
+        self.write_other(&Line::Packed(packed))
     }
 
     /// Keeps some bytes, and returns their hash.
@@ -114,10 +164,50 @@ pub fn last_log(project: &Path) -> Result<Option<PathBuf>> {
 /// Reads the events of a log. The last line can be incomplete if the process was killed, and is left
 /// out then.
 pub fn read_log(directory: &Path) -> Result<Vec<Event>> {
+    let is_event = |line: &&[u8]| line.starts_with(EVENT);
+    read_lines(directory, |lines| {
+        lines.filter(is_event).map(|line| Ok(serde_json::from_slice(line)?)).collect()
+    })
+}
+
+/// How the line of an event starts.
+const EVENT: &[u8] = b"{\"position\"";
+
+/// The same with everything else that is in the log.
+pub(crate) fn read_all(directory: &Path) -> Result<Vec<Item>> {
+    let read = |line: &[u8]| {
+        if line.starts_with(EVENT) {
+            return Ok(Item::Event(serde_json::from_slice(line)?));
+        }
+        let mut found = serde_json::from_slice(line)?;
+        if let Line::Blob(hash) = &found {
+            found = serde_json::from_slice(&read_blob(directory, hash)?)?;
+        }
+        Ok(match found {
+            Line::Effect(effect) => Item::Effect(effect),
+            Line::Move(one) => Item::Move(one),
+            Line::Packed(packed) => Item::Packed(Box::new(packed)),
+            Line::Blob(_) => return Err(ErrorKind::InvalidData.into()),
+        })
+    };
+    read_lines(directory, |lines| lines.map(read).collect())
+}
+
+/// What was kept with this hash.
+pub(crate) fn read_blob(directory: &Path, hash: &str) -> Result<Vec<u8>> {
+    if !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    std::fs::read(directory.join(BLOBS).join(hash))
+}
+
+fn read_lines<T>(
+    directory: &Path,
+    read: impl FnOnce(&mut dyn Iterator<Item = &[u8]>) -> Result<T>,
+) -> Result<T> {
     let text = std::fs::read(directory.join(EVENTS))?;
     let whole = text.iter().rposition(|byte| *byte == b'\n').map_or(0, |end| end + 1);
-    let lines = text[..whole].split(|byte| *byte == b'\n').filter(|line| !line.is_empty());
-    lines.map(|line| serde_json::from_slice(line).map_err(Into::into)).collect()
+    read(&mut text[..whole].split(|byte| *byte == b'\n').filter(|line| !line.is_empty()))
 }
 
 /// The form or file whose end isn't known, because the process ended first. It can have had effects.
