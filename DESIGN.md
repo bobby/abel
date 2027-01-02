@@ -1773,6 +1773,34 @@ be found out by `abel build`.
   writes the component. For the same definitions it has the same bytes as that of `abel build`, which
   a test checks with the corpus.
 
+**An image is enough to go on from a position** (`image.rs` in `abel-session`). It has memory, all
+globals, what the compiler knew, and which steps made the code. Restoring makes another store and
+repeats the steps, without running code. That makes the same globals in the same order, and then they
+get their values.
+
+- Modules of sessions export all their globals, also those with the addresses of string literals.
+  Otherwise a copy would make the literals again.
+- A patch that failed is a step too, since tasks can use its functions. The step says which slots of the
+  table got back what they had.
+- Images share pages of memory that are the same, and compiled modules.
+- The lists of definitions, globals and steps aren't shared. They are most of an image of a small session,
+  about 200 KB, and grow by about 100 bytes with each form. So they count for the limit below.
+- **A copy has no tasks, streams or resources.** But values can have the numbers of tasks, such as what
+  `spawn` returns. So the tasks of a copy are cancelled, which puts these values right. Meanwhile it is cut
+  off: no import works, and output is dropped. So nothing outside notices that there is a copy.
+- Revisions, and the numbers of streams and resources, never mean two things in one session.
+
+**Branches** (`branches.rs` in `abel-repl`) each have a store and the components of their own. The
+session switches between them. The engine makes an image before each form if memory has less than 16 MB.
+Above that, making them takes at most a twentieth of the time. All together have at most about 256 MB,
+and there are at most 1000. The oldest go first.
+
+- An undo starts a branch from the image before the last form. Undoing again without evaluating anything
+  doesn't leave a branch behind.
+- Between requests, only the tasks of the owner's branch go on.
+- HTTP requests go to the branch that the session is in. One that a paused branch was answering waits.
+- The shadow remembers the files that there would be at each revision.
+
 An interrupt can come between any two steps of the library's code for printing. What was being written
 then is given up, and the next text is printed as always.
 

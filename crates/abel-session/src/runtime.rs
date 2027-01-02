@@ -8,6 +8,7 @@ use crate::calls::Signal;
 use crate::flow::{self, Done, Lost};
 use crate::heap::{self, Heap};
 use crate::host::{Host, ImportFailed, Running};
+use crate::image::{Open, Pages, Runtime as Image, Step};
 use crate::prelude;
 use crate::read::{Tree, bits, number};
 use crate::serve::Exchanges;
@@ -15,8 +16,8 @@ use crate::standard::{self, Input, Stopped, Streams};
 use crate::trap::Trouble;
 use crate::wasi::Grants;
 use abel_compiler::emit::{
-    self, Details, EVAL, FINISH, INIT, INIT_ONE, KEEP_ONE, MEMORY, Options, REALLOC, RELEASE,
-    RESET, SESSION, Site, TABLE, global_name,
+    self, Details, EVAL, FINISH, INIT, INIT_ONE, KEEP_ONE, LITERAL, MEMORY, Options, REALLOC,
+    RELEASE, RESET, SESSION, TABLE, global_name,
 };
 use abel_compiler::patch::{Held, Patch, Revision, Run, TypeTable, flat_count};
 use abel_compiler::runtime;
@@ -28,6 +29,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use tokio::sync::oneshot;
 use wasmtime::{
     AsContextMut, Caller, Engine, Extern, Func, FuncType, Global, GlobalType, Instance, Memory,
     MemoryType, Module, Mutability, Ref, RefType, Store, StoreContextMut, Table, TableType, Val,
@@ -67,17 +69,23 @@ pub(crate) struct Runtime {
     imports: HashMap<Import, Func>,
     options: Options,
     /// Where each module can trap, by its name.
-    sites: HashMap<String, Vec<Site>>,
+    sites: HashMap<String, Arc<Details>>,
     /// The library's modules that are there.
     loaded: BTreeSet<u32>,
     /// Whether the functions for the host are being loaded.
     is_starting: bool,
     /// Why `?` ended a part of the form that runs.
     stopped: Option<Trouble>,
+    /// How the code came to be what it is.
+    steps: Vec<Arc<Step>>,
+    /// All globals, in the order in which they were made.
+    cells: Vec<Global>,
+    pages: Pages,
 }
 
 /// The value of a definition, which keeps blocks in memory.
-struct Root {
+#[derive(Clone)]
+pub(crate) struct Root {
     ty: Type,
     /// Whether it is what is called instead of an import.
     is_replacement: bool,
@@ -128,11 +136,21 @@ impl fmt::Display for Deadlock {
 
 impl std::error::Error for Deadlock {}
 
+/// Why a session has no host.
+const PAUSED: &str = "a paused session runs nothing";
+
 /// What imported functions need.
 struct Outside {
     packages: Packages,
     streams: Streams,
-    host: Host,
+    /// Nothing while the session is paused, since another one has it.
+    host: Option<Box<Host>>,
+    /// How to stop calls, while the session is paused.
+    stops: HashMap<u32, oneshot::Receiver<()>>,
+    /// The task that asks for requests, while the session is paused.
+    asking: u64,
+    /// Whether nothing may reach what is outside of the session.
+    is_cut_off: bool,
     /// The components, once an import has been called.
     running: Option<Running>,
     memory: Option<Memory>,
@@ -196,18 +214,22 @@ impl Outside {
         &mut self,
         action: impl FnOnce(&mut Host, &mut Running, &Packages) -> wasmtime::Result<T>,
     ) -> wasmtime::Result<T> {
+        if self.is_cut_off {
+            return Err(Lost::End.into());
+        }
+        let host = self.host.as_mut().expect(PAUSED);
         let mut running = match self.running.take() {
             Some(running) => running,
-            None => self.host.start(&self.packages)?,
+            None => host.start(&self.packages)?,
         };
         // An interrupt from before must not stop what starts now, such as a new component.
         running.store.set_epoch_deadline(1);
-        let result = action(&mut self.host, &mut running, &self.packages);
+        let result = action(host, &mut running, &self.packages);
         // After a failure they can't be used again, so they aren't kept.
         match &result {
             Ok(_) => self.running = Some(running),
             Err(e) if e.is::<Lost>() => self.running = Some(running),
-            Err(_) => self.host.retire(&running),
+            Err(_) => host.retire(&running),
         }
         result
     }
@@ -495,27 +517,43 @@ fn failed(import: &Import, error: wasmtime::Error) -> wasmtime::Error {
 impl Runtime {
     pub fn new(packages: Packages, options: Options) -> wasmtime::Result<Self> {
         let engine = Engine::new(&prelude::config())?;
-        let host = Host::new(&engine);
+        let host = Box::new(Host::new(&engine));
+        let mut runtime = Self::empty(&engine, packages, options, Arc::default())?;
+        let outside = runtime.store.data_mut();
+        (outside.host, outside.streams) = (Some(host), Streams::default());
+        let (address, word) = runtime::INITIAL;
+        runtime.memory.write(&mut runtime.store, address as usize, &word.to_le_bytes())?;
+        Ok(runtime)
+    }
+
+    /// One without a host and with nothing in its memory.
+    fn empty(
+        engine: &Engine,
+        packages: Packages,
+        options: Options,
+        signal: Arc<Signal>,
+    ) -> wasmtime::Result<Self> {
         let outside = Outside {
             packages,
-            streams: Streams::default(),
-            host,
+            streams: Streams::none(),
+            host: None,
+            stops: HashMap::new(),
+            asking: 0,
+            is_cut_off: false,
             running: None,
             memory: None,
             support: None,
-            signal: Arc::default(),
+            signal,
             signals: 0,
             context: 0,
             last_set: 0,
             channels: HashMap::new(),
         };
-        let mut store = Store::new(&engine, outside);
+        let mut store = Store::new(engine, outside);
         let ty = TableType::new(RefType::FUNCREF, 0, None)?;
         let table = Table::new(&mut store, ty, Ref::Func(None))?;
         let memory = Memory::new(&mut store, MemoryType::new(1, None)?)?;
         store.data_mut().memory = Some(memory);
-        let (address, word) = runtime::INITIAL;
-        memory.write(&mut store, address as usize, &word.to_le_bytes())?;
         Ok(Self {
             store,
             table,
@@ -537,7 +575,139 @@ impl Runtime {
             loaded: BTreeSet::new(),
             is_starting: false,
             stopped: None,
+            steps: Vec::new(),
+            cells: Vec::new(),
+            pages: Pages::default(),
         })
+    }
+
+    /// Copies what the code of the session has. No form may run.
+    pub fn image(&mut self) -> Image {
+        let end = self.memory_used() as usize;
+        let pages = self.pages.copy(&self.memory.data(&self.store)[..end]);
+        let cells = self.cells.iter().map(|global| global.get(&mut self.store)).collect();
+        let outside = self.store.data();
+        Image {
+            revision: self.revision,
+            steps: self.steps.clone(),
+            pages,
+            cells,
+            table: self.table.size(&self.store),
+            values: self.values.clone(),
+            channels: outside.channels.clone(),
+            context: outside.context,
+            last_set: outside.last_set,
+        }
+    }
+
+    /// What an image that is made now can't have.
+    pub fn open(&self) -> Open {
+        let running = self.store.data().running.as_ref();
+        let handles = running.map_or(0, |running| running.ends.len() + running.resources.len());
+        Open { tasks: self.fibers().len(), handles }
+    }
+
+    /// How many bytes of memory all images have together.
+    pub fn images_size(&self) -> usize {
+        self.pages.total()
+    }
+
+    /// Makes another runtime that goes on from an image, and pauses this one. The new one has none
+    /// of the tasks. They end, but nothing that they do then reaches the outside.
+    pub fn restore(&mut self, image: &Image) -> wasmtime::Result<Self> {
+        let outside = self.store.data();
+        let (packages, signal) = (outside.packages.clone(), outside.signal.clone());
+        let mut new = Self::empty(self.store.engine(), packages, self.options, signal)?;
+        new.table.grow(&mut new.store, image.table, Ref::Func(None))?;
+        for step in &image.steps {
+            new.repeat(step)?;
+        }
+        assert_eq!(new.cells.len(), image.cells.len(), "the same steps make the same globals");
+        for (global, value) in new.cells.iter().zip(&image.cells) {
+            global.set(&mut new.store, *value)?;
+        }
+        let size: usize = image.memory().map(<[u8]>::len).sum();
+        let missing = size.saturating_sub(new.memory.data_size(&new.store));
+        new.memory.grow(&mut new.store, missing.div_ceil(1 << 16) as u64)?;
+        let mut rest = new.memory.data_mut(&mut new.store);
+        for bytes in image.memory() {
+            let (page, others) = rest.split_at_mut(bytes.len());
+            page.copy_from_slice(bytes);
+            rest = others;
+        }
+        new.revision = image.revision;
+        new.values = image.values.clone();
+        new.pages = self.pages.of(&image.pages);
+        let outside = new.store.data_mut();
+        outside.channels = image.channels.clone();
+        (outside.context, outside.last_set) = (image.context, image.last_set);
+        new.listen();
+        new.end_tasks()?;
+        new.resume(self);
+        Ok(new)
+    }
+
+    /// Takes the host from a runtime that is paused from now on, and goes on.
+    pub fn resume(&mut self, other: &mut Self) {
+        let outside = other.store.data_mut();
+        let mut host = outside.host.take().expect("only one runtime isn't paused");
+        if let Some(running) = &outside.running {
+            // No number may mean something else in another runtime.
+            host.retire(running);
+        }
+        outside.asking = host.exchanges.replace_asking(self.store.data().asking);
+        let stops = std::mem::take(&mut self.store.data_mut().stops);
+        other.store.data_mut().stops = std::mem::replace(&mut host.stops.lock().unwrap(), stops);
+        std::mem::swap(&mut self.store.data_mut().streams, &mut other.store.data_mut().streams);
+        self.store.data_mut().host = Some(host);
+        self.listen();
+    }
+
+    /// Does again what a runtime did for its code.
+    fn repeat(&mut self, step: &Arc<Step>) -> wasmtime::Result<()> {
+        let Step::Patch { revision, module, details, types, reverted } = &**step else {
+            let Step::Library(index) = **step else { unreachable!("there are two kinds") };
+            return self.load_module(index);
+        };
+        self.types.add(types);
+        self.learn(Patch::module_name(*revision), details.clone());
+        let slots = reverted.iter().map(|slot| u64::from(*slot));
+        let before: Vec<_> = slots
+            .map(|slot| (slot, self.table.get(&mut self.store, slot).expect("the slot is there")))
+            .collect();
+        self.instantiate(module)?;
+        for (slot, function) in before {
+            self.table.set(&mut self.store, slot, function)?;
+        }
+        self.steps.push(step.clone());
+        Ok(())
+    }
+
+    /// Ends all tasks. They still put right what is in memory, since values can have their numbers, but
+    /// nothing else.
+    fn end_tasks(&mut self) -> wasmtime::Result<()> {
+        self.store.data_mut().is_cut_off = true;
+        // At its end, one can start others.
+        let mut left = 100_000;
+        while let (Some(root), Some(fiber)) = (self.root(), self.fibers().first()) {
+            let args = [fiber.address, root].map(|word| Val::I32(word as i32));
+            let support = self.store.data().support.unwrap();
+            self.store.set_epoch_deadline(1);
+            if support.lost.call(&mut self.store, &args, &mut []).is_err() {
+                self.clean_up();
+            }
+            left -= 1;
+            if left == 0 {
+                return Err(wasmtime::format_err!("its tasks start others when they end"));
+            }
+        }
+        if let Some(root) = self.root() {
+            let proceed = self.store.data().support.unwrap().proceed;
+            self.step(proceed, &[root as i32])?;
+        }
+        self.failures.clear();
+        self.store.data_mut().is_cut_off = false;
+        Ok(())
     }
 
     /// What runs the code.
@@ -560,19 +730,19 @@ impl Runtime {
     pub fn host(&mut self) -> &mut Host {
         let outside = self.store.data_mut();
         if let Some(running) = outside.running.take() {
-            outside.host.retire(&running);
+            outside.host.as_mut().expect(PAUSED).retire(&running);
             self.clean_up();
         }
-        &mut self.store.data_mut().host
+        self.store.data_mut().host.as_mut().expect(PAUSED)
     }
 
     pub fn exchanges(&self) -> &Exchanges {
-        &self.store.data().host.exchanges
+        &self.store.data().host.as_ref().expect(PAUSED).exchanges
     }
 
     /// What the components may use, and what they were denied. This doesn't stop them.
     pub fn grants(&self) -> &Grants {
-        &self.store.data().host.grants
+        &self.store.data().host.as_ref().expect(PAUSED).grants
     }
 
     /// The values of all definitions, in their flat form.
@@ -751,7 +921,7 @@ impl Runtime {
     }
 
     fn locate(&self, error: &wasmtime::Error) -> Trouble {
-        Trouble::new(error, |module| Some(&self.sites.get(module?)?[..]))
+        Trouble::new(error, |module| Some(&self.sites.get(module?)?.sites[..]))
     }
 
     /// Cleans up after an error. Returns it if it ended the form, and otherwise remembers it.
@@ -878,6 +1048,13 @@ impl Runtime {
 
     /// Puts back the functions and values that a patch replaced. Returns the values that stay.
     fn undo(&mut self, patch: &Patch, undo: Undo) -> Vec<DefId> {
+        let slots: Vec<_> = undo.functions.iter().map(|(slot, _)| *slot).collect();
+        if let Some(step) = self.steps.last_mut().and_then(Arc::get_mut)
+            && let Step::Patch { revision, reverted, .. } = step
+            && *revision == patch.revision
+        {
+            *reverted = slots;
+        }
         for (slot, function) in undo.functions {
             let function = Ref::Func(Some(function));
             self.table.set(&mut self.store, slot.into(), function).expect("the slot is there");
@@ -919,7 +1096,8 @@ impl Runtime {
         if patch.wasm.is_empty() {
             return Ok(None);
         }
-        self.learn(Patch::module_name(patch.revision), patch.details.clone());
+        let details = Arc::new(patch.details.clone());
+        self.learn(Patch::module_name(patch.revision), details.clone());
         for filled in patch.functions.iter().filter(|filled| !filled.stays) {
             // What is new can stay. Tasks that go on may call it, and nothing else does.
             if let Some(Ref::Func(Some(old))) = self.table.get(&mut self.store, filled.slot.into())
@@ -941,6 +1119,9 @@ impl Runtime {
         }
         let module = Module::new(self.store.engine(), &patch.wasm)?;
         let instance = self.instantiate(&module)?;
+        let (revision, types) = (patch.revision, patch.types.clone());
+        let step = Step::Patch { revision, module, details, types, reverted: Vec::new() };
+        self.steps.push(Arc::new(step));
         for Held { id, global, ty, .. } in &patch.values {
             let parts = parts(&self.globals, &self.types, *global, ty).expect("they are imported");
             let before = parts.into_iter().map(|part| (*id, part, part.get(&mut self.store)));
@@ -1002,11 +1183,11 @@ impl Runtime {
     }
 
     /// Takes what is known about a module.
-    fn learn(&mut self, name: String, details: Details) {
-        self.sites.insert(name, details.sites);
-        self.tags.extend(details.tags);
-        self.holders.extend(details.holders);
-        self.restores.extend(details.restores);
+    fn learn(&mut self, name: String, details: Arc<Details>) {
+        self.tags.extend(details.tags.iter().map(|(tag, name)| (*tag, name.clone())));
+        self.holders.extend(details.holders.iter().map(|(slot, holder)| (*slot, holder.clone())));
+        self.restores.extend(&details.restores);
+        self.sites.insert(name, details);
     }
 
     /// Makes room in the table for the functions of all modules.
@@ -1027,8 +1208,9 @@ impl Runtime {
         }
         let (module, known) = prelude::library(self.store.engine(), index)?;
         self.types.add(&known.types);
-        self.learn(index.to_string(), known.details);
+        self.learn(index.to_string(), Arc::new(known.details));
         self.instantiate(&module)?;
+        self.steps.push(Arc::new(Step::Library(index)));
         self.loaded.insert(index);
         Ok(())
     }
@@ -1057,8 +1239,15 @@ impl Runtime {
         }
         self.store.set_epoch_deadline(1);
         let instance = Instance::new(&mut self.store, module, &imports)?;
-        for export in module.exports().filter(|e| e.name().starts_with(RESET)) {
-            self.resets.extend(instance.get_global(&mut self.store, export.name()));
+        for export in module.exports() {
+            let name = export.name();
+            if name.starts_with(RESET) || name.starts_with(LITERAL) {
+                let global = instance.get_global(&mut self.store, name).expect("it is exported");
+                self.cells.push(global);
+                if name.starts_with(RESET) {
+                    self.resets.push(global);
+                }
+            }
         }
         Ok(instance)
     }
@@ -1244,6 +1433,7 @@ impl Runtime {
         let zero = Val::default_for_ty(&ty).unwrap();
         let global = Global::new(&mut self.store, GlobalType::new(ty, Mutability::Var), zero)?;
         self.globals.insert(name.to_owned(), global);
+        self.cells.push(global);
         Ok(global)
     }
 }

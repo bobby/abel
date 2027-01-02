@@ -206,3 +206,53 @@ fn many_requests_leave_nothing() {
     let count: u64 = handles.iter().map(|all| all["count"].as_u64().unwrap()).sum();
     assert!(count < 200, "{count} streams and futures are open");
 }
+
+/// Requests go to the handler of the branch that is used, also after going back and forth.
+#[test]
+fn undone_handlers_answer_no_more() {
+    let app = "(ns app (:require [abel.http :as http]))
+        (def count (atom 0))
+        (defn ^:http-handler handle [request] (http/response (str \"old \" (swap! count inc))))";
+    let mut session = Session::new(app);
+    assert_eq!(session.get("/"), (200, "old 1".into()));
+    session.eval(
+        "(defn ^:http-handler handle [request] (http/response (str \"new \" (swap! count inc))))",
+    );
+    assert_eq!(session.get("/"), (200, "new 2".into()));
+    let undone = session.ask(json!({"op": "undo"})).pop().unwrap();
+    assert_eq!((&undone["branch"], &undone["back"]), (&json!(2), &json!(1)), "{undone}");
+    // The request before the form that was undone is in memory, and the one after it isn't.
+    assert_eq!(session.get("/"), (200, "old 2".into()));
+    session.ask(json!({"op": "switch", "branch": 1}));
+    assert_eq!(session.get("/"), (200, "new 3".into()));
+    session.ask(json!({"op": "switch", "branch": 2}));
+    assert_eq!(session.get("/"), (200, "old 3".into()));
+    session.eval("(defn ^:http-handler handle [request] (http/response \"newest\"))");
+    assert_eq!(session.get("/"), (200, "newest".into()));
+}
+
+/// A request that is being answered waits while its branch is paused.
+#[test]
+fn requests_wait_for_their_branch() {
+    let app = "(ns app (:require [abel.http :as http] [abel.time :as t]))
+        (def started (atom 0))
+        (defn ^:http-handler handle [^http/Request _request]
+          (swap! started inc) (t/sleep (t/ms 1500)) (http/response \"late\"))";
+    let mut session = Session::new(app);
+    session.eval("(+ 1 2)");
+    std::thread::scope(|scope| {
+        let port = session.port;
+        let answer = scope.spawn(move || request(port, "/", ""));
+        while session.eval("@started")[0]["value"] != "1" {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let moved = session.ask(json!({"op": "undo"})).pop().unwrap();
+        // The library can have one of its own for the request.
+        assert!(moved["lost"]["tasks"].as_u64() >= Some(1), "{moved}");
+        // This is longer than the handler sleeps.
+        std::thread::sleep(Duration::from_millis(2000));
+        assert!(!answer.is_finished());
+        session.ask(json!({"op": "switch", "branch": moved["back"]}));
+        assert_eq!(answer.join().unwrap(), (200, "late".into()));
+    });
+}

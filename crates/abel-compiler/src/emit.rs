@@ -214,6 +214,9 @@ pub const KEEP_ONE: &str = "keep-";
 /// How the names of exported globals start that must be zero when no code is running.
 /// A trap can leave them in another state.
 pub const RESET: &str = "reset-";
+/// How the names of a session module's other globals start. All are exported, so that a session can be
+/// copied. These have the addresses of string literals.
+pub const LITERAL: &str = "literal-";
 /// The module name of what a session's modules share.
 pub const SESSION: &str = "session";
 pub const TABLE: &str = "table";
@@ -974,11 +977,10 @@ impl<'a> Emitter<'a> {
         }
         if self.session {
             for (key, index) in &self.own_globals {
-                if !matches!(key, Key::Literal(..)) {
-                    for index in *index..index + own_count(key) {
-                        let name = format!("{RESET}{index}");
-                        section.export(&name, ExportKind::Global, own_base + index);
-                    }
+                let prefix = if matches!(key, Key::Literal(..)) { LITERAL } else { RESET };
+                for index in *index..index + own_count(key) {
+                    let name = format!("{prefix}{index}");
+                    section.export(&name, ExportKind::Global, own_base + index);
                 }
             }
         }

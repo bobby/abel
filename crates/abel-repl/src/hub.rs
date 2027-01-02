@@ -27,12 +27,14 @@ pub(crate) struct Hub {
     pub log: Log,
     /// The last change of definitions.
     pub revision: Revision,
+    /// The branch that the session is in.
+    pub branch: u32,
     ears: BTreeMap<u64, Ear>,
 }
 
 impl Default for Hub {
     fn default() -> Self {
-        Self { log: Log::new(KEPT), revision: 0, ears: BTreeMap::new() }
+        Self { log: Log::new(KEPT), revision: 0, branch: 1, ears: BTreeMap::new() }
     }
 }
 
@@ -48,13 +50,17 @@ impl Hub {
     /// Logs an event, and brings it to those who should know. Returns whether the client that caused it
     /// still listens.
     pub fn log(&mut self, cause: Option<&Cause>, what: What) -> bool {
-        let mut event = Event::new(cause, what);
+        let mut event = self.event(cause, what);
         let problem = self.log.add(&mut event);
         let listens = self.deliver(&event);
         if let Some(problem) = problem {
             self.log(None, What::LogFailed(problem));
         }
         listens
+    }
+
+    fn event(&self, cause: Option<&Cause>, what: What) -> Event {
+        Event { branch: self.branch, ..Event::new(cause, what) }
     }
 
     fn deliver(&mut self, event: &Event) -> bool {
@@ -72,15 +78,25 @@ impl Hub {
 
     /// Tells only the client that caused it, because nothing has happened.
     pub fn tell(&mut self, cause: &Cause, what: What) {
+        let event = self.event(Some(cause), what);
         if let Some(ear) = self.ears.get_mut(&cause.client) {
-            ear.listener.hear(Event::new(Some(cause), what));
+            ear.listener.hear(event);
         }
     }
 
     /// Tells all that don't know it from an event in the log, which `client` caused.
     pub fn tell_others(&mut self, client: u64, what: &What) {
+        let event = self.event(None, what.clone());
         let others = self.ears.iter_mut().filter(|(id, ear)| **id != client && !ear.is_subscribed);
-        others.for_each(|(_, ear)| _ = ear.listener.hear(Event::new(None, what.clone())));
+        others.for_each(|(_, ear)| _ = ear.listener.hear(event.clone()));
+    }
+
+    /// Tells some clients, except for those that know it from the log.
+    pub fn tell_these(&mut self, clients: &[u64], what: &What) {
+        let event = self.event(None, what.clone());
+        let others = self.ears.iter_mut();
+        let others = others.filter(|(id, ear)| clients.contains(id) && !ear.is_subscribed);
+        others.for_each(|(_, ear)| _ = ear.listener.hear(event.clone()));
     }
 
     /// Brings a client all events after a position, old ones now and the others as they come. Its

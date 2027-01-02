@@ -18,6 +18,8 @@ pub struct Event {
     pub position: Option<Position>,
     /// When it was logged, in milliseconds since 1970.
     pub time: u64,
+    /// The branch of the session in which it happened.
+    pub branch: u32,
     /// The client that led to it, and its request. Nobody asked for what has none, such as the failure
     /// of a task.
     pub client: Option<u64>,
@@ -32,7 +34,7 @@ impl Event {
     pub(crate) fn new(cause: Option<&Cause>, what: What) -> Self {
         let client = cause.map(|cause| cause.client);
         let request = cause.map(|cause| cause.request.clone());
-        Self { position: None, time: 0, client, request, what }
+        Self { position: None, time: 0, branch: 1, client, request, what }
     }
 
     /// About how many bytes it takes.
@@ -78,6 +80,14 @@ pub enum What {
     HandlerFailed(String),
     /// This works in the session, but not in a file.
     Unbuildable(Located),
+    /// A client started this branch from another one, as that was before an event or is now.
+    Forked { branch: u32, from: u32, before: Option<Position> },
+    /// All clients of a branch go on in this one.
+    Switched { branch: u32, from: u32 },
+    /// The same for a branch without the last forms of the other, which are these.
+    Undone { branch: u32, from: u32, forms: Vec<String> },
+    /// Nobody can use this branch any more.
+    Closed(u32),
     /// Nothing more is written to the files of the log, for this reason.
     LogFailed(String),
     /// The request is done. If it couldn't be done at all, this says why.
@@ -88,7 +98,15 @@ impl What {
     /// Whether it is only for those who want to know all that happens.
     pub(crate) fn is_record(&self) -> bool {
         use What::*;
-        matches!(self, Started { .. } | Submitted(_) | Read { .. } | Prepared { .. })
+        matches!(
+            self,
+            Closed(_)
+                | Forked { .. }
+                | Started { .. }
+                | Submitted(_)
+                | Read { .. }
+                | Prepared { .. }
+        )
     }
 
     pub(crate) fn ends_form(&self) -> bool {
@@ -159,6 +177,8 @@ pub enum Answer {
         revision: Revision,
     },
     Built(Box<Built>),
+    Moved(Moved),
+    Branches(Vec<BranchInfo>),
     /// Nothing was done, because the request expected another revision than this one.
     Stale(Revision),
     /// All events come from now on. Old ones that were asked for are next.
@@ -184,6 +204,37 @@ pub enum Answer {
     Cancelled(bool),
     /// Whether no task failed.
     Finished(bool),
+}
+
+/// Where a client is after `Fork`, `Switch` or `Undo`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Moved {
+    pub branch: u32,
+    pub revision: Revision,
+    /// The client's namespace from now on.
+    pub namespace: String,
+    /// The forms that were undone, in order.
+    pub undone: Vec<String>,
+    /// The branch that still has them.
+    pub back: Option<u32>,
+    /// How many tasks there were that the new branch doesn't have, and how many ends of streams and
+    /// resources.
+    pub tasks: usize,
+    pub handles: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BranchInfo {
+    pub branch: u32,
+    pub revision: Revision,
+    /// How many forms were evaluated and files loaded, and the last of these.
+    pub forms: usize,
+    pub last: Option<String>,
+    /// How many clients use it.
+    pub clients: usize,
+    pub has_tasks: bool,
+    /// Whether it is that of the client who asks.
+    pub is_current: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

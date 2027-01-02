@@ -346,3 +346,27 @@ fn editors_can_build() {
     let message = built["problems"][0]["message"].as_str().unwrap();
     assert!(message.contains("`start` can't use an import"), "{message}");
 }
+
+#[test]
+fn editors_can_go_back() {
+    let session = Session::new(SHOP, &[]);
+    let (mut client, mut other) = (session.connect(), session.connect());
+    client.eval("(def n (atom 1))");
+    other.eval("1");
+    client.eval("(reset! n 2)");
+    let moved = client.ask(json!({"op": "undo"})).remove(0);
+    assert_eq!(moved["undone"], json!(["(reset! n 2)"]));
+    assert_eq!((&moved["branch"], &moved["back"]), (&json!(2), &json!(1)));
+    // The other one has moved too. Since it didn't subscribe, it hears nothing that it may not know.
+    assert_eq!(other.eval("@n"), client.eval("@n"));
+    assert_eq!(client.eval("@n")[0]["value"], "1");
+    client.ask(json!({"op": "fork"}));
+    client.eval("(reset! n 5)");
+    assert_eq!(other.eval("@n")[0]["value"], "1");
+    let all = client.ask(json!({"op": "branches"})).remove(0);
+    let current = |one: &Value| one["current"] == true;
+    let found = all["branches"].as_array().unwrap().iter().find(|one| current(one)).unwrap();
+    assert_eq!((&found["branch"], &found["clients"]), (&json!(3), &json!(1)));
+    let problem = client.ask(json!({"op": "switch"})).remove(0);
+    assert_eq!(problem["problem"], "`branch` must be a number");
+}

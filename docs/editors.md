@@ -177,6 +177,8 @@ know. `protocol` changes when they can't go on as before.
 | `memory` | | What is in memory: `values`, `handles`, `circles` and what is `lost` |
 | `cancel` | | Cancels the session's tasks |
 | `build` | maybe `path` | Says what component the session's definitions make, and writes it if there is a `path`. See [below](#building) |
+| `undo` | maybe `nearest` | Goes back to before the last form. See [below](#branches) |
+| `fork`, `switch`, `close`, `branches` | `branch` for `switch` and `close`, maybe `at` for `fork` | See [below](#branches) |
 | `interrupt` | | Stops what this client is evaluating. It isn't answered |
 | `subscribe` | maybe `after` | Brings what all clients do. See [below](#following-a-session) |
 
@@ -214,6 +216,34 @@ answer has:
 | `only-here`, `changed`, `only-in-files` | Definitions that no file has, that are different in a file, and that the session doesn't have |
 | `file` | Where it was written to |
 
+### Branches
+
+A session can have branches, which share nothing. Each has definitions, values and tasks of its own. At
+first, there is only branch 1.
+
+- `undo` goes back to before the last form that was evaluated or file that was loaded, by any client: to
+  the definitions and values of then. Files, requests and output stay as they are. What was undone is
+  still in the old branch. If memory is large, there isn't an image from before each form. Then the
+  answer has a `problem`, and `"nearest": true` allows to undo more.
+- `fork` starts a branch from how things are now. With the position of an event as `at`, it starts before
+  the last form up to there.
+- `switch` goes on in another branch, and `close` forgets one that no client uses.
+- `branches` lists them: `branch`, `revision`, how many `forms`, the `last` one, how many `clients`,
+  whether it has `tasks`, and whether it is the `current` one of the client.
+
+A `fork` moves only the client who asks. `undo` and `switch` move all clients of the branch. The answer to
+these has:
+
+| Field | Meaning |
+|---|---|
+| `branch`, `revision`, `namespace` | Where the client is now |
+| `undone` | The forms that were undone |
+| `back` | The branch that still has them |
+| `lost` | How many `tasks`, and `handles` of streams and resources, there were that no copy can have |
+
+Tasks go on in the branch of the terminal, and in others while a request uses them. Otherwise they are
+paused. Of the branches that were left with `undo`, the last eight are kept.
+
 ### Following a session
 
 A client that sends `subscribe` hears what the prompt and all other clients do, and what tasks write
@@ -237,6 +267,9 @@ between requests. It doesn't wait for its turn.
 
 A message with `unbuildable` has a diagnostic for something that works in the session, but not in a file.
 It comes once for each such problem, if the session is at a terminal and `:repl/shadow off` wasn't used.
+
+Messages with `branch` and `from` say that another client has moved this one, or started a branch if they have
+`forked`. `undone` has the forms if it was an undo. `closed` has the number of a branch that is gone.
 
 `revision` is the number of the last change of definitions. `eval`, `load` and every other request can
 have an `expected` revision. If definitions have changed since, nothing is done, and the answer has

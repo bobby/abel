@@ -273,6 +273,8 @@ HTTP request. Sections 7 and 9 are about that.
 
 ## 7. Images, forks and undo
 
+Built in R5, and described in section 8.1 of DESIGN.md. Images aren't written to files yet.
+
 ### 7.1 Images
 
 An image is enough to make a runtime that goes on from a position:
@@ -291,17 +293,17 @@ initializers, and then writes memory and globals. `init` is an export of a sessi
 its start function, so instantiating has no effects on values. Modules are compiled once and shared
 between forks.
 
-**Streams, resources and calls can't be in an image.** Their other ends are in components. A restored
-session sees them as lost, exactly as after a trap in a component today: waiting tasks end, and using
-a stream or a resource is an error that says why. An image says how many were open, so that the user
-can be told before a fork.
+**Streams, resources and calls can't be in an image.** Their other ends are in components. In a
+restored session, using one is an error that says why. Its tasks are cancelled, while nothing that they
+do reaches the outside. They can't just be forgotten, because values have their numbers. An image says
+how many were open, and the answer to a fork or an undo does too.
 
 ### 7.2 When images are made
 
-Before each form while memory is small, and otherwise every so many forms or seconds. The prototype in
-`prototypes/images` took 0.25 ms to make an image of 13.5 MB and 0.8 ms to restore it, so the first
-limit to try is 16 MB. How many images are kept is limited by their size. None is made while code
-runs.
+Before each form while memory is small, and otherwise so that it takes at most a twentieth of the
+time. The prototype in `prototypes/images` took 0.25 ms to make an image of 13.5 MB and 0.8 ms to
+restore it, so the limit for small memory is 16 MB. How many images are kept is limited by their size.
+None is made while code runs.
 
 ### 7.3 Forks
 
@@ -309,17 +311,26 @@ A fork is a branch of the log with a runtime of its own, and starts from the ima
 was asked for. It has its own tasks and components, with the same grants. Forks live in one process
 and take turns, so a fork that runs forever must be interrupted like any other form.
 
-`switch` makes a branch the one that new requests use. The others stay until they are closed.
+`switch` makes a branch the one that new requests use. It moves all clients of the branch that was
+current, and tells them. A client that forks to try something alone moves only itself. The others stay
+until they are closed.
+
+Between requests, only tasks of the branch that the session's owner uses go on. Any other is
+**paused**: its tasks don't run, so a form that was undone has no further effects. They go on if
+somebody switches back, but the other end of a connection may have given up by then.
 
 ### 7.4 Undo
 
-`:repl/undo` goes back to before the last form: definitions, atoms and everything else in memory. It
+`:repl/undo` goes back to before the last form or load, whoever sent it and also if it was only an
+expression: definitions, atoms and everything else in memory. It
 is a fork from the image before that form and a switch to it, so the undone branch is still there and
 undo can itself be undone. It says what it can't take back:
 
 ```
-Undone: (reset! orders []). Files, requests and output stay as they are.
-2 tasks and 1 stream that were open are lost.
+Undone: (reset! orders [])
+Files, requests and output stay as they are.
+This is branch 2 now. `:repl/switch 1` goes back.
+Left out, since no copy can have it: 2 tasks and 1 stream or resource.
 ```
 
 If there is no image from just before the form, it says so and offers the nearest. It never evaluates
@@ -604,7 +615,7 @@ Each can be merged by itself and leaves `abel repl` working.
 | R2 (done) | The engine. Terminal and editors use it | There is one evaluation loop. The tests of protocol 1 pass unchanged |
 | R3 (done) | The log, subscriptions, `--log` | A client that reconnects misses nothing. A process that is killed leaves a log that can be read |
 | R4 (done) | The shadow, `:repl/build` | The time to evaluate a form is the same with and without it |
-| R5 | Images, forks, undo | The corpus gives the same results if each session is restored from an image after every form |
+| R5 (done) | Images, forks, undo | The corpus gives the same results if each session is restored from an image after every form |
 | R6 | MCP | An agent can evaluate, fork and undo, and the engine didn't change for it |
 | R7 | Adapters | `bridge.rs` no longer converts values. The corpus and random types pass |
 | R8 | Journal and replay | A session with HTTP and timers replays offline with the same log |
@@ -652,10 +663,10 @@ nREPL isn't a step: once R2 and R6 are done, it is an adapter that anybody can w
 
 ## 16. Questions to decide
 
-1. Should images be made before each form by default, or only with `:repl/undo on`? Proposed: by
+1. Should images be made before each form by default, or only with `:repl/undo on`? Decided: by
    default, below the limit on memory.
 2. Should the shadow be on at the prompt from the start? Decided: yes, for errors only.
-3. Should an agent that joins a person's session work in a fork unless told otherwise? Proposed: yes.
-   Until R5 it gets a session of its own.
-4. Is `*1` one value for the session or one for each client? Proposed: one, as now.
+3. Should an agent that joins a person's session work in a fork unless told otherwise? Decided: yes.
+   It has the grants of the session, and only a person can give more.
+4. Is `*1` one value for the session or one for each client? Decided: one for each branch.
 5. Is a log on disk worth its risk for privacy before replay exists? Proposed: yes, with `--log`.

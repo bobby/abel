@@ -1073,3 +1073,36 @@ fn a_file_for_user() {
     assert_eq!(stdout(project.abel(&["run", "--invoke", "one()"])), "1\n");
     assert_eq!(stdout(project.abel_with(&["repl"], "(one)")), "1\n");
 }
+
+#[test]
+fn prompts_go_back_and_forth() {
+    let project = Project::empty();
+    let text = "(def n (atom 1))\n(reset! n 2)\n:repl/undo\n@n\n:repl/switch 1\n@n\n:repl/fork\n(reset! n 9)
+:repl/branches\n:repl/switch 1\n@n\n:repl/close 3\n";
+    let shown = stdout(project.abel_with(&["repl"], text));
+    let expected = "\
+; n : (Atom s64)
+2
+Undone: (reset! n 2)
+Files, requests and output stay as they are.
+This is branch 2 now. `:repl/switch 1` goes back.
+1
+This is branch 1 now.
+2
+This is branch 3 now.
+9
+    1  3 forms, last @n
+    2  2 forms, last @n
+*   3  4 forms, last (reset! n 9)
+This is branch 1 now.
+2
+It is closed.
+";
+    assert_eq!(shown, expected);
+    let output = project.abel_with(&["repl"], ":repl/undo\n:repl/switch\n:repl/close 1\n");
+    assert!(!output.status.success());
+    let shown = String::from_utf8(output.stdout).unwrap();
+    for problem in ["nothing to undo", "needs the number of a branch", "branch 1 is in use"] {
+        assert!(shown.contains(problem), "{shown}");
+    }
+}

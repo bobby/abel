@@ -59,6 +59,17 @@ impl Default for Streams {
     }
 }
 
+impl Streams {
+    /// Nothing is read, and what is written is gone.
+    pub(crate) fn none() -> Self {
+        Self {
+            output: Box::new(std::io::sink()),
+            error: Box::new(std::io::sink()),
+            input: Input::Other(Box::new(std::io::empty())),
+        }
+    }
+}
+
 impl Input {
     /// Reads what is there. Returns `None` if nothing is yet.
     fn read(&mut self, count: usize) -> Option<std::io::Result<Vec<u8>>> {

@@ -269,7 +269,7 @@ impl State {
 }
 
 /// What the patches so far have told the session.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct History {
     /// The last patch that was committed.
     committed: Revision,
@@ -278,6 +278,27 @@ pub(crate) struct History {
     is_pending: bool,
     types: BTreeSet<TypeId>,
     channels: Vec<(String, (Import, u32))>,
+}
+
+/// What the compiler knew at some time, except for the texts that it has read.
+#[derive(Clone)]
+pub struct Checkpoint {
+    saved: Saved,
+    slots: u32,
+    globals: u32,
+    order: u32,
+    needs: BTreeMap<String, BTreeSet<String>>,
+    history: History,
+}
+
+impl Checkpoint {
+    /// About how many bytes it has for itself. Definitions are shared, but not the lists of them.
+    pub fn size(&self) -> usize {
+        // An entry in the list, and often a name with its place in a namespace. This is measured, with
+        // what the allocator adds to small blocks.
+        const DEFINITION: usize = 96;
+        self.saved.state.defs.len() * DEFINITION
+    }
 }
 
 /// A change that the compiler has made and the session hasn't yet.
@@ -375,6 +396,29 @@ impl Compiler {
             channels: (channels != self.history.channels).then_some(channels),
             details,
         }
+    }
+
+    /// What is needed to go on from here later, in a session that is as this one is now.
+    pub fn checkpoint(&self) -> Checkpoint {
+        assert!(!self.history.is_pending, "nobody knows yet whether the last change stays");
+        Checkpoint {
+            saved: self.save(),
+            slots: self.slots,
+            globals: self.globals,
+            order: self.order,
+            needs: self.needs.clone(),
+            history: self.history.clone(),
+        }
+    }
+
+    /// Goes on from a checkpoint. Revisions since then aren't used again.
+    pub fn go_to(&mut self, checkpoint: Checkpoint) {
+        let Checkpoint { saved, slots, globals, order, needs, history } = checkpoint;
+        let last = self.history.last;
+        self.restore(saved);
+        (self.slots, self.globals, self.order) = (slots, globals, order);
+        (self.needs, self.history) = (needs, history);
+        self.history.last = self.history.last.max(last);
     }
 
     /// The last change that was kept.

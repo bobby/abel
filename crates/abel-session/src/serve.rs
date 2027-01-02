@@ -16,9 +16,11 @@ use http::{Response, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper::service::service_fn;
+use std::future::poll_fn;
 use std::pin::pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -225,7 +227,8 @@ const NAMESPACE: &str = "abel.session";
 /// What the host and the code that answers requests in a session have in common.
 #[derive(Default)]
 pub struct Exchanges {
-    waiting: tokio::sync::Mutex<Option<mpsc::Receiver<Call>>>,
+    /// This is locked only for a moment, since a task that asks can be paused.
+    waiting: Mutex<Option<mpsc::Receiver<Call>>>,
     /// The number of the task that asks for requests, or will do so once tasks go on, or 0.
     asking: watch::Sender<u64>,
     last: AtomicU64,
@@ -244,6 +247,16 @@ impl Exchanges {
     /// Whether a handler has returned an error since the last time.
     pub(crate) fn has_failures(&self) -> bool {
         !self.failures.lock().unwrap().is_empty()
+    }
+
+    /// Whether a task asks for requests.
+    pub(crate) fn is_asking(&self) -> bool {
+        *self.asking.borrow() != 0
+    }
+
+    /// Makes another task the one that asks for requests, or none with 0. Returns which one was.
+    pub(crate) fn replace_asking(&self, number: u64) -> u64 {
+        self.asking.send_replace(number)
     }
 
     /// Notes that no task asks for requests any more, or that a certain one doesn't.
@@ -325,11 +338,9 @@ pub(crate) fn add_exchanges(
             let call = {
                 // The task can be cancelled, and then another one gets the next request.
                 let is_over = pin!(current.wait_for(|current| *current != number));
-                let next = pin!(async {
-                    match &mut *own.waiting.lock().await {
-                        Some(waiting) => waiting.recv().await,
-                        None => None,
-                    }
+                let next = poll_fn(|cx| match &mut *own.waiting.lock().unwrap() {
+                    Some(waiting) => waiting.poll_recv(cx),
+                    None => Poll::Ready(None),
                 });
                 match select(is_over, next).await {
                     Either::Left(_) => None,
@@ -368,7 +379,7 @@ impl Session {
             });
         });
         let exchanges = self.exchanges();
-        *exchanges.waiting.try_lock().expect("nothing asks yet") = Some(waiting);
+        *exchanges.waiting.lock().unwrap() = Some(waiting);
         Ok(())
     }
 

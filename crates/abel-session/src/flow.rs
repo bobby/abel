@@ -563,7 +563,9 @@ impl std::fmt::Display for Lost {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Lost::End => "the other end of this stream or future is gone",
-            Lost::Resource => "this resource is gone, because its component was started again",
+            Lost::Resource => {
+                "this resource is gone, because its component was started again or this is a copy"
+            }
         })
     }
 }

@@ -265,6 +265,37 @@ fn a_session_holds_streams() {
     );
 }
 
+/// A copy can't read what the original reads, and doesn't disturb it.
+#[test]
+fn copies_have_no_streams() {
+    let session = &mut session();
+    let make = [
+        (REQUIRE, Ok("in user")),
+        ("(def numbers (s/count-up 6))", Ok("numbers : (Reader u32)")),
+        ("(read! numbers 1)", Ok("(some (array 0)) : (Option (Array u32))")),
+        ("(def waits (spawn (await (s/never))))", Ok("waits : (Task string)")),
+    ];
+    check_forms(session, &make);
+    let image = session.image();
+    assert!(image.open().handles >= 1);
+    assert_eq!(image.open().tasks, 1);
+    let first = session.go_to(&image).unwrap();
+    session.check_memory().unwrap();
+    assert!(!session.has_tasks());
+    let copy = [
+        ("(read! numbers 1)", Err("is gone")),
+        ("(def others (s/count-up 2))", Ok("others : (Reader u32)")),
+        ("(read! others 1)", Ok("(some (array 0)) : (Option (Array u32))")),
+    ];
+    check_forms(session, &copy);
+    let second = session.switch(first);
+    assert!(session.has_tasks());
+    check_forms(session, &[("(read! numbers 1)", Ok("(some (array 1)) : (Option (Array u32))"))]);
+    session.switch(second);
+    check_forms(session, &[("(read! others 1)", Ok("(some (array 1)) : (Option (Array u32))"))]);
+    session.check_memory().unwrap();
+}
+
 /// Tasks read while no form is evaluated.
 #[test]
 fn tasks_read_between_forms() {

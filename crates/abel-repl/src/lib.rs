@@ -1,6 +1,7 @@
 //! The engine of a session: the only loop that reads and evaluates code. Clients send it requests
 //! and hear events. The prompt, editors and other frontends are clients, which only translate.
 
+mod branches;
 mod client;
 mod draft;
 mod engine;
@@ -15,7 +16,8 @@ mod shadow;
 pub use client::{Client, Door, Listener, Role};
 pub use engine::Engine;
 pub use event::{
-    Answer, Broken, Command, Event, Found, Granted, Outcome, Position, Stream, Submitted, What,
+    Answer, BranchInfo, Broken, Command, Event, Found, Granted, Moved, Outcome, Position, Stream,
+    Submitted, What,
 };
 pub use files::{DIRECTORY, last_log, read_log, unfinished};
 pub use queue::{Events, LIMIT, Queue, queue};

@@ -276,7 +276,7 @@ impl Host {
 
     /// Forgets an instance, but not which numbers the session can still have.
     pub fn retire(&mut self, running: &Running) {
-        self.last_id = running.last_id;
+        self.last_id = self.last_id.max(running.last_id);
     }
 
     pub fn instantiate(&self, store: &mut Store<Wasi>, component: &Component) -> Result<Instance> {

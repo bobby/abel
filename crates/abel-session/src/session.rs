@@ -1,6 +1,7 @@
 use crate::calls::Signal;
 use crate::heap;
 use crate::host::Host;
+use crate::image::Image;
 use crate::macros::MacroHost;
 use crate::runtime::{Failure, Runtime};
 use crate::serve::Exchanges;
@@ -9,7 +10,7 @@ use crate::trap::Trouble;
 use crate::value::Value;
 use crate::wasi::Grants;
 use abel_compiler::emit::Options;
-use abel_compiler::{Compiler, DefId, Loader, Patch, Unit};
+use abel_compiler::{Checkpoint, Compiler, DefId, Loader, Patch, Unit};
 use abel_syntax::{Diagnostic, Form, Sources};
 use abel_wit::Packages;
 use std::fmt;
@@ -105,6 +106,21 @@ pub struct Session {
     pub observer: Option<Observer>,
     /// The function that answers HTTP requests.
     pub(crate) served: Option<String>,
+}
+
+/// A session that is paused: definitions, values, tasks and what is open. None of its tasks goes on.
+pub struct Branch {
+    runtime: Runtime,
+    compiler: Checkpoint,
+    failures: Vec<Diagnostic>,
+    served: Option<String>,
+}
+
+impl Branch {
+    /// Whether it has tasks, which go on once it is used.
+    pub fn has_tasks(&self) -> bool {
+        self.runtime.has_tasks()
+    }
 }
 
 /// Stops an evaluation from another thread.
@@ -250,6 +266,52 @@ impl Session {
         let symbol = head.symbol().filter(|_| head.name() == Some("type"))?;
         let own = self.compiler.state().describe(self.compiler.namespace(), symbol);
         own.is_none().then_some(asked)
+    }
+
+    /// Copies the session's definitions and values, to go on from there later.
+    pub fn image(&mut self) -> Image {
+        let mut open = self.runtime.open();
+        // The one that asks for requests starts again by itself.
+        open.tasks -= usize::from(self.exchanges().is_asking()).min(open.tasks);
+        Image::new(self.runtime.image(), self.compiler.checkpoint(), open)
+    }
+
+    /// How many bytes of memory all images of the session have together.
+    pub fn images_size(&self) -> usize {
+        self.runtime.images_size()
+    }
+
+    /// Goes on from an image. Returns the session as it was, which is paused. Tasks, streams and
+    /// resources aren't in an image: these tasks end as if they were cancelled, except that nothing
+    /// that they do then reaches the outside.
+    pub fn go_to(&mut self, image: &Image) -> wasmtime::Result<Branch> {
+        self.explain_failures();
+        let new = self.runtime.restore(&image.runtime)?;
+        let old = std::mem::replace(&mut self.runtime, new);
+        Ok(self.leave(old, image.compiler.clone(), Vec::new(), None))
+    }
+
+    /// Goes on with a session that was paused, and pauses this one.
+    pub fn switch(&mut self, branch: Branch) -> Branch {
+        self.explain_failures();
+        let Branch { mut runtime, compiler, failures, served } = branch;
+        runtime.resume(&mut self.runtime);
+        let old = std::mem::replace(&mut self.runtime, runtime);
+        self.leave(old, compiler, failures, served)
+    }
+
+    fn leave(
+        &mut self,
+        runtime: Runtime,
+        next: Checkpoint,
+        failures: Vec<Diagnostic>,
+        served: Option<String>,
+    ) -> Branch {
+        let compiler = self.compiler.checkpoint();
+        self.compiler.go_to(next);
+        let failures = std::mem::replace(&mut self.failures, failures);
+        let served = std::mem::replace(&mut self.served, served);
+        Branch { runtime, compiler, failures, served }
     }
 
     /// Checks that memory holds exactly what the session's definitions refer to.

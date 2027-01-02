@@ -4,8 +4,8 @@ use crate::listen::Server;
 use crate::{Access, Result, hint, plain, use_color, warn};
 use abel_compiler::NoLoader;
 use abel_repl::{
-    Action, Answer, Broken, Built, Client, Code, Command, Engine, Event, Listener, Outcome,
-    Request, Role, Size, Stream, What, is_unfinished,
+    Action, Answer, BranchInfo, Broken, Built, Client, Code, Command, Engine, Event, Listener,
+    Moved, Outcome, Request, Role, Size, Stream, What, is_unfinished,
 };
 use abel_session::heap::{Memory, Usage};
 use abel_session::standard::{Process, Source};
@@ -29,14 +29,19 @@ Type an expression or a definition to evaluate it.
 
   (ns user (:require [shop.pricing :as p]))   use a namespace of the project
   (type form)                                 show a type, without evaluating the form
+  :repl/branches                              list the branches of this session
   :repl/build                                 say what component this makes, and what no file has
   :repl/build \"shop.wasm\"                     also write it
   :repl/cancel                                cancel all tasks that `spawn` started
+  :repl/close 2                               forget a branch
+  :repl/fork                                  try something in a new branch, and go back with switch
   :repl/help                                  show this
   :repl/mark                                  remember what is in memory now
   :repl/memory                                list what is in memory, and changes since then
   :repl/quit                                  leave, as Ctrl-D does
   :repl/shadow off                            don't say what works here but not in a file
+  :repl/switch 2                              go on in another branch
+  :repl/undo                                  go back to before the last form, also in memory
 
 With `abel repl --serve`, requests are answered by the last function with `^:http-handler`.
 
@@ -240,6 +245,8 @@ impl Screen {
                 self.warnings.drain(..).for_each(|text| println!("\n{text}"));
             }
             What::Diagnostic(one) if one.is_warning => self.warnings.push(one.render(self.color)),
+            // The answer says more.
+            What::Switched { .. } | What::Undone { .. } => {}
             what => self.describe(&what).iter().for_each(|text| println!("{text}")),
         }
         true
@@ -278,12 +285,25 @@ impl Screen {
                 plain(format!("the handler returned the error `{error}`"))
             }
             What::LogFailed(problem) => plain(problem),
+            What::Switched { branch, .. } => {
+                format!("note: another client switched to branch {branch}, and this prompt with it")
+            }
+            What::Undone { branch, from, forms } => {
+                let forms: Vec<_> = forms.iter().map(|form| format!("`{}`", short(form))).collect();
+                format!(
+                    "note: another client undid {}; this is branch {branch} now, and \
+                     `:repl/switch {from}` goes back",
+                    forms.join(", ")
+                )
+            }
             What::Started { .. }
             | What::Submitted(_)
             | What::Read { .. }
             | What::Prepared { .. }
             | What::Evaluated { .. }
             | What::Output(..)
+            | What::Forked { .. }
+            | What::Closed(_)
             | What::Done(_) => return None,
         })
     }
@@ -372,7 +392,9 @@ impl Terminal {
                         return None;
                     }
                     let (value, end) = match &*name {
-                        "build" | "shadow" => argument(&code.text, end),
+                        "build" | "close" | "shadow" | "switch" | "undo" => {
+                            argument(&code.text, end)
+                        }
                         _ => (None, end),
                     };
                     all_ok &= self.command(&name, value);
@@ -421,6 +443,33 @@ impl Terminal {
                     Err(problem) => println!("{}", plain(problem)),
                 }
             }
+            "fork" => return self.change_branch(Action::Fork { at: None }),
+            "undo" => {
+                let nearest = match &value {
+                    None => false,
+                    Some(Kind::Symbol(word)) if *word.name == *"nearest" => true,
+                    _ => {
+                        println!("{}", plain("only `nearest` can follow `:repl/undo`"));
+                        return false;
+                    }
+                };
+                return self.change_branch(Action::Undo { nearest });
+            }
+            "close" | "switch" => {
+                let number = match &value {
+                    Some(Kind::Int(text)) => text.to_string().parse().ok(),
+                    _ => None,
+                };
+                let Some(number) = number else {
+                    println!("{}", plain(format!("`:repl/{name}` needs the number of a branch")));
+                    return false;
+                };
+                return self.change_branch(match name {
+                    "close" => Action::Close(number),
+                    _ => Action::Switch(number),
+                });
+            }
+            "branches" => return self.change_branch(Action::Branches),
             "help" => println!("{HELP}"),
             "mark" | "memory" => match self.ask(Action::Memory) {
                 Ok(Answer::Memory(memory)) if name == "mark" => {
@@ -438,6 +487,20 @@ impl Terminal {
                 _ => println!("There are no tasks."),
             },
             _ => println!("{}", plain(format!("unknown command `:repl/{name}`"))),
+        }
+        true
+    }
+
+    /// Returns whether it worked.
+    fn change_branch(&mut self, action: Action) -> bool {
+        match self.ask(action) {
+            Ok(Answer::Moved(moved)) => print!("{}", describe_moved(&moved)),
+            Ok(Answer::Branches(all)) => print!("{}", describe_branches(&all)),
+            Ok(_) => println!("It is closed."),
+            Err(problem) => {
+                println!("{}", plain(problem));
+                return false;
+            }
         }
         true
     }
@@ -497,12 +560,14 @@ impl Terminal {
     }
 }
 
-/// What follows a command on its line, if it is a string or a word. Returns where that ends, too.
+/// What follows a command on its line, if it is a string, a word or a number. Returns where that ends, too.
 fn argument(text: &str, start: usize) -> (Option<Kind>, usize) {
     let line = text[start..].lines().next().unwrap_or_default();
     let file = Sources::default().add("", text);
     match read_one(file, &text[..start + line.len()], start) {
-        Ok(Some((form, end))) if matches!(form.kind, Kind::String(_) | Kind::Symbol(_)) => {
+        Ok(Some((form, end)))
+            if matches!(form.kind, Kind::String(_) | Kind::Symbol(_) | Kind::Int(_)) =>
+        {
             (Some(form.kind), end)
         }
         _ => (None, start),
@@ -537,6 +602,63 @@ fn describe_built(built: &Built, color: bool) -> String {
         if !names.is_empty() {
             writeln!(out, "{title} {}.", names.join(", ")).unwrap();
         }
+    }
+    out
+}
+
+/// The first line of a form.
+fn short(text: &str) -> String {
+    let line = text.lines().next().unwrap_or_default();
+    match line.char_indices().nth(60) {
+        Some((end, _)) => format!("{} ...", &line[..end]),
+        None if line.len() < text.len() => format!("{line} ..."),
+        None => line.to_owned(),
+    }
+}
+
+fn describe_moved(moved: &Moved) -> String {
+    let Moved { branch, undone, back, tasks, handles, .. } = moved;
+    let mut out = String::new();
+    let count = |count: usize, one: &str, more: &str| match count {
+        1 => format!("1 {one}"),
+        _ => format!("{count} {more}"),
+    };
+    match back {
+        Some(back) => {
+            for text in undone {
+                writeln!(out, "Undone: {}", short(text)).unwrap();
+            }
+            out.push_str("Files, requests and output stay as they are.\n");
+            writeln!(out, "This is branch {branch} now. `:repl/switch {back}` goes back.").unwrap();
+        }
+        None => writeln!(out, "This is branch {branch} now.").unwrap(),
+    }
+    let mut lost = Vec::new();
+    if *tasks > 0 {
+        lost.push(count(*tasks, "task", "tasks"));
+    }
+    if *handles > 0 {
+        lost.push(count(*handles, "stream or resource", "streams or resources"));
+    }
+    if !lost.is_empty() {
+        writeln!(out, "Left out, since no copy can have it: {}.", lost.join(" and ")).unwrap();
+    }
+    out
+}
+
+fn describe_branches(all: &[BranchInfo]) -> String {
+    let mut out = String::new();
+    for BranchInfo { branch, forms, last, has_tasks, is_current, .. } in all {
+        let mark = if *is_current { '*' } else { ' ' };
+        let forms = if *forms == 1 { "1 form".to_owned() } else { format!("{forms} forms") };
+        write!(out, "{mark} {branch:>3}  {forms}").unwrap();
+        if let Some(last) = last {
+            write!(out, ", last {}", short(last)).unwrap();
+        }
+        if *has_tasks && !is_current {
+            out.push_str(", with paused tasks");
+        }
+        out.push('\n');
     }
     out
 }

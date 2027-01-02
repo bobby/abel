@@ -2,6 +2,7 @@
 
 use abel_syntax::{Form, Kind, Located, Place, Sources, read_all};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 /// Where a form was typed.
 #[derive(Clone, Debug)]
@@ -13,6 +14,7 @@ pub(crate) struct Origin {
     pub before: String,
 }
 
+#[derive(Clone)]
 struct Piece {
     /// What it defines, if that is known. A later form with the same replaces it.
     key: Option<String>,
@@ -24,9 +26,10 @@ struct Piece {
 }
 
 /// The file of one namespace.
+#[derive(Clone)]
 pub(crate) struct Draft {
     pub file: String,
-    pieces: Vec<Piece>,
+    pieces: Vec<Arc<Piece>>,
     /// What follows the last form.
     rest: String,
 }
@@ -78,19 +81,20 @@ impl Draft {
         let (mut pieces, mut end) = (Vec::new(), 0);
         for form in read(text) {
             let (start, stop) = (form.span.start as usize, form.span.end as usize);
-            pieces.push(Piece {
+            pieces.push(Arc::new(Piece {
                 key: key(&form),
                 before: text[end..start].to_owned(),
                 text: text[start..stop].to_owned(),
                 origin: None,
-            });
+            }));
             end = stop;
         }
         Self { file: file.to_owned(), pieces, rest: text[end..].to_owned() }
     }
 
     fn find(&mut self, key: &str) -> Option<&mut Piece> {
-        self.pieces.iter_mut().find(|piece| piece.key.as_deref() == Some(key))
+        let piece = self.pieces.iter_mut().find(|piece| piece.key.as_deref() == Some(key));
+        piece.map(Arc::make_mut)
     }
 
     fn put(&mut self, key: Option<String>, text: &str, origin: Origin) {
@@ -101,7 +105,8 @@ impl Draft {
             return;
         }
         let before = "\n\n".to_owned();
-        self.pieces.push(Piece { key, before, text: text.to_owned(), origin: Some(origin) });
+        let piece = Piece { key, before, text: text.to_owned(), origin: Some(origin) };
+        self.pieces.push(Arc::new(piece));
     }
 
     /// An `ns` form at the prompt often only names what is new, so the rest stays.
@@ -140,8 +145,8 @@ impl Draft {
     }
 }
 
-/// The files of a session, by namespace.
-#[derive(Default)]
+/// The files of a session, by namespace. Copies share their parts.
+#[derive(Clone, Default)]
 pub(crate) struct Drafts(pub BTreeMap<String, Draft>);
 
 impl Drafts {
@@ -152,11 +157,11 @@ impl Drafts {
         for piece in self.0.remove(&name).into_iter().flat_map(|old| old.pieces) {
             let is_ns = piece.key.as_deref() == Some("ns");
             let is_known = piece.key.as_deref().is_some_and(|key| draft.find(key).is_some());
-            if let Some(origin) = piece.origin
+            if let Some(origin) = &piece.origin
                 && !is_ns
                 && !is_known
             {
-                draft.put(piece.key, &piece.text, origin);
+                draft.put(piece.key.clone(), &piece.text, origin.clone());
             }
         }
         self.0.insert(name, draft);

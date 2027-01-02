@@ -21,6 +21,9 @@ use std::time::Duration;
 /// How long no definition must change before they are compiled.
 const PAUSE: Duration = Duration::from_millis(100);
 
+/// For how many revisions it is known what the files would have. There aren't more images.
+const EARLIER: usize = 1000;
+
 /// Long expressions nest deeply.
 const STACK: usize = 256 << 20;
 
@@ -64,6 +67,8 @@ pub(crate) enum Change {
     Known(Vec<Located>),
     /// The changes until here are those of a revision.
     Revision(Revision),
+    /// The session now has the definitions of this revision, which it also had before.
+    GoTo(Revision),
     Build {
         cause: Cause,
         path: Option<PathBuf>,
@@ -87,6 +92,7 @@ pub(crate) fn start(project: Option<Project>, notes: bool, door: Door) -> Sender
             project
         }),
         drafts: Drafts::default(),
+        earlier: BTreeMap::new(),
         revision: 0,
         has_notes: notes,
         told: HashSet::new(),
@@ -100,6 +106,8 @@ pub(crate) fn start(project: Option<Project>, notes: bool, door: Door) -> Sender
 struct Shadow {
     project: Option<Project>,
     drafts: Drafts,
+    /// What they were at each revision.
+    earlier: BTreeMap<Revision, Drafts>,
     revision: Revision,
     has_notes: bool,
     /// Problems that were shown, by this or by the session itself. One can hide others for a while, so
@@ -141,9 +149,17 @@ impl Shadow {
                     }
                     Change::Known(all) => self.told.extend(all.iter().map(identity)),
                     Change::Revision(revision) => {
-                        self.revision = revision;
+                        self.keep(revision);
                         is_new = true;
                     }
+                    Change::GoTo(revision) => match self.earlier.get(&revision) {
+                        Some(drafts) => {
+                            self.drafts = drafts.clone();
+                            self.revision = revision;
+                        }
+                        // It is the first one.
+                        None => self.keep(revision),
+                    },
                     Change::Build { cause, path } => asked.push((cause, path)),
                     Change::Notes(has_notes) => self.has_notes = has_notes,
                 }
@@ -167,6 +183,15 @@ impl Shadow {
             if !report.notes.is_empty() || !report.answers.is_empty() {
                 door.send(Message::Shadow(report));
             }
+        }
+    }
+
+    /// Notes what the drafts are at a revision.
+    fn keep(&mut self, revision: Revision) {
+        self.revision = revision;
+        self.earlier.insert(revision, self.drafts.clone());
+        if self.earlier.len() > EARLIER {
+            self.earlier.pop_first();
         }
     }
 

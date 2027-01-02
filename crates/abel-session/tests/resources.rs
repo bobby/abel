@@ -646,3 +646,36 @@ fn resources_of_the_host() {
     check_forms(session, &[("(def a 1)", Ok("a : s64"))]);
     assert_eq!(dropped.load(SeqCst), 5);
 }
+
+/// A copy of a session has its values, but not what components gave it. The original still does.
+#[test]
+fn copies_have_no_resources() {
+    let session = &mut session();
+    let make = [
+        (REQUIRE, Ok("in user")),
+        ("(def a (t/->item \"a\"))", Ok("a : item")),
+        ("(def n (atom 1))", Ok("n : (Atom s64)")),
+    ];
+    check_forms(session, &make);
+    let image = session.image();
+    assert_eq!(image.open().handles, 1);
+    let first = session.go_to(&image).unwrap();
+    session.check_memory().unwrap();
+    // The new resource has another number, so the old name doesn't mean it.
+    let copy = [
+        ("(def b (t/->item \"b\"))", Ok("b : item")),
+        ("(t/item.name a)", Err("this resource is gone")),
+        ("(t/item.name b)", Ok("\"b\" : string")),
+        ("(def a 1)", Ok("a : s64")),
+        ("(t/item.name b)", Ok("\"b\" : string")),
+        ("(reset! n 2)", Ok("2 : s64")),
+    ];
+    check_forms(session, &copy);
+    session.check_memory().unwrap();
+    let second = session.switch(first);
+    check_forms(session, &[("(t/item.name a)", Ok("\"a\" : string")), ("@n", Ok("1 : s64"))]);
+    session.check_memory().unwrap();
+    session.switch(second);
+    check_forms(session, &[("(t/item.name b)", Ok("\"b\" : string")), ("@n", Ok("2 : s64"))]);
+    session.check_memory().unwrap();
+}

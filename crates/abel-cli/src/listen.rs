@@ -4,8 +4,8 @@
 use crate::{Result, plain};
 use abel_compiler::Suspends;
 use abel_repl::{
-    Action, Answer, Built, Client, Code, Door, Event, Events, Found, LIMIT, Outcome, Request, Role,
-    Stream, What, queue,
+    Action, Answer, BranchInfo, Built, Client, Code, Door, Event, Events, Found, LIMIT, Outcome,
+    Request, Role, Stream, What, queue,
 };
 use abel_session::heap::{Memory, Usage};
 use abel_syntax::{Located, Place};
@@ -146,8 +146,16 @@ fn write(mut stream: TcpStream, events: Events, own: u64) {
     for event in events {
         is_subscribed |= matches!(event.what, What::Done(Ok(Answer::Subscribed { .. })));
         // Others don't expect it.
-        let is_new = matches!(event.what, What::Output(..) | What::Unbuildable(_));
+        let is_new = matches!(
+            event.what,
+            What::Output(..) | What::Unbuildable(_) | What::Switched { .. } | What::Undone { .. }
+        );
         if !is_subscribed && event.client.is_none() && is_new {
+            continue;
+        }
+        // The answer says the same to the one who asked.
+        let is_move = matches!(event.what, What::Switched { .. } | What::Undone { .. });
+        if is_move && event.client == Some(own) {
             continue;
         }
         let mut all = messages(&event);
@@ -192,6 +200,10 @@ fn action(request: &Object) -> Result<Action> {
         let (line, column) = (number("line"), number("column"));
         Ok::<_, String>(Code { line, column, ..Code::new(file, needed("text")?) })
     };
+    let branch = || {
+        let number = request.get("branch").and_then(Value::as_u64);
+        number.and_then(|number| number.try_into().ok()).ok_or("`branch` must be a number")
+    };
     Ok(match &*needed("op")? {
         "eval" => Action::Eval { code: code()?, goes_on: false, has_commands: false },
         "load" => Action::Load { file: needed("file")?, text: needed("text")? },
@@ -202,6 +214,11 @@ fn action(request: &Object) -> Result<Action> {
         "memory" => Action::Memory,
         "cancel" => Action::Cancel,
         "build" => Action::Build { path: text("path").map(Into::into) },
+        "branches" => Action::Branches,
+        "fork" => Action::Fork { at: request.get("at").and_then(Value::as_u64) },
+        "switch" => Action::Switch(branch()?),
+        "close" => Action::Close(branch()?),
+        "undo" => Action::Undo { nearest: request.get("nearest") == Some(&json!(true)) },
         op => return Err(format!("there is no operation `{op}`")),
     })
 }
@@ -248,6 +265,14 @@ fn messages(event: &Event) -> Vec<Value> {
         | What::HandlerBroken(_)
         | What::HandlerFailed(_)
         | What::LogFailed(_) => Vec::new(),
+        What::Forked { branch, from, before } => {
+            vec![json!({"branch": branch, "from": from, "forked": true, "before": before})]
+        }
+        What::Switched { branch, from } => vec![json!({"branch": branch, "from": from})],
+        What::Undone { branch, from, forms } => {
+            vec![json!({"branch": branch, "from": from, "undone": forms})]
+        }
+        What::Closed(branch) => vec![json!({"closed": branch})],
         // These are only for the log.
         What::Started { .. } | What::Read { .. } | What::Prepared { .. } => Vec::new(),
     }
@@ -286,6 +311,28 @@ fn show_answer(answer: &Answer) -> Value {
             "complete": is_complete,
         }),
         Answer::Built(built) => show_built(built),
+        Answer::Moved(moved) => json!({
+            "branch": moved.branch,
+            "revision": moved.revision,
+            "namespace": moved.namespace,
+            "undone": moved.undone,
+            "back": moved.back,
+            "lost": {"tasks": moved.tasks, "handles": moved.handles},
+        }),
+        Answer::Branches(all) => {
+            let show = |one: &BranchInfo| {
+                json!({
+                    "branch": one.branch,
+                    "revision": one.revision,
+                    "forms": one.forms,
+                    "last": one.last,
+                    "clients": one.clients,
+                    "tasks": one.has_tasks,
+                    "current": one.is_current,
+                })
+            };
+            json!({"branches": all.iter().map(show).collect::<Vec<_>>()})
+        }
         Answer::Type(ty) => json!({"type": ty}),
         Answer::Found(Some(found)) => json!({"found": show_found(found)}),
         Answer::Names(all) => {

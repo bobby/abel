@@ -1,3 +1,4 @@
+use crate::event::Position;
 use abel_compiler::Revision;
 use std::path::PathBuf;
 
@@ -52,6 +53,19 @@ pub enum Action {
     Build { path: Option<PathBuf> },
     /// Chooses whether all are told what works in the session and not in a file.
     Notes(bool),
+    /// Starts another branch of the session and goes there, without other clients. It starts before the
+    /// last form that has an image and a position of at most `at`, or from now.
+    Fork { at: Option<Position> },
+    /// Goes to another branch, with all clients of the current one.
+    Switch(u32),
+    /// Goes back to before the last form, with all clients of the branch. What was undone stays in
+    /// the other branch. If there is no image from just before that form, this fails, unless `nearest`
+    /// allows to undo more.
+    Undo { nearest: bool },
+    /// Forgets a branch that no client uses.
+    Close(u32),
+    /// Lists the branches.
+    Branches,
     /// Is answered with this problem. A frontend that can't make sense of a request uses it, so that
     /// answers stay in order.
     Reject(String),

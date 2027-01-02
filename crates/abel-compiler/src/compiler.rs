@@ -94,6 +94,7 @@ impl Unit {
 }
 
 /// The definitions and current namespace at some time.
+#[derive(Clone)]
 pub(crate) struct Saved {
     pub(crate) state: State,
     pub(crate) namespace: String,

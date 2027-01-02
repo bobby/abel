@@ -1,7 +1,9 @@
+use crate::branches::{Branches, Number};
 use crate::client::{Door, Message, Role, Shared};
 use crate::draft::Origin;
 use crate::event::{
-    Answer, Broken, Command, Found, Granted, Outcome, Stream, Submitted, What, locate,
+    Answer, Broken, Command, Found, Granted, Moved, Outcome, Position, Stream, Submitted, What,
+    locate,
 };
 use crate::files::Files;
 use crate::hub::{Cause, Hub, Now};
@@ -33,11 +35,12 @@ pub struct Engine {
     messages: Receiver<Message>,
     clients: BTreeMap<u64, Member>,
     serving: Option<Serving>,
-    /// The last change of definitions.
-    revision: Revision,
+    branches: Branches,
     reading: Arc<Mutex<Reading>>,
     /// Gets each change of definitions.
     shadow: Option<Sender<Change>>,
+    /// The revision of the definitions that the shadow has.
+    shadow_at: Revision,
 }
 
 /// Logs changes before they run.
@@ -53,6 +56,7 @@ struct Reading {
 
 struct Member {
     role: Role,
+    branch: Number,
     namespace: String,
 }
 
@@ -104,9 +108,10 @@ impl Engine {
             messages,
             clients: BTreeMap::new(),
             serving: None,
-            revision,
+            branches: Branches::new(revision),
             reading,
             shadow: None,
+            shadow_at: revision,
         }
     }
 
@@ -125,6 +130,8 @@ impl Engine {
         for (name, text) in std::mem::take(&mut self.reading.lock().unwrap().reads) {
             let _ = shadow.send(Change::File { name, text });
         }
+        self.shadow_at = self.branches.line().revision;
+        let _ = shadow.send(Change::GoTo(self.shadow_at));
         self.shadow = Some(shadow);
     }
 
@@ -151,7 +158,8 @@ impl Engine {
             match message {
                 Some(Message::Joined(id, role)) => {
                     let namespace = self.session.compiler.namespace().to_owned();
-                    self.clients.insert(id, Member { role, namespace });
+                    let branch = self.branches.current;
+                    self.clients.insert(id, Member { role, branch, namespace });
                 }
                 Some(Message::Request(id, request)) => self.handle(id, request),
                 Some(Message::Left(id)) => {
@@ -224,18 +232,53 @@ impl Engine {
             serving.problem = problem;
             news.extend(self.session.take_handler_failures().into_iter().map(What::HandlerFailed));
         }
-        let failures = failures(&mut self.session);
-        news.extend(
-            locate(&self.session.compiler.sources, &failures).into_iter().map(What::Diagnostic),
-        );
         for what in news {
             self.hub().log(None, what);
+        }
+        self.tell_failures();
+    }
+
+    /// Tells all clients why tasks stopped that no request waited for.
+    fn tell_failures(&mut self) {
+        let failures = failures(&mut self.session);
+        for one in locate(&self.session.compiler.sources, &failures) {
+            self.hub().log(None, What::Diagnostic(one));
         }
     }
 
     fn handle(&mut self, id: u64, request: Request) {
         let Some(member) = self.clients.get(&id) else { return };
+        let branch = member.branch;
+        self.enter(branch);
+        self.do_request(id, request);
+        // What this started can have failed meanwhile.
+        if self.branches.current != self.home() {
+            self.tell_failures();
+        }
+        self.enter(self.home());
+    }
+
+    /// The branch whose tasks go on between requests. It is that of the owner.
+    fn home(&self) -> Number {
+        let owner = self.clients.values().find(|member| member.role == Role::Owner);
+        owner.map_or(self.branches.current, |owner| owner.branch)
+    }
+
+    fn enter(&mut self, branch: Number) {
+        self.branches.enter(&mut self.session, branch);
+        self.note_branch();
+    }
+
+    fn note_branch(&mut self) {
+        let (branch, revision) = (self.branches.current, self.branches.line().revision);
+        let mut hub = self.hub();
+        (hub.branch, hub.revision) = (branch, revision);
+    }
+
+    fn do_request(&mut self, id: u64, request: Request) {
+        let member = &self.clients[&id];
         let before = self.session.compiler.namespace().to_owned();
+        let revision = self.branches.line().revision;
         let cause = Cause { client: id, request: request.id };
         let mut reply = Reply {
             cause: cause.clone(),
@@ -243,15 +286,38 @@ impl Engine {
             now: self.door.now.clone(),
             namespace: member.namespace.clone(),
             denied: BTreeSet::new(),
-            revision: self.revision,
+            revision,
+            branches: &mut self.branches,
             reading: self.reading.clone(),
             shadow: self.shadow.clone(),
         };
         let namespace = request.namespace.unwrap_or_else(|| reply.namespace.clone());
-        *reply.now.running.lock().unwrap() = Some(cause);
-        let result = match request.expected.filter(|expected| *expected != self.revision) {
-            Some(_) => Ok(Answer::Stale(self.revision)),
+        if let Some(shadow) = self.shadow.as_ref().filter(|_| self.shadow_at != revision) {
+            let _ = shadow.send(Change::GoTo(revision));
+            self.shadow_at = revision;
+        }
+        *reply.now.running.lock().unwrap() = Some(cause.clone());
+        let result = match request.expected.filter(|expected| *expected != revision) {
+            Some(_) => Ok(Answer::Stale(revision)),
             None => match (request.action, &self.shadow) {
+                (
+                    action @ (Action::Fork { .. }
+                    | Action::Switch(_)
+                    | Action::Undo { .. }
+                    | Action::Close(_)
+                    | Action::Branches),
+                    _,
+                ) => {
+                    *reply.now.running.lock().unwrap() = None;
+                    let result = self.change_branch(id, &cause, action);
+                    match &result {
+                        Ok(Answer::Moved(_)) => {
+                            _ = self.hub().log(Some(&cause), What::Done(result))
+                        }
+                        _ => self.hub().tell(&cause, What::Done(result)),
+                    }
+                    return;
+                }
                 (Action::Build { .. } | Action::Notes(_), None) => {
                     Err("this session doesn't build anything".to_owned())
                 }
@@ -269,11 +335,12 @@ impl Engine {
             },
         };
         *reply.now.running.lock().unwrap() = None;
-        self.revision = reply.revision;
-        self.hub().revision = self.revision;
+        reply.branches.line().revision = reply.revision;
+        self.shadow_at = reply.revision;
+        self.door.now.hub.lock().unwrap().revision = reply.revision;
         reply.show_denied(&self.session);
         for access in std::mem::take(&mut reply.denied) {
-            self.hub().tell_others(id, &What::Denied(access));
+            self.door.now.hub.lock().unwrap().tell_others(id, &What::Denied(access));
         }
         // New clients start in the owner's.
         let home = if reply.role == Role::Owner { &reply.namespace } else { &before };
@@ -283,11 +350,101 @@ impl Engine {
             Ok(Answer::Evaluated { .. } | Answer::Cancelled(_) | Answer::Finished(_)) => {
                 reply.send(What::Done(result));
             }
-            _ => self.hub().tell(&reply.cause, What::Done(result)),
+            _ => self.door.now.hub.lock().unwrap().tell(&reply.cause, What::Done(result)),
         }
+        let namespace = reply.namespace;
         if let Some(member) = self.clients.get_mut(&id) {
-            member.namespace = reply.namespace;
+            member.namespace = namespace;
         }
+    }
+
+    /// Does what a request asks for with the branches of the session.
+    fn change_branch(&mut self, id: u64, cause: &Cause, action: Action) -> Result<Answer> {
+        let from = self.branches.current;
+        let mut moved = Moved::default();
+        let what = match action {
+            Action::Branches => {
+                let count =
+                    |branch| self.clients.values().filter(|member| member.branch == branch).count();
+                return Ok(Answer::Branches(self.branches.list(&self.session, count)));
+            }
+            Action::Close(branch) => {
+                if !self.branches.has(branch) {
+                    return Err(format!("there is no branch {branch}"));
+                }
+                if self.clients.values().any(|member| member.branch == branch) {
+                    return Err(format!("branch {branch} is in use"));
+                }
+                self.branches.close(branch);
+                self.hub().log(Some(cause), What::Closed(branch));
+                return Ok(Answer::Nothing);
+            }
+            Action::Switch(branch) => {
+                if !self.branches.has(branch) {
+                    return Err(format!("there is no branch {branch}"));
+                }
+                self.branches.enter(&mut self.session, branch);
+                What::Switched { branch, from }
+            }
+            Action::Fork { at } => {
+                let step = match at {
+                    Some(at) => Some(self.branches.find(at).ok_or("there is no image from then")?),
+                    None => None,
+                };
+                let before = step.map(|step| self.branches.line().steps[step].position);
+                let open = self.branches.fork(&mut self.session, step)?;
+                (moved.tasks, moved.handles) = (open.tasks, open.handles);
+                What::Forked { branch: self.branches.current, from, before }
+            }
+            Action::Undo { nearest } => {
+                let found = self.branches.find(Position::MAX);
+                let steps = &self.branches.line().steps;
+                let Some(last) = steps.len().checked_sub(1) else {
+                    return Err("there is nothing to undo".into());
+                };
+                let step = found.ok_or("there is no image from before a form any more")?;
+                if step != last && !nearest {
+                    return Err(format!(
+                        "there is no image from just before the last form; the nearest one is {} \
+                         forms back, before `{}`",
+                        last - step + 1,
+                        steps[step].text
+                    ));
+                }
+                let forms: Vec<_> = steps[step..].iter().map(|one| one.text.to_string()).collect();
+                let (open, back) = self.branches.undo(&mut self.session, step)?;
+                (moved.tasks, moved.handles) = (open.tasks, open.handles);
+                (moved.undone, moved.back) = (forms.clone(), Some(back));
+                What::Undone { branch: self.branches.current, from, forms }
+            }
+            _ => unreachable!("the others are for a reply"),
+        };
+        self.note_branch();
+        let goes_alone = matches!(what, What::Forked { .. });
+        let branch = self.branches.current;
+        let compiler = &mut self.session.compiler;
+        let home = compiler.namespace().to_owned();
+        for (other, member) in &mut self.clients {
+            if member.branch == from && (*other == id || !goes_alone) {
+                member.branch = branch;
+                if !compiler.enter(&member.namespace) {
+                    member.namespace.clone_from(&home);
+                }
+            }
+        }
+        compiler.enter(&home);
+        if branch != from {
+            self.hub().log(Some(cause), what.clone());
+        }
+        if !goes_alone && branch != from {
+            let on_it = self.clients.iter().filter(|(_, member)| member.branch == branch);
+            let others: Vec<_> = on_it.map(|(other, _)| *other).filter(|one| *one != id).collect();
+            self.hub().tell_these(&others, &what);
+        }
+        moved.branch = branch;
+        moved.revision = self.branches.line().revision;
+        moved.namespace.clone_from(&self.clients[&id].namespace);
+        Ok(Answer::Moved(moved))
     }
 }
 
@@ -334,7 +491,7 @@ fn is_library(compiler: &Compiler, name: &str) -> bool {
 }
 
 /// Answers one request.
-struct Reply {
+struct Reply<'a> {
     cause: Cause,
     role: Role,
     now: Now,
@@ -344,11 +501,12 @@ struct Reply {
     denied: BTreeSet<Access>,
     /// The last change of definitions.
     revision: Revision,
+    branches: &'a mut Branches,
     reading: Arc<Mutex<Reading>>,
     shadow: Option<Sender<Change>>,
 }
 
-impl Reply {
+impl Reply<'_> {
     fn send(&self, what: What) {
         self.now.hub.lock().unwrap().log(Some(&self.cause), what);
     }
@@ -365,8 +523,8 @@ impl Reply {
         locate(sources, all).into_iter().for_each(|one| self.send(What::Diagnostic(one)));
     }
 
-    /// Logs what is about to be compiled, and where it is from.
-    fn submit(&self, session: &Session, (file, at): (FileId, usize), text: &str) {
+    /// Logs what is about to be compiled, and where it is from. Returns its position.
+    fn submit(&self, session: &Session, (file, at): (FileId, usize), text: &str) -> Position {
         let sources = &session.compiler.sources;
         let (line, column) = sources.position(file, at as u32);
         self.send(What::Submitted(Submitted {
@@ -378,6 +536,20 @@ impl Reply {
             is_file: false,
         }));
         self.reading.lock().unwrap().skip(sources);
+        self.position()
+    }
+
+    /// That of the last event.
+    fn position(&self) -> Position {
+        self.now.hub.lock().unwrap().log.last()
+    }
+
+    /// Notes what `Branches::prepare` was for. If it didn't compile, it was nothing.
+    fn step<T>(&mut self, at: Position, text: &str, result: &std::result::Result<T, Error>) {
+        match result {
+            Err(Error::Compile(_)) => self.branches.forget(at),
+            _ => self.branches.add(at, text),
+        }
     }
 
     /// Logs files that were read for something that didn't compile.
@@ -438,7 +610,11 @@ impl Reply {
                         text: text.clone(),
                         is_file: true,
                     }));
+                    let position = reply.position();
+                    reply.branches.line().revision = reply.revision;
+                    reply.branches.prepare(session, position);
                     let result = session.reload_file(&file, &text);
+                    reply.step(position, &format!("the file {file}"), &result);
                     reply.note_rest(session);
                     reply.show_problems(session);
                     match &result {
@@ -505,7 +681,13 @@ impl Reply {
                 session.cancel_tasks();
                 Answer::Finished(!self.show_problems(session))
             }
-            Action::Build { .. } | Action::Notes(_) => unreachable!("the engine does that"),
+            Action::Build { .. }
+            | Action::Notes(_)
+            | Action::Fork { .. }
+            | Action::Switch(_)
+            | Action::Undo { .. }
+            | Action::Close(_)
+            | Action::Branches => unreachable!("the engine does that"),
             Action::Reject(problem) => return Err(problem),
         })
     }
@@ -561,8 +743,17 @@ impl Reply {
                 return Ok((ok, Some(Command { name, end })));
             }
             let (start, end) = (form.span.start as usize, form.span.end as usize);
-            self.submit(session, (file, start), &text[start..end]);
+            let position = self.submit(session, (file, start), &text[start..end]);
+            self.branches.line().revision = self.revision;
+            self.branches.prepare(session, position);
             let result = session.eval(&form);
+            match &result {
+                // This changes nothing.
+                Ok(Evaluated { outcome: abel_session::Outcome::Type(_), .. }) => {
+                    self.branches.forget(position);
+                }
+                _ => self.step(position, &text[start..end], &result),
+            }
             self.note_rest(session);
             let mut failed = self.show_problems(session);
             // `ns` changes it.
