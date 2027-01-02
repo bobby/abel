@@ -282,6 +282,7 @@ fn messages(event: &Event) -> Vec<Value> {
             "streams": all.streams,
             "futures": all.futures,
             "resources": all.resources,
+            "tasks": all.tasks,
             "note": all.to_string(),
         })],
         // The prompt shows these.

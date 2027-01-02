@@ -629,10 +629,21 @@ fn describe_moved(moved: &Moved) -> String {
             for text in undone {
                 writeln!(out, "Undone: {}", short(text)).unwrap();
             }
-            out.push_str("Files, requests and output stay as they are.\n");
+            out.push_str("Files, requests, output and what components did stay as they are.\n");
             writeln!(out, "This is branch {branch} now. `:repl/switch {back}` goes back.").unwrap();
         }
         None => writeln!(out, "This is branch {branch} now.").unwrap(),
+    }
+    if back.is_some() {
+        if *tasks > 0 {
+            let tasks = count(*tasks, "task", "tasks");
+            writeln!(out, "Left out, since tasks can't go back: {tasks}.").unwrap();
+        }
+        if *handles > 0 {
+            let handles = count(*handles, "stream or resource", "streams or resources");
+            writeln!(out, "Used or closed since then, and so gone: {handles}.").unwrap();
+        }
+        return out;
     }
     let mut lost = Vec::new();
     if *tasks > 0 {

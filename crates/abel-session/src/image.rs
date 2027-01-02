@@ -1,5 +1,6 @@
 //! What a session's code has at some time, so that another runtime can go on from there.
 
+use crate::host::Kind;
 use crate::runtime::Root;
 use abel_compiler::emit::Details;
 use abel_compiler::patch::{Revision, TypeInfo};
@@ -95,6 +96,8 @@ pub(crate) struct Runtime {
     pub channels: HashMap<String, (Import, u32)>,
     pub context: i32,
     pub last_set: i32,
+    /// The streams, futures and resources that there were, with serial numbers.
+    pub handles: HashMap<u32, (u64, Kind)>,
 }
 
 impl Runtime {

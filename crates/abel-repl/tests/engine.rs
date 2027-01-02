@@ -240,6 +240,20 @@ interface disk { blocks: func() -> stream<u8>; crash: func(); crash-later: async
             let (all, _) = owner.wait(&id);
             assert!(matches!(all[0], What::Failed(_)), "{all:?}");
             assert_eq!(all[1..].iter().map(note).collect::<Vec<_>>(), [expected]);
+            // An undo closes nothing, but what goes along isn't in the old branch any more.
+            owner.value("(def blocks (disk/blocks))");
+            owner.value("(def other 1)");
+            let id = owner.send(Action::Undo { nearest: false });
+            let (all, result) = owner.wait(&id);
+            let Ok(Answer::Moved(moved)) = result else { panic!("{result:?}") };
+            assert!(matches!(all[..], [What::Undone { .. }]), "{all:?}");
+            assert_eq!(moved.handles, 0);
+            assert_eq!(owner.value("(match (read! blocks) (some all) (count all) (none) 0)"), "1");
+            let id = owner.send(Action::Switch(moved.back.unwrap()));
+            assert!(owner.wait(&id).1.is_ok());
+            let note_of_switch = note(&owner.next().what);
+            assert_eq!(note_of_switch, "components were started again; 1 stream is lost");
+            owner.value("(def blocks 1)");
             // Nothing is lost that was open.
             let id = owner.eval("(disk/crash)");
             assert_eq!(owner.wait(&id).0.len(), 1);

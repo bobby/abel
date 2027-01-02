@@ -1084,7 +1084,7 @@ fn prompts_go_back_and_forth() {
 ; n : (Atom s64)
 2
 Undone: (reset! n 2)
-Files, requests and output stay as they are.
+Files, requests, output and what components did stay as they are.
 This is branch 2 now. `:repl/switch 1` goes back.
 1
 This is branch 1 now.

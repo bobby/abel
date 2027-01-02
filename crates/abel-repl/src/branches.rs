@@ -142,6 +142,16 @@ impl Branches {
         session: &mut Session,
         step: Option<usize>,
     ) -> Result<abel_session::Open, String> {
+        self.start(session, step, false)
+    }
+
+    /// If `goes_back`, the new branch gets the components of this one.
+    fn start(
+        &mut self,
+        session: &mut Session,
+        step: Option<usize>,
+        goes_back: bool,
+    ) -> Result<abel_session::Open, String> {
         let now = step.is_none().then(|| session.image());
         let line = &self.lines[&self.current];
         let (count, revision) = match step {
@@ -152,8 +162,11 @@ impl Branches {
             (Some(index), _) => &self.images[&line.steps[index].position],
             (None, now) => now.as_ref().expect("it was just made"),
         };
-        let open = image.open();
-        let old = session.go_to(image).map_err(|e| format!("this can't be copied: {e:#}"))?;
+        let went = match goes_back {
+            true => session.go_back(image),
+            false => session.go_to(image).map(|old| (old, image.open())),
+        };
+        let (old, open) = went.map_err(|e| format!("this can't be copied: {e:#}"))?;
         let line = Line {
             steps: line.steps[..count].to_vec(),
             inherited: count,
@@ -177,7 +190,7 @@ impl Branches {
         step: usize,
     ) -> Result<(abel_session::Open, Number), String> {
         let before = self.current;
-        let open = self.fork(session, Some(step))?;
+        let open = self.start(session, Some(step), true)?;
         let line = self.lines.get_mut(&before).expect("it was just left");
         line.is_undone = true;
         let (is_same, from) = (line.steps.len() == line.inherited, line.undone_from);

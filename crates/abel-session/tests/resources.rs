@@ -556,7 +556,7 @@ fn failures_lose_resources() {
         ],
     );
     let module = Some("demo:things/things@1.0.0".to_owned());
-    let lost = Restart { module, streams: 0, futures: 0, resources: 2 };
+    let lost = Restart { module, resources: 2, ..Restart::default() };
     assert_eq!(session.take_restarts(), [lost]);
 }
 
@@ -681,4 +681,43 @@ fn copies_have_no_resources() {
     session.switch(second);
     check_forms(session, &[("(t/item.name b)", Ok("\"b\" : string")), ("@n", Ok("2 : s64"))]);
     session.check_memory().unwrap();
+}
+
+/// A session that goes back keeps the resources that it had then. Newer ones are dropped.
+#[test]
+fn going_back_keeps_resources() {
+    let session = &mut session();
+    let make = [
+        (REQUIRE, Ok("in user")),
+        ("(def a (t/->item \"a\"))", Ok("a : item")),
+        ("(def b (t/->item \"b\"))", Ok("b : item")),
+    ];
+    check_forms(session, &make);
+    let image = session.image();
+    // The new resource can get the number that `b` had.
+    let change = [
+        ("(def b 1)", Ok("b : s64")),
+        ("(def c (t/->item \"c\"))", Ok("c : item")),
+        ("(t/count)", Ok("2 : u32")),
+    ];
+    check_forms(session, &change);
+    let (first, lost) = session.go_back(&image).unwrap();
+    assert_eq!((lost.tasks, lost.handles), (0, 1));
+    session.check_memory().unwrap();
+    let after = [
+        ("(t/count)", Ok("1 : u32")),
+        ("(t/item.name a)", Ok("\"a\" : string")),
+        ("(def d (t/->item \"d\"))", Ok("d : item")),
+        ("(t/item.name b)", Err("this resource is gone")),
+        ("(t/count)", Ok("2 : u32")),
+    ];
+    check_forms(session, &after);
+    assert_eq!(session.take_restarts(), []);
+    let second = session.switch(first);
+    assert_eq!(session.take_restarts(), [Restart { resources: 2, ..Restart::default() }]);
+    let old = [("(t/item.name c)", Err("this resource is gone")), ("(t/count)", Ok("0 : u32"))];
+    check_forms(session, &old);
+    session.switch(second);
+    check_forms(session, &[("(t/item.name d)", Ok("\"d\" : string"))]);
+    assert_eq!(session.take_restarts(), []);
 }

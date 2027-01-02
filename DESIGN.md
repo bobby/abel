@@ -1784,15 +1784,28 @@ get their values.
 - Images share pages of memory that are the same, and compiled modules.
 - The lists of definitions, globals and steps aren't shared. They are most of an image of a small session,
   about 200 KB, and grow by about 100 bytes with each form. So they count for the limit below.
-- **A copy has no tasks, streams or resources.** But values can have the numbers of tasks, such as what
+- **An image has no tasks, streams or resources.** But values can have the numbers of tasks, such as what
   `spawn` returns. So the tasks of a copy are cancelled, which puts these values right. Meanwhile it is cut
   off: no import works, and output is dropped. So nothing outside notices that there is a copy.
 - Revisions, and the numbers of streams and resources, never mean two things in one session.
 
-**Branches** (`branches.rs` in `abel-repl`) each have a store and the components of their own. The
-session switches between them. The engine makes an image before each form if memory has less than 16 MB.
-Above that, making them takes at most a twentieth of the time. All together have at most about 256 MB,
-and there are at most 1000. The oldest go first.
+**After an undo, the components go on as they are.** Otherwise, taking back a typo could cost an open
+connection. An image notes the serial numbers of the streams and resources that there are. Those that
+are still there stay valid, and newer ones are closed.
+
+- What a component did stays done. So a stream goes on after what was read from it, and one that has
+  ended stays at its end.
+- The branch that was left loses what went along. If somebody goes back to it, its components start again,
+  and the prompt says how many streams, resources and tasks are lost.
+- The store of the host's functions has no state besides handles. If the restored values need none of them,
+  and no component shares it, it stays with the old branch, so that tasks that wait for a timer go on
+  after a switch back.
+- A fork always starts its own components, since two sessions can't have the same handles.
+
+**Branches** (`branches.rs` in `abel-repl`) each have a store of their own, and except after an undo
+their own components. The session switches between them. The engine makes an image before each form if
+memory has less than 16 MB. Above that, making them takes at most a twentieth of the time. All together
+have at most about 256 MB, and there are at most 1000. The oldest go first.
 
 - An undo starts a branch from the image before the last form. Undoing again without evaluating anything
   doesn't leave a branch behind.

@@ -58,6 +58,8 @@ pub type Stops = Arc<Mutex<HashMap<u32, oneshot::Receiver<()>>>>;
 /// A call that has started. The session knows it by a small number, which another can have
 /// once this has ended.
 pub struct Call {
+    /// The number by which the session knows it, or did.
+    pub id: u32,
     /// The number that no other call has, for `stop`.
     pub ticket: u32,
     /// The group of the adapter that makes it, and its store.
@@ -88,6 +90,8 @@ pub enum Expected {
 /// What an adapter says about a call that has ended, or what was read from standard input.
 pub enum Answer {
     Value(u64),
+    /// What the session is told, if no adapter was asked.
+    Event([i32; 2]),
     Bytes(Vec<u8>),
 }
 
@@ -140,6 +144,20 @@ impl Call {
             self.reply = Reply::Here(answer.unwrap_or_else(|_| Err(format_err!("it was lost"))));
         }
         matches!(self.reply, Reply::Here(_))
+    }
+
+    /// One that has ended before it began, with its ticket and store.
+    pub fn ended((ticket, store): (u32, usize), new: New, answer: Answer) -> Self {
+        let New { id, group, import, expected, to, given } = new;
+        let (reply, stop) = (Reply::Here(Ok(answer)), None);
+        Self { id, ticket, group, store, import, expected, to, given, set: 0, reply, stop }
+    }
+
+    /// Lets its adapter cancel it.
+    pub fn ask_to_stop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
     }
 
     fn take(&mut self) -> Result<Answer> {
@@ -236,7 +254,8 @@ impl Host {
             Ok(())
         })?;
         let (store, reply, stop) = (number, Reply::Waiting(answer), Some(stop));
-        let call = Call { ticket, group, store, import, expected, to, given, set: 0, reply, stop };
+        let call =
+            Call { id, ticket, group, store, import, expected, to, given, set: 0, reply, stop };
         running.calls.insert(id, call);
         Ok(())
     }
@@ -259,8 +278,19 @@ impl Host {
         let (ticket, expected) = (running.next_ticket(), Expected::Input);
         // No adapter makes this one.
         let (group, store, given, reply) = (usize::MAX, 0, Vec::new(), Reply::Waiting(answer));
-        let call =
-            Call { ticket, group, store, import, expected, to, given, set: 0, reply, stop: None };
+        let call = Call {
+            id: standard::INPUT,
+            ticket,
+            group,
+            store,
+            import,
+            expected,
+            to,
+            given,
+            set: 0,
+            reply,
+            stop: None,
+        };
         running.calls.insert(standard::INPUT, call);
         Ok(())
     }
@@ -334,8 +364,8 @@ impl Host {
         id: u32,
         (signal, count): (&Signal, u64),
     ) -> Result<Option<Answer>> {
-        if let Some(stop) = running.calls.get_mut(&id).and_then(|call| call.stop.take()) {
-            let _ = stop.send(());
+        if let Some(call) = running.calls.get_mut(&id) {
+            call.ask_to_stop();
         }
         let turn = running.last_ended;
         let ended = self.next_ended(running, |other, _| other == id, (signal, count))?;
@@ -574,7 +604,7 @@ mod tests {
         }
 
         fn end(&mut self, id: u32, answer: Answer) -> u32 {
-            let Answer::Value(answer) = answer else { panic!("it isn't input") };
+            let Answer::Value(answer) = answer else { panic!("it is a call") };
             let call = self.running.calls.remove(&id).unwrap();
             let Expected::Result(found) = &call.expected else { panic!("it is an import") };
             if let Some(result) = &found.called().result {

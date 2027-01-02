@@ -202,7 +202,7 @@ While something is evaluated, these come before the last answer:
 | `out` or `err` | The program wrote this |
 | `diagnostic` | An error or a warning |
 | `denied`, `hint` | The program used `http` or `net`, which the session doesn't have. The hint names the flag |
-| `restarted`, `streams`, `futures`, `resources`, `note` | An import failed, so its components were started again. `restarted` is the import's module or `null`. The numbers say how much is lost that the session's values refer to. `note` says all of this in words |
+| `restarted`, `streams`, `futures`, `resources`, `tasks`, `note` | Components were started again, because an import failed or because they went to another branch with an `undo`. `restarted` is the import's module or `null`. The numbers say how much is lost that the session's values refer to. `note` says all of this in words |
 | `broken` | A definition that a change has broken. Diagnostics say why |
 
 `suspends` is `never`, `may`, or `depends` if it is up to the functions that are passed. It is only
@@ -227,9 +227,11 @@ A session can have branches, which share nothing. Each has definitions, values a
 first, there is only branch 1.
 
 - `undo` goes back to before the last form that was evaluated or file that was loaded, by any client: to
-  the definitions and values of then. Files, requests and output stay as they are. What was undone is
-  still in the old branch. If memory is large, there isn't an image from before each form. Then the
-  answer has a `problem`, and `"nearest": true` allows to undo more.
+  the definitions and values of then. Files, requests and output stay as they are. So do components with
+  what they did, and the streams and resources that the values of then refer to. Newer ones are closed.
+  What was undone is still in the old branch, but without these components. If memory is large, there
+  isn't an image from before each form. Then the answer has a `problem`, and `"nearest": true` allows to
+  undo more.
 - `fork` starts a branch from how things are now. With the position of an event as `at`, it starts before
   the last form up to there.
 - `switch` goes on in another branch, and `close` forgets one that no client uses.
@@ -245,7 +247,7 @@ these has:
 | `branch`, `revision`, `namespace` | Where the client is now |
 | `undone` | The forms that were undone |
 | `back` | The branch that still has them |
-| `lost` | How many `tasks`, and `handles` of streams and resources, there were that no copy can have |
+| `lost` | How many `tasks`, and `handles` of streams and resources, the new branch doesn't have. A fork leaves out all that are open. After `undo`, `handles` counts only those that were used or closed since |
 
 Tasks go on in the branch of the terminal, and in others while a request uses them. Otherwise they are
 paused. Of the branches that were left with `undo`, the last eight are kept.

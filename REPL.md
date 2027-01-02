@@ -294,10 +294,11 @@ initializers, and then writes memory and globals. `init` is an export of a sessi
 its start function, so instantiating has no effects on values. Modules are compiled once and shared
 between forks.
 
-**Streams, resources and calls can't be in an image.** Their other ends are in components. In a
-restored session, using one is an error that says why. Its tasks are cancelled, while nothing that they
-do reaches the outside. They can't just be forgotten, because values have their numbers. An image says
-how many were open, and the answer to a fork or an undo does too.
+**Streams, resources and calls can't be in an image.** Their other ends are in components. In a fork,
+using one is an error that says why. After an undo, the components go along, so what is still there can
+be used. Tasks are cancelled in both, while nothing that they do reaches the outside. They can't just be
+forgotten, because values have their numbers. The answer to a fork or an undo says how many tasks and
+handles are missing.
 
 ### 7.2 When images are made
 
@@ -329,10 +330,15 @@ undo can itself be undone. It says what it can't take back:
 
 ```
 Undone: (reset! orders [])
-Files, requests and output stay as they are.
+Files, requests, output and what components did stay as they are.
 This is branch 2 now. `:repl/switch 1` goes back.
-Left out, since no copy can have it: 2 tasks and 1 stream or resource.
+Left out, since tasks can't go back: 2 tasks.
+Used or closed since then, and so gone: 1 stream or resource.
 ```
+
+The running components and their open handles go along, so that undoing a typo doesn't close a
+connection. The branch that was left starts its own again if somebody goes back to it. Section 8.1 of
+DESIGN.md has the details.
 
 If there is no image from just before the form, it says so and offers the nearest. It never evaluates
 forms again to get closer.
@@ -474,7 +480,7 @@ The prompt then shows, for example:
 
     note: components were started again for `shop:db/orders`; 1 stream and 2 resources are lost
 
-Undo still starts all components again. That is next, and components and open handles will go along.
+An undo costs nothing either, since the components go along (7.4).
 
 This is also the answer to making **a new component for each form**. Components share no memory, so each
 would need a copy of all values, and atoms and closures would stop being the same. Forms stay core

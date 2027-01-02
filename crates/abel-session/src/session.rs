@@ -1,7 +1,7 @@
 use crate::calls::Signal;
 use crate::heap;
 use crate::host::Host;
-use crate::image::Image;
+use crate::image::{Image, Open};
 use crate::macros::MacroHost;
 use crate::runtime::{Failure, Restart, Runtime};
 use crate::serve::Exchanges;
@@ -295,6 +295,17 @@ impl Session {
         let new = self.runtime.restore(&image.runtime)?;
         let old = std::mem::replace(&mut self.runtime, new);
         Ok(self.leave(old, image.compiler.clone(), Vec::new(), None))
+    }
+
+    /// Like `go_to`, but the components go along, with the streams and resources that the image has and
+    /// that are still there. Newer ones are closed. What the components did stays done. The session that
+    /// this returns has none of these any more. Also returns what is gone.
+    pub fn go_back(&mut self, image: &Image) -> wasmtime::Result<(Branch, Open)> {
+        self.explain_failures();
+        let (new, handles) = self.runtime.go_back(&image.runtime)?;
+        let old = std::mem::replace(&mut self.runtime, new);
+        let branch = self.leave(old, image.compiler.clone(), Vec::new(), None);
+        Ok((branch, Open { tasks: image.open().tasks, handles }))
     }
 
     /// Goes on with a session that was paused, and pauses this one.

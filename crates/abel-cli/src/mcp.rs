@@ -401,8 +401,8 @@ impl Server {
                     shown.line(&format!("Undone: {}", form.as_str().unwrap_or_default()));
                 }
                 shown.line(&format!(
-                    "This is branch {branch} now. Branch {} still has what was undone. Files, requests \
-                     and output stay as they are.",
+                    "This is branch {branch} now. Branch {} still has what was undone. Files, requests, \
+                     output and what components did stay as they are.",
                     last["back"]
                 ));
                 shown.push(&lost(&last));
@@ -673,7 +673,7 @@ fn problem(last: &Value) -> Result<()> {
     last["problem"].as_str().map_or(Ok(()), |problem| Err(problem.to_owned()))
 }
 
-/// What no copy of a branch can have.
+/// What a new branch doesn't have.
 fn lost(moved: &Value) -> String {
     let (tasks, handles) = (&moved["lost"]["tasks"], &moved["lost"]["handles"]);
     match (tasks.as_u64(), handles.as_u64()) {

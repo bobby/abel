@@ -55,6 +55,8 @@ struct Plan {
 /// An adapter with its components as one, ready to be started many times.
 pub struct Made {
     pub adapter: Adapter,
+    /// Whether it is only for functions of the host.
+    is_of_host: bool,
     component: InstancePre<Wasi>,
 }
 
@@ -272,8 +274,6 @@ impl Host {
 
     /// What runs when nothing was called yet.
     pub(crate) fn start(&self) -> Running {
-        // Calls of an earlier instance are gone.
-        self.stops.lock().unwrap().clear();
         Running {
             stores: BTreeMap::new(),
             live: HashMap::new(),
@@ -367,7 +367,8 @@ impl Host {
                     Component::new(&self.engine, join(&all, None)?)?
                 }
             };
-            Ok(Some(Made { component: self.prepare(&component)?, adapter }))
+            let is_of_host = components.is_empty();
+            Ok(Some(Made { component: self.prepare(&component)?, adapter, is_of_host }))
         };
         let [own, of_host] = groups.functions(group, packages.resolve(), &self.contents);
         let error = match try_make(&components, &[&own[..], &of_host].concat()) {
@@ -571,9 +572,10 @@ impl Running {
             self.lost.calls.insert(id);
             self.last_id = self.last_id.max(id);
         }
+        drop(stops);
         self.forgotten.retain(|call| call.store != number);
         // None of these numbers may mean something else.
-        self.first_id = self.last_id + 1;
+        self.reserve_ids();
     }
 
     /// Counts everything as lost.
@@ -581,6 +583,45 @@ impl Running {
         for number in self.stores.keys().copied().collect::<Vec<_>>() {
             self.lose(host, number, None);
         }
+    }
+
+    /// Splits this for a session that goes back to when it had only some handles. Returns what goes with
+    /// it: the components, since they have a state, and what has one of the handles. The host's
+    /// functions have none, so their store stays if possible, with the calls of tasks that are paused.
+    pub fn split(&mut self, host: &Host, handles: &HashMap<u32, (u64, Kind)>) -> Self {
+        self.reserve_ids();
+        let store = |group| self.live[&group].store;
+        let is_kept = |id: &u32, serial| handles.get(id).is_some_and(|(known, _)| *known == serial);
+        let ends = self.ends.iter().map(|(id, end)| (id, end.serial, end.group));
+        let mut all =
+            ends.chain(self.resources.iter().map(|(id, one)| (id, one.serial, one.group)));
+        let goes = all.any(|(id, serial, group)| store(group) == 0 && is_kept(id, serial))
+            || self.live.values().any(|live| live.store == 0 && !live.made.is_of_host);
+        let goes = |number: usize| goes || number != 0;
+        let mut new = Self { last_id: self.last_id, first_id: self.first_id, ..host.start() };
+        new.last_call = self.last_call;
+        new.ends.extend(self.ends.extract_if(.., |_, end| goes(self.live[&end.group].store)));
+        let resources = self.resources.extract_if(.., |_, one| goes(self.live[&one.group].store));
+        new.resources.extend(resources);
+        new.calls.extend(self.calls.extract_if(.., |_, call| goes(call.store)));
+        new.forgotten.extend(self.forgotten.extract_if(.., |call| goes(call.store)));
+        new.stores.extend(self.stores.extract_if(.., |number, _| goes(*number)));
+        new.found.extend(self.found.extract_if(|_, found| goes(self.live[&found.group].store)));
+        new.live.extend(self.live.extract_if(|_, live| goes(live.store)));
+        new
+    }
+
+    /// Makes sure that new numbers are higher than all that there were.
+    pub fn reserve_ids(&mut self) {
+        let calls = self.calls.keys().next_back();
+        self.last_id = self.last_id.max(calls.copied().unwrap_or_default());
+        self.first_id = self.last_id + 1;
+    }
+
+    /// What is lost with all of it.
+    pub fn losses(&self) -> Losses {
+        let handles = self.handles().into_iter().map(|(id, (_, kind))| (id, kind)).collect();
+        Losses { module: None, calls: self.calls.keys().copied().collect(), handles }
     }
 
     /// A number that nothing has.

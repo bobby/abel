@@ -226,7 +226,7 @@ fn streams_of_others_stay() {
     );
     let restarts = session.take_restarts();
     let module = Some("demo:parts/host".to_owned());
-    assert_eq!(restarts, [Restart { module, streams: 2, futures: 0, resources: 0 }]);
+    assert_eq!(restarts, [Restart { module, streams: 2, ..Restart::default() }]);
     let text = "components were started again for `demo:parts/host`; 2 streams are lost";
     assert_eq!(restarts[0].to_string(), text);
 }
@@ -241,4 +241,31 @@ fn calls_that_never_start_drop_what_they_got() {
           (cancel t)
           (let [is-taken (write! w (bytes \"x\"))] (close! w) is-taken)))";
     check(session, &[("(busy/block)", Ok("unit : unit")), (take, Ok("false : bool"))]);
+}
+
+/// Components go along when a session goes back, and what they did stays done. The store of the host
+/// stays with tasks that are paused if it isn't needed.
+#[test]
+fn going_back_keeps_components() {
+    let session = &mut session();
+    check(session, &[("(one/next)", Ok("1 : u32"))]);
+    let image = session.image();
+    let task = "(def t (spawn (str (host/slow \"a\") (host/slow \"b\"))))";
+    check(session, &[("(one/next)", Ok("2 : u32")), (task, Ok("t : (Task string)"))]);
+    let (first, _) = session.go_back(&image).unwrap();
+    check(session, &[("(one/next)", Ok("3 : u32")), ("(host/slow \"c\")", Ok("\"C\" : string"))]);
+    session.switch(first);
+    check(session, &[("(join t)", Ok("\"AB\" : string")), ("(one/next)", Ok("1 : u32"))]);
+    assert_eq!(session.take_restarts(), []);
+
+    // Now values need the host's store.
+    check(session, &[("(def blocks (host/numbers))", Ok("blocks : (Reader u8)"))]);
+    let image = session.image();
+    check(session, &[(task, Ok("t : (Task string)"))]);
+    let (first, _) = session.go_back(&image).unwrap();
+    check(session, &[("(read! blocks)", Ok("(some (array 1 2 3)) : (Option (Array u8))"))]);
+    session.switch(first);
+    let lost = Restart { streams: 1, tasks: 1, ..Restart::default() };
+    assert_eq!(session.take_restarts(), [lost]);
+    check(session, &[("(join t)", Err("cancelled")), ("(host/slow \"c\")", Ok("\"C\" : string"))]);
 }

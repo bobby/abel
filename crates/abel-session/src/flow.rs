@@ -8,10 +8,11 @@
 use crate::adapter::ITEMS;
 use crate::calls::{Answer, Call, Expected, New, Signal};
 use crate::copy::{Handle, Layout, Memory, Passed, Target, number};
-use crate::host::{Host, Live, OPERATION, Running, function, typed};
+use crate::host::{Host, Kind, Live, OPERATION, Running, function, typed};
 use abel_compiler::wit::Import;
 use abel_wit::Packages;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use wasmtime::component::{TypedFunc, Val};
 use wasmtime::{Result, format_err};
 
@@ -23,8 +24,20 @@ pub struct End {
     pub handle: u32,
     pub is_writer: bool,
     pub is_future: bool,
+    /// Its number among all that there ever were.
+    pub serial: u64,
+    /// Whether an operation said that nothing more can come. The session can have forgotten that, if it
+    /// went back.
+    is_done: bool,
     /// Whether it is in something that is being written.
     is_lent: bool,
+}
+
+/// A number for an end or resource that none had before. Those of a session, unlike this, mean
+/// something else once what had them is gone.
+fn next_serial() -> u64 {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    LAST.fetch_add(1, Ordering::Relaxed)
 }
 
 /// A resource that the session has.
@@ -33,6 +46,7 @@ pub struct Resource {
     /// Its kind there, and its number.
     kind: usize,
     handle: u32,
+    pub serial: u64,
     is_lent: bool,
 }
 
@@ -49,6 +63,8 @@ type WriteArgs = (u32, Vec<u8>, u32, u32, u32, u32, u32, u32);
 
 /// The results of operations, as the canonical ABI has them.
 pub const CANCELLED: u32 = 2;
+const COMPLETED: u32 = 0;
+const DROPPED: u32 = 1;
 /// The events for the end of an operation: those for futures are higher by 2.
 const EVENT_READ: i32 = 2;
 const EVENT_WRITE: i32 = 3;
@@ -321,12 +337,41 @@ impl Host {
         })
     }
 
-    /// Drops all ends and resources except those with the given numbers, and stops all
-    /// operations except those that something is waiting for.
-    pub fn keep_ends(
+    /// Goes on for a session that went back to when it had only these handles, and that has no tasks.
+    /// Closes what is newer, and ends all calls.
+    pub fn go_back(
         &self,
         running: &mut Running,
-        links: &HashSet<u32>,
+        handles: &HashMap<u32, (u64, Kind)>,
+        signal: (&Signal, u64),
+    ) -> Result<()> {
+        // The session can have numbers of what is gone.
+        running.reserve_ids();
+        self.stop_operations(running, &HashSet::new(), signal)?;
+        running.calls.values_mut().for_each(Call::ask_to_stop);
+        running.forget(|_, _| false);
+        for (id, (serial, _)) in running.handles() {
+            let is_new = handles.get(&id).is_none_or(|(known, _)| *known != serial);
+            let future = running.ends.get(&id).filter(|end| end.is_future);
+            // What a future had was taken.
+            let is_done = future.is_some_and(|end| end.is_done);
+            let is_open_writer = future.is_some_and(|end| end.is_writer && !end.is_done);
+            if is_new && is_open_writer {
+                // It can't be dropped without a value. But its number can be one that the session has.
+                let end = running.ends.remove(&id).unwrap();
+                let id = running.new_id();
+                running.last_id = running.last_id.max(id);
+                running.ends.insert(id, end);
+            } else if is_new || is_done {
+                self.drop_all(running, vec![id])?;
+            }
+        }
+        Ok(())
+    }
+
+    fn stop_operations(
+        &self,
+        running: &mut Running,
         waiting: &HashSet<u32>,
         signal: (&Signal, u64),
     ) -> Result<()> {
@@ -338,6 +383,19 @@ impl Host {
             let call = running.calls.remove(&id).unwrap();
             self.discard(running, call, answer)?;
         }
+        Ok(())
+    }
+
+    /// Drops all ends and resources except those with the given numbers, and stops all
+    /// operations except those that something is waiting for.
+    pub fn keep_ends(
+        &self,
+        running: &mut Running,
+        links: &HashSet<u32>,
+        waiting: &HashSet<u32>,
+        signal: (&Signal, u64),
+    ) -> Result<()> {
+        self.stop_operations(running, waiting, signal)?;
         let ends: Vec<_> = running.unused_ends(links).collect();
         self.drop_all(running, ends)?;
         let resources: Vec<_> = running.unused_resources(links).collect();
@@ -350,7 +408,10 @@ impl Host {
 
     /// Starts to read up to `count` items to `to`. The operation has the number of the end.
     pub fn read(&self, running: &mut Running, id: u32, to: u32, count: u32) -> Result<()> {
-        let &End { group, source, handle, is_future, .. } = self.end(running, id)?;
+        let &End { group, source, handle, is_future, is_done, .. } = self.end(running, id)?;
+        if is_done {
+            return running.end_at_once(id);
+        }
         let size = running.live[&group].made.adapter.sources[source].size();
         let count = if is_future { 1 } else { count.min((ROOM / size.max(1)).max(1)) };
         let read = self.channel(running, group, source)?.read;
@@ -368,7 +429,10 @@ impl Host {
         (memory, from): (&[u8], u32),
         count: u32,
     ) -> Result<()> {
-        let &End { group, source, handle, is_future, .. } = self.end(running, id)?;
+        let &End { group, source, handle, is_future, is_done, .. } = self.end(running, id)?;
+        if is_done {
+            return running.end_at_once(id);
+        }
         // A future has one item, even if the array says that it holds nothing.
         let count = if is_future { 1 } else { count };
         let made = running.live[&group].made.clone();
@@ -434,12 +498,14 @@ impl Host {
                 running.resources.remove(id);
             }
             kept.iter().for_each(|(id, handle)| _ = running.lend(*id, *handle, false));
+            running.note_end(call, answer as u32);
             return Ok(([EVENT_WRITE + kind, answer as i32], Vec::new()));
         }
         self.look(running, call.group, (answer >> 32) as u32)?;
         let live = &running.live[&call.group];
         let (address, made) = (answer as u32, live.made.clone());
         let code = number(live.view.as_le_slice(&running.stores[&live.store]), address, 4)?;
+        running.note_end(call, code);
         // Items without data are only counted.
         let nothing = Layout::default();
         let item = made.adapter.sources[*source].item.as_ref();
@@ -477,6 +543,38 @@ impl Host {
 }
 
 impl Running {
+    /// Remembers whether an end of a stream or future can't be used any more.
+    fn note_end(&mut self, call: &Call, code: u32) {
+        let Expected::Items { is_future, .. } = call.expected else { return };
+        if let Some(end) = self.ends.get_mut(&call.id) {
+            end.is_done |= code & 15 == DROPPED || (is_future && code & 15 == COMPLETED);
+        }
+    }
+
+    /// Starts an operation with an end that is done. Wasmtime would stop the whole store.
+    fn end_at_once(&mut self, id: u32) -> Result<()> {
+        let &End { group, source, is_future, is_writer, .. } = &self.ends[&id];
+        if is_future {
+            return Err(Lost::End.into());
+        }
+        let event = [if is_writer { EVENT_WRITE } else { EVENT_READ }, DROPPED as i32];
+        let (ticket, store) = (self.next_ticket(), self.live[&group].store);
+        let expected = Expected::Items { source, is_future, lent: None };
+        let new =
+            New { id, group, import: operation(is_future), expected, to: 0, given: Vec::new() };
+        self.calls.insert(id, Call::ended((ticket, store), new, Answer::Event(event)));
+        Ok(())
+    }
+
+    /// What the session has, with the serial number and kind of each.
+    pub fn handles(&self) -> HashMap<u32, (u64, Kind)> {
+        let ends = self.ends.iter().map(|(id, end)| {
+            (*id, (end.serial, if end.is_future { Kind::Future } else { Kind::Stream }))
+        });
+        ends.chain(self.resources.iter().map(|(id, one)| (*id, (one.serial, Kind::Resource))))
+            .collect()
+    }
+
     /// The numbers of the handles in something that is passed, with their places. Fails if one isn't
     /// there any more.
     fn ids(&self, passed: &Passed) -> Result<Vec<(u32, u32, Handle)>> {
@@ -516,7 +614,8 @@ impl Running {
             Handle::Own(kind) | Handle::Borrow(kind) => {
                 let id = self.new_id();
                 self.last_id = self.last_id.max(id);
-                let resource = Resource { group, kind, handle: number, is_lent: false };
+                let serial = next_serial();
+                let resource = Resource { group, kind, handle: number, serial, is_lent: false };
                 self.resources.insert(id, resource);
                 id
             }
@@ -527,7 +626,8 @@ impl Running {
         let id = self.new_id();
         self.last_id = self.last_id.max(id);
         let is_future = self.live[&group].made.adapter.sources[source].is_future;
-        let end = End { group, source, handle, is_writer, is_future, is_lent: false };
+        let (serial, is_done, is_lent) = (next_serial(), false, false);
+        let end = End { group, source, handle, is_writer, is_future, serial, is_done, is_lent };
         self.ends.insert(id, end);
         id
     }

@@ -296,6 +296,53 @@ fn copies_have_no_streams() {
     session.check_memory().unwrap();
 }
 
+/// A session that goes back can read on, but what was read since is gone.
+#[test]
+fn going_back_keeps_streams() {
+    let session = &mut session();
+    let make = [
+        (REQUIRE, Ok("in user")),
+        ("(def numbers (s/count-up 6))", Ok("numbers : (Reader u32)")),
+        ("(def few (s/count-up 2))", Ok("few : (Reader u32)")),
+        ("(def text (s/later \"x\"))", Ok("text : (Future string)")),
+        ("(read! numbers 1)", Ok("(some (array 0)) : (Option (Array u32))")),
+        // This one reads when the session goes back.
+        ("(def waits (spawn (await (s/never))))", Ok("waits : (Task string)")),
+    ];
+    check_forms(session, &make);
+    let image = session.image();
+    let change = [
+        ("(read! numbers 1)", Ok("(some (array 1)) : (Option (Array u32))")),
+        ("(read! few)", Ok("(some (array 0)) : (Option (Array u32))")),
+        ("(read! few)", Ok("(some (array 1)) : (Option (Array u32))")),
+        ("(read! few)", Ok("(none) : (Option (Array u32))")),
+        ("(await text)", Ok("\"x...\" : string")),
+        ("(def more (s/count-up 9))", Ok("more : (Reader u32)")),
+        ("(def reads (spawn (await (s/never))))", Ok("reads : (Task string)")),
+    ];
+    check_forms(session, &change);
+    let (first, lost) = session.go_back(&image).unwrap();
+    assert_eq!((lost.tasks, lost.handles), (1, 1));
+    session.check_memory().unwrap();
+    assert!(!session.has_tasks());
+    // The session doesn't know any more that `few` has ended, but its component does.
+    let after = [
+        ("(read! few)", Ok("(none) : (Option (Array u32))")),
+        ("(read! few)", Ok("(none) : (Option (Array u32))")),
+        ("(read! numbers 1)", Ok("(some (array 2)) : (Option (Array u32))")),
+        ("(await text)", Err("the other end of this stream or future is gone")),
+        ("(def more (s/count-up 1))", Ok("more : (Reader u32)")),
+        ("(read! more)", Ok("(some (array 0)) : (Option (Array u32))")),
+    ];
+    check_forms(session, &after);
+    assert_eq!(session.take_restarts(), []);
+    session.switch(first);
+    let restarts = session.take_restarts();
+    assert_eq!((restarts.len(), restarts[0].streams, restarts[0].tasks), (1, 3, 2), "{restarts:?}");
+    check_forms(session, &[("(read! numbers 1)", Err("is gone"))]);
+    assert!(!session.has_tasks());
+}
+
 /// Tasks read while no form is evaluated.
 #[test]
 fn tasks_read_between_forms() {

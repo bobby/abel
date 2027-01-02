@@ -6,7 +6,7 @@ use crate::calls::{Answer, Expected, Signal};
 use crate::copy;
 use crate::flow::{self, Lost};
 use crate::heap::{self, Heap};
-use crate::host::{Host, Kind, Running};
+use crate::host::{Host, Kind, Losses, Running};
 use crate::image::{Open, Pages, Runtime as Image, Step};
 use crate::prelude;
 use crate::read::{Tree, bits, number};
@@ -126,13 +126,15 @@ fn parts(
 }
 
 /// What a session's values still refer to, but lost when its components were started again.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Restart {
     /// Where the import is from that failed, if that is known.
     pub module: Option<String>,
     pub streams: usize,
     pub futures: usize,
     pub resources: usize,
+    /// How many tasks ended because of it. This is only known if the session went back to a branch.
+    pub tasks: usize,
 }
 
 impl std::fmt::Display for Restart {
@@ -141,13 +143,14 @@ impl std::fmt::Display for Restart {
         if let Some(module) = &self.module {
             write!(f, " for `{module}`")?;
         }
+        let &Self { streams, futures, resources, tasks, .. } = self;
         let kinds =
-            [(self.streams, "stream"), (self.futures, "future"), (self.resources, "resource")];
+            [(streams, "stream"), (futures, "future"), (resources, "resource"), (tasks, "task")];
         let kinds = kinds.iter().filter(|(count, _)| *count > 0);
         let lost: Vec<_> = kinds
             .map(|(count, name)| format!("{count} {name}{}", if *count == 1 { "" } else { "s" }))
             .collect();
-        let verb = if self.streams + self.futures + self.resources == 1 { "is" } else { "are" };
+        let verb = if streams + futures + resources + tasks == 1 { "is" } else { "are" };
         let list = match &lost[..] {
             [] => return Ok(()),
             [one] => one.clone(),
@@ -188,6 +191,10 @@ struct Outside {
     is_writing: bool,
     /// The components, once an import has been called.
     running: Option<Running>,
+    /// What this had in components that another session got.
+    losses: Option<Losses>,
+    /// Whether a task asked for requests then.
+    has_asked: bool,
     memory: Option<Memory>,
     /// Functions for the host, once there are imports.
     support: Option<Support>,
@@ -339,6 +346,10 @@ fn write_result(
         let call = &running.calls[&id];
         let answer = match answer {
             Answer::Value(answer) => answer,
+            Answer::Event(event) => {
+                running.calls.remove(&id);
+                return Ok(event);
+            }
             Answer::Bytes(bytes) => {
                 let to = call.to;
                 running.calls.remove(&id);
@@ -533,6 +544,8 @@ impl Runtime {
             is_cut_off: false,
             is_writing: false,
             running: None,
+            losses: None,
+            has_asked: false,
             memory: None,
             support: None,
             signal,
@@ -591,6 +604,7 @@ impl Runtime {
             channels: outside.channels.clone(),
             context: outside.context,
             last_set: outside.last_set,
+            handles: outside.running.as_ref().map(Running::handles).unwrap_or_default(),
         }
     }
 
@@ -641,6 +655,55 @@ impl Runtime {
         Ok(new)
     }
 
+    /// Like `restore`, but the components go along, with the streams and resources that the image has.
+    /// This one loses them. Returns how many of those that values refer to aren't there any more.
+    pub fn go_back(&mut self, image: &Image) -> wasmtime::Result<(Self, usize)> {
+        let mut new = self.restore(image)?;
+        // Those that only tasks had don't matter, since these have ended.
+        let links = new.repair_memory();
+        let mut handles = image.handles.clone();
+        handles.retain(|id, _| links.contains(id));
+        let (old, outside) = (self.store.data_mut(), new.store.data_mut());
+        let (host, signal) = (outside.host.as_mut().expect(PAUSED), outside.signal.clone());
+        let Some(running) = &mut old.running else { return Ok((new, handles.len())) };
+        let mut running = running.split(host, &handles);
+        old.losses = Some(running.losses());
+        if running.stores.contains_key(&0) {
+            // The task that asks for requests waits in this one.
+            old.has_asked = std::mem::take(&mut old.asking) != 0;
+        }
+        let calls = running.calls.values().chain(&running.forgotten);
+        let stops = calls.filter_map(|call| old.stops.remove_entry(&call.ticket));
+        host.stops.lock().unwrap().extend(stops);
+        // If this fails, its store is lost, and `clean_up` does the rest.
+        let _ = host.go_back(&mut running, &handles, (&signal, signal.count()));
+        outside.running = Some(running);
+        new.clean_up();
+        new.restarts.clear();
+        let running = new.store.data().running.as_ref().expect("nothing takes it");
+        let now = running.handles();
+        let gone = handles.keys().filter(|id| !now.contains_key(id)).count();
+        Ok((new, gone))
+    }
+
+    /// Ends what waited for components that another runtime got.
+    fn lose_components(&mut self) {
+        let outside = self.store.data_mut();
+        let Some(losses) = outside.losses.take() else { return };
+        let host = outside.host.as_ref().expect(PAUSED);
+        outside.running.get_or_insert_with(|| host.start()).lost = losses;
+        let has_asked = std::mem::take(&mut outside.has_asked);
+        let before = self.fibers().len();
+        self.clean_up();
+        let ended = before.saturating_sub(self.fibers().len() + usize::from(has_asked));
+        if ended > 0 {
+            match self.restarts.last_mut() {
+                Some(restart) => restart.tasks = ended,
+                None => self.restarts.push(Restart { tasks: ended, ..Restart::default() }),
+            }
+        }
+    }
+
     /// Takes the host from a runtime that is paused from now on, and goes on.
     pub fn resume(&mut self, other: &mut Self) {
         let outside = other.store.data_mut();
@@ -655,6 +718,7 @@ impl Runtime {
         std::mem::swap(&mut self.store.data_mut().streams, &mut other.store.data_mut().streams);
         self.store.data_mut().host = Some(host);
         self.listen();
+        self.lose_components();
     }
 
     /// Does again what a runtime did for its code.
@@ -903,9 +967,9 @@ impl Runtime {
             all.filter(|(id, found)| **found == kind && links.contains(id)).count()
         };
         let (streams, futures) = (count(Kind::Stream), count(Kind::Future));
-        let restart =
-            Restart { module: lost.module, streams, futures, resources: count(Kind::Resource) };
-        if restart.streams + restart.futures + restart.resources > 0 {
+        let resources = count(Kind::Resource);
+        let restart = Restart { module: lost.module, streams, futures, resources, tasks: 0 };
+        if streams + futures + resources > 0 {
             self.restarts.push(restart);
         }
     }
